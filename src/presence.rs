@@ -329,6 +329,10 @@ impl Agents {
             .retain(|_, p| next(Some(p), &Move::Expire { now }) != Some(None));
     }
 
+    pub(crate) fn retain_up(&mut self) {
+        self.0.retain(|_, p| matches!(p, Presence::Up(_)));
+    }
+
     pub fn get(&self, id: &str) -> Option<&Agent> {
         match self.0.get(id) {
             Some(Presence::Up(a)) => Some(a),

@@ -22,7 +22,8 @@ pub enum Outcome {
     /// Never sent: a 0 GB sweep INFO, a SLOW before 30 minutes, a task-ended FYI or the
     /// dead letter of an FYI (rules c and d).
     Dropped,
-    /// Wakes the root at once: BLOCKED, ASK and a human's tell (rule b).
+    /// Wakes the root at once: BLOCKED, ASK, the merge brake (STOP, HOLD) and a human's tell
+    /// (rule b).
     Direct,
     /// Waits in the root's one digest per window (rule b).
     Digested,

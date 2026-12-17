@@ -240,6 +240,8 @@ const LABEL = { inbox: "Inbox", kanban: "Kanban", tree: "Tree", agents: "Agents"
 const TERMINAL = ["completed", "failed", "canceled"];
 const openState = {};
 let token = null, data = null, stats = null, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false;
+let etags = {};
+let dataPath = null;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
 // `agent-fleet ui` opens /#token=…, the hub's new-ask link /#tab=inbox&token=…: the fragment never
 // reaches a server; keep it here, drop it from the address bar.
@@ -298,16 +300,44 @@ async function get(path) {
   return r.json();
 }
 
+const boardPath = () => openState["all:tasks"] ? "/board?all=1" : "/board";
+
+// The revalidation guard and reply application are pure so their behaviour is executable in
+// the hub's tests. A reply's body, path and ETag move into page state as one value: overlapping
+// polls can still answer out of order, but they can never pair one answer's body with another's ETag.
+const boardIfNoneMatch = (data, dataPath, path, etag) => data && etag && dataPath === path ? etag : null;
+const boardReplyState = (current, path, reply) => ({ data: reply.body, dataPath: path, etags: reply.etag ? { ...current.etags, [path]: reply.etag } : Object.fromEntries(Object.entries(current.etags).filter(([k]) => k !== path)) });
+const boardAllTasksClickTarget = dataPath => dataPath !== "/board?all=1";
+
+async function getBoard(path) {
+  const headers = { Authorization: "Bearer " + token };
+  const etag = boardIfNoneMatch(data, dataPath, path, etags[path]);
+  if (etag) headers["If-None-Match"] = etag;
+  const r = await fetch(path, { headers, cache: "no-store" });
+  if (r.status === 401) { token = null; try { localStorage.removeItem(KEY); } catch (_) {} throw new Error("The hub refused this token."); }
+  if (r.status === 304) return null;
+  if (!r.ok) throw new Error(`The hub answered ${r.status} for ${path}.`);
+  return { body: await r.json(), etag: r.headers.get("ETag") };
+}
+
 async function refresh() {
   if (!token) return render();
   try {
-    data = await get("/board");
-    // A picture whose ask left the Inbox frees its blob.
-    for (const key of Object.keys(pics)) {
-      const [ask, name] = key.split("/");
-      if ((data.images?.[ask] || []).includes(name)) continue;
-      if (typeof pics[key] === "string") URL.revokeObjectURL(pics[key]);
-      delete pics[key];
+    const path = boardPath();
+    const fresh = await getBoard(path);
+    if (path !== boardPath()) return;
+    if (fresh) {
+      const next = boardReplyState({ data, dataPath, etags }, path, fresh);
+      data = next.data;
+      dataPath = next.dataPath;
+      etags = next.etags;
+      // A picture whose ask left the Inbox frees its blob.
+      for (const key of Object.keys(pics)) {
+        const [ask, name] = key.split("/");
+        if ((data.images?.[ask] || []).includes(name)) continue;
+        if (typeof pics[key] === "string") URL.revokeObjectURL(pics[key]);
+        delete pics[key];
+      }
     }
     // Per-card UI state goes with an ask that left the Inbox.
     const inboxIds = new Set((data.inbox || []).map(i => i.id));
@@ -727,12 +757,16 @@ function worktreesTab(s) {
 
 function tasksTab(s) {
   const ix = indexes(s);
-  const all = Object.entries(s.tasks).filter(([id, t]) => match(id, t.title, taskOwnerOrFinisher(t), taskState(t)))
+  const shipped = Object.entries(s.tasks);
+  const all = shipped.filter(([id, t]) => match(id, t.title, taskOwnerOrFinisher(t), taskState(t)))
     .sort(([, a], [, b]) => (TERMINAL.includes(taskState(a)) - TERMINAL.includes(taskState(b))) || Date.parse(b.since) - Date.parse(a.since));
   const recent = all.filter(([, t]) => !TERMINAL.includes(taskState(t)) || Date.now() - Date.parse(t.since) < 7 * 864e5);
   const rows = openState["all:tasks"] ? all : recent;
-  const foot = all.length > recent.length
-    ? `<div class="kfoot">${openState["all:tasks"] ? `Showing all ${all.length} tasks.` : "Open, plus ended in the last 7 days."} <button class="linkbtn" data-all="tasks">${openState["all:tasks"] ? "show the last 7 days" : `show all ${all.length}`}</button></div>`
+  const total = data.task_window?.total ?? all.length;
+  const hidden = all.length > recent.length || (data.task_window && data.task_window.total > data.task_window.shipped);
+  const showingAll = dataPath === "/board?all=1";
+  const foot = hidden
+    ? `<div class="kfoot">${showingAll ? `Showing all ${esc(total)} tasks.` : "Open, plus ended in the last 7 days."} <button class="linkbtn" data-all="tasks">${showingAll ? "show the last 7 days" : `show all ${esc(total)}`}</button></div>`
     : "";
   const shown = rows.length ? table([["Task"], ["State"], ["Owner"], ["Blockers", "r"], ["For", "r"], ["Title"]], rows.map(([id, t]) => {
     const bs = ix.blockers[id] || [];
@@ -914,12 +948,12 @@ function bind(focused, caret) {
     const filled = [...d.children].some(c => c.tagName !== "SUMMARY" && (c.childElementCount || c.textContent.trim()));
     if (d.dataset.lazy != null && filled !== d.open) render();
   });
-  app.querySelectorAll("[data-all]").forEach(b => b.onclick = () => { openState["all:" + b.dataset.all] = !openState["all:" + b.dataset.all]; render(); });
+  app.querySelectorAll("[data-all]").forEach(b => b.onclick = () => { openState["all:" + b.dataset.all] = boardAllTasksClickTarget(dataPath); refresh(); });
   const q = document.getElementById("q");
   bindInbox(app);
   q.oninput = () => { filter = q.value.trim().toLowerCase(); render(); };
   if (focused) { q.focus(); q.setSelectionRange(caret ?? q.value.length, caret ?? q.value.length); }
-  document.getElementById("out").onclick = () => { token = null; data = null; try { localStorage.removeItem(KEY); } catch (_) {} render(); };
+  document.getElementById("out").onclick = () => { token = null; data = null; dataPath = null; try { localStorage.removeItem(KEY); } catch (_) {} render(); };
 }
 
 function bindGate() {
@@ -928,7 +962,7 @@ function bindGate() {
     token = document.getElementById("ti").value.trim();
     if (!token) return;
     try { localStorage.setItem(KEY, token); } catch (_) {}
-    data = null; statsAt = 0; err = null; refresh();
+    data = null; dataPath = null; statsAt = 0; err = null; refresh();
   };
 }
 

@@ -1,0 +1,1595 @@
+//! Routing: which profile and host a spawn takes (`decide`). fleet.toml's rules match an issue's
+//! title and labels, and the pick is held to its host's load, disk, memory and quota limits.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use super::{FleetConfig, REQUEST_MAX_AGE, quota_kind};
+use crate::event::*;
+use crate::state::State;
+
+/// Whether the spawn runs in the host's own checkout: `--in-place` asks for it outright, and
+/// a lead — a domain-lead or the root coordinator, which writes no code — runs there by
+/// default; `--branch` is the opt-out.
+pub fn in_place(flag: bool, branch: &Option<String>, level: Level) -> bool {
+    flag || (branch.is_none() && matches!(level, Level::DomainLead | Level::RootCoordinator))
+}
+
+/// What `gh issue view` brings: the title and labels the rules match on.
+#[derive(Debug, Clone)]
+pub struct Issue {
+    /// `owner/repo`: a profile's cap counts only this repo's agents.
+    pub repo: String,
+    pub title: String,
+    pub labels: Vec<String>,
+}
+
+/// `gh issue view <n> -R <owner/repo> --json title,labels`. `AGENT_FLEET_GH` names the binary.
+pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let out = tokio::process::Command::new(gh)
+        .args([
+            "issue",
+            "view",
+            &n.to_string(),
+            "-R",
+            repo,
+            "--json",
+            "title,labels",
+        ])
+        .output()
+        .await
+        .context("run gh issue view")?;
+    if !out.status.success() {
+        bail!(
+            "gh issue view {n} -R {repo}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).context("gh issue view: bad JSON")?;
+    Ok(Issue {
+        repo: repo.to_string(),
+        title: v["title"].as_str().unwrap_or_default().to_string(),
+        labels: v["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["name"].as_str().map(str::to_string))
+            .collect(),
+    })
+}
+
+/// `<owner/repo>#<issue>`.
+pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
+    let (repo, n) = match s.rsplit_once('#') {
+        Some((repo, n)) => (repo, Some(n)),
+        None => (s, None),
+    };
+    if repo.split('/').count() != 2 || repo.split('/').any(str::is_empty) {
+        bail!("not <owner/repo>#<issue> or <owner/repo>: {s}");
+    }
+    let n = n
+        .map(|n| {
+            n.parse::<u64>()
+                .with_context(|| format!("not an issue number: {n}"))
+        })
+        .transpose()?;
+    Ok((repo.to_string(), n))
+}
+
+/// Why herdr would refuse `name` as an agent name (`invalid_agent_name`): it starts with a
+/// lowercase letter and holds only lowercase letters, digits, `-` and `_`, 1-32 characters.
+/// Checked before `spawn.requested`, which would otherwise fail at the host (#338).
+pub fn name_problem(name: &str) -> Option<String> {
+    let ok = name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    let fix: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let example = if fix.starts_with(|c: char| c.is_ascii_lowercase()) {
+        format!("{fix}, not {name}")
+    } else {
+        format!("r-1154, not {name}")
+    };
+    (!ok).then(|| {
+        format!(
+            "agent name {name:?}: herdr wants a lowercase letter first, then only lowercase \
+             letters, digits, '-' or '_', 1-32 characters (e.g. {example})"
+        )
+    })
+}
+
+/// An agent-name tail from a title: lowercase words joined by `-`, at most `max` characters.
+pub fn title_slug(title: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in title.chars() {
+        if out.len() >= max {
+            break;
+        }
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// `owner/repo` from a git remote URL, or `None` when it isn't a GitHub remote.
+fn slug_from_url(url: &str) -> Option<String> {
+    let rest = url.trim().strip_suffix(".git").unwrap_or(url.trim());
+    let rest = rest
+        .strip_prefix("git@github.com:")
+        .or_else(|| rest.strip_prefix("https://github.com/"))
+        .or_else(|| rest.strip_prefix("http://github.com/"))
+        .or_else(|| rest.strip_prefix("ssh://git@github.com/"))?;
+    let mut parts = rest.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// The `owner/repo` slug of a checkout's `origin` remote, for `--repo <dir>` without `slug=`.
+pub fn slug_of(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| slug_from_url(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
+}
+
+/// `word` occurs in `text` case-insensitively and not as part of a longer word.
+pub(crate) fn has_word(text: &str, word: &str) -> bool {
+    let (t, w) = (text.as_bytes(), word.as_bytes());
+    let edge = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if w.is_empty() || t.len() < w.len() {
+        return false;
+    }
+    (0..=t.len() - w.len()).any(|i| {
+        t[i..i + w.len()].eq_ignore_ascii_case(w)
+            && (i == 0 || !edge(t[i - 1]))
+            && (i + w.len() == t.len() || !edge(t[i + w.len()]))
+    })
+}
+
+/// The first keyword of the rule that hits, if any. Only the issue routes: `--scope` narrows the
+/// work and never picks the worker.
+fn rule_match(kws: &[String], issue: &Issue) -> Option<String> {
+    for kw in kws {
+        let hit = match kw.strip_prefix("label:") {
+            Some(l) => issue.labels.iter().any(|x| x.eq_ignore_ascii_case(l)),
+            None => has_word(&issue.title, kw) || issue.labels.iter().any(|l| has_word(l, kw)),
+        };
+        if hit {
+            return Some(kw.clone());
+        }
+    }
+    None
+}
+
+/// Where a spawn goes: the profile after the fallback walk, its host and level, and `why`.
+#[derive(Debug)]
+pub struct Decision {
+    pub profile: String,
+    pub host: String,
+    pub level: Level,
+    /// Every step of the decision.
+    pub why: String,
+}
+
+/// `--profile`/`--host`/`--level` overrides from the CLI.
+#[derive(Default)]
+pub struct Overrides<'a> {
+    pub profile: Option<&'a str>,
+    pub host: Option<&'a str>,
+    pub level: Option<Level>,
+}
+
+#[derive(Debug, Clone)]
+enum HostRule {
+    /// `--host`, or a rule naming one host: overload refuses, never reroutes.
+    Strict(String),
+    /// The rule's open host choice: `preferred` first, then the other hosts it allows. Used only
+    /// when `preferred` is over the machine-pressure limits.
+    Open {
+        preferred: String,
+        allowed: Vec<String>,
+    },
+}
+
+impl HostRule {
+    fn preferred(&self) -> &str {
+        match self {
+            Self::Strict(h) => h,
+            Self::Open { preferred, .. } => preferred,
+        }
+    }
+}
+
+/// agy's 5-hour Gemini bucket must have at least this much left to start a session when its
+/// reset is far away. The weekly bucket must have at least 15% left. The figures are the issue's
+/// measured operating floor: two heavy agents can drain half a 5-hour bucket in under an hour.
+pub const AGY_5H_MIN_REMAINING_PCT: f64 = 50.0;
+
+pub const AGY_WEEK_MIN_REMAINING_PCT: f64 = 15.0;
+
+pub const AGY_FAR_RESET: chrono::Duration = chrono::Duration::minutes(30);
+
+pub const AGY_QUOTA_STALE: chrono::Duration = chrono::Duration::minutes(10);
+
+fn agy_window<'a>(q: &'a crate::state::Quota, name: &str) -> Option<&'a QuotaWindow> {
+    q.windows.iter().find(|w| w.name == name)
+}
+
+/// Why `kind` cannot start on `host` for lack of quota or login. Most kinds are blocked only by
+/// their generic exhausted state. agy is stricter because its account is shared per host and its
+/// CLI tells us both buckets: no fresh login/quota row, a logged-out probe, a 5-hour Gemini bucket
+/// under 50% with a reset over 30 minutes away, or a Gemini week under 15% all refuse the spawn.
+pub(crate) fn quota_block_reason(
+    state: &State,
+    host: &str,
+    kind: &str,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    // Devin's free-model rate limit, read off one agent's screen, is the host's login: every
+    // devin there waits for its reset (#297). Another program's `rate_limit` is its turn's.
+    let limited = state
+        .agents
+        .iter()
+        .filter(|(_, a)| kind == "devin" && a.host == host && a.kind.as_deref() == Some(kind))
+        .filter_map(|(id, _)| state.episodes.get(id)?.program.as_ref())
+        .filter(|p| matches!(p.cause, crate::state::EpisodeCause::RateLimit { .. }))
+        .map(crate::stuck::recorded_reset)
+        .filter(|r| *r > now)
+        .max();
+    if let Some(until) = limited {
+        return Some(format!(
+            "{kind} rate limited until {} UTC",
+            until.format("%H:%M")
+        ));
+    }
+    let q = state.quotas.get(&format!("{host}:{kind}"));
+    if kind == "agy" && q.is_none() {
+        return Some("no agy quota/login report on this host".into());
+    }
+    let q = q?;
+    if kind != "agy" {
+        return q
+            .exhausted_at(now)
+            .then(|| format!("{kind} quota exhausted"));
+    }
+    if now - q.read_at > AGY_QUOTA_STALE {
+        return Some("agy quota report is stale".into());
+    }
+    if q.windows.is_empty() && q.exhausted {
+        return Some("agy is not logged in".into());
+    }
+    // Claude/GPT buckets share the report but not this profile's model: only the Gemini rows
+    // gate an agy spawn.
+    let Some(five_h) = agy_window(q, "gemini 5h") else {
+        return Some("agy quota report has no Gemini 5-hour bucket".into());
+    };
+    let five_h_remaining = 100.0 - five_h.used_pct;
+    let far = five_h
+        .resets_at
+        .is_none_or(|reset| reset - now > AGY_FAR_RESET);
+    if five_h_remaining < AGY_5H_MIN_REMAINING_PCT && far {
+        return Some(format!(
+            "agy Gemini 5-hour quota has {five_h_remaining:.0}% left and resets too far out"
+        ));
+    }
+    let Some(week) = agy_window(q, "gemini week") else {
+        return Some("agy quota report has no Gemini weekly bucket".into());
+    };
+    let week_remaining = 100.0 - week.used_pct;
+    if week_remaining < AGY_WEEK_MIN_REMAINING_PCT {
+        return Some(format!(
+            "agy Gemini weekly quota has {week_remaining:.0}% left"
+        ));
+    }
+    None
+}
+
+/// A spawn refused because its host, and every host its rule allows, is over the load, disk,
+/// memory or swap limits: `agent-fleet spawn` queues it rather than failing (#374).
+#[derive(Debug)]
+pub struct OverLimits(pub String);
+
+impl std::fmt::Display for OverLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverLimits {}
+
+/// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
+pub const SPAWN_DISK: u64 = 5_000_000_000;
+
+fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
+    let Some(h) = state.hosts.get(host) else {
+        return Vec::new();
+    };
+    let limits = cfg.limits();
+    let mut out = h.pressure(&limits);
+    // A spawn that would take the host under its floor is refused like one already under it.
+    if h.disk_total > 0
+        && h.disk_free >= limits.min_disk_free
+        && h.disk_free < limits.min_disk_free.saturating_add(SPAWN_DISK)
+    {
+        out.push(format!(
+            "disk free {:.1} GB: a spawn's tree and build ({:.1} GB) would take it under the {:.1} GB floor",
+            h.disk_free as f64 / 1e9,
+            SPAWN_DISK as f64 / 1e9,
+            limits.min_disk_free as f64 / 1e9
+        ));
+    }
+    out
+}
+
+/// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
+/// one reroutes to a fresh-reporting allowed host under the limits where this profile's quota
+/// account is not out. Missing measurements never condemn the preferred host (the fleet may be
+/// mid-upgrade), but an alternate must have machine stats to be provably under the limit.
+fn choose_host(
+    cfg: &FleetConfig,
+    state: &State,
+    repo: &str,
+    kind: &str,
+    rule: &HostRule,
+    why: &mut Vec<String>,
+) -> Result<String> {
+    let preferred = rule.preferred().to_string();
+    let preferred_pressure = host_pressure(cfg, state, &preferred);
+    if preferred_pressure.is_empty() {
+        return Ok(preferred);
+    }
+    let mut detail = format!(
+        "host {preferred} is over its spawn limits: {}",
+        preferred_pressure.join("; ")
+    );
+    if preferred_pressure
+        .iter()
+        .any(|r| r.starts_with("disk free"))
+        && let Some(h) = state.hosts.get(&preferred)
+    {
+        let top = h.disk_breakdown(3);
+        if !top.is_empty() {
+            detail += &format!("; largest: {}", top.join(", "));
+        }
+    }
+    if matches!(rule, HostRule::Strict(_)) {
+        return Err(OverLimits(detail).into());
+    }
+    let HostRule::Open { allowed, .. } = rule else {
+        unreachable!()
+    };
+    let mut candidates = allowed.clone();
+    candidates.sort_by_key(|h| {
+        state
+            .hosts
+            .get(h)
+            .map(|x| (x.load5_per_core().unwrap_or(f64::MAX) * 1000.0) as i64)
+            .unwrap_or(i64::MAX)
+    });
+    let fresh = chrono::Duration::minutes(3);
+    for host in candidates {
+        let Some(h) = state.hosts.get(&host) else {
+            continue;
+        };
+        if Utc::now() - h.ts > fresh || h.machine.is_none() {
+            continue;
+        }
+        // A new-format host reports the repositories it serves; an empty list means none. A
+        // pre-upgrade report has no machine stats and proves nothing either way.
+        if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
+            continue;
+        }
+        let pressure = host_pressure(cfg, state, &host);
+        if !pressure.is_empty() {
+            why.push(format!("{host} skipped: {}", pressure.join("; ")));
+            continue;
+        }
+        if let Some(reason) = quota_block_reason(state, &host, kind, Utc::now()) {
+            why.push(format!("{host} skipped: {reason}"));
+            continue;
+        }
+        why.push(format!(
+            "{preferred} skipped: {}; rerouted to {host}",
+            preferred_pressure.join("; ")
+        ));
+        return Ok(host);
+    }
+    Err(OverLimits(format!("{detail}; no allowed host can take it")).into())
+}
+
+/// Pick the rule (or the `--profile` override), then walk fallbacks past a profile at `cap` or
+/// out of quota on the target host, and apply the target host's machine-pressure limits.
+pub fn decide(
+    cfg: &FleetConfig,
+    issue: &Issue,
+    o: &Overrides<'_>,
+    state: &State,
+    local_host: &str,
+) -> Result<Decision> {
+    let mut why = Vec::new();
+    let (mut profile, rule_host, rule_level, listed) = match o.profile {
+        Some(p) => {
+            if !cfg.profiles.contains_key(p) {
+                bail!("no profile {p:?} in fleet.toml");
+            }
+            why.push(format!("--profile {p}"));
+            (p.to_string(), Vec::new(), None, Vec::new())
+        }
+        None => {
+            let (i, kw) = cfg
+                .rules
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, r.keywords.as_deref().and_then(|k| rule_match(k, issue))))
+                .find(|(i, r)| {
+                    cfg.rules[*i]
+                        .keywords
+                        .as_deref()
+                        .is_none_or(|k| k.is_empty())
+                        || r.is_some()
+                })
+                .context("fleet.toml: no rule applies")?;
+            let rule = &cfg.rules[i];
+            why.push(match &kw {
+                Some(k) => format!("matched {k:?}"),
+                None => "default rule".into(),
+            });
+            (
+                rule.profile
+                    .first()
+                    .cloned()
+                    .context("fleet.toml: rule names no profile")?,
+                rule.host.clone(),
+                rule.level,
+                rule.profile.clone(),
+            )
+        }
+    };
+    let host_rule = if let Some(h) = o.host {
+        HostRule::Strict(h.to_string())
+    } else if rule_host.len() == 1 {
+        HostRule::Strict(rule_host[0].clone())
+    } else if !rule_host.is_empty() {
+        HostRule::Open {
+            preferred: rule_host[0].clone(),
+            allowed: rule_host[1..].to_vec(),
+        }
+    } else {
+        HostRule::Open {
+            preferred: local_host.to_string(),
+            allowed: Vec::new(),
+        }
+    };
+    // A profile may pin its host. An explicit `--host` wins; otherwise the pin replaces the
+    // rule's host choice for that profile and is strict. Quota is read on each candidate's
+    // effective preferred host while the profile is chosen. Machine-pressure rerouting happens
+    // once the profile (and therefore its kind) is fixed.
+    let rule_for = |profile: &str| {
+        if let Some(h) = o.host {
+            HostRule::Strict(h.to_string())
+        } else if let Some(h) = cfg.profiles[profile].host.as_ref() {
+            HostRule::Strict(h.clone())
+        } else {
+            host_rule.clone()
+        }
+    };
+    let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
+    let load = |profile: &str| {
+        let live = state
+            .agents
+            .keys()
+            .filter_map(|a| state.spawn_of(a))
+            .filter(|s| s.request.profile == profile && s.request.repo == issue.repo)
+            .count();
+        let pending = state
+            .spawns
+            .values()
+            .filter(|s| {
+                s.result().is_none()
+                    && s.request.profile == profile
+                    && s.request.repo == issue.repo
+                    && Utc::now() - s.since <= REQUEST_MAX_AGE
+            })
+            .count();
+        live + pending
+    };
+    let no_quota = |profile: &str| {
+        let host = rule_for(profile).preferred().to_string();
+        quota_block_reason(
+            state,
+            &host,
+            &quota_kind(&cfg.profiles[profile]),
+            Utc::now(),
+        )
+    };
+    // A rule that lists several profiles: the least-loaded one with a seat and quota; the list
+    // order breaks ties. Load counts this repo's agents and pending requests on every host,
+    // quota is the target host's.
+    if listed.len() > 1 {
+        let mut pick: Option<(usize, &String)> = None;
+        let mut any_full = false;
+        for p in &listed {
+            let cap = cfg.profiles[p].cap;
+            let n = load(p);
+            let full = cap.is_some_and(|c| n >= c as usize);
+            let out = no_quota(p);
+            if full {
+                any_full = true;
+                why.push(format!("{p} at cap {}", cap.unwrap_or(0)));
+            }
+            if let Some(reason) = &out {
+                why.push(format!(
+                    "{p} skipped: {reason} on {}",
+                    rule_for(p).preferred()
+                ));
+            }
+            if !full && out.is_none() && pick.is_none_or(|(m, _)| n < m) {
+                pick = Some((n, p));
+            }
+        }
+        if let Some((n, p)) = pick {
+            why.push(format!(
+                "picked {p} ({n} in use) of [{}]",
+                listed.join(", ")
+            ));
+            let profile = p.clone();
+            let host = choose_host(
+                cfg,
+                state,
+                &issue.repo,
+                &quota_kind(&cfg.profiles[&profile]),
+                &rule_for(&profile),
+                &mut why,
+            )?;
+            return Ok(Decision {
+                profile,
+                host,
+                level,
+                why: why.join("; "),
+            });
+        }
+        // A seat may free up: wait. Only when every one is out of quota does the first one's
+        // fallback chain take over.
+        if any_full {
+            bail!(
+                "no seat among [{}]: {}; wait for one to free",
+                listed.join(", "),
+                why.join("; ")
+            );
+        }
+        match &cfg.profiles[&listed[0]].fallback {
+            Some(f) => profile = f.clone(),
+            None => bail!("no profile can take it ({})", why.join("; ")),
+        }
+    }
+    loop {
+        let p = &cfg.profiles[&profile];
+        let full = p.cap.is_some_and(|cap| load(&profile) >= cap as usize);
+        let out = no_quota(&profile);
+        if !full && out.is_none() {
+            break;
+        }
+        if full {
+            why.push(format!("{profile} at cap {}", p.cap.unwrap_or(0)));
+            bail!("no seat: {}; wait for one to free", why.join("; "));
+        }
+        why.push(format!(
+            "{profile} skipped: {} on {}",
+            out.unwrap_or_else(|| "quota unavailable".into()),
+            rule_for(&profile).preferred()
+        ));
+        if o.profile.is_some() {
+            bail!("--profile {profile} cannot start: {}", why.join("; "));
+        }
+        match &p.fallback {
+            Some(f) => profile = f.clone(),
+            None => bail!("no profile can take it ({})", why.join("; ")),
+        }
+    }
+    let host = choose_host(
+        cfg,
+        state,
+        &issue.repo,
+        &quota_kind(&cfg.profiles[&profile]),
+        &rule_for(&profile),
+        &mut why,
+    )?;
+    Ok(Decision {
+        profile,
+        host,
+        level,
+        why: why.join("; "),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spawn::tests::{CFG, actor, agy_valid, cfg, issue, machine_host, req};
+
+    #[test]
+    fn a_name_herdr_would_refuse_is_refused_with_the_rule_and_an_example() {
+        for ok in ["r-1154", "s-294", "a", "dv_303", &"x".repeat(32)] {
+            assert_eq!(super::name_problem(ok), None, "{ok}");
+        }
+        let why = super::name_problem("r-1.1.54").unwrap();
+        assert!(why.contains("r-1154, not r-1.1.54"), "{why}");
+        for bad in ["", "R-1", "1-r", "-r", "r 1", "r/1", &"x".repeat(33)] {
+            assert!(super::name_problem(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_with_no_issue_parses_and_a_title_makes_a_name() {
+        assert_eq!(parse_target("o/r#12").unwrap(), ("o/r".into(), Some(12)));
+        assert_eq!(parse_target("o/r").unwrap(), ("o/r".into(), None));
+        assert!(parse_target("o/r#x").is_err());
+        assert!(parse_target("just-a-name").is_err());
+        assert_eq!(
+            title_slug("Directory: sort NEW options!", 30),
+            "directory-sort-new-options"
+        );
+        assert_eq!(title_slug("Directory: sort new options", 10), "directory");
+    }
+
+    #[test]
+    fn slug_from_remote_urls() {
+        for url in [
+            "git@github.com:acme/thing.git",
+            "https://github.com/acme/thing.git",
+            "https://github.com/acme/thing",
+            "ssh://git@github.com/acme/thing",
+        ] {
+            assert_eq!(slug_from_url(url).as_deref(), Some("acme/thing"), "{url}");
+        }
+        assert_eq!(slug_from_url("git@example.org:acme/thing"), None);
+        assert_eq!(slug_from_url("/local/path"), None);
+    }
+
+    #[test]
+    fn rules_match_words_and_labels() {
+        let c = cfg(CFG).unwrap();
+        let pick = |t: &str, labels: &[&str]| {
+            decide(
+                &c,
+                &issue(t, labels),
+                &Overrides::default(),
+                &State::default(),
+                "h",
+            )
+            .unwrap()
+        };
+        assert_eq!(pick("Fix the iOS thing", &[]).host, "mac.local");
+        assert_eq!(pick("bios update", &[]).profile, "devin"); // whole words: "ios" ≠ "bios"
+        assert_eq!(pick("x", &["mobile"]).host, "mac.local");
+        assert_eq!(pick("x", &["design"]).profile, "devin"); // label:design needs rule's label
+        assert_eq!(pick("do some research", &[]).profile, "opus");
+    }
+
+    #[test]
+    fn omp_is_the_default_only_when_it_is_the_only_program() {
+        let pick = |found: &[&str], profile: Option<&str>| {
+            let c = cfg(&crate::setup::fleet_toml(found)).unwrap();
+            let overrides = Overrides {
+                profile,
+                ..Overrides::default()
+            };
+            decide(&c, &issue("x", &[]), &overrides, &State::default(), "h")
+                .map(|d| d.profile)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(pick(&["omp"], None), Ok("omp".into()));
+        for partner in ["claude", "codex", "devin", "agy"] {
+            let mixed = [partner, "omp"];
+            assert_eq!(
+                pick(&mixed, None),
+                pick(&[partner], None),
+                "{mixed:?}: omp must not become the default"
+            );
+            let c = cfg(&crate::setup::fleet_toml(&mixed)).unwrap();
+            assert!(
+                c.profiles
+                    .values()
+                    .all(|p| p.fallback.as_deref() != Some("omp")),
+                "{mixed:?}: omp must not join a fallback chain"
+            );
+        }
+        let mixed = ["claude", "omp"];
+        assert_eq!(pick(&mixed, Some("omp")), Ok("omp".into()));
+        let c = cfg(&crate::setup::fleet_toml(&mixed)).unwrap();
+        assert_eq!(c.profiles["haiku"].fallback, None);
+        assert_eq!(c.profiles["omp"].fallback, None);
+    }
+
+    #[test]
+    fn machine_pressure_refuses_or_reroutes_a_spawn_host() {
+        let host = |load5, cores, disk_free| crate::state::Host {
+            disk_free,
+            disk_total: 100_000_000_000,
+            agents: 0,
+            machine: Some(MachineStats {
+                load1: load5,
+                load5,
+                load15: load5,
+                cores,
+                memory_used: 1_000_000_000,
+                memory_total: 32_000_000_000,
+                swap_used: 0,
+                swap_total: 0,
+            }),
+            disk: Some(DiskReport {
+                sampled_at: Utc::now(),
+                breakdown_at: Some(Utc::now()),
+                breakdown: vec![DiskEntry {
+                    root: "home".into(),
+                    path: "/u/big".into(),
+                    bytes: 8_000_000_000,
+                    agent: None,
+                }],
+            }),
+            repos: vec!["o/r".into()],
+            claude_untrusted: None,
+            commit: None,
+            behind_since: None,
+            renames: false,
+            ts: Utc::now(),
+            started: None,
+        };
+        let c = cfg(CFG).unwrap();
+        let mut s = State::default();
+        s.hosts
+            .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
+        s.hosts
+            .insert("backup".into(), host(1.0, 8, 50_000_000_000));
+
+        // The default rule names no other host: an overloaded local host refuses, and says it
+        // is a refusal for the limits, which `spawn` queues (#374).
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+        let e = e.to_string();
+        assert!(e.contains("host laptop is over its spawn limits"), "{e}");
+
+        // A rule's host list permits the reroute: first choice first, then the others by load.
+        let open = cfg(&CFG.replace(
+            "[[rules]]
+profile = \"devin\"",
+            "[[rules]]
+profile = \"devin\"
+host = [\"laptop\", \"backup\"]",
+        ))
+        .unwrap();
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup");
+        assert!(d.why.contains("rerouted to backup"), "{}", d.why);
+
+        // A rule that names one host still means that host: it refuses instead of moving.
+        let strict_src = CFG.replace(
+            "[[rules]]\nprofile = \"devin\"",
+            "[[rules]]\nprofile = \"devin\"\nhost = \"backup\"",
+        );
+        let strict = cfg(&strict_src).unwrap();
+        s.hosts
+            .insert("backup".into(), host(30.0, 8, 50_000_000_000));
+        let e = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("host backup is over its spawn limits")
+                && e.contains("5-minute load 30.0 on 8 cores"),
+            "{e}"
+        );
+
+        // A low-disk refusal carries the cached dust breakdown.
+        s.hosts.insert("backup".into(), host(1.0, 8, 1_000_000_000));
+        let e = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("disk free 1.0 GB below 5.0 GB") && e.contains("/u/big 8.0 GB"),
+            "{e}"
+        );
+
+        // Above the floor, but a spawn's own tree and build would take it under (#577).
+        s.hosts.insert("backup".into(), host(1.0, 8, 7_000_000_000));
+        let e = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("disk free 7.0 GB: a spawn's tree and build (5.0 GB) would take it under the 5.0 GB floor"),
+            "{e}"
+        );
+
+        // A reroute holds an alternate to the same line: one a spawn would take under its
+        // floor is skipped, and the refusal says why.
+        s.hosts
+            .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+        s.hosts
+            .insert("backup".into(), host(1.0, 8, 10_000_000_000));
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(
+            d.host, "backup",
+            "exactly floor + a spawn's build is enough"
+        );
+
+        // Both limits are fleet.toml settings.
+        let c = cfg(&format!(
+            "max_load_per_core = 4.0
+min_disk_free_gb = 0.5
+{strict_src}"
+        ))
+        .unwrap();
+        let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup");
+
+        // A host low on memory is refused.
+        let mut low_mem = host(0.0, 8, 50_000_000_000);
+        low_mem.machine.as_mut().unwrap().memory_used = 31_000_000_000;
+        s.hosts.insert("backup".into(), low_mem);
+        let e = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("host backup is over its spawn limits")
+                && e.contains("memory available 1.0 GB below 2.0 GB"),
+            "{e}"
+        );
+
+        // Swap use is off by default: only a fleet.toml that sets a limit refuses a
+        // swapping host.
+        let mut swapping = host(0.0, 8, 50_000_000_000);
+        let m = swapping.machine.as_mut().unwrap();
+        m.swap_used = 5_000_000_000;
+        m.swap_total = 8_000_000_000;
+        s.hosts.insert("backup".into(), swapping);
+        let d = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap();
+        assert_eq!(d.host, "backup", "cold swap alone condemns nothing");
+        let swap_gate = cfg(&format!("max_swap_used_gb = 1\n{strict_src}")).unwrap();
+        let e = decide(
+            &swap_gate,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("host backup is over its spawn limits")
+                && e.contains("swap used 5.0 GB over 1.0 GB"),
+            "{e}"
+        );
+        s.hosts
+            .insert("backup".into(), host(1.0, 8, 50_000_000_000));
+
+        // An alternate must serve the repository when its new-format heartbeat says what it serves.
+        s.hosts
+            .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
+        s.hosts.get_mut("backup").unwrap().repos = vec!["o/other".into()];
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(
+            e.downcast_ref::<OverLimits>().is_some(),
+            "queued too: {e:#}"
+        );
+        let e = e.to_string();
+        assert!(e.contains("no allowed host can take it"), "{e}");
+
+        // A claude profile with its own config dir keeps its own quota account on a reroute:
+        // the stock account being out on the alternate does not condemn it.
+        s.hosts.get_mut("backup").unwrap().repos = vec!["o/r".into()];
+        let work = cfg(r#"session = "s"
+brief = "b.md"
+[profiles.work]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+prefix = "w-"
+[[rules]]
+profile = "work"
+host = ["laptop", "backup"]
+"#)
+        .unwrap();
+        let now = Utc::now();
+        s.quotas.insert(
+            "backup:claude".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now),
+            },
+        );
+        let d = decide(&work, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup");
+    }
+
+    #[test]
+    fn a_profile_host_pin_is_strict_and_an_explicit_host_wins() {
+        let src = r#"
+session = "s"
+brief = "b.md"
+[profiles.agy]
+kind = "agy"
+prefix = "ag-"
+host = "pin-host"
+[[rules]]
+profile = "agy"
+host = ["rule-a", "rule-b"]
+"#;
+        let c = cfg(src).unwrap();
+        let e = cfg(&src.replace("host = \"pin-host\"", "host = \"\""))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("empty host"), "{e}");
+        let mut s = State::default();
+        s.quotas
+            .insert("pin-host:agy".into(), agy_valid("pin-host"));
+        s.quotas
+            .insert("other-host:agy".into(), agy_valid("other-host"));
+        let o = Overrides {
+            profile: Some("agy"),
+            ..Overrides::default()
+        };
+        let d = decide(&c, &issue("x", &[]), &o, &s, "local").unwrap();
+        assert_eq!(d.host, "pin-host");
+        let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "local").unwrap();
+        assert_eq!(d.host, "pin-host", "the pin beats the rule's host list");
+        let explicit = Overrides {
+            profile: Some("agy"),
+            host: Some("other-host"),
+            ..Overrides::default()
+        };
+        let d = decide(&c, &issue("x", &[]), &explicit, &s, "local").unwrap();
+        assert_eq!(d.host, "other-host");
+        // Strict means strict: pressure on the pin refuses instead of using the rule's hosts.
+        s.hosts.insert("pin-host".into(), machine_host(30.0));
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "local")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("host pin-host is over its spawn limits"), "{e}");
+    }
+
+    #[test]
+    fn agy_spawn_quota_requires_login_and_gemini_headroom() {
+        let now = Utc::now();
+        let far = now + chrono::Duration::hours(2);
+        let near = now + chrono::Duration::minutes(10);
+        let q = |five_left: f64, five_reset, week_left: f64, read_at| crate::state::Quota {
+            windows: vec![
+                QuotaWindow {
+                    name: "gemini 5h".into(),
+                    used_pct: 100.0 - five_left,
+                    resets_at: Some(five_reset),
+                },
+                QuotaWindow {
+                    name: "gemini week".into(),
+                    used_pct: 100.0 - week_left,
+                    resets_at: Some(far),
+                },
+            ],
+            plan: None,
+            exhausted: false,
+            read_at,
+            ts: now,
+            exhausted_since: None,
+        };
+        let mut s = State::default();
+        assert_eq!(
+            quota_block_reason(&s, "h", "agy", now).as_deref(),
+            Some("no agy quota/login report on this host")
+        );
+        s.quotas.insert(
+            "h:agy".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now),
+            },
+        );
+        assert_eq!(
+            quota_block_reason(&s, "h", "agy", now).as_deref(),
+            Some("agy is not logged in")
+        );
+        s.quotas.insert("h:agy".into(), q(60.0, far, 30.0, now));
+        assert_eq!(quota_block_reason(&s, "h", "agy", now), None);
+        s.quotas.insert(
+            "h:agy".into(),
+            q(60.0, far, 30.0, now - chrono::Duration::minutes(11)),
+        );
+        assert_eq!(
+            quota_block_reason(&s, "h", "agy", now).as_deref(),
+            Some("agy quota report is stale")
+        );
+        s.quotas.insert("h:agy".into(), q(49.0, far, 30.0, now));
+        assert!(
+            quota_block_reason(&s, "h", "agy", now)
+                .unwrap()
+                .contains("5-hour quota has 49% left")
+        );
+        // Near the reset the same headroom is enough: waiting beats moving the work.
+        s.quotas.insert("h:agy".into(), q(49.0, near, 30.0, now));
+        assert_eq!(quota_block_reason(&s, "h", "agy", now), None);
+        s.quotas.insert("h:agy".into(), q(80.0, far, 14.0, now));
+        assert!(
+            quota_block_reason(&s, "h", "agy", now)
+                .unwrap()
+                .contains("weekly quota has 14% left")
+        );
+        // A Claude/GPT bucket at zero does not gate a Gemini agy spawn.
+        let mut mixed = q(80.0, far, 30.0, now);
+        mixed.windows.push(QuotaWindow {
+            name: "claude/gpt 5h".into(),
+            used_pct: 100.0,
+            resets_at: Some(far),
+        });
+        mixed.exhausted = true;
+        s.quotas.insert("h:agy".into(), mixed);
+        assert_eq!(quota_block_reason(&s, "h", "agy", now), None);
+    }
+
+    #[test]
+    fn a_devin_rate_limit_blocks_devin_on_its_host_until_its_reset() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let agent = |host: &str| crate::state::Agent {
+            life: String::new(),
+            host: host.into(),
+            kind: Some("devin".into()),
+            pane: None,
+            state: AgentState::Blocked,
+            since: now,
+            worked: None,
+            finished: None,
+            session: String::new(),
+            usage: None,
+        };
+        s.agents.insert("agent:h/s/dv-1".into(), agent("h"));
+        s.agents.insert("agent:g/s/dv-2".into(), agent("g"));
+        s.episodes.insert(
+            "agent:h/s/dv-1".into(),
+            crate::state::signalled(
+                "rate_limit",
+                Some("rate limit resets in 30 minutes (at 15:01 UTC)"),
+                "devin",
+                now,
+            )
+            .unwrap(),
+        );
+        // The free-model limit is the host's login: every devin there waits for its reset.
+        let reason = quota_block_reason(&s, "h", "devin", now).unwrap();
+        assert!(reason.contains("devin rate limited"), "{reason}");
+        assert_eq!(quota_block_reason(&s, "g", "devin", now), None);
+        assert_eq!(quota_block_reason(&s, "h", "codex", now), None);
+        let after = now + chrono::Duration::minutes(31);
+        assert_eq!(quota_block_reason(&s, "h", "devin", after), None);
+        // Claude's 429 at a turn's end is that turn's, not the login's: claude spawns go on.
+        let mut claude = agent("h");
+        claude.kind = Some("claude".into());
+        s.agents.insert("agent:h/s/c-1".into(), claude);
+        let mut sig = s.episodes["agent:h/s/dv-1"].clone();
+        let p = sig.program.as_mut().unwrap();
+        p.name = "claude".into();
+        p.detail = String::new();
+        s.episodes.insert("agent:h/s/c-1".into(), sig);
+        assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
+    }
+
+    #[test]
+    fn a_claude_profile_envs_quota_is_separate_from_the_stock_accounts() {
+        let src = r#"
+session = "s"
+brief = "b.md"
+[profiles.work]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+prefix = "w-"
+[[rules]]
+profile = "work"
+"#;
+        let c = cfg(src).unwrap();
+        let now = Utc::now();
+        let quota = |exhausted| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now),
+        };
+        let mut s = State::default();
+        s.quotas.insert("h:claude".into(), quota(true));
+        s.quotas
+            .insert("h:claude@~/.claude-work".into(), quota(false));
+        let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h").unwrap();
+        assert_eq!(d.profile, "work");
+        s.quotas
+            .insert("h:claude@~/.claude-work".into(), quota(true));
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("claude@~/.claude-work quota exhausted"), "{e}");
+    }
+
+    #[test]
+    fn fallbacks_skip_cap_and_quota() {
+        let c = cfg(CFG).unwrap();
+        let mut s = State::default();
+        let up = |s: &mut State, id: &str, profile: &str| {
+            s.agents.insert(
+                id.into(),
+                crate::state::Agent {
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    pane: None,
+                    state: AgentState::Idle,
+                    since: Utc::now(),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+            let req = SpawnRequested {
+                expect: None,
+                name: id.into(),
+                agent: id.into(),
+                host: "h".into(),
+                session: "s".into(),
+                repo: "o/r".into(),
+                issue: Some(1),
+                branch: "b".into(),
+                profile: profile.into(),
+                brief: String::new(),
+                level: None,
+                lead: None,
+                worktree: None,
+                replaces: None,
+                handoff: None,
+                in_place: false,
+                why: String::new(),
+            };
+            s.apply(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: "agent:h/s/x".into(),
+                    },
+                    "p",
+                    Known::SpawnRequested(Box::new(req)),
+                )
+                .into_event(),
+            );
+        };
+        // quota exhausted on the devin's kind → its fallback takes it
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: Utc::now(),
+                ts: Utc::now(),
+                exhausted_since: Some(Utc::now()),
+            },
+        );
+        let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h").unwrap();
+        assert_eq!(d.profile, "sonnet");
+        assert!(
+            d.why.contains("devin skipped: devin quota exhausted on h"),
+            "{}",
+            d.why
+        );
+        // an explicit --profile never falls back
+        let o = Overrides {
+            profile: Some("devin"),
+            ..Overrides::default()
+        };
+        let e = decide(&c, &issue("x", &[]), &o, &s, "h")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--profile devin cannot start"), "{e}");
+        // a full cap is no seat, never another profile
+        up(&mut s, "agent:h/s/a", "devin");
+        up(&mut s, "agent:h/s/b", "devin");
+        s.quotas.clear();
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("devin at cap 2; wait for one to free"), "{e}");
+        // quota exhausted on both kinds → no fallback left: bail
+        s.agents.clear();
+        s.spawns.clear();
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: Utc::now(),
+                ts: Utc::now(),
+                exhausted_since: Some(Utc::now()),
+            },
+        );
+        s.quotas.insert(
+            "h:claude".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: Utc::now(),
+                ts: Utc::now(),
+                exhausted_since: Some(Utc::now()),
+            },
+        );
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("sonnet skipped: claude quota exhausted on h"),
+            "{e}"
+        );
+        assert!(e.contains("no profile can take it"), "{e}");
+    }
+
+    #[test]
+    fn a_rule_may_name_several_profiles() {
+        const LIST: &str = r#"
+brief = "b.md"
+[profiles.devin]
+kind = "devin"
+cap = 2
+prefix = "dv-"
+fallback = "sonnet"
+[profiles.codex]
+kind = "codex"
+cap = 2
+prefix = "cx-"
+[profiles.agy]
+kind = "agy"
+cap = 2
+prefix = "ag-"
+[profiles.sonnet]
+kind = "claude"
+prefix = "s-"
+[[rules]]
+profile = ["devin", "codex", "agy"]
+"#;
+        let c = cfg(LIST).unwrap();
+        // a single string still parses
+        assert!(cfg(&CFG.replace("profile = \"opus\"", "profile = [\"opus\"]")).is_ok());
+        // an unknown or empty list is refused
+        let e = cfg(&LIST.replace("\"agy\"]", "\"nope\"]"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unknown profile") && e.contains("nope"), "{e}");
+        let e = cfg(&LIST.replace("[\"devin\", \"codex\", \"agy\"]", "[]"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("names no profile"), "{e}");
+
+        let mut s = State::default();
+        let pick = |s: &State| {
+            // agy is conservative without a fresh account report; the list test is about load,
+            // so every state that does not deliberately set one carries a valid report.
+            let mut s = s.clone();
+            s.quotas
+                .entry("h:agy".into())
+                .or_insert_with(|| agy_valid("h"));
+            decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h")
+        };
+        let quota_out = |s: &mut State, kind: &str| {
+            let windows = if kind == "agy" {
+                vec![
+                    QuotaWindow {
+                        name: "gemini 5h".into(),
+                        used_pct: 100.0,
+                        resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+                    },
+                    QuotaWindow {
+                        name: "gemini week".into(),
+                        used_pct: 20.0,
+                        resets_at: Some(Utc::now() + chrono::Duration::days(2)),
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            s.quotas.insert(
+                format!("h:{kind}"),
+                crate::state::Quota {
+                    windows,
+                    plan: None,
+                    exhausted: true,
+                    read_at: Utc::now(),
+                    ts: Utc::now(),
+                    exhausted_since: Some(Utc::now()),
+                },
+            );
+        };
+        let up = |s: &mut State, name: &str, profile: &str, done: bool| {
+            let id = format!("agent:h/s/{name}");
+            s.agents.insert(
+                id.clone(),
+                crate::state::Agent {
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Idle,
+                    since: Utc::now(),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+            let req = SpawnRequested {
+                expect: None,
+                name: name.into(),
+                agent: id,
+                host: "h".into(),
+                session: "s".into(),
+                repo: "o/r".into(),
+                issue: Some(1),
+                branch: "b".into(),
+                profile: profile.into(),
+                brief: String::new(),
+                level: None,
+                lead: None,
+                worktree: None,
+                replaces: None,
+                handoff: None,
+                in_place: false,
+                why: String::new(),
+            };
+            let req_ev = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/x".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(req)),
+            )
+            .into_event();
+            s.apply(&req_ev);
+            let res = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    agent: format!("agent:h/s/{name}"),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&req_ev.id)
+            .into_event();
+            if done {
+                s.apply(&res);
+            }
+        };
+        // all idle: list order breaks the tie
+        assert_eq!(pick(&s).unwrap().profile, "devin");
+        // least-loaded wins: devin has one, codex and agy none → codex
+        up(&mut s, "a", "devin", true);
+        let d = pick(&s).unwrap();
+        assert_eq!(d.profile, "codex");
+        assert!(
+            d.why.contains("default rule") && d.why.contains("codex"),
+            "{}",
+            d.why
+        );
+        // a profile at cap is skipped, not fatal
+        up(&mut s, "b", "devin", true);
+        up(&mut s, "c", "codex", true);
+        up(&mut s, "d", "agy", true);
+        up(&mut s, "e", "agy", true);
+        let d = pick(&s).unwrap();
+        assert_eq!(d.profile, "codex");
+        assert!(d.why.contains("devin at cap 2"), "{}", d.why);
+        assert!(d.why.contains("agy at cap 2"), "{}", d.why);
+        // quota out is skipped
+        let mut s3 = State::default();
+        up(&mut s3, "f", "devin", true);
+        quota_out(&mut s3, "codex");
+        let d = pick(&s3).unwrap();
+        assert_eq!(d.profile, "agy");
+        assert!(
+            d.why.contains("codex skipped: codex quota exhausted on h"),
+            "{}",
+            d.why
+        );
+        // every listed profile full: no seat
+        up(&mut s, "g", "codex", true);
+        let e = pick(&s).unwrap_err().to_string();
+        assert!(e.contains("no seat"), "{e}");
+        // a pending request counts like a live agent
+        let mut sp = State::default();
+        up(&mut sp, "p1", "devin", false);
+        up(&mut sp, "p2", "devin", false);
+        up(&mut sp, "p3", "codex", false);
+        assert_eq!(pick(&sp).unwrap().profile, "agy");
+        // cap and quota in one decision: both reasons, then the free one
+        let mut mixed = State::default();
+        up(&mut mixed, "m1", "devin", true);
+        up(&mut mixed, "m2", "devin", true);
+        quota_out(&mut mixed, "codex");
+        let d = pick(&mixed).unwrap();
+        assert_eq!(d.profile, "agy");
+        assert!(
+            d.why.contains("devin at cap 2") && d.why.contains("codex skipped"),
+            "{}",
+            d.why
+        );
+        // full and out of quota: wait for the seat, never the fallback
+        up(&mut mixed, "m3", "agy", true);
+        up(&mut mixed, "m4", "agy", true);
+        let e = pick(&mixed).unwrap_err().to_string();
+        assert!(e.contains("no seat among [devin, codex, agy]"), "{e}");
+        // every one out of quota: the first one's fallback, and the line says why
+        let mut s2 = State::default();
+        for k in ["devin", "codex", "agy"] {
+            quota_out(&mut s2, k);
+        }
+        let d = pick(&s2).unwrap();
+        assert_eq!(d.profile, "sonnet");
+        assert!(
+            d.why
+                .contains("agy skipped: agy Gemini 5-hour quota has 0% left"),
+            "{}",
+            d.why
+        );
+        // a one-element list is the single-name rule
+        let one = cfg(&LIST.replace("[\"devin\", \"codex\", \"agy\"]", "[\"codex\"]")).unwrap();
+        assert_eq!(one.rules[0].profile, ["codex"]);
+        assert_eq!(
+            decide(
+                &one,
+                &issue("x", &[]),
+                &Overrides::default(),
+                &State::default(),
+                "h"
+            )
+            .unwrap()
+            .profile,
+            "codex"
+        );
+        // a list names a profile twice: refused, on the rule's line
+        let e = cfg(&LIST.replace("\"codex\", \"agy\"]", "\"devin\"]"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("twice") && e.contains("[[rules]]"), "{e}");
+        // a wrong type names `profile`'s rule
+        assert!(cfg(&LIST.replace("[\"devin\", \"codex\", \"agy\"]", "5")).is_err());
+        // --profile still bypasses the list
+        let o = Overrides {
+            profile: Some("agy"),
+            ..Overrides::default()
+        };
+        let mut fresh = State::default();
+        fresh.quotas.insert("h:agy".into(), agy_valid("h"));
+        assert_eq!(
+            decide(&c, &issue("x", &[]), &o, &fresh, "h")
+                .unwrap()
+                .profile,
+            "agy"
+        );
+    }
+
+    #[test]
+    fn another_repos_agents_do_not_fill_the_cap() {
+        let c = cfg(CFG).unwrap();
+        let mut s = State::default();
+        for n in ["a", "b"] {
+            let mut r = req(None);
+            r.name = n.into();
+            r.agent = format!("agent:h/s/{n}");
+            r.repo = "o/other".into();
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        }
+        let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h").unwrap();
+        assert_eq!(d.profile, "devin", "{}", d.why);
+    }
+
+    #[test]
+    fn pending_requests_count_toward_the_cap() {
+        let c = cfg(CFG).unwrap();
+        let mut s = State::default();
+        for n in ["a", "b"] {
+            let mut r = req(None);
+            r.name = n.into();
+            r.agent = format!("agent:h/s/{n}");
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        }
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at cap 2"), "{e}");
+        // A pending request older than the request max age does not count.
+        let mut old = req(None);
+        old.name = "stale".into();
+        old.agent = "agent:h/s/stale".into();
+        let mut oe = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(old))).into_event();
+        oe.ts = Utc::now() - chrono::Duration::minutes(30);
+        let mut s = State::default();
+        s.apply(&oe);
+        let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h").unwrap();
+        assert_eq!(d.profile, "devin", "{}", d.why);
+    }
+
+    #[test]
+    fn a_lead_level_defaults_to_in_place_and_branch_or_another_level_to_a_worktree() {
+        for level in [Level::DomainLead, Level::RootCoordinator] {
+            assert!(in_place(false, &None, level), "{level}");
+            assert!(
+                !in_place(false, &Some("b".into()), level),
+                "{level} --branch"
+            );
+        }
+        for level in [Level::ImplementationLead, Level::Implementer] {
+            assert!(!in_place(false, &None, level), "{level}");
+        }
+        assert!(in_place(true, &None, Level::Implementer), "--in-place");
+    }
+}

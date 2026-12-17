@@ -225,6 +225,20 @@ pub struct State {
     pub unknown: u64,
 }
 
+fn cloned_entries<K, V>(
+    map: &BTreeMap<K, V>,
+    mut keep: impl FnMut(&K, &V) -> bool,
+) -> BTreeMap<K, V>
+where
+    K: Clone + Ord,
+    V: Clone,
+{
+    map.iter()
+        .filter(|(k, v)| keep(k, v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
 /// an `--in-place` spawn made that checkout the agent's own home.
 #[derive(Debug, Clone, PartialEq)]
@@ -3239,6 +3253,54 @@ impl State {
         self.mail.iter().filter(|(_, m)| m.queued())
     }
 
+    /// The state's board view: everything the browser renders, none of the log's proof and
+    /// lifecycle history it never reads. `all_tasks` is the tasks tab's Show-all fold.
+    pub fn board_projection(&self, now: DateTime<Utc>, all_tasks: bool) -> State {
+        let mut agents = self.agents.clone();
+        agents.retain_up();
+        let up: BTreeSet<String> = agents.keys().cloned().collect();
+
+        let window = chrono::Duration::days(7);
+        let tasks = if all_tasks {
+            self.tasks.clone()
+        } else {
+            cloned_entries(&self.tasks, |_, t| {
+                !t.state().is_terminal() || now - t.since < window
+            })
+        };
+        let mut visible_roles = up.clone();
+        for t in tasks.values() {
+            if let Some(owner) = t.owner_or_last_owner() {
+                visible_roles.insert(owner.into());
+            }
+            if let Some(lead) = &t.lead {
+                visible_roles.insert(lead.clone());
+            }
+        }
+
+        State {
+            last: self.last.clone(),
+            hosts: self.hosts.clone(),
+            agents,
+            roles: cloned_entries(&self.roles, |id, _| visible_roles.contains(id)),
+            quotas: self.quotas.clone(),
+            tasks,
+            blockers: self.blockers.clone(),
+            asks: cloned_entries(&self.asks, |_, a| matches!(a, AskState::Open(_))),
+            mail: cloned_entries(&self.mail, |_, m| m.queued()),
+            worktrees: self.worktrees.clone(),
+            worktree_procs: self.worktree_procs.clone(),
+            resources: self.resources.clone(),
+            limits: self.limits.clone(),
+            queued: cloned_entries(&self.queued, |_, q| q.phase.open()),
+            episodes: cloned_entries(&self.episodes, |id, _| up.contains(id)),
+            stuck: cloned_entries(&self.stuck, |id, _| up.contains(id)),
+            signals: cloned_entries(&self.signals, |id, _| up.contains(id)),
+            unknown: self.unknown,
+            ..State::default()
+        }
+    }
+
     /// The one writer of a tell's state: `false` when there is no such tell or the table
     /// refuses the move.
     fn move_mail(&mut self, id: &str, event: MailEvent) -> bool {
@@ -3506,16 +3568,17 @@ impl State {
             .is_some_and(|c| c.host == host)
     }
 
-    /// Only BLOCKED, ASK and a human's tell bypass the root's five-minute digest. The digest
-    /// never nests.
+    /// Only BLOCKED, ASK, the merge brake (STOP, HOLD) and a human's tell bypass the root's
+    /// five-minute digest. The digest never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
         m.kind != TELL_DIGEST && !Self::digest_bypass(&m.from, &m.kind)
     }
 
-    /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK and
-    /// a human's tell, which is rare and must not sit unseen.
+    /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
+    /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
+    /// digest) and a human's tell, which is rare and must not sit unseen.
     pub fn digest_bypass(from: &str, kind: &str) -> bool {
-        ["BLOCKED", "ASK"].contains(&kind) || from.starts_with("human:")
+        ["BLOCKED", "ASK", "STOP", "HOLD"].contains(&kind) || from.starts_with("human:")
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -5264,6 +5327,10 @@ impl State {
 
     /// The `<repo>#<pr>` key `verdicts` keeps a verdict under: repo slugs are
     /// case-insensitive, so one written as `O/R#7` is the one `o/r#7` reads.
+    pub fn verdict_key(repo: &str, pr: u64) -> String {
+        format!("{}#{pr}", repo.to_ascii_lowercase())
+    }
+
     /// #458: forget `agent`'s size, remembering its program session against a late re-send.
     fn drop_context(&mut self, agent: &str, at: DateTime<Utc>) {
         if let Some(c) = self.context.remove(agent)
@@ -5272,10 +5339,6 @@ impl State {
             self.context_dropped
                 .insert(agent.to_string(), ContextSize { at, ..c });
         }
-    }
-
-    pub fn verdict_key(repo: &str, pr: u64) -> String {
-        format!("{}#{pr}", repo.to_ascii_lowercase())
     }
 
     /// Whether `id` holds a lead or root role (implementation-lead, domain-lead,
@@ -16407,7 +16470,7 @@ mod tests {
     }
 
     #[test]
-    fn digesting_holds_everything_except_blocked_ask_and_a_human() {
+    fn digesting_holds_everything_except_blocked_ask_the_brake_and_a_human() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         let lead = "agent:h/s/lead";
@@ -16430,6 +16493,8 @@ mod tests {
                 "done [forced past 1 unread tell: ASK r from lead]",
             ),
             ("ask", lead, "ASK", "please confirm"),
+            ("stop", lead, "STOP", "do not merge #12"),
+            ("hold", "agent:h/s/worker", "HOLD", "wait for my fix"),
             ("bug", lead, "BUG", "this is wrong"),
         ] {
             let (id, m) = relay(id, from, kind, text, now - chrono::Duration::minutes(3));
@@ -16438,6 +16503,10 @@ mod tests {
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert_eq!(plan.held, BTreeSet::from(["forced".into(), "bug".into()]));
         assert!(!plan.held.contains("ask"));
+        assert!(
+            !plan.held.contains("stop") && !plan.held.contains("hold"),
+            "the merge brake goes direct"
+        );
         assert!(!plan.held.contains("human"), "a human's tell goes direct");
         assert!(plan.digest.is_some());
     }
