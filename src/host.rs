@@ -5133,6 +5133,12 @@ impl Host {
                 continue;
             }
             let agent = local.agent.clone();
+            // #458: the context size goes on the wire, so every machine and the hub see it.
+            let context = crate::rotate::fresh_context(&self.cfg.data_dir, &agent, Utc::now());
+            let (context_tokens, context_session) = match context {
+                Some(c) => (Some(c.tokens), Some(c.session)),
+                None => (None, None),
+            };
             for dir in tree
                 .iter()
                 .filter_map(|p| procs.0.get(p))
@@ -5160,9 +5166,8 @@ impl Host {
                         procs: None,
                         cwd,
                         session: Some(local.session.clone()),
-                        // #458: the writer half ships once every hub reads the fields.
-                        context_tokens: None,
-                        context_session: None,
+                        context_tokens,
+                        context_session,
                     })))
                     .await;
                 }
@@ -5187,8 +5192,8 @@ impl Host {
                 procs: Some(tree.len() as u32),
                 cwd,
                 session: Some(local.session.clone()),
-                context_tokens: None,
-                context_session: None,
+                context_tokens,
+                context_session,
             })))
             .await;
         }

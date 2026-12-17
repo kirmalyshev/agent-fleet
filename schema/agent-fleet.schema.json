@@ -402,7 +402,7 @@
               ]
             },
             "context_tokens": {
-              "description": "Reader half: folded into `State.context`; no writer sends it yet.",
+              "description": "The host's usage scan sets it from the agent's fresh statusline snapshot.",
               "format": "uint64",
               "minimum": 0,
               "title": "458: the program's live context size in tokens (claude: the last request's input).",
@@ -9324,6 +9324,14 @@
             "$ref": "#/$defs/ContextSize"
           },
           "title": "458: each up agent's latest context size, from `agent.usage` (`context_tokens`).",
+          "type": "object"
+        },
+        "context_dropped": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ContextSize"
+          },
+          "description": "`at` the drop. A usage carrying its program session again is the host re-sending the\npredecessor's snapshot (keyed by agent id) and is not taken.",
+          "title": "458: each agent's size dropped in the last hour (a new incarnation, a `/clear`, a down),",
           "type": "object"
         },
         "delivered": {
