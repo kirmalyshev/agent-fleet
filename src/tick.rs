@@ -471,6 +471,111 @@ pub fn pr_writes(dry_run: bool, from_replica: bool, observed: Observed) -> Obser
     }
 }
 
+/// #848: the kind of the tell that wakes a PR's agent when the checks at its head end.
+pub const CHECKS_KIND: &str = crate::event::TellKind::Checks.wire();
+
+/// #848: the CHECKS tells one tick owes: one per open PR whose checks at its head ended (all
+/// green, or the first red while others may still run) while its agent, the one up agent whose
+/// worktree is on the PR's branch and whose spawn names the PR's repository, is idle or done, no
+/// READY names that head, and no CHECKS of that head to it is in its mail or in `spooled`, this
+/// host's spool. A read tell stays in the mail a day, so a head that stays green without a READY
+/// is told again at most once a day. The root coordinator is never told: its own tick wakes it.
+pub fn checks_rings(
+    s: &crate::state::State,
+    results: &[(String, Result<Vec<crate::prs::OpenPr>>)],
+    spooled: &[crate::event::MsgSent],
+) -> Vec<crate::event::MsgSent> {
+    use crate::event::{AgentState, PrChecks};
+    use crate::pr_lifecycle::{PrLifecycle, same_sha};
+    let at_head = |sha: Option<&str>, head: &str| sha.is_some_and(|x| same_sha(x, head));
+    let mut out = Vec::new();
+    for (slug, prs) in results {
+        let Ok(prs) = prs else { continue };
+        for pr in prs.iter().filter(|pr| !pr.head.is_empty()) {
+            let head = &pr.head;
+            let text = match crate::prs::checks(pr) {
+                Some(PrChecks::Pass) => format!("green at {head}: send READY if the work is done"),
+                Some(PrChecks::Fail) => {
+                    let (name, word) = crate::prs::failing(pr).unwrap_or(("a check", "failed"));
+                    format!("red at {head}: {name} {word}")
+                }
+                _ => continue,
+            };
+            // An agent without a spawn record names no repository: a same-named branch of
+            // another one must not take the ring.
+            let mut owners = s.agents.iter().filter(|(id, a)| {
+                crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
+                    == Some(pr.branch.as_str())
+                    && crate::spawn::find_spawn(s, id)
+                        .is_some_and(|sp| sp.request.repo.eq_ignore_ascii_case(slug))
+            });
+            // Two agents on one branch: which one owns the PR is unknown, so neither is told.
+            let (Some((id, agent)), None) = (owners.next(), owners.next()) else {
+                continue;
+            };
+            let reference = format!("{slug}#{}", pr.number);
+            let ready = match s
+                .prs
+                .get(&crate::state::State::verdict_key(slug, pr.number))
+            {
+                Some(PrLifecycle::Open(o)) => {
+                    o.ready
+                        .as_ref()
+                        .is_some_and(|r| at_head(Some(&r.sha), head))
+                        || o.ready_evidence
+                            .iter()
+                            .any(|r| at_head(r.sha.as_deref(), head))
+                }
+                _ => false,
+            };
+            let this_head = |to: &str, kind: &str, r: &str, text: &str| {
+                kind == CHECKS_KIND
+                    && to == id
+                    && r.eq_ignore_ascii_case(&reference)
+                    && text.contains(head.as_str())
+            };
+            let told = s
+                .mail
+                .values()
+                .map(|m| &m.msg)
+                .any(|m| this_head(&m.to, &m.kind, &m.reference, &m.text))
+                || spooled
+                    .iter()
+                    .any(|m| this_head(&m.to, &m.kind, &m.reference, &m.text));
+            if Some(id.as_str()) == s.coordinator()
+                || !matches!(agent.state, AgentState::Idle | AgentState::Done)
+                || ready
+                || told
+            {
+                continue;
+            }
+            out.push(crate::event::MsgSent {
+                to: id.clone(),
+                kind: CHECKS_KIND.into(),
+                reference,
+                text,
+                closes: Vec::new(),
+                group: None,
+            });
+        }
+    }
+    out
+}
+
+/// The tells waiting in the spool at `path` (one envelope per line); an unreadable line is
+/// skipped.
+pub fn spooled_tells(path: &Path) -> Vec<crate::event::MsgSent> {
+    use crate::event::{Body, Known};
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<crate::event::Event>(l).ok())
+        .filter_map(|e| match e.body {
+            Body::Known(Known::MsgSent(m)) => Some(m),
+            _ => None,
+        })
+        .collect()
+}
+
 /// How each PR that left the open list ended, asked all at once; a PR GitHub still lists open,
 /// or one it cannot answer for, writes nothing.
 pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<crate::event::PrState> {
@@ -540,7 +645,7 @@ pub async fn run_probe(command: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{AgentState, Level, QuotaWindow};
+    use crate::event::{AgentState, Level, QuotaWindow, TellKind};
     use crate::state::{Agent, Host, Msg, Quota};
     use chrono::{DateTime, Utc};
     use std::collections::BTreeMap;
@@ -786,6 +891,275 @@ mod tests {
         assert!(changed.is_empty());
         assert_eq!(gone, [2]);
         assert!(pr_state_changes(&s, "o/other", &[]).1.is_empty());
+    }
+
+    /// #848: a PR's checks ending while its agent waits rings that agent once per head (again
+    /// a day after the read tell prunes), never after its READY at that head, never while it
+    /// works, never the root coordinator, and never an agent that may not own the PR.
+    #[test]
+    fn checks_that_end_ring_the_waiting_agent_once_per_head() {
+        use crate::event::{
+            Actor, ActorKind, Envelope, Known, MsgRead, MsgSent, SpawnRequested, WorktreeState,
+        };
+        use crate::state::{Usage, Worktree, worktree_key};
+        const A: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        const B: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+        let fold = |s: &mut crate::state::State, kind, id: &str, body: Known, re: Option<&str>| {
+            let by = Actor {
+                kind,
+                id: id.into(),
+            };
+            let mut e = Envelope::new(by, "r", body).into_event();
+            e.re = re.map(String::from);
+            s.apply(&e);
+            e
+        };
+        let mut s = base_state();
+        // (agent, branch, the repo its spawn names; none: a hand-started agent)
+        let agents = [
+            ("agent:h/s/c-1", "c-1", Some("o/r")),
+            ("agent:h/s/root", "root-b", Some("o/r")),
+            ("agent:h/s/c-9", "shared", Some("o/r2")),
+            ("agent:h/s/hand", "hand", None),
+        ];
+        for (id, branch, repo) in agents {
+            if let Some(repo) = repo {
+                let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                    "name": branch, "agent": id, "host": "h", "session": "s", "repo": repo,
+                    "issue": 1, "branch": branch, "profile": "p", "brief": "",
+                    "lead": "agent:h/s/root", "why": "t"
+                }))
+                .unwrap();
+                let body = Known::SpawnRequested(Box::new(req));
+                fold(&mut s, ActorKind::Agent, "agent:h/s/root", body, None);
+            }
+        }
+        let place = |s: &mut crate::state::State, id: &str, branch: &str| {
+            let path = format!("/w/{id}");
+            let mut a = s.agents.get("agent:h/s/root").unwrap().clone();
+            a.state = AgentState::Done;
+            a.usage = Some(Usage {
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some(path.clone()),
+                ts: at(),
+            });
+            s.agents.insert(id.into(), a);
+            s.worktrees.insert(
+                worktree_key("h", &path),
+                Worktree {
+                    state: WorktreeState {
+                        host: "h".into(),
+                        path,
+                        repo: "/r".into(),
+                        branch: Some(branch.into()),
+                        head: A.into(),
+                        unpushed: 0,
+                        dirty: 0,
+                        dirty_submodules: 0,
+                        files: vec![],
+                        last_commit: at(),
+                        in_main: false,
+                        herdr: false,
+                    },
+                    since: at(),
+                    orphaned: None,
+                },
+            );
+        };
+        for (id, branch, _) in agents {
+            place(&mut s, id, branch);
+        }
+        let pr = |n: u64, branch: &str, head: &str, checks: &str| -> crate::prs::OpenPr {
+            serde_json::from_str(&format!(
+                r#"{{"number":{n},"title":"t","headRefName":"{branch}","headRefOid":"{head}","isDraft":false,"url":"u","mergeable":"MERGEABLE","statusCheckRollup":{checks},"reviewDecision":""}}"#
+            ))
+            .unwrap()
+        };
+        let green = r#"[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]"#;
+        let red = r#"[{"name":"build","status":"IN_PROGRESS"},{"name":"build-macos","status":"COMPLETED","conclusion":"FAILURE"}]"#;
+        let cancelled = r#"[{"name":"build-macos","status":"COMPLETED","conclusion":"CANCELLED"}]"#;
+        let running = r#"[{"name":"build","status":"IN_PROGRESS"}]"#;
+        let rings_with = |s: &crate::state::State, prs, spooled: &[MsgSent]| {
+            checks_rings(s, &[("o/r".to_string(), Ok(prs))], spooled)
+        };
+        let rings = |s: &crate::state::State, prs| rings_with(s, prs, &[]);
+        let tell = |to: &str, kind: &str, text: String| MsgSent {
+            to: to.into(),
+            kind: kind.into(),
+            reference: "o/r#2".into(),
+            text,
+            closes: Vec::new(),
+            group: None,
+        };
+
+        assert!(
+            rings(&s, vec![pr(2, "c-1", A, running)]).is_empty(),
+            "still running"
+        );
+        let others = [
+            (pr(3, "root-b", A, green), "the root is never rung"),
+            (
+                pr(5, "shared", A, green),
+                "another repo's same-named branch",
+            ),
+            (pr(6, "hand", A, green), "an agent whose repo is unknown"),
+        ];
+        for (p, why) in others {
+            assert!(rings(&s, vec![p]).is_empty(), "{why}");
+        }
+        let got = rings(&s, vec![pr(2, "c-1", A, green)]);
+        let [ring] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            (
+                ring.to.as_str(),
+                ring.kind.as_str(),
+                ring.reference.as_str()
+            ),
+            ("agent:h/s/c-1", "CHECKS", "o/r#2")
+        );
+        assert_eq!(TellKind::parse(&ring.kind), TellKind::Checks);
+        assert_eq!(
+            ring.text,
+            format!("green at {A}: send READY if the work is done")
+        );
+        let text = |checks| rings(&s, vec![pr(2, "c-1", A, checks)])[0].text.clone();
+        assert_eq!(
+            text(red),
+            format!("red at {A}: build-macos failed"),
+            "red at once"
+        );
+        assert_eq!(
+            text(cancelled),
+            format!("red at {A}: build-macos cancelled")
+        );
+
+        let mut two = s.clone();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "c-2", "agent": "agent:h/s/c-2", "host": "h", "session": "s", "repo": "o/r",
+            "issue": 1, "branch": "c-1", "profile": "p", "brief": "", "lead": "agent:h/s/root",
+            "why": "t"
+        }))
+        .unwrap();
+        let body = Known::SpawnRequested(Box::new(req));
+        fold(&mut two, ActorKind::Agent, "agent:h/s/root", body, None);
+        place(&mut two, "agent:h/s/c-2", "c-1");
+        assert!(
+            rings(&two, vec![pr(2, "c-1", A, green)]).is_empty(),
+            "two agents on one branch"
+        );
+
+        s.agents.get_mut("agent:h/s/c-1").unwrap().state = AgentState::Working;
+        assert!(
+            rings(&s, vec![pr(2, "c-1", A, green)]).is_empty(),
+            "it works"
+        );
+        s.agents.get_mut("agent:h/s/c-1").unwrap().state = AgentState::Idle;
+        assert_eq!(rings(&s, vec![pr(2, "c-1", A, green)]).len(), 1, "idle too");
+
+        let mut near = s.clone();
+        let to_other = tell("agent:h/s/c-9", "CHECKS", format!("green at {A}"));
+        let fix = tell("agent:h/s/c-1", "FIX", format!("CHANGES at {A}"));
+        for m in [to_other, fix] {
+            fold(
+                &mut near,
+                ActorKind::Host,
+                "host:h",
+                Known::MsgSent(m),
+                None,
+            );
+        }
+        assert_eq!(
+            rings(&near, vec![pr(2, "c-1", A, green)]).len(),
+            1,
+            "another agent's CHECKS, or another kind, does not count"
+        );
+        assert!(
+            rings_with(&s, vec![pr(2, "c-1", A, green)], std::slice::from_ref(ring)).is_empty(),
+            "a ring still in the spool is not built again"
+        );
+
+        let rung = fold(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::MsgSent(ring.clone()),
+            None,
+        );
+        assert!(
+            rings(&s, vec![pr(2, "c-1", A, green)]).is_empty(),
+            "no second ring for the same head"
+        );
+        assert_eq!(
+            rings(&s, vec![pr(2, "c-1", B, green)]).len(),
+            1,
+            "a new head rings again"
+        );
+        let read = Known::MsgRead(MsgRead {});
+        fold(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/c-1",
+            read,
+            Some(&rung.id),
+        );
+        let later = Known::MsgSent(tell("agent:h/s/root", "INFO", "later".into()));
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            later,
+        )
+        .into_event();
+        e.ts = rung.ts + chrono::Duration::hours(25);
+        s.apply(&e);
+        assert_eq!(
+            rings(&s, vec![pr(2, "c-1", A, green)]).len(),
+            1,
+            "a day after the read tell prunes, the same head is told again"
+        );
+
+        let ready = tell("agent:h/s/root", "READY", format!("gates green at {B}"));
+        fold(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/c-1",
+            Known::MsgSent(ready),
+            None,
+        );
+        assert!(
+            rings(&s, vec![pr(2, "c-1", B, green)]).is_empty(),
+            "a READY at that head was sent"
+        );
+    }
+
+    #[test]
+    fn the_spool_reader_finds_the_tells_waiting_there() {
+        use crate::event::{Actor, ActorKind, Envelope, Known, MsgSent};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool");
+        let m = MsgSent {
+            to: "agent:h/s/c-1".into(),
+            kind: CHECKS_KIND.into(),
+            reference: "o/r#2".into(),
+            text: "green".into(),
+            closes: Vec::new(),
+            group: None,
+        };
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let line =
+            serde_json::to_string(&Envelope::new(by, "r", Known::MsgSent(m.clone()))).unwrap();
+        std::fs::write(&path, format!("{line}\nnot json\n")).unwrap();
+        assert_eq!(spooled_tells(&path), [m]);
+        assert!(spooled_tells(&dir.path().join("none")).is_empty());
     }
 
     #[test]
