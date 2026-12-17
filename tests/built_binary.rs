@@ -834,3 +834,43 @@ fn run_heavy_queues_on_the_machine_dir() {
         .unwrap_or(0);
     assert_eq!(waiting, 0);
 }
+
+/// The queue dir is machine-wide, so the `[heavy]` switch is too: a named instance whose own
+/// config dir holds no fleet.toml still queues when the machine's root config sets it.
+#[test]
+fn run_heavy_reads_the_machines_root_config_for_a_named_instance() {
+    let home = tempfile::tempdir().unwrap();
+    // Write the root config to both places `directories` puts it — XDG on Linux,
+    // `~/Library/Application Support` on macOS; only the platform's own is read.
+    for cfgroot in [
+        home.path().join(".config/agent-fleet"),
+        home.path().join("Library/Application Support/agent-fleet"),
+    ] {
+        std::fs::create_dir_all(&cfgroot).unwrap();
+        std::fs::write(
+            cfgroot.join("fleet.toml"),
+            "brief = \"brief.md\"\n[heavy]\n",
+        )
+        .unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data/instances/inst"))
+        .env("AGENT_FLEET_INSTANCE", "inst")
+        .env_remove("AGENT_FLEET_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(41),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The queue sits at the machine data root — `data/` above `instances/inst`.
+    assert!(
+        home.path().join("data/heavy/last").is_file(),
+        "queued on the machine dir"
+    );
+}

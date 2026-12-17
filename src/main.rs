@@ -301,11 +301,12 @@ enum Cmd {
     /// With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue,
     /// then runs in the foreground with inherited stdio and its exit code.
     Run {
-        /// Wait on the machine's heavy-job queue (`[heavy]` in the machine's fleet.toml)
-        /// before running; with no section set, runs at once.
+        /// Wait on the machine's heavy-job queue (`[heavy]` in the machine's root
+        /// fleet.toml) before running; with no section set, runs at once.
         #[arg(long)]
         heavy: bool,
-        /// Detach the job from this shell (the default unless `--heavy` is given).
+        /// Detach the job from this shell; required for a `run` without `--heavy` — only a
+        /// heavy job may run in the foreground.
         #[arg(long, required_unless_present = "heavy")]
         detach: bool,
         /// The command to run, after `--`.
@@ -3040,10 +3041,12 @@ async fn main() -> Result<()> {
                 None => setup::MuxKind::Herdr,
             };
             // A `[heavy]` section makes the machine's heavy queue a lock the host reports on:
-            // the board shows its holder and its waiters with no extra wiring.
+            // the board shows its holder and its waiters with no extra wiring. It is read
+            // from the root config dir — the one machine-wide place every instance shares,
+            // as `run --heavy` reads it.
             let mut lock_dirs = locks.clone();
-            if let Some(d) = &config_dir
-                && setup::heavy_config(d)?.is_some()
+            if let Some(d) = spawn::machine_dir(crate::client::DEFAULT_INSTANCE)
+                && setup::heavy_config(&d)?.is_some()
             {
                 let dir =
                     crate::heavy::dir(&crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance));
@@ -4146,9 +4149,11 @@ async fn main() -> Result<()> {
                 .split_first()
                 .context("agent-fleet run -- <command> [args…]")?;
             // `--heavy` queues on the machine's `[heavy]` rule; with no section set it runs at
-            // once. The queue dir sits at the data root, shared by every instance here.
+            // once. The queue dir sits at the data root, shared by every instance here — so
+            // the section is read from the root config dir, not this instance's: an
+            // instance without it would queue marks nobody else's waiters could see.
             let heavy_rule = if *heavy {
-                match spawn::machine_dir(&ctx.cli.instance) {
+                match spawn::machine_dir(crate::client::DEFAULT_INSTANCE) {
                     Some(d) => setup::heavy_config(&d)?,
                     None => None,
                 }

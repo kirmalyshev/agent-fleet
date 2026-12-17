@@ -1250,11 +1250,12 @@ mod tests {
             crate::state::Limits::default().min_memory_free
         );
         toml::from_str::<crate::spawn::FleetConfig>(src).unwrap();
-        // A bare `[heavy]` table takes the default ceiling.
+        // A bare `[heavy]` table takes the default ceiling — the queue's own, not the
+        // spawn rule's.
         std::fs::write(dir.path().join("fleet.toml"), "[heavy]\n").unwrap();
         assert_eq!(
             heavy_config(dir.path()).unwrap().unwrap().max_load_per_core,
-            crate::spawn::DEFAULT_MAX_LOAD_PER_CORE
+            crate::heavy::DEFAULT_MAX_LOAD_PER_CORE
         );
         std::fs::write(
             dir.path().join("fleet.toml"),

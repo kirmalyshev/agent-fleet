@@ -1093,7 +1093,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
 
   `agent-fleet run --heavy` queues on one machine-wide lock of this shape: `<data root>/heavy`,
   next to `instances/`, shared by every fleet instance on the machine, which its host reports as
-  `heavy` whenever the machine's fleet.toml sets `[heavy]`. A waiter files a ticket in
+  `heavy` whenever the machine's root fleet.toml — the default instance's config dir — sets
+  `[heavy]`; the queue being machine-wide, its switch is too. A waiter files a ticket in
   `heavy.waiting/`; an admitted job is a mark in `heavy/running/<pid>` under the held lock, whose
   `owner` names the oldest running job and `last` the last admission's unix second. Admission is
   local, never through the hub: every waiter re-runs the same rule under a flock on
@@ -1102,7 +1103,11 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   60 s old (the load has had a minute to show that job) and the machine's memory is not under the
   report's floor. A dead ticket or mark — its pid gone, or the recorded process start no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
-  last job.
+  last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
+  every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
+  the head of the queue until doctor's `waiting` finding names it; a `run --heavy` issued
+  inside a heavy job waits behind it like any other command — a wrapper putting every child
+  through `--heavy` serializes them; and an `AGENT_FLEET_HOME` layout roots a queue of its own.
 
 A capacity rule (`agent-fleet resource limit <name> <resources>… --max N --until HH:MM`) says
 how many worktrees may hold any of a set of resources at once.

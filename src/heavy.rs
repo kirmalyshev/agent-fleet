@@ -34,13 +34,18 @@ const SCOPE_MAX: usize = 200;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Admit a job beyond the first only while the 1-minute load per online core stays under
-    /// this — the same number `max_load_per_core` sets for a spawn. Default 2.0.
+    /// this. Default 1.0 — below what one real job contributes, so the default is one job at
+    /// a time; the spawn rule's 2.0 measures a machine's comfort, not a queue's.
     #[serde(default = "default_max_load_per_core")]
     pub max_load_per_core: f64,
 }
 
+/// The default ceiling: one runnable thread per core. A running heavy job keeps the machine
+/// over it — on the measured host one `cargo test` held the 1-minute load at ~5/core.
+pub const DEFAULT_MAX_LOAD_PER_CORE: f64 = 1.0;
+
 fn default_max_load_per_core() -> f64 {
-    crate::spawn::DEFAULT_MAX_LOAD_PER_CORE
+    DEFAULT_MAX_LOAD_PER_CORE
 }
 
 impl Config {
@@ -147,7 +152,7 @@ pub fn admit(
     };
     let mut told = false;
     loop {
-        if let Some(job) = take(root, rule, &me, measure, register, Utc::now())? {
+        if let Some(job) = take(root, rule, &me, measure, register)? {
             return Ok(job);
         }
         if !std::mem::replace(&mut told, true) {
@@ -167,9 +172,36 @@ pub(crate) fn take(
     me: &Waiter,
     measure: &dyn Fn() -> Measure,
     register: &mut dyn FnMut() -> Result<u32>,
+) -> Result<Option<u32>> {
+    let _lock = lock(&flock_path(root))?;
+    // The clock is read under the lock, not before it: a pass that queued on the flock must
+    // not have its wait counted into the spacing check and the ticket it writes.
+    take_locked(root, rule, me, measure, register, Utc::now())
+}
+
+/// `take` on a fixed clock — tests drive the spacing rule and the ticket times with it.
+#[cfg(test)]
+fn take_at(
+    root: &Path,
+    rule: &Rule,
+    me: &Waiter,
+    measure: &dyn Fn() -> Measure,
+    register: &mut dyn FnMut() -> Result<u32>,
     now: DateTime<Utc>,
 ) -> Result<Option<u32>> {
     let _lock = lock(&flock_path(root))?;
+    take_locked(root, rule, me, measure, register, now)
+}
+
+/// The pass itself — the lock is already held.
+fn take_locked(
+    root: &Path,
+    rule: &Rule,
+    me: &Waiter,
+    measure: &dyn Fn() -> Measure,
+    register: &mut dyn FnMut() -> Result<u32>,
+    now: DateTime<Utc>,
+) -> Result<Option<u32>> {
     prune(root);
     // A pruned mark may be the one `owner` names: re-seat before anyone reads a stale holder.
     reseat(root)?;
@@ -184,7 +216,11 @@ pub(crate) fn take(
     let admit = running(root).is_empty() || {
         let m = measure();
         m.load_per_core < rule.max_load_per_core
-            && last_admission(root).is_none_or(|t| now.timestamp() - t >= ADMIT_EVERY_S)
+            && last_admission(root).is_none_or(|t| {
+                // A `last` in the future — the clock stepped back — reads as spaced, never
+                // as a wall the queue sits behind until real time catches up.
+                t > now.timestamp() || now.timestamp() - t >= ADMIT_EVERY_S
+            })
             && m.memory_free.is_none_or(|f| f >= rule.min_memory_free)
     };
     if !admit {
@@ -199,15 +235,39 @@ pub(crate) fn take(
             return Err(e);
         }
     };
-    // `last` ahead of the mark: a crash between them reads as spaced, never as too recent.
-    write(&hdir.join("last"), &format!("{}\n", now.timestamp()))?;
-    write(
-        &hdir.join("running").join(job.to_string()),
-        &mark(job, me.scope, me.cwd, now),
-    )?;
-    reseat(root)?;
+    // From here a job runs — a write that fails must not leave it unrecorded and seatless:
+    // `last` ahead of the mark (a crash between them reads as an admission too recent to
+    // space, never as an old one), then the mark, then the owner. Any of them failing stops
+    // the job's group and drops the seat before the error goes up.
+    let seated = write(&hdir.join("last"), &format!("{}\n", now.timestamp()))
+        .and_then(|()| {
+            write(
+                &hdir.join("running").join(job.to_string()),
+                &mark(job, me.scope, me.cwd, now),
+            )
+        })
+        .and_then(|()| reseat(root));
+    if let Err(e) = seated {
+        stop_job(job);
+        let _ = std::fs::remove_file(hdir.join("running").join(job.to_string()));
+        let _ = reseat(root);
+        unticket(root, me.pid);
+        return Err(e);
+    }
     unticket(root, me.pid);
     Ok(Some(job))
+}
+
+/// Stop a job whose seat could not be written. The detached child is its own session's
+/// group, so the group goes with it. A foreground mark is this process's own pid — the
+/// `Err` return ends it, and its process group is the caller's shell: not a thing to kill.
+fn stop_job(pid: u32) {
+    if pid != std::process::id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
 }
 
 /// Drop a running mark early — a `--detach` job that could not be recorded is stopped, and
@@ -507,7 +567,7 @@ mod tests {
         enqueue(root, w3.pid(), "c", "/w", at(300)).unwrap();
         // A younger waiter is never admitted over an older one.
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w3.pid(), "c", "/w"),
@@ -521,7 +581,7 @@ mod tests {
         // The oldest is admitted at once onto an idle machine, however busy it reads.
         let mut j1 = Sleeper::new();
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w1.pid(), "a", "/w"),
@@ -535,7 +595,7 @@ mod tests {
         // While that job runs and the load is over the ceiling, nobody else goes.
         for (w, s) in [(w2.pid(), "b"), (w3.pid(), "c")] {
             assert_eq!(
-                take(
+                take_at(
                     root,
                     &rule(),
                     &waiter(w, s, "/w"),
@@ -551,7 +611,7 @@ mod tests {
         j1.stop();
         let mut j2 = Sleeper::new();
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w2.pid(), "b", "/w"),
@@ -563,7 +623,7 @@ mod tests {
             Some(j2.pid())
         );
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w3.pid(), "c", "/w"),
@@ -577,7 +637,7 @@ mod tests {
         j2.stop();
         let mut j3 = Sleeper::new();
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w3.pid(), "c", "/w"),
@@ -600,7 +660,7 @@ mod tests {
         enqueue(root, w2.pid(), "b", "/w", at(100)).unwrap();
         // w1 checks first, but w2's ticket is older.
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w1.pid(), "a", "/w"),
@@ -613,7 +673,7 @@ mod tests {
         );
         let j = Sleeper::new();
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w2.pid(), "b", "/w"),
@@ -640,7 +700,7 @@ mod tests {
         std::fs::write(&stale, format!("{}\nx\n/w\n1\n", w.pid())).unwrap();
         enqueue(root, w.pid(), "a", "/w", at(400)).unwrap();
         let mut j = Sleeper::new();
-        take(
+        take_at(
             root,
             &rule(),
             &waiter(w.pid(), "a", "/w"),
@@ -669,7 +729,7 @@ mod tests {
         enqueue(root, w2.pid(), "b", "/w", at(200)).unwrap();
         // w1 goes first on the empty queue; the calm machine's load is far under the ceiling.
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w1.pid(), "a", "/w"),
@@ -683,7 +743,7 @@ mod tests {
         // 10 s later w2 cannot go yet — the load has not had a minute to show j1.
         let j2 = Sleeper::new();
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w2.pid(), "b", "/w"),
@@ -696,7 +756,7 @@ mod tests {
         );
         // At 60 s it may: the first job still runs, and the machine still has room.
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule(),
                 &waiter(w2.pid(), "b", "/w"),
@@ -727,7 +787,7 @@ mod tests {
         };
         // The first job is always admitted; memory rules nothing while nothing runs.
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule,
                 &waiter(w1.pid(), "a", "/w"),
@@ -740,7 +800,7 @@ mod tests {
         );
         // A calm machine with critical memory takes no second job.
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule,
                 &waiter(w2.pid(), "b", "/w"),
@@ -758,7 +818,7 @@ mod tests {
             memory_free: None,
         };
         assert_eq!(
-            take(
+            take_at(
                 root,
                 &rule,
                 &waiter(w2.pid(), "b", "/w"),
@@ -777,7 +837,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (w, j) = (Sleeper::new(), Sleeper::new());
-        take(
+        take_at(
             root,
             &rule(),
             &waiter(w.pid(), "cargo test", "/w/a"),
@@ -807,7 +867,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (w, j1) = (Sleeper::new(), Sleeper::new());
-        take(
+        take_at(
             root,
             &rule(),
             &waiter(w.pid(), "a", "/w"),
@@ -818,7 +878,7 @@ mod tests {
         .unwrap();
         let j2 = Sleeper::new();
         let w2 = Sleeper::new();
-        take(
+        take_at(
             root,
             &rule(),
             &waiter(w2.pid(), "b", "/w"),
@@ -848,15 +908,55 @@ mod tests {
         assert!(!dir(root).exists(), "no job running: the lock dir goes");
     }
 
+    /// A flock that did nothing would let every concurrent pass admit itself: the spacing
+    /// stamp and the running mark, written under the lock, let exactly one through.
+    #[test]
+    fn only_one_of_many_concurrent_waiters_takes_the_seat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // The rule has room for every job — serialization must come from the lock alone.
+        let rule = Rule {
+            max_load_per_core: f64::MAX,
+            min_memory_free: 0,
+        };
+        let n = 8;
+        let sleepers: Vec<Sleeper> = (0..n).map(|_| Sleeper::new()).collect();
+        let barrier = std::sync::Barrier::new(n);
+        let admitted = std::thread::scope(|s| {
+            let barrier = &barrier;
+            let handles: Vec<_> = sleepers
+                .iter()
+                .map(|sl| {
+                    let pid = sl.pid();
+                    s.spawn(move || {
+                        barrier.wait();
+                        take(root, &rule, &waiter(pid, "t", "/w"), &calm, &mut || Ok(pid))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            admitted.iter().filter(|r| matches!(r, Ok(Some(_)))).count(),
+            1,
+            "{admitted:?}"
+        );
+        assert_eq!(running(root).len(), 1, "one job seated");
+        assert_eq!(tickets(root).len(), n - 1, "the rest keep their tickets");
+    }
+
     #[test]
     fn data_root_answers_the_machine_root_for_every_layout() {
         assert_eq!(data_root(Path::new("/d"), "default"), PathBuf::from("/d"));
         assert_eq!(
-            data_root(Path::new("/d/instances/eait"), "eait"),
+            data_root(Path::new("/d/instances/inst"), "inst"),
             PathBuf::from("/d")
         );
         assert_eq!(
-            data_root(Path::new("/custom"), "eait"),
+            data_root(Path::new("/custom"), "inst"),
             PathBuf::from("/custom")
         );
     }
