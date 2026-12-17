@@ -26,7 +26,7 @@ pub struct Paths {
 
 pub const DEFAULT_INSTANCE: &str = "default";
 
-fn valid_instance_name(name: &str) -> bool {
+pub(crate) fn valid_instance_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -79,6 +79,24 @@ impl Paths {
     /// The instances on this machine, by name, with the hub each one points at.
     pub fn instances() -> Result<Vec<(String, String)>> {
         Ok(Self::instances_in(&Self::base()?))
+    }
+
+    /// Every registered instance's (name, data dir) with resolved paths — what
+    /// `agent-fleet instances` lists plus where each keeps its files — `None` when the data
+    /// root is unknown. A caller that distinguishes test daemons fails closed on `None`.
+    pub fn instance_dirs() -> Option<Vec<(String, String)>> {
+        let base = Self::base().ok()?;
+        Some(
+            Self::instances_in(&base)
+                .into_iter()
+                .map(|(name, _)| {
+                    (
+                        name.clone(),
+                        crate::scan::real(&instance_dir(&base, &name).to_string_lossy()),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// The instances whose data dirs are under `base`.

@@ -1285,16 +1285,22 @@ pub async fn finish(
         let mut stop_err = String::new();
         if let Some(protect) = plan.protect.as_deref()
             && let Some(procs) = crate::scan::table_wait().await
-            && let (own, _) = crate::scan::occupants(
-                &procs,
-                wt,
-                &crate::scan::lineage(&procs, std::process::id()),
-            )
-            && !own.is_empty()
         {
-            match crate::scan::stop_guarded(&own, wt, crate::scan::GRACE, protect).await {
-                Ok(line) => clean.stopped = line,
-                Err(e) => stop_err = e,
+            let me = crate::scan::lineage(&procs, std::process::id());
+            let (own, _) = crate::scan::occupants(&procs, wt, &me);
+            // A provable test daemon rooted in the tree — an `agent-fleet hub`/`host` on an
+            // instance and data dir no registered instance owns — is the retiring tree's own
+            // leak and is stopped with the leftovers; a registered instance's daemon stays
+            // foreign and still refuses the retire (#840).
+            let them: Vec<crate::scan::Leftover> = own
+                .into_iter()
+                .chain(test_daemons(&procs, wt, &me))
+                .collect();
+            if !them.is_empty() {
+                match crate::scan::stop_guarded(&them, wt, crate::scan::GRACE, protect).await {
+                    Ok(line) => clean.stopped = line,
+                    Err(e) => stop_err = e,
+                }
             }
         }
         let left = crate::scan::wait_free(tree, LINGER).await;
@@ -1357,6 +1363,54 @@ pub async fn finish(
         }
     }
     Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
+}
+
+/// The provable test daemons rooted in `dir` (`kill::test_daemon`): `agent-fleet` hub/host
+/// processes whose instance and data dir no `agent-fleet instances` entry owns. They are the
+/// tree's own leak — a caller's stray test hub must never need a person — while a registered
+/// instance's daemon stays foreign and keeps refusing the retire. `me` (the caller's lineage)
+/// is never one, and an unreadable registry proves none.
+fn test_daemons(
+    procs: &crate::scan::Procs,
+    dir: &str,
+    me: &std::collections::HashSet<u32>,
+) -> Vec<crate::scan::Leftover> {
+    let Some(registered) = crate::client::Paths::instance_dirs() else {
+        return Vec::new();
+    };
+    test_daemons_in(procs, dir, me, &registered, &crate::scan::env_value)
+}
+
+/// `test_daemons` over an instance registry and an environment read given to it.
+fn test_daemons_in(
+    procs: &crate::scan::Procs,
+    dir: &str,
+    me: &std::collections::HashSet<u32>,
+    registered: &[(String, String)],
+    env: &dyn Fn(u32, &str) -> Option<String>,
+) -> Vec<crate::scan::Leftover> {
+    let dir = &crate::scan::real(dir);
+    let mut out: Vec<crate::scan::Leftover> = procs
+        .0
+        .iter()
+        .filter(|&(pid, p)| {
+            !p.zombie
+                && !me.contains(pid)
+                && p.cwd
+                    .as_deref()
+                    .is_some_and(|c| crate::scan::inside(c, dir))
+                && crate::kill::test_daemon(&p.name, p.args.as_deref(), registered, &|k| {
+                    env(*pid, k)
+                })
+        })
+        .map(|(&pid, p)| crate::scan::Leftover {
+            pid,
+            started: p.started,
+            command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+        })
+        .collect();
+    out.sort_by_key(|l| l.pid);
+    out
 }
 
 /// Whether `sha` is the head of one of your merged PRs in `repo` (`gh pr list`); false when gh
@@ -3409,6 +3463,60 @@ mod tests {
         let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
         assert!(d.text.contains("group 4000000"), "{}", d.text);
+    }
+
+    /// #840: a provable test daemon rooted in the tree is the retire's own to stop; a
+    /// registered instance's daemon rooted there, a test daemon rooted elsewhere, and the
+    /// caller's own lineage are not.
+    #[test]
+    fn a_test_daemon_in_the_tree_is_the_retires_own_stop() {
+        let daemon = |pid: u32, cwd: &str, args: &str| crate::scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 0,
+            name: "agent-fleet".into(),
+            cwd: Some(cwd.into()),
+            deleted: false,
+            args: Some(args.into()),
+            started: Some(chrono::Utc::now()),
+            pgid: Some(pid),
+            sid: None,
+            zombie: false,
+            service: None,
+        };
+        let procs = crate::scan::Procs(
+            [
+                (
+                    40,
+                    daemon(
+                        40,
+                        "/wt",
+                        "agent-fleet --instance bench hub --listen 127.0.0.1:7715",
+                    ),
+                ),
+                (41, daemon(41, "/wt", "agent-fleet hub")),
+                (42, daemon(42, "/else", "agent-fleet --instance bench hub")),
+                (50, daemon(50, "/wt", "agent-fleet --instance bench hub")),
+            ]
+            .into(),
+        );
+        let registered = vec![
+            ("default".to_string(), "/data/agent-fleet".to_string()),
+            (
+                "web".to_string(),
+                "/data/agent-fleet/instances/web".to_string(),
+            ),
+        ];
+        let env = |pid: u32, k: &str| match (pid, k) {
+            (40 | 42 | 50, "XDG_DATA_HOME") => Some("/tmp/t1".into()),
+            (_, "HOME") => Some("/u".into()),
+            _ => None,
+        };
+        // 50 is the retire command's own lineage: never a leftover to signal.
+        let me = std::collections::HashSet::from([50, 99]);
+        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &env);
+        let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
+        assert_eq!(pids, [40]);
     }
 
     const FLEET_TOML: &str = r#"

@@ -43,9 +43,12 @@ set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet talks to it
 ./dev down --release                  # stops them and deletes the throwaway data
 ```
 
-`agent-fleet kill` refuses every `agent-fleet` process, throwaway ones too, and an agent must not
-use a raw `kill`; `./dev down` is how an agent stops the daemons it started. A hub started by hand
-needs a time limit (`timeout 30m agent-fleet hub …`), or only a human can stop it.
+`agent-fleet kill` refuses every `agent-fleet` process that proves to be a real instance's
+daemon, and an agent must not use a raw `kill`; `./dev down` is how an agent stops the daemons
+it started, and `kill` also takes a provable test hub or host rooted in the agent's own
+worktree (its own instance, a data dir no registered instance owns). A hub started by hand
+still wants a time limit (`timeout 30m agent-fleet hub …`) — a stray one outside the
+caller's own worktree stays refused.
 
 ## Worktrees
 

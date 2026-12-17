@@ -3719,6 +3719,18 @@ async fn main() -> Result<()> {
             // same-attempt check before TERM instead of being judged as the process it replaced.
             let pinned = scan::Procs::read();
             let t = kill::table()?;
+            // A provable test daemon — an `agent-fleet hub`/`host` whose instance and data dir
+            // no registered instance owns — loses the daemon refusal; the judge's worktree and
+            // orphan rules still decide whose it is. No registry read proves nothing.
+            let registered = Paths::instance_dirs();
+            let test_daemon = |pid: u32| -> bool {
+                let (Some(p), Some(reg)) = (t.get(&pid), registered.as_deref()) else {
+                    return false;
+                };
+                kill::test_daemon(&p.name, p.args.as_deref(), reg, &|k| {
+                    scan::env_value(pid, k)
+                })
+            };
             let me = std::process::id();
             let host = ctx.host_name();
             let state = ctx
@@ -3948,6 +3960,7 @@ async fn main() -> Result<()> {
                         |foreign| hung_ok(pid) || (!foreign && still_orphaned(pid)),
                         &homes,
                         &cwd_of_live,
+                        &test_daemon,
                     )
                     .err()
                     .map(|why| match checked.get(&pid) {
@@ -4029,6 +4042,8 @@ async fn main() -> Result<()> {
                 let held = held.get(&pid).map_or("", String::as_str);
                 let stray = if kill::stray_host(&t, pid) {
                     "; a stray agent-fleet host in an agent's tree"
+                } else if test_daemon(pid) {
+                    "; a test daemon no registered instance owns"
                 } else {
                     ""
                 };
