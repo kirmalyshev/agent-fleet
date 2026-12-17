@@ -1,0 +1,1321 @@
+//! The org chart and renames: lead chains, the root and coordinator, where a report or an
+//! outcome goes, the fleet tree, and `agent.renamed` with the aliases it leaves.
+
+use super::*;
+
+/// `agent.renamed`'s rule for `agent-fleet rename` (#711).
+pub const RENAME: &str = "rename";
+
+impl State {
+    /// Why the hub refuses an `agent.renamed` of rule `rename` (#711): only a live agent, to a
+    /// name herdr takes that nothing names, on its own host and session, in its own pane, on a
+    /// host that follows renames; written by the agent itself, its lead chain, its own domain's
+    /// lead or the root coordinator.
+    pub fn refuses_rename(&self, e: &Event) -> Option<String> {
+        let Body::Known(Known::AgentRenamed(r)) = &e.body else {
+            return None;
+        };
+        if r.rule != RENAME {
+            return None;
+        }
+        let Some(from) = r.from.as_deref() else {
+            return Some("a rename names the agent it renames (`from`)".into());
+        };
+        let Some(a) = self.agents.get(from) else {
+            return Some(format!("{from} is not up"));
+        };
+        let base = |id: &str| id.rsplit_once('/').map(|(b, _)| b.to_string());
+        let (old_base, name) = (base(from), crate::spawn::short(&r.agent));
+        if base(&r.agent) != old_base {
+            return Some(format!("{} is not on {from}'s host and session", r.agent));
+        }
+        if let Some(why) = crate::spawn::name_problem(name) {
+            return Some(why);
+        }
+        if self.agents.contains_key(&r.agent) {
+            return Some(format!("{name} is already up"));
+        }
+        if self.mentions(&r.agent) {
+            return Some(format!(
+                "{name} still names an earlier agent's records (a role, tells, keeps): pick another name"
+            ));
+        }
+        if a.pane.as_deref() != Some(r.pane.as_str()) {
+            return Some(format!("{from} is not in pane {}", r.pane));
+        }
+        if let Some(why) = self.renames_unfollowed(e, Some(&a.host)) {
+            return Some(why);
+        }
+        let by = e.actor.id.as_str();
+        let domain = |id: &str| self.roles.get(id).and_then(|r| r.domain.as_deref());
+        let may = by == from
+            || self.chain(from).contains(&by)
+            || self
+                .roles
+                .get(by)
+                .is_some_and(|r| r.level == Level::RootCoordinator)
+            || self.roles.get(by).is_some_and(|r| {
+                r.level == Level::DomainLead && domain(by).is_some() && domain(by) == domain(from)
+            });
+        (!may).then(|| {
+            format!(
+                "{by} may not rename {from}: the agent, its lead chain, its domain's lead or the root coordinator may"
+            )
+        })
+    }
+
+    /// Why the hub refuses a `task.renamed` (#711): the task must exist, the new id be free and
+    /// in the same project, and an owned task is its owner's, its lead chain's or the root
+    /// coordinator's to rename.
+    pub fn refuses_task_rename(&self, e: &Event) -> Option<String> {
+        let Body::Known(Known::TaskRenamed(r)) = &e.body else {
+            return None;
+        };
+        let Some(id) = e.task.as_deref() else {
+            return Some("a task rename names its task".into());
+        };
+        if let Some(why) = self.renames_unfollowed(e, None) {
+            return Some(why);
+        }
+        let Some(t) = self.tasks.get(id) else {
+            return Some(format!("no task {id}"));
+        };
+        if r.to.is_none() && r.title.is_none() {
+            return Some("nothing to rename: give a new slug, a title or both".into());
+        }
+        if r.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return Some("the title is empty".into());
+        }
+        if let Some(to) = r.to.as_deref().filter(|to| *to != id) {
+            let project = |t: &str| t.rsplit_once('/').map(|(p, _)| p.to_string());
+            let slug = to.rsplit_once('/').map_or("", |(_, s)| s);
+            if !to.starts_with("task:") || project(to) != project(id) {
+                return Some(format!("{to} is not in {id}'s project"));
+            }
+            if slug.is_empty() || slug.contains(|c: char| c.is_whitespace() || c == ':') {
+                return Some(format!("{slug:?} is not a task slug"));
+            }
+            if self.tasks.contains_key(to) {
+                return Some(format!("{to} already exists"));
+            }
+            if self.mentions(to) {
+                return Some(format!(
+                    "{to} is still named by other records (a dep, an ask): pick another slug"
+                ));
+            }
+        }
+        let by = e.actor.id.as_str();
+        match t.owner() {
+            Some(owner) if !self.may_write_task(by, owner) => Some(format!(
+                "{by} may not rename {id}: its owner {owner}, the owner's lead chain or the root coordinator may"
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether any record but the rename aliases names `id`: a rename onto it would merge the
+    /// earlier holder's records into the renamed one (#711).
+    fn mentions(&self, id: &str) -> bool {
+        fn names(v: &serde_json::Value, id: &str) -> bool {
+            use serde_json::Value;
+            match v {
+                Value::String(s) => s == id,
+                Value::Array(a) => a.iter().any(|v| names(v, id)),
+                Value::Object(m) => m.contains_key(id) || m.values().any(|v| names(v, id)),
+                _ => false,
+            }
+        }
+        let Ok(mut v) = serde_json::to_value(self) else {
+            return true;
+        };
+        v.as_object_mut().map(|m| m.remove("renamed"));
+        names(&v, id)
+    }
+
+    /// The hub's rewrite of an event that names an id a rename replaced (#711), before it
+    /// checks and appends it. The writer and every recipient field go to the current id. The
+    /// renamed agent's own host may still report it under the old id (it has not folded the
+    /// rename yet): an `agent.up` in the renamed agent's host and pane, and an `agent.seen`,
+    /// `agent.state` or `agent.down` of its session, are its. A `task.created`, a
+    /// `spawn.requested`, or any other agent coming up under the old id is a new holder of
+    /// the name and is left alone; its fold ends the alias.
+    pub fn canonical(&self, e: &mut crate::event::Envelope<Known>) {
+        let now = |id: &str| self.renamed_to(id).cloned();
+        let swap = |id: &mut String| {
+            if let Some(n) = now(id) {
+                *id = n;
+            }
+        };
+        // PR evidence is pinned to the writing pane's own herdr name: a pane that took a freed
+        // old name must not write it as the renamed agent.
+        if !matches!(e.body, Known::ReviewVerdict(_) | Known::ReviewPosted(_)) {
+            swap(&mut e.actor.id);
+        }
+        if !matches!(e.body, Known::TaskCreated(_))
+            && let Some(t) = e.task.as_mut()
+        {
+            swap(t);
+        }
+        let session_of = |id: &str| self.renamed_to(id).and_then(|n| self.agents.get(n));
+        match &mut e.body {
+            Known::MsgSent(m) => swap(&mut m.to),
+            Known::MsgDelivered(m) => swap(&mut m.to),
+            Known::DepAdded(d) | Known::DepRemoved(d) => swap(&mut d.on),
+            Known::AgentCleared(d) => swap(&mut d.agent),
+            Known::AgentUsage(d) => swap(&mut d.agent),
+            Known::Handoff(h) => swap(&mut h.to),
+            Known::TaskAssigned(a) => swap(&mut a.agent),
+            Known::AgentRole(r) => {
+                swap(&mut r.agent);
+                if let Some(l) = r.lead.as_mut() {
+                    swap(l);
+                }
+            }
+            Known::AgentUp(u)
+                if session_of(&u.agent)
+                    .is_some_and(|a| a.host == u.host && a.pane.is_some() && a.pane == u.pane) =>
+            {
+                swap(&mut u.agent)
+            }
+            Known::AgentSeen(d) if session_of(&d.agent).is_some_and(|a| a.session == d.session) => {
+                swap(&mut d.agent)
+            }
+            Known::AgentState(d)
+                if session_of(&d.agent).is_some_and(|a| Some(&a.session) == d.session.as_ref()) =>
+            {
+                swap(&mut d.agent)
+            }
+            Known::AgentDown(d)
+                if session_of(&d.agent).is_some_and(|a| Some(&a.session) == d.session.as_ref()) =>
+            {
+                swap(&mut d.agent)
+            }
+            _ => {}
+        }
+    }
+
+    /// The id `id` has now, when a rename replaced it and nothing holds it again (#711).
+    pub fn renamed_to(&self, id: &str) -> Option<&String> {
+        if self.agents.contains_key(id) || self.tasks.contains_key(id) {
+            return None;
+        }
+        self.renamed.get(id)
+    }
+
+    /// Why a rename `e` would split the replicas: a host that reported in the week before it
+    /// has not said it follows renames, so it would fold the rename the old way (`must`: a host
+    /// that has to have said so, whenever it last reported), or no host has said so at all. The
+    /// event's own time keeps the fold pure; a host silent longer does not hold renames back.
+    fn renames_unfollowed(&self, e: &Event, must: Option<&str>) -> Option<String> {
+        let recent = e.ts - chrono::Duration::days(7);
+        let old: Vec<&str> = self
+            .hosts
+            .iter()
+            .filter(|(name, h)| !h.renames && (h.ts >= recent || Some(name.as_str()) == must))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if let Some(host) = must.filter(|m| !self.hosts.contains_key(*m)) {
+            return Some(format!(
+                "host {host} has not reported: it does not follow renames yet"
+            ));
+        }
+        if old.is_empty() {
+            // No host at all has said so: nothing proves a replica would follow.
+            return (!self.hosts.values().any(|h| h.renames))
+                .then(|| "no host follows renames yet: upgrade the hosts first".into());
+        }
+        Some(format!(
+            "host {} does not follow renames yet: upgrade it first",
+            old.join(", ")
+        ))
+    }
+
+    /// Test fixture: `host` reports that it follows renames, as its `host.health` would.
+    #[cfg(test)]
+    pub(crate) fn follows_renames(&mut self, host: &str) {
+        let h = serde_json::json!({
+            "disk_free": 0, "disk_total": 0, "agents": 0, "ts": Utc::now(), "renames": true });
+        self.hosts
+            .insert(host.into(), serde_json::from_value(h).unwrap());
+    }
+
+    /// Every record that names `from` names `to` instead (#711). It goes through the `/state`
+    /// wire shape, which every reader already round-trips (`Client::state`), so a record added
+    /// later moves too. Ids are matched whole, never inside text.
+    pub(super) fn rename(&mut self, from: &str, to: &str) {
+        fn swap(v: &mut serde_json::Value, from: &str, to: &str) {
+            use serde_json::Value;
+            match v {
+                Value::String(s) if s == from => *s = to.to_string(),
+                Value::Array(a) => a.iter_mut().for_each(|v| swap(v, from, to)),
+                Value::Object(m) => {
+                    if let Some(x) = m.remove(from) {
+                        m.insert(to.to_string(), x);
+                    }
+                    m.values_mut().for_each(|v| swap(v, from, to));
+                }
+                _ => {}
+            }
+        }
+        // Moved by hand, not through the wire: its shape drops part of the record (an away
+        // agent's last session; an idle episode's `#unmanaged` key; `HostUpdate::Current`).
+        let mut agents = std::mem::take(&mut self.agents);
+        let mut idle = std::mem::take(&mut self.idle);
+        let updates = std::mem::take(&mut self.updates);
+        let restore = |s: &mut State, agents, idle, updates| {
+            s.agents = agents;
+            s.idle = idle;
+            s.updates = updates;
+        };
+        // ponytail: a whole-state round trip per rename; renames are rare. A state that would
+        // not round-trip is left as it was (the rename tests prove it does).
+        let Ok(mut v) = serde_json::to_value(&*self) else {
+            restore(self, agents, idle, updates);
+            return;
+        };
+        swap(&mut v, from, to);
+        let Ok(mut s) = serde_json::from_value::<State>(v) else {
+            restore(self, agents, idle, updates);
+            return;
+        };
+        s.read_starts();
+        agents.rename(from, to);
+        if let Some(e) = idle.remove(from) {
+            idle.insert(to.to_string(), e);
+        }
+        restore(&mut s, agents, idle, updates);
+        // `to` is in use now: no older alias of it stands (the swap also pointed every alias of
+        // `from` at `to`).
+        s.renamed.remove(to);
+        s.renamed.insert(from.to_string(), to.to_string());
+        *self = s;
+    }
+
+    /// The leads above `id`, nearest first, following declared roles; a cycle ends the walk.
+    pub fn chain(&self, id: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let mut at = self.roles.get(id).and_then(|r| r.lead.as_deref());
+        while let Some(lead) = at {
+            if out.contains(&lead) {
+                break;
+            }
+            out.push(lead);
+            at = self.roles.get(lead).and_then(|r| r.lead.as_deref());
+        }
+        out
+    }
+
+    /// The agents up that report to `id`, by declared role; a report that is down is not listed.
+    pub fn reports(&self, id: &str) -> Vec<&String> {
+        self.roles
+            .iter()
+            .filter(|(k, r)| r.lead.as_deref() == Some(id) && self.agents.contains_key(k))
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// The up agent holding the root-coordinator role; of several, the latest declared, so a
+    /// handover is followed even before the old holder drops its role.
+    pub fn coordinator(&self) -> Option<&str> {
+        self.roles
+            .iter()
+            .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(id))
+            .max_by_key(|(_, r)| r.since)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// The newest root-coordinator role holder, up or down. Rotation recovery needs the id even
+    /// when the failed rotation is exactly why no coordinator is up.
+    pub fn root_coordinator_holder(&self) -> Option<&str> {
+        self.roles
+            .iter()
+            .filter(|(_, r)| r.level == Level::RootCoordinator)
+            .max_by_key(|(_, r)| r.since)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// Whether `id` names the root: `coordinator`, or an agent holding the root role.
+    pub fn is_root(&self, id: &str) -> bool {
+        id == COORDINATOR
+            || self
+                .roles
+                .get(id)
+                .is_some_and(|r| r.level == Level::RootCoordinator)
+    }
+
+    /// `id`'s lead when that is a declared lead below the root (domain or implementation lead)
+    /// that is up and can read: not stopped on its account, not parked on a limit. What owns
+    /// `id`'s reports and PRs instead of the root (#803); `None` leaves them the root's.
+    pub fn reporting_lead(&self, id: &str, now: DateTime<Utc>) -> Option<String> {
+        self.tree_lead(id).filter(|l| {
+            l != id
+                && !self.is_root(l)
+                && self.agents.contains_key(l)
+                && self.roles.get(l).is_some_and(|r| {
+                    matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                })
+                && !self.stopped_on_account(l)
+                && !crate::stuck::limited(self, l, now)
+        })
+    }
+
+    /// Where a report `from` an agent to the root goes instead (#803): to its `reporting_lead`.
+    /// Reports and lead-owned READY, HANDOFF and SPAWN-FAILED move; a `BLOCKED`, an `ASK`, a `QUESTION` or an `ANSWER`
+    /// stays the root's. So does a reply: the root told `from` something since `from`'s last
+    /// report, or told it something under the same `reference` (a tell is kept a day after it
+    /// is read).
+    pub fn lead_route(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        reference: &str,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let report = DIGEST_CALM_KINDS.contains(&kind)
+            || ["READY", "HANDOFF", "SPAWN-FAILED"].contains(&kind);
+        if !report || !self.is_root(to) || self.is_root(from) {
+            return None;
+        }
+        let last = self.reports.get(from).map(|r| r.since);
+        let asked = self.mail.values().map(|m| &m.msg).any(|m| {
+            self.is_root(&m.from)
+                && self.recipient(&m.to) == Some(from)
+                && (last.is_none_or(|l| m.since > l) || m.reference == reference)
+        });
+        if asked {
+            return None;
+        }
+        self.reporting_lead(from, now)
+    }
+
+    /// The agent a `msg.sent` to `to` goes to now: `coordinator` is the role's current holder.
+    pub fn recipient<'a>(&'a self, to: &'a str) -> Option<&'a str> {
+        match to {
+            COORDINATOR => self.coordinator(),
+            _ => Some(to),
+        }
+    }
+
+    /// `id`'s lead in the tree: its declared role's lead, else its spawn record's
+    /// (`spawn::lead_of`, which falls back to `coordinator`). A requester pane that is
+    /// itself outside the fleet — an agent id with no role and no spawn — acts for the
+    /// coordinator: the spawn joins the tree under it.
+    pub(crate) fn tree_lead(&self, id: &str) -> Option<String> {
+        if let Some(l) = self.roles.get(id).and_then(|r| r.lead.as_deref()) {
+            return Some(l.to_string());
+        }
+        let l = crate::spawn::lead_of(self.spawn_of(id)?);
+        if l != COORDINATOR && !self.roles.contains_key(&l) && self.spawn_of(&l).is_none() {
+            return Some(COORDINATOR.into());
+        }
+        Some(l)
+    }
+
+    /// Who a fleet-initiated outcome tell (`SPAWN-FAILED` and the like) goes to: `by` itself,
+    /// unless it is an up pane outside the tree — the fleet never rings that on its own,
+    /// the coordinator hears instead. A `by` that is no agent id is the coordinator's too.
+    pub fn outcome_recipient(&self, by: &str) -> String {
+        if crate::event::is_agent_id(by) && !self.outside_tree(by) {
+            by.to_string()
+        } else {
+            COORDINATOR.into()
+        }
+    }
+
+    /// Who hears that the spawn of `worker` failed: its `lead` and its requester `by`, each
+    /// through `outcome_recipient_for_work`, one tell per recipient. The flag is the `REROUTED`
+    /// marker: set when any copy that recipient gets was rerouted, so an unread one still
+    /// dead-letters to the root.
+    pub fn reject_recipients(
+        &self,
+        lead: Option<&str>,
+        by: &str,
+        worker: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<(String, bool)> {
+        let mut to: BTreeMap<String, bool> = BTreeMap::new();
+        for a in lead.into_iter().chain([by]) {
+            let dest = self.outcome_recipient_for_work(a, worker, now);
+            let rerouted = dest != self.outcome_recipient(a);
+            *to.entry(dest).or_default() |= rerouted;
+        }
+        to.into_iter().collect()
+    }
+
+    pub fn outcome_recipient_for_work(&self, by: &str, worker: &str, now: DateTime<Utc>) -> String {
+        let original = self.outcome_recipient(by);
+        if self.is_root(&original) {
+            self.reporting_lead(worker, now).unwrap_or(original)
+        } else {
+            original
+        }
+    }
+
+    /// In the fleet tree: a root-coordinator role holder, or an agent whose lead chain —
+    /// declared role's lead, else its spawn record's — reaches one. A pane `agent.up` with
+    /// no spawn record and no role, or one whose chain dead-ends short of the root, is
+    /// outside it: never in a broadcast audience and never rung on the fleet's own
+    /// initiative — see `outside_tree`.
+    pub fn in_tree(&self, id: &str) -> bool {
+        let mut seen: Vec<String> = vec![id.to_string()];
+        let mut at = id.to_string();
+        loop {
+            if at == COORDINATOR
+                || self
+                    .roles
+                    .get(&at)
+                    .is_some_and(|r| r.level == Level::RootCoordinator)
+            {
+                return true;
+            }
+            let Some(next) = self.tree_lead(&at) else {
+                return false;
+            };
+            if seen.contains(&next) {
+                return false;
+            }
+            seen.push(next.clone());
+            at = next;
+        }
+    }
+
+    /// An up pane outside the fleet tree (`in_tree`): no broadcast audience may name it and
+    /// no fleet nudge (a digest, an unread retransmit, an IDLE/SLOW/STALLED push or a lock
+    /// notice) may ring it; only a `tell` that names it reaches it.
+    pub fn outside_tree(&self, id: &str) -> bool {
+        self.agents.contains_key(id) && !self.in_tree(id)
+    }
+
+    /// Whether `id` holds a lead or root role (implementation-lead, domain-lead,
+    /// root-coordinator).
+    pub(super) fn lead_or_root(&self, id: &str) -> bool {
+        matches!(
+            self.roles.get(id).map(|r| r.level),
+            Some(
+                crate::event::Level::ImplementationLead
+                    | crate::event::Level::DomainLead
+                    | crate::event::Level::RootCoordinator
+            )
+        )
+    }
+
+    /// Whether `id` already held a lead or root role at `at`. A later promotion must not
+    /// authorize evidence written before it, however early the events fold.
+    pub(super) fn lead_or_root_before(&self, id: &str, at: DateTime<Utc>) -> bool {
+        self.roles.get(id).is_some_and(|r| {
+            r.since <= at
+                && matches!(
+                    r.level,
+                    crate::event::Level::ImplementationLead
+                        | crate::event::Level::DomainLead
+                        | crate::event::Level::RootCoordinator
+                )
+        })
+    }
+
+    /// The lead chain as it was knowable at `at`: every role edge must already have been
+    /// declared then. A later role rewrite fails closed rather than laundering old evidence.
+    pub(super) fn chain_before(&self, id: &str, at: DateTime<Utc>) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let mut next = self
+            .roles
+            .get(id)
+            .filter(|r| r.since <= at)
+            .and_then(|r| r.lead.as_deref());
+        while let Some(lead) = next {
+            if out.contains(&lead) {
+                break;
+            }
+            out.push(lead);
+            next = self
+                .roles
+                .get(lead)
+                .filter(|r| r.since <= at)
+                .and_then(|r| r.lead.as_deref());
+        }
+        out
+    }
+
+    /// `from` is `agent`'s recorded lead, or the coordinator when it has none.
+    pub(super) fn is_lead_of(&self, from: &str, agent: &str) -> bool {
+        let lead = self.roles.get(agent).and_then(|r| r.lead.as_deref());
+        lead == Some(from) || (lead.is_none() && self.coordinator() == Some(from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::*;
+    use crate::state::tests::{ev, from, role, role_led};
+
+    #[test]
+    fn a_message_to_coordinator_follows_the_role_to_its_current_holder() {
+        let t0 = Utc::now();
+        let at = |mins, body| {
+            let mut e = ev(ActorKind::Host, body).into_event();
+            e.ts = t0 + chrono::Duration::minutes(mins);
+            e
+        };
+        let up = |name: &str| {
+            Known::AgentUp(AgentUp {
+                agent: format!("agent:h/s/{name}"),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            })
+        };
+        let root = |name: &str| {
+            Known::AgentRole(AgentRole {
+                agent: format!("agent:h/s/{name}"),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            })
+        };
+        let down = |name: &str| {
+            Known::AgentDown(AgentDown {
+                agent: format!("agent:h/s/{name}"),
+                reason: None,
+                session: None,
+            })
+        };
+        let sent = Known::MsgSent(MsgSent {
+            to: COORDINATOR.into(),
+            kind: "DONE".into(),
+            reference: "x".into(),
+            text: "t".into(),
+            closes: Vec::new(),
+            group: None,
+        });
+        let mut s = State::default();
+        s.apply(&at(0, sent));
+        assert_eq!(s.recipient(COORDINATOR), None, "nobody holds the role yet");
+        s.apply(&at(1, root("w1:p1")));
+        assert_eq!(
+            s.coordinator(),
+            None,
+            "a holder that is not up is no holder"
+        );
+        s.apply(&at(2, up("w1:p1")));
+        assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w1:p1"));
+        // A handover: the new holder wins while the old one is still up with its role.
+        s.apply(&at(3, up("w2:p1")));
+        s.apply(&at(4, root("w2:p1")));
+        assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w2:p1"));
+        // The new holder gone: the old one, still up and still declared, holds it again.
+        s.apply(&at(5, down("w2:p1")));
+        assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w1:p1"));
+        // A restart in another pane: the old pane is gone, the role is declared again.
+        s.apply(&at(6, down("w1:p1")));
+        assert_eq!(s.recipient(COORDINATOR), None);
+        s.apply(&at(7, up("w3:p1")));
+        s.apply(&at(8, root("w3:p1")));
+        assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w3:p1"));
+        // `coordinator rotate`: a fresh session under the same name in the same pane holds the
+        // role with no new declaration.
+        s.apply(&at(9, down("w3:p1")));
+        s.apply(&at(10, up("w3:p1")));
+        assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w3:p1"));
+        // The queued message still names the role, not a pane.
+        assert_eq!(s.msgs().values().next().unwrap().to, COORDINATOR);
+        assert_eq!(s.recipient("agent:h/s/b"), Some("agent:h/s/b"));
+    }
+
+    #[test]
+    fn the_chain_walks_leads_and_stops_at_a_cycle() {
+        let a = |name| format!("agent:h/s/{name}");
+        let role = |level, lead: Option<&str>| AgentRole {
+            agent: a("x"),
+            level,
+            lead: lead.map(str::to_string),
+            domain: None,
+        };
+        let set = |id: &str, level, lead: Option<&str>| {
+            let mut d = role(Some(level), lead);
+            d.agent = id.to_string();
+            ev(ActorKind::Agent, Known::AgentRole(d)).into_event()
+        };
+        let events: Vec<Event> = [
+            set(&a("impl"), Level::Implementer, Some(&a("lead"))),
+            set(&a("lead"), Level::DomainLead, Some(&a("root"))),
+            set(&a("root"), Level::RootCoordinator, None),
+            set(&a("loop-a"), Level::Implementer, Some(&a("loop-b"))),
+            set(&a("loop-b"), Level::Implementer, Some(&a("loop-a"))),
+        ]
+        .into_iter()
+        .collect();
+        let s = State::fold(&events);
+        assert_eq!(s.chain(&a("impl")), [a("lead").as_str(), "agent:h/s/root"]);
+        assert_eq!(
+            s.chain(&a("loop-a")),
+            ["agent:h/s/loop-b", "agent:h/s/loop-a"]
+        );
+        assert!(
+            s.reports(&a("lead")).is_empty(),
+            "a report that is not up is not listed"
+        );
+        let mut s = s;
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a("impl"),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        let reports: Vec<&str> = s.reports(&a("lead")).iter().map(|s| s.as_str()).collect();
+        assert_eq!(reports, ["agent:h/s/impl"]);
+    }
+
+    #[test]
+    fn the_fleet_tree_is_the_root_and_every_chain_that_reaches_it() {
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/stray".into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Idle,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.outside_tree("agent:h/s/stray"));
+        assert!(!s.in_tree("agent:h/s/stray"));
+        // A role whose lead chain stops short of the root is still outside.
+        s.apply(&role("agent:h/s/stray", Level::Implementer));
+        assert!(s.outside_tree("agent:h/s/stray"));
+        assert!(!s.in_tree("agent:h/s/stray"));
+        // Reach the root and the pane is in the tree; a name that is not up is no pane.
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(
+            "agent:h/s/stray",
+            Level::Implementer,
+            Some("agent:h/s/root"),
+        ));
+        assert!(s.in_tree("agent:h/s/stray"));
+        assert!(!s.outside_tree("agent:h/s/stray"));
+        assert!(!s.outside_tree("agent:h/s/ghost"));
+        assert!(!s.in_tree("agent:h/s/ghost"));
+        // A spawn record's lead is the same chain — and a requester pane that is itself
+        // outside the fleet (no role, no spawn) acts for the coordinator: the spawn joins
+        // the tree under it. `agent:h/s/a` here has no role and no spawn.
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req)));
+        s.apply(&req.into_event());
+        assert!(s.in_tree("agent:h/s/dv-1"));
+        // A requester WITH a role passes its own chain through: a dead end stays outside.
+        let mut s2 = State::default();
+        s2.apply(&role("agent:h/s/a", Level::Implementer));
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        s2.apply(&ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req))).into_event());
+        assert!(!s2.in_tree("agent:h/s/dv-1"));
+        // A cycle in the chain never counts as reaching the root.
+        let mut s = State::default();
+        s.apply(&role_led(
+            "agent:h/s/x",
+            Level::Implementer,
+            Some("agent:h/s/y"),
+        ));
+        s.apply(&role_led(
+            "agent:h/s/y",
+            Level::Implementer,
+            Some("agent:h/s/x"),
+        ));
+        assert!(!s.in_tree("agent:h/s/x"));
+    }
+
+    #[test]
+    fn a_rename_moves_the_role_and_the_leads_that_name_it() {
+        let role = |agent: &str, level, lead: Option<&str>| {
+            ev(
+                ActorKind::Agent,
+                Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/w1:p1", Level::RootCoordinator, None));
+        s.apply(&role(
+            "agent:h/s/lead",
+            Level::DomainLead,
+            Some("agent:h/s/w1:p1"),
+        ));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRenamed(AgentRenamed {
+                    agent: "agent:h/s/coordinator".into(),
+                    pane: "w1:p1".into(),
+                    from: Some("agent:h/s/w1:p1".into()),
+                    rule: "t".into(),
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.roles.contains_key("agent:h/s/w1:p1"));
+        assert_eq!(
+            s.roles["agent:h/s/coordinator"].level,
+            Level::RootCoordinator
+        );
+        assert_eq!(
+            s.roles["agent:h/s/lead"].lead.as_deref(),
+            Some("agent:h/s/coordinator"),
+            "#268"
+        );
+        // A newer role already on the new id is not overwritten by the moved one.
+        let mut newer = role("agent:h/s/x", Level::DomainLead, None);
+        newer.ts += chrono::Duration::hours(1);
+        s.apply(&role("agent:h/s/p9", Level::Implementer, None));
+        s.apply(&newer);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRenamed(AgentRenamed {
+                    agent: "agent:h/s/x".into(),
+                    pane: "p9".into(),
+                    from: Some("agent:h/s/p9".into()),
+                    rule: "t".into(),
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(s.roles["agent:h/s/x"].level, Level::DomainLead);
+    }
+
+    /// `agent-fleet rename` as `by` writes it.
+    fn rename_by(by: &str, old: &str, new: &str, pane: &str) -> Event {
+        from(
+            by,
+            Known::AgentRenamed(AgentRenamed {
+                agent: new.into(),
+                pane: pane.into(),
+                from: Some(old.into()),
+                rule: RENAME.into(),
+            }),
+        )
+        .into_event()
+    }
+
+    fn known(v: serde_json::Value) -> Known {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn up_in(agent: &str, pane: &str) -> Event {
+        from(
+            "host:h",
+            known(serde_json::json!({ "type": "agent.up", "data": {
+                "agent": agent, "host": "h", "state": "idle", "pane": pane } })),
+        )
+        .into_event()
+    }
+
+    #[test]
+    fn a_rename_moves_the_live_agent_and_every_record_that_names_it() {
+        let (old, new, lead) = ("agent:h/s/old-1", "agent:h/s/new-1", "agent:h/s/lead");
+        let other = "agent:h/s/other";
+        let mut s = State::default();
+        for (a, pane) in [(old, "w1:p1"), (lead, "w2:p1"), (other, "w3:p1")] {
+            s.apply(&up_in(a, pane));
+        }
+        s.apply(
+            &from(
+                lead,
+                Known::AgentRole(AgentRole {
+                    agent: old.into(),
+                    level: Some(Level::Implementer),
+                    lead: Some(lead.into()),
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let assign =
+            known(serde_json::json!({ "type": "task.assigned", "data": { "agent": old } }));
+        s.apply(&from(lead, assign).task("task:p/7").into_event());
+        let tell = known(serde_json::json!({ "type": "msg.sent", "data": {
+            "to": old, "kind": "NOTE", "ref": "r", "text": "queued before the rename" } }));
+        s.apply(&from(lead, tell).into_event());
+        s.apply(
+            &from(
+                old,
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid: 42,
+                    agent: old.into(),
+                    why: "dev server".into(),
+                    until: None,
+                    started: Utc::now(),
+                    cwd: None,
+                }),
+            )
+            .into_event(),
+        );
+        let session = s.agents.get(old).unwrap().session.clone();
+
+        let old_host = s
+            .refuses_rename(&rename_by(lead, old, new, "w1:p1"))
+            .unwrap();
+        assert!(old_host.contains("does not follow renames"), "{old_host}");
+        s.follows_renames("h");
+        // Every host folds the rename, so another one on an older binary holds it back too.
+        let mut h2 = s.hosts["h"].clone();
+        h2.renames = false;
+        s.hosts.insert("h2".into(), h2);
+        let why = s
+            .refuses_rename(&rename_by(lead, old, new, "w1:p1"))
+            .unwrap();
+        assert!(why.contains("host h2 does not follow renames"), "{why}");
+        s.follows_renames("h2");
+        // A stranger, a name already up and a name herdr refuses are refused and change nothing.
+        let stranger = rename_by(other, old, new, "w1:p1");
+        let why = s.refuses_rename(&stranger).unwrap();
+        assert!(why.contains("may not rename"), "{why}");
+        let taken = s
+            .refuses_rename(&rename_by(lead, old, other, "w1:p1"))
+            .unwrap();
+        assert!(taken.contains("already up"), "{taken}");
+        assert!(
+            s.refuses_rename(&rename_by(lead, old, "agent:h/s/Bad", "w1:p1"))
+                .is_some()
+        );
+        assert!(
+            s.refuses_rename(&rename_by(lead, old, "agent:h2/s/x", "w1:p1"))
+                .is_some()
+        );
+        let mut before = s.clone();
+        s.apply(&stranger);
+        before.last = s.last.clone();
+        assert_eq!(s, before, "a refused rename folds to nothing");
+
+        s.apply(&rename_by(lead, old, new, "w1:p1"));
+        assert!(!s.agents.contains_key(old));
+        let a = s.agents.get(new).unwrap();
+        assert_eq!(
+            (a.session.as_str(), a.pane.as_deref()),
+            (session.as_str(), Some("w1:p1")),
+            "the same incarnation, under the new id"
+        );
+        assert_eq!(s.roles[new].lead.as_deref(), Some(lead));
+        assert_eq!(s.owner_of("task:p/7"), Some(new));
+        assert!(s.mail.values().all(|m| m.msg.to == new), "the queued tell");
+        assert_eq!(s.keep("h", 42).map(|k| k.agent.as_str()), Some(new));
+        assert_eq!(s.renamed_to(old).map(String::as_str), Some(new));
+        // Renamed back: the alias turns around, it never points at a live id.
+        s.apply(&rename_by(new, new, old, "w1:p1"));
+        assert_eq!(s.renamed_to(new).map(String::as_str), Some(old));
+        assert_eq!(s.renamed_to(old), None, "{:?}", s.renamed);
+    }
+
+    fn role_ev(
+        by: &str,
+        agent: &str,
+        level: Level,
+        lead: Option<&str>,
+        domain: Option<&str>,
+    ) -> Event {
+        from(
+            by,
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(str::to_string),
+                domain: domain.map(str::to_string),
+            }),
+        )
+        .into_event()
+    }
+
+    #[test]
+    fn a_rename_onto_a_name_old_records_still_hold_is_refused() {
+        let mut s = State::default();
+        s.apply(&up_in("agent:h/s/y", "w1:p1"));
+        s.apply(&up_in("agent:h/s/x", "w2:p1"));
+        s.apply(&role_ev(
+            "agent:h/s/x",
+            "agent:h/s/x",
+            Level::Implementer,
+            None,
+            None,
+        ));
+        s.apply(
+            &from(
+                "host:h",
+                known(
+                    serde_json::json!({ "type": "agent.down", "data": { "agent": "agent:h/s/x" } }),
+                ),
+            )
+            .into_event(),
+        );
+        let why = s
+            .refuses_rename(&rename_by(
+                "agent:h/s/y",
+                "agent:h/s/y",
+                "agent:h/s/x",
+                "w1:p1",
+            ))
+            .unwrap();
+        assert!(why.contains("earlier agent's records"), "{why}");
+    }
+
+    #[test]
+    fn only_the_agents_own_domain_lead_may_rename_it() {
+        let mut s = State::default();
+        s.follows_renames("h");
+        for (a, pane) in [
+            ("agent:h/s/w", "w1:p1"),
+            ("agent:h/s/dl", "w2:p1"),
+            ("agent:h/s/dl2", "w3:p1"),
+        ] {
+            s.apply(&up_in(a, pane));
+        }
+        s.apply(&role_ev(
+            "agent:h/s/w",
+            "agent:h/s/w",
+            Level::Implementer,
+            None,
+            Some("ios"),
+        ));
+        s.apply(&role_ev(
+            "agent:h/s/dl",
+            "agent:h/s/dl",
+            Level::DomainLead,
+            None,
+            Some("ios"),
+        ));
+        s.apply(&role_ev(
+            "agent:h/s/dl2",
+            "agent:h/s/dl2",
+            Level::DomainLead,
+            None,
+            Some("web"),
+        ));
+        let by = |who: &str| rename_by(who, "agent:h/s/w", "agent:h/s/w2", "w1:p1");
+        assert!(
+            s.refuses_rename(&by("agent:h/s/dl2")).is_some(),
+            "another domain's lead"
+        );
+        assert_eq!(s.refuses_rename(&by("agent:h/s/dl")), None);
+    }
+
+    #[test]
+    fn the_hub_writes_a_renamed_agents_late_reports_and_recipients_under_its_new_id() {
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(old, "w1:p1"));
+        let session = s.agents.get(old).unwrap().session.clone();
+        s.apply(&rename_by(old, old, new, "w1:p1"));
+        let canon = |actor: &str, body: serde_json::Value| {
+            let mut e = from(actor, known(body));
+            s.canonical(&mut e);
+            serde_json::to_value(&e).unwrap()
+        };
+        // The renamed agent's own host, before it folded the rename: its pane, its session.
+        let up = |pane: &str| {
+            serde_json::json!({ "type": "agent.up", "data": {
+                "agent": old, "host": "h", "state": "idle", "pane": pane } })
+        };
+        assert_eq!(canon("host:h", up("w1:p1"))["data"]["agent"], new);
+        assert_eq!(
+            canon("host:h", up("w9:p1"))["data"]["agent"],
+            old,
+            "another pane"
+        );
+        let seen = serde_json::json!({ "type": "agent.seen", "data": {
+            "agent": old, "session": session, "state": "idle" } });
+        assert_eq!(canon("host:h", seen)["data"]["agent"], new);
+        let down = serde_json::json!({ "type": "agent.down", "data": {
+            "agent": old, "session": "another" } });
+        assert_eq!(
+            canon("host:h", down)["data"]["agent"],
+            old,
+            "another session"
+        );
+        // The writer and the recipients.
+        let assign = serde_json::json!({ "type": "task.assigned", "data": { "agent": old } });
+        let e = canon(old, assign);
+        assert_eq!(
+            (e["actor"]["id"].clone(), e["data"]["agent"].clone()),
+            (new.into(), new.into())
+        );
+        let role = serde_json::json!({ "type": "agent.role", "data": {
+            "agent": "agent:h/s/w", "level": "implementer", "lead": old } });
+        assert_eq!(canon("agent:h/s/w", role)["data"]["lead"], new);
+        // PR evidence keeps its writer: another pane that took the freed old name in herdr does
+        // not write it as the renamed agent.
+        let verdict = serde_json::json!({ "type": "review.verdict", "data": {
+            "repo": "o/r", "pr": 1, "sha": "abc1234", "verdict": "ready" } });
+        assert_eq!(canon(old, verdict)["actor"]["id"], old);
+        let dep = serde_json::json!({ "type": "task.dep.added", "data": { "on": "task:p/x" } });
+        assert_eq!(
+            canon(new, dep)["data"]["on"],
+            "task:p/x",
+            "no alias, no rewrite"
+        );
+    }
+
+    #[test]
+    fn a_new_holder_of_a_renamed_id_ends_the_alias() {
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(old, "w1:p1"));
+        s.apply(&rename_by(old, old, new, "w1:p1"));
+        // A new agent under the old name, in another pane: the hub leaves it alone.
+        let mut e = from(
+            "host:h",
+            known(serde_json::json!({ "type": "agent.up", "data": {
+            "agent": old, "host": "h", "state": "idle", "pane": "w2:p1" } })),
+        );
+        s.canonical(&mut e);
+        s.apply(&e.into_event());
+        assert!(s.agents.contains_key(old) && s.agents.contains_key(new));
+        assert!(s.renamed.is_empty(), "{:?}", s.renamed);
+
+        // A task created again under its old slug is a new task, not the renamed one.
+        let created = |t: &str| {
+            from(
+                old,
+                known(serde_json::json!({ "type": "task.created", "data": { "title": t } })),
+            )
+            .task("task:p/7")
+        };
+        s.apply(&created("seven").into_event());
+        s.apply(
+            &from(
+                old,
+                Known::TaskRenamed(crate::event::TaskRenamed {
+                    to: Some("task:p/renamed".into()),
+                    title: None,
+                }),
+            )
+            .task("task:p/7")
+            .into_event(),
+        );
+        let mut again = created("again");
+        s.canonical(&mut again);
+        assert_eq!(again.task.as_deref(), Some("task:p/7"));
+        s.apply(&again.into_event());
+        assert_eq!(s.tasks["task:p/7"].title, "again");
+        assert_eq!(s.tasks["task:p/renamed"].title, "seven");
+        assert!(s.renamed.is_empty(), "{:?}", s.renamed);
+    }
+
+    #[test]
+    fn an_alias_is_dropped_once_its_agent_is_gone_for_good() {
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(old, "w1:p1"));
+        s.apply(&rename_by(old, old, new, "w1:p1"));
+        let down = from(
+            "host:h",
+            known(serde_json::json!({ "type": "agent.down", "data": { "agent": new } })),
+        )
+        .into_event();
+        s.apply(&down);
+        s.apply(&up_in("agent:h/s/later", "w3:p1"));
+        assert!(s.renamed.contains_key(old), "kept while it is away");
+        let mut later = up_in("agent:h/s/later2", "w4:p1");
+        later.ts += chrono::Duration::hours(25);
+        s.apply(&later);
+        assert!(s.renamed.is_empty(), "{:?}", s.renamed);
+    }
+
+    #[test]
+    fn a_log_with_no_rename_folds_as_before_and_an_older_state_still_loads() {
+        let mut s = State::default();
+        s.apply(&up_in("agent:h/s/a", "w1:p1"));
+        let assign = known(
+            serde_json::json!({ "type": "task.assigned", "data": { "agent": "agent:h/s/a" } }),
+        );
+        s.apply(&from("agent:h/s/a", assign).task("task:p/1").into_event());
+        // The adopt rule folds as it did: it moves the role only.
+        s.apply(
+            &from(
+                "agent:h/s/a",
+                Known::AgentRenamed(AgentRenamed {
+                    agent: "agent:h/s/b".into(),
+                    pane: "w1:p1".into(),
+                    from: Some("agent:h/s/a".into()),
+                    rule: "adopt".into(),
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.agents.contains_key("agent:h/s/a") && s.renamed.is_empty());
+        let mut v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["renamed"], serde_json::json!({}));
+        v.as_object_mut().unwrap().remove("renamed");
+        let mut old: State = serde_json::from_value(v).unwrap();
+        old.read_starts();
+        assert_eq!(old, s);
+    }
+
+    #[test]
+    fn a_rename_of_an_id_nothing_names_round_trips_the_whole_state() {
+        let mut s = State::default();
+        s.apply(&up_in("agent:h/s/a", "w1:p1"));
+        let assign = known(
+            serde_json::json!({ "type": "task.assigned", "data": { "agent": "agent:h/s/a" } }),
+        );
+        s.apply(&from("agent:h/s/a", assign).task("task:p/1").into_event());
+        // What the wire shape drops: an away agent's last session, an idle stamp.
+        s.apply(&up_in("agent:h/s/gone", "w2:p1"));
+        let down = known(
+            serde_json::json!({ "type": "agent.down", "data": { "agent": "agent:h/s/gone" } }),
+        );
+        s.apply(&from("host:h", down).into_event());
+        let ended = s.agents.last_session("agent:h/s/gone").map(str::to_string);
+        assert!(ended.as_deref().is_some_and(|e| !e.is_empty()));
+        let mut stamp = Episode::default();
+        stamp.unmanaged = Some(Utc::now());
+        s.idle.insert("agent:h/s/a".into(), stamp.clone());
+        let mut t = s.clone();
+        t.rename("agent:h/s/nobody", "agent:h/s/x");
+        t.renamed.clear();
+        assert_eq!(t, s);
+        // Renamed for real: the stamp moves, the away agent's last session stays.
+        t.rename("agent:h/s/a", "agent:h/s/b");
+        assert_eq!(t.idle.get("agent:h/s/b"), Some(&stamp));
+        assert!(!t.idle.contains_key("agent:h/s/a"));
+        assert_eq!(
+            t.agents.last_session("agent:h/s/gone").map(str::to_string),
+            ended
+        );
+    }
+
+    #[test]
+    fn a_replica_folds_its_hosts_own_late_report_under_the_new_id_too() {
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(old, "w1:p1"));
+        let session = s.agents.get(old).unwrap().session.clone();
+        s.apply(&rename_by(old, old, new, "w1:p1"));
+        // The host's own copy, which the hub's rewrite never replaces in its replica.
+        let state = known(serde_json::json!({ "type": "agent.state", "data": {
+            "agent": old, "state": "working", "session": session } }));
+        s.apply(&from("host:h", state).into_event());
+        assert_eq!(s.agents.get(new).unwrap().state, AgentState::Working);
+        assert!(!s.agents.contains_key(old));
+    }
+
+    #[test]
+    fn a_task_rename_keeps_its_owner_history_and_blockers_and_the_old_slug_resolves() {
+        let (owner, stranger) = ("agent:h/s/a", "agent:h/s/b");
+        let mut s = State::default();
+        s.apply(&up_in(owner, "w1:p1"));
+        s.apply(&up_in(stranger, "w2:p1"));
+        let created =
+            known(serde_json::json!({ "type": "task.created", "data": { "title": "old-1" } }));
+        s.apply(&from(owner, created).task("task:p/7").into_event());
+        let assign =
+            known(serde_json::json!({ "type": "task.assigned", "data": { "agent": owner } }));
+        s.apply(&from(owner, assign).task("task:p/7").into_event());
+        let block =
+            known(serde_json::json!({ "type": "blocker.raised", "data": { "what": "creds" } }));
+        s.apply(&from(owner, block).task("task:p/7").into_event());
+        let other = known(serde_json::json!({ "type": "task.created", "data": { "title": "o" } }));
+        s.apply(&from(stranger, other).task("task:p/other").into_event());
+        let dep =
+            known(serde_json::json!({ "type": "task.dep.added", "data": { "on": "task:p/7" } }));
+        s.apply(&from(stranger, dep).task("task:p/other").into_event());
+        let rename = |by: &str, to: &str| {
+            from(
+                by,
+                Known::TaskRenamed(crate::event::TaskRenamed {
+                    to: Some(to.into()),
+                    title: Some("the renamed task".into()),
+                }),
+            )
+            .task("task:p/7")
+            .into_event()
+        };
+        // No host has said it follows renames: a replica on an older binary would keep the
+        // task under its old slug, so even the owner's rename is refused.
+        let why = s.refuses_task_rename(&rename(owner, "task:p/x")).unwrap();
+        assert!(why.contains("no host follows renames"), "{why}");
+        s.follows_renames("h");
+        // Another host that reported lately and has not said so holds it back too.
+        let mut older = s.hosts["h"].clone();
+        older.renames = false;
+        s.hosts.insert("h2".into(), older);
+        let why = s.refuses_task_rename(&rename(owner, "task:p/x")).unwrap();
+        assert!(why.contains("host h2 does not follow renames"), "{why}");
+        // Silent for over a week, it does not.
+        s.hosts.get_mut("h2").unwrap().ts = Utc::now() - chrono::Duration::days(8);
+        assert_eq!(s.refuses_task_rename(&rename(owner, "task:p/x")), None);
+        let why = s
+            .refuses_task_rename(&rename(stranger, "task:p/x"))
+            .unwrap();
+        assert!(why.contains("may not rename"), "{why}");
+        let taken = s
+            .refuses_task_rename(&rename(owner, "task:p/other"))
+            .unwrap();
+        assert!(taken.contains("already exists"), "{taken}");
+        assert!(s.refuses_task_rename(&rename(owner, "task:q/x")).is_some());
+        assert!(
+            s.refuses_task_rename(&rename(owner, "task:p/a:b"))
+                .is_some()
+        );
+
+        let was = s.tasks["task:p/7"].clone();
+        s.apply(&rename(owner, "task:p/renamed"));
+        assert!(!s.tasks.contains_key("task:p/7"));
+        let t = &s.tasks["task:p/renamed"];
+        assert_eq!(t.title, "the renamed task");
+        assert_eq!(
+            (t.phase.clone(), t.since),
+            (was.phase, was.since),
+            "its history"
+        );
+        assert_eq!(s.owner_of("task:p/renamed"), Some(owner));
+        assert!(
+            s.blockers
+                .values()
+                .all(|b| b.task.as_deref() == Some("task:p/renamed"))
+        );
+        assert!(
+            s.tasks["task:p/other"]
+                .blocked_by
+                .contains("task:p/renamed")
+        );
+        assert_eq!(
+            s.renamed_to("task:p/7").map(String::as_str),
+            Some("task:p/renamed")
+        );
+        // A later dep that names the old slug names the task under its new one.
+        let dep = |on: &str| {
+            known(serde_json::json!({ "type": "task.dep.removed", "data": { "on": on } }))
+        };
+        let mut e = from(stranger, dep("task:p/7")).task("task:p/other");
+        s.canonical(&mut e);
+        assert_eq!(e.body, dep("task:p/renamed"));
+    }
+}
