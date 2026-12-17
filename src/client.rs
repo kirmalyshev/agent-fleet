@@ -594,7 +594,7 @@ impl Client {
         let mut out = Flushed::default();
         loop {
             // Release the replay lock while still holding the spool lock when empty. A writer
-            // then either queued before this check, or sees no replay and can post directly.
+            // then either queued before this check, or sees an empty spool and can post directly.
             let lines = self.locked(|| {
                 let lines = self.spool_lines()?;
                 if lines.is_empty() {
@@ -651,7 +651,8 @@ impl Client {
                     writeln!(f, "{entry}")?;
                 }
                 let left = now.len() - done;
-                if left > 0
+                // A successful replay lets write() post this event directly afterward.
+                if out.stuck.is_some()
                     && let Some(line) = &line
                 {
                     writeln!(f, "{line}")?;
@@ -1124,6 +1125,68 @@ mod tests {
         assert_eq!((result.sent, result.rejected, result.left), (2, 0, 0));
         assert!(writer.spool_lines().unwrap().is_empty());
         assert_eq!(*received.lock().unwrap(), vec![first.id, second.id]);
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_writer_replaying_new_lines_posts_its_own_event_once() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let first = block(1);
+        let queued_during_replay = block(2);
+        let writer_event = block(3);
+        let writer_id = writer_event.id.clone();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post({
+                let received = received.clone();
+                let started = started.clone();
+                let release = release.clone();
+                let first_id = first.id.clone();
+                move |axum::Json(raw): axum::Json<Value>| {
+                    let received = received.clone();
+                    let started = started.clone();
+                    let release = release.clone();
+                    let first_id = first_id.clone();
+                    async move {
+                        let id = raw["id"].as_str().unwrap().to_string();
+                        received.lock().unwrap().push(id.clone());
+                        if id == first_id {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                        axum::Json(serde_json::json!({ "duplicate": false }))
+                    }
+                }
+            }),
+        );
+        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Client::new(&base, "tok".into(), spool.clone());
+        writer.queue(&first).unwrap();
+
+        let writing = {
+            let writer = writer.clone();
+            tokio::spawn(async move { writer.write(&writer_event).await.unwrap() })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        writer.queue(&queued_during_replay).unwrap();
+        release.notify_one();
+
+        assert_eq!(writing.await.unwrap(), Sent::Accepted { duplicate: false });
+        assert!(writer.spool_lines().unwrap().is_empty());
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![first.id, queued_during_replay.id, writer_id]
+        );
         hub.abort();
     }
 
