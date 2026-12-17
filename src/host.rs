@@ -6066,6 +6066,24 @@ impl Host {
                     );
                 }
             }
+            // Informational mail to a gone agent is not worth the root's attention: close it
+            // unrung through the same `msg.delivered` shape a stale unrung report uses.
+            for (id, to) in view.state.gone_fyis(&self.cfg.host, now) {
+                let mut e = self
+                    .presence(Known::MsgDelivered(MsgDelivered {
+                        to: to.clone(),
+                        observed: AgentState::Done,
+                        rung: None,
+                        attempts: Some(0),
+                        ack: false,
+                        session: None,
+                    }))
+                    .re(&id);
+                e.id = dead_letter_id(&[id.clone(), "drop-fyi".into()]);
+                if self.publish(e).await {
+                    eprintln!("agent-fleet host: {id} to {to}: gone, FYI dropped");
+                }
+            }
             // Status reports that waited out a reconnect: one digest per pass, never one each.
             if let Some((ids, digest)) = view.state.report_digest(&self.cfg.host, now) {
                 let mut e = self.presence(Known::MsgSent(digest));
@@ -7323,7 +7341,7 @@ fn split_dead(
         let keys = report.kept.iter().map(|(p, _, w)| key(p, w)).collect();
         if lead == crate::event::COORDINATOR {
             own = DeadShare { report, told: keys };
-        } else if report.info_worthy() {
+        } else if !report.empty() {
             leads.push((lead, DeadShare { report, told: keys }));
         }
     }

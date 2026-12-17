@@ -3091,14 +3091,28 @@ impl State {
             .collect()
     }
 
+    /// `FYI` tells to recipients of `host` gone for `GONE_AFTER`, as `(tell id, recipient)`:
+    /// informational mail is dropped instead of dead-lettered.
+    pub fn gone_fyis(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
+        self.queued()
+            .filter(|(_, m)| m.msg.kind == "FYI")
+            .filter_map(|(id, m)| {
+                let to = self.recipient(&m.msg.to)?;
+                (agent_host(to) == Some(host)
+                    && !self.agents.contains_key(to)
+                    && self
+                        .agents
+                        .away_since(to)
+                        .is_some_and(|at| now - at >= GONE_AFTER))
+                .then(|| (id.clone(), to.to_string()))
+            })
+            .collect()
+    }
+
     /// Tells `host` must hand to the coordinator now, as `(id, dead letter)`: unread (delivered or
     /// not) `MSG_EXPIRE` after the send, or to an agent down (`agent.down`) for `GONE_AFTER`. The
     /// recipient's host hands them over; an expired one also the coordinator's host, for a
     /// recipient whose host is gone (both write the same event). A tell to a role nobody holds waits.
-    pub fn gone_fyis(&self, _host: &str, _now: DateTime<Utc>) -> Vec<(String, String)> {
-        Vec::new()
-    }
-
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
             .filter(|(_, m)| m.msg.kind != DEADLETTER)
@@ -3110,15 +3124,17 @@ impl State {
                 }
                 let to = self.recipient(&m.to)?;
                 let mine = agent_host(to) == Some(host);
-                let why = if m.expired(now) && (mine || self.coordinator_on(host)) {
-                    "expired"
-                } else if mine
-                    && !self.agents.contains_key(to)
+                let gone = !self.agents.contains_key(to)
                     && self
                         .agents
                         .away_since(to)
-                        .is_some_and(|at| now - at >= GONE_AFTER)
-                {
+                        .is_some_and(|at| now - at >= GONE_AFTER);
+                if gone && m.kind == "FYI" {
+                    return None;
+                }
+                let why = if m.expired(now) && (mine || self.coordinator_on(host)) {
+                    "expired"
+                } else if mine && gone {
                     "recipient gone"
                 } else if mine
                     && m.text.ends_with(REROUTED)
@@ -7136,17 +7152,25 @@ impl State {
                     });
                     // Only a ring that asked for an ack leaves the tell unread: one older than the ack
                     // (an upgrade folding its log) never comes back. `attempts: 0` closes a stale
-                    // report unrung: nothing was shown, nothing to read.
-                    let shown = d.ack && d.attempts != Some(0);
-                    self.move_mail(
-                        re,
-                        MailEvent::Ring {
-                            at: ts,
-                            shown,
-                            from_host,
-                            to: &d.to,
-                        },
-                    );
+                    // report unrung: nothing was shown, nothing to read. For an `FYI` it is the
+                    // recipient host's drop of informational mail to a gone agent, delivered or not.
+                    let drop_fyi = from_host
+                        && d.attempts == Some(0)
+                        && self.mail.get(re).is_some_and(|m| m.msg.kind == "FYI");
+                    if drop_fyi {
+                        self.move_mail(re, MailEvent::Drop { at: ts });
+                    } else {
+                        let shown = d.ack && d.attempts != Some(0);
+                        self.move_mail(
+                            re,
+                            MailEvent::Ring {
+                                at: ts,
+                                shown,
+                                from_host,
+                                to: &d.to,
+                            },
+                        );
+                    }
                     if from_host {
                         for a in self.asks.values_mut() {
                             if let Some(next) = a.next(&AskMove::Delivered { msg: re, at: ts }) {

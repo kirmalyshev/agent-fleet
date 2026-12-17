@@ -223,8 +223,10 @@ repository — `issueOrPullRequest`, so an issue number that became a pull reque
 answers — with each record's own `errors` entry answering for itself alone. One `task.state`
 write per ended record, naming the current attempt in `re` so a task reassigned meanwhile is
 left alone: a completed issue or a merged pull request writes `completed`, any other close
-writes `canceled`; the task's open blockers resolve with it and its owner and lead are told
-once. A task whose close the fold would refuse is left untouched, blockers and tells with it.
+writes `canceled`; the task's open blockers resolve with it. After the pass, each live owner or
+live lead with ended work hears one `FYI` summary line listing its task ids (the first 20, then
+`+N more`); the root is never a recipient, and a gone owner or lead is not told. A task whose
+close the fold would refuse is left untouched, blockers and tells with it.
 When more than one host reports serving the repository, the first live one by name writes; a
 skewed clock may pick a second, and the loser's write is refused on `re`. The pass runs off
 the host's loop so a hung `gh` holds nothing up. Its writes need the writer rule above, so a
@@ -758,7 +760,10 @@ one event takes the tell off its recipient's queue (only a host's `DEADLETTER` d
 already read or handed over is ignored), and its id is
 derived from the tell's id, so a retry or a second writer is the same event and the hub keeps it
 once. The coordinator redistributes it. A dead letter never expires itself and waits while no
-agent holds the role; the board counts them.
+agent holds the role; the board counts them. The `FYI` kind alone is the exception for a gone
+recipient: its host writes `msg.delivered` with `attempts: 0` and no ack, which drops it without a
+`DEADLETTER`; `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other kind keep the
+dead-letter fallback.
 
 Nothing is closed unrung either. Status reports (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) still
 undelivered 6 h after they were sent are not rung (they waited out a reconnect); each pass, the

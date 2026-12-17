@@ -1197,8 +1197,12 @@ fn ends_repo(s: &State, host: &str, repo: &str, now: DateTime<Utc>) -> bool {
 }
 
 fn fyi_recipients(s: &State, owner: Option<&str>, lead: Option<&str>) -> BTreeSet<String> {
-    let _ = s;
-    owner.into_iter().chain(lead).map(str::to_string).collect()
+    owner
+        .into_iter()
+        .chain(lead)
+        .filter(|id| s.agents.contains_key(*id) && !s.is_root(id))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The pass that makes GitHub the record: for every open task of a repository this host
@@ -1230,6 +1234,13 @@ async fn close_ended(
                 .push((id, t, rec));
         }
     }
+    let mut ended: Vec<(
+        String,
+        String,
+        TaskState,
+        Option<String>,
+        Option<String>,
+    )> = Vec::new();
     for (repo, want) in by_repo {
         let recs: Vec<u64> = want.iter().map(|(_, _, r)| r.n).collect();
         let got = match record_states(gh, &repo, &recs).await {
@@ -1275,31 +1286,63 @@ async fn close_ended(
                     .re(blocker.clone());
                     host.publish(resolve).await;
                 }
-                // The owner and its lead hear the end once: the task is terminal now, so
-                // the next pass never sees it again.
-                let mut to = BTreeSet::new();
-                to.extend(t.owner_or_last_owner().map(str::to_string));
-                to.extend(t.lead.clone().or_else(|| {
+                let owner = t.owner_or_last_owner().map(str::to_string);
+                let lead = t.lead.clone().or_else(|| {
                     t.owner_or_last_owner()
                         .and_then(|o| s.roles.get(o).and_then(|r| r.lead.clone()))
-                }));
-                for who in to {
-                    let tell = Envelope::new(
-                        host.actor(),
-                        t.project.clone(),
-                        Known::MsgSent(MsgSent {
-                            to: who,
-                            kind: "FYI".into(),
-                            reference: id.clone(),
-                            text: format!("{id} ended by its record ({state:?})"),
-                            closes: Vec::new(),
-                            group: None,
-                        }),
-                    );
-                    host.publish(tell).await;
-                }
+                });
+                ended.push((id.clone(), t.project.clone(), state, owner, lead));
             }
         }
+    }
+
+    // The pass's recipients hear one summary each, never one tell per task. The root is not a
+    // recipient: lead-owned work stays with its live owner or lead.
+    let mut summaries: BTreeMap<String, (String, Vec<(String, TaskState)>)> = BTreeMap::new();
+    for (id, project, state, owner, lead) in ended {
+        for who in fyi_recipients(s, owner.as_deref(), lead.as_deref()) {
+            let entry = summaries
+                .entry(who)
+                .or_insert_with(|| (project.clone(), Vec::new()));
+            if !entry.1.iter().any(|(seen, _)| seen == &id) {
+                entry.1.push((id.clone(), state));
+            }
+        }
+    }
+    for (who, (project, tasks)) in summaries {
+        let n = tasks.len();
+        let shown: Vec<String> = tasks
+            .iter()
+            .take(20)
+            .map(|(id, state)| format!("{id} ({state:?})"))
+            .collect();
+        let mut list = shown.join(", ");
+        if n > shown.len() {
+            list.push_str(&format!(", +{} more", n - shown.len()));
+        }
+        let text = if n == 1 {
+            format!("{list} ended by its record")
+        } else {
+            format!("{n} tasks ended by their record: {list}")
+        };
+        let reference = if n == 1 {
+            tasks[0].0.clone()
+        } else {
+            "record-check".into()
+        };
+        let tell = Envelope::new(
+            host.actor(),
+            project,
+            Known::MsgSent(MsgSent {
+                to: who,
+                kind: "FYI".into(),
+                reference,
+                text,
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        host.publish(tell).await;
     }
 }
 
