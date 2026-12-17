@@ -82,7 +82,7 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
 fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     let text = workflow();
     let linux = &text[..text.find("\n  build-macos:\n").expect("build-macos job")];
-    // A missing tmux fails the live tmux tests there (`src/tmux.rs`, `Server::start`).
+    // A missing tmux fails the live tmux tests there (`src/mux/tmux.rs`, `Server::start`).
     assert!(
         linux.contains("    - name: Install tmux\n"),
         "the Linux job installs tmux"
