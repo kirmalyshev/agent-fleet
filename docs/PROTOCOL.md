@@ -2679,7 +2679,16 @@ message when requester and lead are the same agent), retrying only a missing not
 failed. `retire` runs (5 min) when an agent's
 last pane is closed (`pane.closed`, `pane.exited`, `workspace.closed`; not an agent that left its
 pane, not a herdr listing gap), and on a failed spawn's new worktree before it is removed; only for
-a worktree a spawn made, and not while another agent holds it (a handoff, a reviewer). A closed pane's
+a worktree a spawn made, and not while another agent holds it (a handoff, a reviewer). A refusal
+names the one cause that applies. When the fleet cannot prove it made the tree, that is the
+cause even when another agent holds the tree: retiring the holder cannot make it removable.
+Otherwise a holder is named with its claim — a borrowing reviewer,
+a newer handoff to it, or up in it — and the answer says to retire that agent first, then
+this one. When two agents are up in one fleet-made tree and each retire would name the other,
+the answer instead says both are up in the tree and one pane must close first; no answered
+tree on this host and no tree the fleet can prove it made are separate
+refusals. `retire --worktree` names an up claimant the same way and says to retire it first,
+then the worktree. A closed pane's
 retire first claims the tree with `worktree.retiring`; the log is then read again, and a spawn or
 agent that claimed it or came alive since the close ends the claim `done: false` without the hook
 running. The script must itself refuse an

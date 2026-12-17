@@ -1089,6 +1089,53 @@ pub(crate) fn agent_host(id: &str) -> Option<&str> {
     id.strip_prefix("agent:")?.split('/').next()
 }
 
+/// Which agent keeps a worktree from being retired, and the kind of claim it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TreeHolder {
+    /// A reviewer working in its author's tree (#569).
+    BorrowingReviewer(String),
+    /// A newer handoff into the tree, answered or still landing.
+    NewerHandoff(String),
+    /// An agent up in the tree now.
+    UpInTree(String),
+}
+
+impl TreeHolder {
+    pub(crate) fn agent(&self) -> &str {
+        match self {
+            Self::BorrowingReviewer(agent) | Self::NewerHandoff(agent) | Self::UpInTree(agent) => {
+                agent
+            }
+        }
+    }
+
+    pub(crate) fn why(&self) -> &'static str {
+        match self {
+            Self::BorrowingReviewer(_) => "a borrowing reviewer",
+            Self::NewerHandoff(_) => "a newer handoff to it",
+            Self::UpInTree(_) => "up in it",
+        }
+    }
+}
+
+/// Why an agent with a recorded tree has no retire target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RetireBlock {
+    /// No answered-ok spawn on this host gave the agent a worktree it owns.
+    NoWorktree,
+    /// The tree exists in the log, but nothing proves the fleet made it.
+    NotFleetMade,
+    /// Another agent still holds the tree.
+    Held(TreeHolder),
+}
+
+struct RetireTree<'a> {
+    mine: &'a Spawn,
+    tree: String,
+    made: bool,
+    holder: Option<TreeHolder>,
+}
+
 impl State {
     /// The state's board view: everything the browser renders, none of the log's proof and
     /// lifecycle history it never reads. `all_tasks` is the tasks tab's Show-all fold.
@@ -3954,6 +4001,35 @@ impl State {
     /// therefore retires nothing until its last agent closes; a spawn into an existing
     /// directory (a main checkout) never retires anything.
     pub fn retire_target(&self, agent: &str, host: &str) -> Option<(String, String, Option<u64>)> {
+        let target = self.retire_tree(agent, host)?;
+        (target.made && target.holder.is_none()).then(|| {
+            (
+                target.mine.request.repo.clone(),
+                target.tree,
+                target.mine.request.issue,
+            )
+        })
+    }
+
+    /// Why `retire_target` finds nothing for `agent` on `host`; `None` when there is a target.
+    /// The split is the operator's next step: no tree here, no fleet-made tree, or a named
+    /// holder to retire first (#708).
+    pub(crate) fn retire_block(&self, agent: &str, host: &str) -> Option<RetireBlock> {
+        let Some(target) = self.retire_tree(agent, host) else {
+            return Some(RetireBlock::NoWorktree);
+        };
+        if !target.made {
+            return Some(RetireBlock::NotFleetMade);
+        }
+        if let Some(holder) = target.holder {
+            return Some(RetireBlock::Held(holder));
+        }
+        None
+    }
+
+    /// The tree `agent`'s latest answered-ok spawn on `host` names, with the fleet-made proof
+    /// and the holder that keeps it from being retired.
+    fn retire_tree(&self, agent: &str, host: &str) -> Option<RetireTree<'_>> {
         let ok = |s: &Spawn| s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone());
         let (mine, tree) = self
             .spawns
@@ -3968,7 +4044,7 @@ impl State {
         // A handoff answers the canonical spelling of the tree its request names; an older
         // record may still carry the request's spelling. Follow the replacements back, so the
         // maker's spelling is known however many handoffs ago the spelling changed.
-        let mut spellings: HashSet<&str> = [Some(tree.as_str()), mine.request.worktree.as_deref()]
+        let mut spellings: HashSet<String> = [Some(tree.clone()), mine.request.worktree.clone()]
             .into_iter()
             .flatten()
             .collect();
@@ -3981,11 +4057,11 @@ impl State {
             if !seen.insert(prev.request.agent.as_str()) {
                 break;
             }
-            let prev_spellings: HashSet<&str> = [
-                prev.request.worktree.as_deref(),
+            let prev_spellings: HashSet<String> = [
+                prev.request.worktree.clone(),
                 prev.result()
                     .filter(|r| r.ok)
-                    .and_then(|r| r.worktree.as_deref()),
+                    .and_then(|r| r.worktree.clone()),
             ]
             .into_iter()
             .flatten()
@@ -4007,16 +4083,90 @@ impl State {
         // tree would remove the reviewer's cwd with it, so containment holds it too. The rule is
         // deliberately general, since removing an outer tree removes any nested worktree in it.
         // This is a pure path comparison of what the spawns recorded, not a filesystem lookup;
-        // `held_by_another` also treats a reviewer whose spawn says it borrowed this agent's
+        // `tree_holder` also treats a reviewer whose spawn says it borrowed this agent's
         // tree as inside it, since canonical and recorded path spellings can differ.
-        let held = self.held_by_another(agent, mine.since, |w| {
+        let holder = self.tree_holder(agent, mine.since, |w| {
             let claimed = std::path::Path::new(w);
             spellings
                 .iter()
-                .any(|tree| claimed.starts_with(std::path::Path::new(*tree)))
+                .any(|tree| claimed.starts_with(std::path::Path::new(tree)))
         });
-        (made && !held).then(|| (mine.request.repo.clone(), tree, mine.request.issue))
+        Some(RetireTree {
+            mine,
+            tree,
+            made,
+            holder,
+        })
     }
+
+    /// The newest agent holding a tree `agent` got by its spawn of `since`, if one does. See
+    /// `held_by_another` for the claim rules; the value names the agent a refusal must point
+    /// at (#708).
+    fn tree_holder(
+        &self,
+        agent: &str,
+        since: DateTime<Utc>,
+        names: impl Fn(&str) -> bool,
+    ) -> Option<TreeHolder> {
+        let mut best: Option<(&Spawn, TreeHolder)> = None;
+        for s in self.spawns.values() {
+            let Some(holder) = self.hold_in_tree(s, agent, since, &names) else {
+                continue;
+            };
+            let newer = match &best {
+                None => true,
+                Some((at, _)) => {
+                    s.since > at.since || s.since == at.since && s.request.agent > at.request.agent
+                }
+            };
+            if newer {
+                best = Some((s, holder));
+            }
+        }
+        best.map(|(_, holder)| holder)
+    }
+
+    /// `s`'s claim on the tree `agent` got by its spawn of `since`, if it is a holder.
+    fn hold_in_tree(
+        &self,
+        s: &Spawn,
+        agent: &str,
+        since: DateTime<Utc>,
+        names: &impl Fn(&str) -> bool,
+    ) -> Option<TreeHolder> {
+        if s.request.agent == agent {
+            return None;
+        }
+        let in_tree = s.result().is_some_and(|r| r.ok)
+            && (s
+                .result()
+                .and_then(|r| r.worktree.as_deref())
+                .is_some_and(names)
+                || s.request.worktree.as_deref().is_some_and(names));
+        let pending = s.result().is_none() && s.request.worktree.as_deref().is_some_and(names);
+        // A replaced incarnation still up is a leftover a handoff failed to close
+        // (#652), not a holder: the chain's last agent owns the tree and retires it.
+        let up = self.agents.contains_key(&s.request.agent)
+            && self.superseded(&s.request.agent).is_none();
+        let borrowed_root = crate::review::borrowed_root(self, s);
+        let borrows_agent = borrowed_root
+            .and_then(|sp| crate::review::made_parts(&sp.request.why))
+            .is_some_and(|(worker, ..)| worker == agent);
+        let id = s.request.agent.clone();
+        if borrowed_root.is_some() {
+            let down = self
+                .agents
+                .away_since(&s.request.agent)
+                .is_some_and(|t| t >= s.answered().unwrap_or(s.since));
+            (pending || (in_tree || borrows_agent) && (up || !down))
+                .then_some(TreeHolder::BorrowingReviewer(id))
+        } else if in_tree && up {
+            Some(TreeHolder::UpInTree(id))
+        } else {
+            (s.since > since && (in_tree || pending)).then_some(TreeHolder::NewerHandoff(id))
+        }
+    }
+
     /// Whether another agent holds a tree `agent` got by its spawn of `since`: up in it now,
     /// or handed it in a newer spawn that is answered ok or not answered yet (the window before
     /// its pane exists). A reviewer that borrowed it (#569) holds it from its request until it
@@ -4028,33 +4178,7 @@ impl State {
         since: DateTime<Utc>,
         names: impl Fn(&str) -> bool,
     ) -> bool {
-        self.spawns.values().any(|s| {
-            let in_tree = s.result().is_some_and(|r| r.ok)
-                && (s
-                    .result()
-                    .and_then(|r| r.worktree.as_deref())
-                    .is_some_and(&names)
-                    || s.request.worktree.as_deref().is_some_and(&names));
-            let pending = s.result().is_none() && s.request.worktree.as_deref().is_some_and(&names);
-            // A replaced incarnation still up is a leftover a handoff failed to close
-            // (#652), not a holder: the chain's last agent owns the tree and retires it.
-            let up = self.agents.contains_key(&s.request.agent)
-                && self.superseded(&s.request.agent).is_none();
-            let borrowed_root = crate::review::borrowed_root(self, s);
-            let borrows_agent = borrowed_root
-                .and_then(|sp| crate::review::made_parts(&sp.request.why))
-                .is_some_and(|(worker, ..)| worker == agent);
-            s.request.agent != agent
-                && if borrowed_root.is_some() {
-                    let down = self
-                        .agents
-                        .away_since(&s.request.agent)
-                        .is_some_and(|t| t >= s.answered().unwrap_or(s.since));
-                    pending || (in_tree || borrows_agent) && (up || !down)
-                } else {
-                    in_tree && up || s.since > since && (in_tree || pending)
-                }
-        })
+        self.tree_holder(agent, since, names).is_some()
     }
 }
 
