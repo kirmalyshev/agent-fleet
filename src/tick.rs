@@ -103,6 +103,19 @@ impl Snapshot {
     /// answers mergeability UNKNOWN while it recomputes; that transitional read keeps the
     /// previous value, so one recomputation is not two wakes.
     pub fn add_pr(&mut self, slug: &str, pr: &crate::prs::OpenPr, before: Option<&Snapshot>) {
+        self.add_pr_of(slug, pr, before, true);
+    }
+
+    /// `add_pr`, and a green PR no live agent of this fleet works on stays in as
+    /// `health=unowned`: nobody here will report it (an agent of another fleet, or one that
+    /// retired), so the root would never hear of it.
+    pub fn add_pr_of(
+        &mut self,
+        slug: &str,
+        pr: &crate::prs::OpenPr,
+        before: Option<&Snapshot>,
+        owned: bool,
+    ) {
         let key = format!("pr.{slug}#{}", pr.number);
         if pr.mergeable == "UNKNOWN"
             && let Some(old) = before.and_then(|b| b.entries.get(&key))
@@ -113,6 +126,7 @@ impl Snapshot {
         let health = match crate::prs::health(pr) {
             crate::prs::Health::Failing => "failing",
             crate::prs::Health::Conflict => "conflict",
+            _ if !owned => "unowned",
             _ => return,
         };
         if pr.draft {
@@ -635,6 +649,19 @@ mod tests {
         let mut draft = Snapshot::default();
         draft.add_pr("owner/repo", &pr("abc", true, "CONFLICTING"), None);
         assert!(draft.entries.is_empty(), "a red draft is work in progress");
+        let mut unowned = Snapshot::default();
+        unowned.add_pr_of("owner/repo", &pr("abc", false, "MERGEABLE"), None, false);
+        assert!(
+            unowned.entries["pr.owner/repo#2"].contains("health=unowned"),
+            "a green PR nobody here works on stays in: {:?}",
+            unowned.entries
+        );
+        let mut owned = Snapshot::default();
+        owned.add_pr_of("owner/repo", &pr("abc", false, "MERGEABLE"), None, true);
+        assert!(
+            owned.entries.is_empty(),
+            "a green PR with its agent here is its agent's"
+        );
     }
 
     #[test]

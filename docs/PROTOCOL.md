@@ -753,7 +753,9 @@ act on: per host, whether it is under its disk floor (`pressure=disk`, else `-`;
 swap are left out), each quota's exhaustion, probes, and each open PR while it is red: not a
 draft, and failing a check or conflicting (`branch=<b> health=failing|conflict title=<t>`),
 whoever's PR it is, since a lead has no tick of its own. A green PR's new heads, its opening and
-its merge are its agent's to report and are not in the snapshot.
+its merge are its agent's to report and are not in the snapshot, unless no live agent of this
+fleet works on its branch (an agent of another fleet, or one that retired): then nobody here would
+report it, and it stays in as `health=unowned`.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
@@ -1394,8 +1396,9 @@ the host re-reads it each minute.
   refused), whose newest mtime anywhere inside is older than `target_cache_max_age` (default
   `"2d"`, `<n>d` or `<n>h`, at least 1h), and that nothing has open or runs from (the orphan sweep's
   check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache is told once, not every sweep. The removals and GB freed go
-  in `report` of `sweep-last.json` (rewritten at every sweep). A sweep that freed bytes also sends
-  an INFO tell to the coordinator; one that freed nothing sends no INFO. Low disk by this
+  in `report` of `sweep-last.json` (rewritten at every sweep). A sweep that freed at least 0.1 GB also
+  sends an INFO tell to the coordinator; one that freed less (its text would read `freed 0.0 GB`)
+  sends no INFO. Low disk by this
   knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
   cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
   their gates do not queue on a shared target's lock; one target per worktree, never one for
