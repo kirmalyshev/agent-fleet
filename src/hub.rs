@@ -460,11 +460,15 @@ impl Hub {
                 duplicate: true,
             });
         }
-        // #456: a tell to an agent id the log never knew can only dead-letter hours later; it
-        // is refused at send time instead.
+        // #456: a tell to an agent id the log never had can only dead-letter hours later; it
+        // is refused at send time instead. One the fold has pruned still dead-letters.
         if let Known::MsgSent(m) = &e.body
             && m.to.starts_with("agent:")
             && !self.state.knows_agent(&m.to, e.ts)
+            && !self
+                .store
+                .mentions(&m.to)
+                .map_err(|e| Reject::Internal(format!("{e:#}")))?
         {
             return Err(Reject::BadRequest(format!(
                 "no agent {}: it never came up or was asked for here",
@@ -2252,6 +2256,22 @@ mod tests {
             matches!(&got, Err(Reject::BadRequest(why)) if why.contains("no agent agent:h/s/b")),
             "{got:?}"
         );
+        // An agent the fold pruned but the log still holds: its tell dead-letters as before.
+        let gone = Envelope::new(
+            host.clone(),
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/c".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        );
+        h.store.append(&gone.into_event()).unwrap();
+        assert!(!h.state.knows_agent("agent:h/s/c", chrono::Utc::now()));
+        h.submit(&serde_json::to_value(tell("agent:h/s/c")).unwrap())
+            .unwrap();
         let up = Envelope::new(
             host,
             "p",

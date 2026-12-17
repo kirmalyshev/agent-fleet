@@ -7845,8 +7845,8 @@ impl State {
     }
 
     /// Whether the log knows `agent` at all: up, away, down or gone, asked for or named the
-    /// lead of a spawn, given a role or named a role's lead, or renamed from (#456). A tell to
-    /// anything else is refused at send time.
+    /// lead of a spawn, given a role or named a role's lead, or renamed from (#456). The hub
+    /// refuses a tell to anything else unless its log still holds the id.
     pub fn knows_agent(&self, agent: &str, now: DateTime<Utc>) -> bool {
         !matches!(self.life(agent, now), crate::presence::Life::Unknown)
             || self.agents.contains_key(agent)

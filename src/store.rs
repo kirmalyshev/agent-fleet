@@ -242,6 +242,17 @@ impl Store {
         Ok(self.seq_of(id)?.is_some())
     }
 
+    /// Whether any logged event holds `value` as a whole JSON string (an id in any field).
+    /// ponytail: a full scan (a quarter second on a 300k-event log); fine for the rare id the
+    /// fold no longer knows, index the ids if that path ever turns hot.
+    pub fn mentions(&self, value: &str) -> Result<bool> {
+        let quoted = serde_json::to_string(value)?;
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM events WHERE instr(json, ?1) > 0 LIMIT 1")?
+            .exists([quoted])?)
+    }
+
     /// Events in log order after the event `after` (from the start when `None`).
     /// The cursor is an id, but ordering is by arrival, so a late-replayed old ULID is not skipped.
     pub fn after(&self, after: Option<&str>, limit: usize) -> Result<Vec<Event>> {
