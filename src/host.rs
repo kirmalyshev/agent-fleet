@@ -8420,6 +8420,8 @@ pub(crate) mod tests {
         hangup: Mutex<bool>,
         /// `agent.prompt` answers with an error.
         refuse: Mutex<bool>,
+        /// `agent.read` answers with an error.
+        unreadable: Mutex<bool>,
         /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
         screen: Mutex<String>,
         echo: Mutex<bool>,
@@ -8516,12 +8518,15 @@ pub(crate) mod tests {
                             let text = fake.screen.lock().unwrap().clone();
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
-                            wr.write_all(
+                            let answer = if *fake.unreadable.lock().unwrap() {
+                                format!(
+                                    "{}\n",
+                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
+                                )
+                            } else {
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
-                                    .as_bytes(),
-                            )
-                            .await
-                            .unwrap();
+                            };
+                            wr.write_all(answer.as_bytes()).await.unwrap();
                         }
                         "agent.prompt" => {
                             let text: String = req["params"]["text"].as_str().unwrap().into();
@@ -9902,6 +9907,13 @@ pub(crate) mod tests {
         assert!(!crate::stuck::dialog_open(
             "⏺ I will ask: Do you want to proceed? later\n\n────────────\n❯ \n────────────"
         ));
+        // A turn that ends on its own question, indented as a message's later lines are.
+        assert!(!crate::stuck::dialog_open(
+            "⏺ Done, PR #12 is up.\n\n  Do you want to merge it now, or wait for review?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(crate::stuck::dialog_open(
+            "│ Do you want to proceed?\n│ ❯ 1. Yes\n│   2. No\n│ Esc to cancel"
+        ));
         let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
         assert!(
             !crate::stuck::dialog_open(&old),
@@ -9938,10 +9950,41 @@ pub(crate) mod tests {
     /// typed as the human's answer.
     #[tokio::test]
     async fn an_idle_agent_on_a_dialog_is_not_rung_until_it_closes() {
+        not_rung_over_a_dialog_until_it_closes("idle").await;
+    }
+
+    #[tokio::test]
+    async fn a_done_agent_on_a_dialog_is_not_rung_until_it_closes() {
+        not_rung_over_a_dialog_until_it_closes("done").await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_agent_whose_screen_cannot_be_read_is_not_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        *fake.unreadable.lock().unwrap() = true;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.reads.lock().unwrap().is_empty()).await,
+            "read"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed unread");
+        assert!(fake.keys.lock().unwrap().is_empty(), "keys sent unread");
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    async fn not_rung_over_a_dialog_until_it_closes(status: &str) {
         const QUESTION: &str = "Which base?\n❯ 1. main\n  2. dev\n  3. Type something.\n\nEnter to select · ↑/↓ to navigate · Esc to cancel";
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "idle", "OK", 0, "claude", (QUESTION, true)).await;
+            host_on_fake_prog(dir.path(), status, "OK", 0, "claude", (QUESTION, true)).await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(
             fake.prompts.lock().unwrap().is_empty(),
