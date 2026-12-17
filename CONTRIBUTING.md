@@ -46,8 +46,9 @@ set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet talks to it
 `agent-fleet kill` refuses every `agent-fleet` process that proves to be a real instance's
 daemon, and an agent must not use a raw `kill`; `./dev down` is how an agent stops the daemons
 it started, and `kill` also takes a provable test hub or host (an instance no
-`agent-fleet instances` lists and a data dir no registered instance owns) under the same
-ownership rules as anything else in the agent's tree. A hub started by hand
+`agent-fleet instances` lists, a data dir no registered instance owns, and the data dir
+under a temp root or inside the agent's own tree) under the same ownership rules as
+anything else in the agent's tree. A hub started by hand
 still wants a time limit (`timeout 30m agent-fleet hub …`) — a stray one outside the
 caller's own worktree stays refused.
 

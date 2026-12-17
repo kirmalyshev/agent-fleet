@@ -258,8 +258,8 @@ enum Cmd {
     /// daemons and anything above them, your own ancestors and other agents' processes; kills
     /// only your own processes, orphans `doctor` proved, and processes the watch reported hung
     /// that a 5 s sample finds idle — a provable test daemon (a hub/host whose instance and
-    /// data dir no registered instance owns) counts as your own like anything else. A refusal
-    /// kills nothing and is logged.
+    /// data dir no registered instance owns, the dir under a temp root or your tree) counts
+    /// as your own like anything else. A refusal kills nothing and is logged.
     Kill {
         #[arg(required = true)]
         pids: Vec<u32>,
@@ -3721,18 +3721,10 @@ async fn main() -> Result<()> {
             // same-attempt check before TERM instead of being judged as the process it replaced.
             let pinned = scan::Procs::read();
             let t = kill::table()?;
-            // A provable test daemon — an `agent-fleet hub`/`host` whose instance and data dir
-            // no registered instance owns — loses the daemon refusal; the judge's worktree and
-            // orphan rules still decide whose it is. No registry read proves nothing.
+            // The machine's registered instances, under the platform base — never a
+            // caller-relative root: absence from a list the caller's environment truncated
+            // is no proof of anything.
             let registered = Paths::instance_dirs();
-            let test_daemon = |pid: u32| -> bool {
-                let (Some(p), Some(reg)) = (t.get(&pid), registered.as_deref()) else {
-                    return false;
-                };
-                kill::test_daemon(&p.name, p.args.as_deref(), reg, &|k| {
-                    scan::env_value(pid, k)
-                })
-            };
             let me = std::process::id();
             let host = ctx.host_name();
             let state = ctx
@@ -3934,6 +3926,34 @@ async fn main() -> Result<()> {
                 }
                 _ => Default::default(),
             };
+            // A provable test daemon — an `agent-fleet hub`/`host` whose instance and data
+            // dir no registered instance owns, AND whose data dir sits under a temp root or
+            // a tree the caller holds — loses the daemon refusal; the judge's worktree and
+            // orphan rules still decide whose it is. Read once, before the process can be
+            // gone: the `killed` line is printed after TERM.
+            let mut grounds = kill::temp_roots();
+            grounds.extend(homes.mine.iter().cloned());
+            grounds.extend(homes.held.iter().cloned());
+            let is_test: std::collections::HashMap<u32, bool> = pids
+                .iter()
+                .map(|&pid| {
+                    (
+                        pid,
+                        registered.as_deref().is_some_and(|reg| {
+                            t.get(&pid).is_some_and(|p| {
+                                kill::test_daemon(
+                                    &p.name,
+                                    p.args.as_deref(),
+                                    reg,
+                                    &|k| scan::env_value(pid, k),
+                                    &grounds,
+                                )
+                            })
+                        }),
+                    )
+                })
+                .collect();
+            let test_daemon = |pid: u32| is_test.get(&pid).copied().unwrap_or(false);
             // Why a held-tree kill was allowed, read before the process (and its cwd) can be
             // gone; the whole-table cwd answer avoids a per-pid `lsof` where there is one.
             let held: std::collections::HashMap<u32, String> = if homes.held.is_empty() {

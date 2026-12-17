@@ -82,31 +82,42 @@ impl Paths {
     }
 
     /// Every registered instance's (name, data dir) with resolved paths — what
-    /// `agent-fleet instances` lists plus where each keeps its files — `None` when the data
-    /// root is unknown or the instances dir exists but cannot be listed. `AGENT_FLEET_HOME`
-    /// names the data root outright here as `from_env` reads it, so a deployment's own
-    /// daemons stay registered under it. A caller that distinguishes test daemons fails
-    /// closed on `None`.
+    /// `agent-fleet instances` lists under the machine's platform base plus where each keeps
+    /// its files — `None` when the data root is unknown or the instances dir cannot be listed
+    /// whole. A caller that distinguishes test daemons fails closed on `None`: absence from
+    /// this list is never evidence, only presence protects, so it must not come from a
+    /// caller-relative root (`AGENT_FLEET_HOME`, a test's `XDG_DATA_HOME`).
     pub fn instance_dirs() -> Option<Vec<(String, String)>> {
-        let base = std::env::var_os("AGENT_FLEET_HOME")
-            .map(PathBuf::from)
-            .filter(|d| d.is_absolute())
-            .or_else(|| Self::base().ok())?;
+        Self::instance_dirs_in(&Self::base().ok()?)
+    }
+
+    /// `instance_dirs` under a given base: strict — an `instances/` that exists but cannot
+    /// be listed whole proves nothing.
+    pub fn instance_dirs_in(base: &Path) -> Option<Vec<(String, String)>> {
         let named = base.join("instances");
-        if named.is_dir() && std::fs::read_dir(&named).is_err() {
-            return None;
-        }
-        Some(
-            Self::instances_in(&base)
-                .into_iter()
-                .map(|(name, _)| {
-                    (
-                        name.clone(),
-                        crate::scan::real(&instance_dir(&base, &name).to_string_lossy()),
-                    )
+        let mut out = vec![(
+            DEFAULT_INSTANCE.to_string(),
+            crate::scan::real(&base.to_string_lossy()),
+        )];
+        if named.is_dir() {
+            let mut named_only: Vec<(String, String)> = std::fs::read_dir(&named)
+                .ok()?
+                .map(|e| {
+                    let e = e.ok()?;
+                    let name = e.file_name().to_str()?.to_string();
+                    (valid_instance_name(&name) && name != DEFAULT_INSTANCE && e.path().is_dir())
+                        .then(|| {
+                            (
+                                name.clone(),
+                                crate::scan::real(&instance_dir(base, &name).to_string_lossy()),
+                            )
+                        })
                 })
-                .collect(),
-        )
+                .collect::<Option<Vec<_>>>()?;
+            named_only.sort();
+            out.extend(named_only);
+        }
+        Some(out)
     }
 
     /// The instances whose data dirs are under `base`.
@@ -882,6 +893,26 @@ mod tests {
         let base = Path::new("/base");
         assert_eq!(instance_dir(base, DEFAULT_INSTANCE), base);
         assert_eq!(instance_dir(base, "web"), base.join("instances/web"));
+    }
+
+    /// #840: an `instances/` dir that cannot be listed whole proves no registry — a
+    /// truncated list must not let a real daemon read as a test one.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_instances_dir_proves_no_registry() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("agent-fleet");
+        let named = base.join("instances");
+        std::fs::create_dir_all(named.join("web")).unwrap();
+        let dirs = Paths::instance_dirs_in(&base).unwrap();
+        assert_eq!(
+            dirs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["default", "web"]
+        );
+        std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(Paths::instance_dirs_in(&base), None);
+        std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

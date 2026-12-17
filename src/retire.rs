@@ -1366,10 +1366,11 @@ pub async fn finish(
 }
 
 /// The provable test daemons rooted in `dir` (`kill::test_daemon`): `agent-fleet` hub/host
-/// processes whose instance and data dir no `agent-fleet instances` entry owns. They are the
-/// tree's own leak — a caller's stray test hub must never need a person — while a registered
-/// instance's daemon stays foreign and keeps refusing the retire. `me` (the caller's lineage)
-/// is never one, and an unreadable registry proves none.
+/// processes whose instance and data dir no `agent-fleet instances` entry owns, with the
+/// positive evidence of a throwaway — a data dir under a temp root or inside the retired
+/// tree itself. They are the tree's own leak — a caller's stray test hub must never need a
+/// person — while a registered instance's daemon stays foreign and keeps refusing the
+/// retire. `me` (the caller's lineage) is never one, and an unreadable registry proves none.
 fn test_daemons(
     procs: &crate::scan::Procs,
     dir: &str,
@@ -1378,24 +1379,39 @@ fn test_daemons(
     let Some(registered) = crate::client::Paths::instance_dirs() else {
         return Vec::new();
     };
-    test_daemons_in(procs, dir, me, &registered, &crate::scan::env_value)
+    let mut grounds = crate::kill::temp_roots();
+    grounds.push(crate::scan::real(dir));
+    test_daemons_in(
+        procs,
+        dir,
+        me,
+        &registered,
+        &grounds,
+        &crate::scan::env_value,
+    )
 }
 
-/// `test_daemons` over an instance registry and an environment read given to it.
+/// `test_daemons` over an instance registry, the throwaway grounds and an environment read
+/// given to it.
 fn test_daemons_in(
     procs: &crate::scan::Procs,
     dir: &str,
     me: &std::collections::HashSet<u32>,
     registered: &[(String, String)],
+    grounds: &[String],
     env: &dyn Fn(u32, &str) -> Option<String>,
 ) -> Vec<crate::scan::Leftover> {
     let dir = &crate::scan::real(dir);
     let test = |pid: u32| {
         procs.0.get(&pid).is_some_and(|p| {
             p.service.is_none()
-                && crate::kill::test_daemon(&p.name, p.args.as_deref(), registered, &|k| {
-                    env(pid, k)
-                })
+                && crate::kill::test_daemon(
+                    &p.name,
+                    p.args.as_deref(),
+                    registered,
+                    &|k| env(pid, k),
+                    grounds,
+                )
         })
     };
     let in_dir = |pid: u32| {
@@ -1431,14 +1447,28 @@ fn test_daemons_in(
         })
         .copied()
         .collect();
+    let daemons: std::collections::HashSet<u32> = procs
+        .0
+        .keys()
+        .filter(|&&pid| {
+            in_dir(pid)
+                && !me.contains(&pid)
+                && test(pid)
+                && (roots.contains(&pid) || procs.under_any(pid, &roots))
+        })
+        .copied()
+        .collect();
+    // A daemon's own children are part of its leaked tree: `occupants` calls them foreign
+    // under a still-guarded parent, so they are named here or the tree stays busy.
     let mut out: Vec<crate::scan::Leftover> = procs
         .0
         .iter()
-        .filter(|&(pid, _)| {
+        .filter(|&(pid, p)| {
             in_dir(*pid)
                 && !me.contains(pid)
-                && test(*pid)
-                && (roots.contains(pid) || procs.under_any(*pid, &roots))
+                && p.service.is_none()
+                && procs.under_any(*pid, &daemons)
+                && !procs.under_any(*pid, &guarded)
         })
         .map(|(&pid, p)| crate::scan::Leftover {
             pid,
@@ -3548,13 +3578,16 @@ mod tests {
                     daemon(42, 1, "/else", "agent-fleet --instance bench hub"),
                 ),
                 // A live agent's still-parented test hub (43), one a real daemon still
-                // parents (45) and a service manager's own (46) are foreign: a retire
-                // never signals them.
+                // parents (45), a service manager's own (46) and one whose data dir is no
+                // throwaway (48) are foreign: a retire never signals them.
                 (43, daemon(43, 70, "/wt", bench)),
                 (45, daemon(45, 41, "/wt", bench)),
                 (46, managed),
                 (47, daemon(47, 60, "/wt", bench)),
+                (48, daemon(48, 1, "/wt", "agent-fleet --instance bogus hub")),
                 (50, daemon(50, 1, "/wt", "agent-fleet --instance bench hub")),
+                // A child of the leaked test hub: part of its tree, stopped with it.
+                (62, proc(62, 40, "worker", "/wt")),
                 (60, leaked),
                 (70, proc(70, 71, "bash", "/wt")),
                 (71, proc(71, 1, "claude", "/wt")),
@@ -3570,15 +3603,17 @@ mod tests {
         ];
         let env = |pid: u32, k: &str| match (pid, k) {
             (40 | 42 | 43 | 45 | 46 | 47 | 50, "XDG_DATA_HOME") => Some("/tmp/t1".into()),
+            (48, "AGENT_FLEET_HOME") => Some("/srv/fleet".into()),
             (_, "HOME") => Some("/u".into()),
             _ => None,
         };
         // 50 is the retire command's own lineage: never a leftover to signal. 47 is under a
         // reparented shell that leaked into the tree: part of the same leak, stopped too.
         let me = std::collections::HashSet::from([50, 99]);
-        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &env);
+        let grounds = vec!["/tmp".to_string(), "/wt".to_string()];
+        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &env);
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
-        assert_eq!(pids, [40, 47]);
+        assert_eq!(pids, [40, 47, 62]);
     }
 
     const FLEET_TOML: &str = r#"

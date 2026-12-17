@@ -767,8 +767,9 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
 }
 
 /// #840: an isolated test hub — an instance `agent-fleet instances` does not list and a data
-/// dir none of the listed owns — takes `agent-fleet kill`; the caller's own real hub is still
-/// refused. A test worker's stray hub no longer needs a person.
+/// dir none of the listed owns, rooted somewhere provably disposable — takes
+/// `agent-fleet kill`; the caller's own real hub, a real named instance's and a squat on a
+/// registered dir all stay refused. A test worker's stray hub no longer needs a person.
 #[test]
 fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     use std::time::{Duration, Instant};
@@ -789,25 +790,21 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
             .local_addr()
             .unwrap()
     };
-    // The caller's fleet home is `h/data`; a daemon's is `h/data/<instance>`, so its instance
-    // and its data dir are both ones the caller's `agent-fleet instances` cannot list.
-    let hub = |instance: Option<&str>, db: &Path| {
+    // The caller's fleet home is the platform data dir its env spells (`h/data` on Linux,
+    // `h/Library/…` on macOS — XDG_DATA_HOME is a Linux spell only, so the test hub gets its
+    // own HOME too). A daemon's data dir under this tempdir is provably disposable.
+    let hub = |home: &Path, xdg: &Path, instance: Option<&str>, db: &Path| {
         let addr = listen().to_string();
         let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         c.args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
             .current_dir(&wt)
-            .env("HOME", h)
-            .env(
-                "XDG_DATA_HOME",
-                h.join("data").join(instance.unwrap_or("_")),
-            )
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
             .env("XDG_CONFIG_HOME", h.join("config"))
             .env_remove("AGENT_FLEET_INSTANCE")
             .env_remove("AGENT_FLEET_HOME");
         if let Some(i) = instance {
             c.env("AGENT_FLEET_INSTANCE", i);
-        } else {
-            c.env("XDG_DATA_HOME", h.join("data"));
         }
         let mut daemon = Kill(c.spawn().unwrap());
         let until = Instant::now() + Duration::from_secs(30);
@@ -822,9 +819,17 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         daemon
     };
     // The caller's own hub: instance `default`, the data dir `agent-fleet instances` lists.
-    let real = hub(None, &h.join("real.db"));
-    // The stray test hub: `bench` is no registered instance and `data/bench` no registered dir.
-    let mut test = hub(Some("bench"), &h.join("bench.db"));
+    let real = hub(h, &h.join("data"), None, &h.join("real.db"));
+    // A real named instance's hub, under the caller's data root: registered by name and dir.
+    let named = hub(h, &h.join("data"), Some("web"), &h.join("web.db"));
+    // The stray test hub: `bench` is no registered instance and its data dir (its own
+    // HOME/XDG under this tempdir) is no registered dir.
+    let mut test = hub(
+        &h.join("h-bench"),
+        &h.join("d-bench"),
+        Some("bench"),
+        &h.join("bench.db"),
+    );
 
     let pid = test.0.id();
     let out = run(h, &["kill", &pid.to_string()]);
@@ -841,12 +846,14 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let pid = real.0.id();
-    let out = run(h, &["kill", &pid.to_string()]);
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("REFUSED") && err.contains("agent-fleet daemon"),
-        "{err}"
-    );
+    for hub in [&real, &named] {
+        let pid = hub.0.id();
+        let out = run(h, &["kill", &pid.to_string()]);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("REFUSED") && err.contains("agent-fleet daemon"),
+            "{err}"
+        );
+    }
 }
