@@ -240,7 +240,7 @@ const LABEL = { inbox: "Inbox", kanban: "Kanban", tree: "Tree", agents: "Agents"
 const TERMINAL = ["completed", "failed", "canceled"];
 const openState = {};
 let token = null, data = null, stats = null, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false;
-const etags = {};
+let etags = {};
 let dataPath = null;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
 // `agent-fleet ui` opens /#token=…, the hub's new-ask link /#tab=inbox&token=…: the fragment never
@@ -302,16 +302,21 @@ async function get(path) {
 
 const boardPath = () => openState["all:tasks"] ? "/board?all=1" : "/board";
 
+// The revalidation guard and reply application are pure so their behaviour is executable in
+// the hub's tests. A reply's body, path and ETag move into page state as one value: overlapping
+// polls can still answer out of order, but they can never pair one answer's body with another's ETag.
+const boardIfNoneMatch = (data, dataPath, path, etag) => data && etag && dataPath === path ? etag : null;
+const boardReplyState = (current, path, reply) => ({ data: reply.body, dataPath: path, etags: reply.etag ? { ...current.etags, [path]: reply.etag } : Object.fromEntries(Object.entries(current.etags).filter(([k]) => k !== path)) });
+
 async function getBoard(path) {
   const headers = { Authorization: "Bearer " + token };
-  if (data && etags[path] && dataPath === path) headers["If-None-Match"] = etags[path];
+  const etag = boardIfNoneMatch(data, dataPath, path, etags[path]);
+  if (etag) headers["If-None-Match"] = etag;
   const r = await fetch(path, { headers, cache: "no-store" });
   if (r.status === 401) { token = null; try { localStorage.removeItem(KEY); } catch (_) {} throw new Error("The hub refused this token."); }
   if (r.status === 304) return null;
   if (!r.ok) throw new Error(`The hub answered ${r.status} for ${path}.`);
-  const etag = r.headers.get("ETag");
-  if (etag) etags[path] = etag; else delete etags[path];
-  return r.json();
+  return { body: await r.json(), etag: r.headers.get("ETag") };
 }
 
 async function refresh() {
@@ -321,8 +326,10 @@ async function refresh() {
     const fresh = await getBoard(path);
     if (path !== boardPath()) return;
     if (fresh) {
-      data = fresh;
-      dataPath = path;
+      const next = boardReplyState({ data, dataPath, etags }, path, fresh);
+      data = next.data;
+      dataPath = next.dataPath;
+      etags = next.etags;
       // A picture whose ask left the Inbox frees its blob.
       for (const key of Object.keys(pics)) {
         const [ask, name] = key.split("/");
@@ -756,8 +763,9 @@ function tasksTab(s) {
   const rows = openState["all:tasks"] ? all : recent;
   const total = data.task_window?.total ?? all.length;
   const hidden = all.length > recent.length || (data.task_window && data.task_window.total > data.task_window.shipped);
+  const showingAll = dataPath === "/board?all=1";
   const foot = hidden
-    ? `<div class="kfoot">${openState["all:tasks"] ? `Showing all ${esc(total)} tasks.` : "Open, plus ended in the last 7 days."} <button class="linkbtn" data-all="tasks">${openState["all:tasks"] ? "show the last 7 days" : `show all ${esc(total)}`}</button></div>`
+    ? `<div class="kfoot">${showingAll ? `Showing all ${esc(total)} tasks.` : "Open, plus ended in the last 7 days."} <button class="linkbtn" data-all="tasks">${showingAll ? "show the last 7 days" : `show all ${esc(total)}`}</button></div>`
     : "";
   const shown = rows.length ? table([["Task"], ["State"], ["Owner"], ["Blockers", "r"], ["For", "r"], ["Title"]], rows.map(([id, t]) => {
     const bs = ix.blockers[id] || [];
