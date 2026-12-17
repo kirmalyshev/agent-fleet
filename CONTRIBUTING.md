@@ -114,9 +114,10 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
 | `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
 | `src/handoff/request.rs` | A handoff's request and tree: what the replacement takes over, the `spawn.requested` the CLI or a host writes for it, and which worktree it may take. |
-| `src/spawn.rs` | `fleet.toml`, briefs, the host's spawn executor. |
+| `src/fleet_config.rs` | `fleet.toml`: its shape (`FleetConfig`, `Profile`, `Rule`), its validation, and which file a CLI or a host reads (`load_in`, `find_for`). |
+| `src/spawn.rs` | Briefs, the host's spawn executor and `spawn_loop`. |
 | `src/spawn/pane.rs` | Driving a spawn's pane: shell input and ctrl-c, the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`), reading the screen. |
-| `src/spawn/programs.rs` | What spawn knows about each agent program: claude's readiness and folder trust, codex's start arguments, agy's log, the browser MCP filter, the blocking startup screens, a profile's quota account. The executor, `spawn/pane.rs` and `spawn/routing.rs` still choose per kind. |
+| `src/spawn/programs.rs` | What spawn knows about each agent program: claude's readiness and folder trust, codex's start arguments, agy's log, the browser MCP filter, the blocking startup screens, a profile's quota account. The executor, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs` still choose per kind. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |
 | `agents/coordinator.md` | The generic coordinator agent `init` installs. Public: no project, host or person names. |

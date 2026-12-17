@@ -7,6 +7,7 @@ mod client;
 mod dev;
 mod doctor;
 mod event;
+mod fleet_config;
 mod handoff;
 mod hog;
 mod host;
