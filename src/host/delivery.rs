@@ -1,0 +1,2668 @@
+//! Tell delivery on the host: the delivery loop and each tell's ring, the rings kept across a
+//! restart (`unseen-rings.json`), the pane mailbox and `hook mail`, and the doorbell text.
+
+use super::*;
+
+/// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
+/// hub and the replica follows it.
+const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
+/// A failed ring is retried at most this often.
+const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// How long after a queued ring the host waits before it looks for the text on the screen.
+const QUEUE_CHECK: Duration = Duration::from_secs(2);
+
+impl Host {
+    /// Rings doorbells for this host's agents. `msg.delivered` is written only after this host
+    /// has itself logged the agent turning `working` after the prompt; herdr accepting the prompt
+    /// proves nothing. The exception is a busy claude agent, which queues the input: that ring is
+    /// logged on submission.
+    pub(super) async fn delivery_loop(self: Arc<Self>) {
+        // Where each tell's ring is (`tell::Delivery`), and the counters beside it.
+        let mut rings: HashMap<String, Ring> = load_unseen(&self.cfg.data_dir);
+        let mut saved = Vec::new();
+        let mut digest_cfg_warned = false;
+        // No mail survives from a previous run (`Mailed` is not persisted): a doorbell a previous run left would never be taken back, and
+        // could reach the pane's next agent or one already read. Pending tells are posted anew.
+        let root = self.paths().mail_root();
+        if let Err(err) = std::fs::remove_dir_all(&root)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("agent-fleet host: clearing {}: {err}", root.display());
+        }
+        loop {
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+            let view = match self.view() {
+                Ok(view) => {
+                    for (old, new) in &view.state.renamed {
+                        rings.values_mut().for_each(|r| r.state.renamed(old, new));
+                    }
+                    view
+                }
+                Err(err) => {
+                    eprintln!("agent-fleet host: replica: {err}");
+                    continue;
+                }
+            };
+            let now = chrono::Utc::now();
+            // Recipients whose ring drew no `prompt` this pass: their further rings are not
+            // waited on again, so one wedged pane holds the loop `PROMPT_WAIT` once per pass.
+            let mut no_turn: HashSet<String> = HashSet::new();
+            // Expired, or its recipient gone: handed to the coordinator, never rung. The dead
+            // letter's id comes from the tell's, so a retry or a second writer is the same event.
+            let dead = view.state.dead_letters(&self.cfg.host, now);
+            for (id, letter) in &dead {
+                let mut e = self.presence(Known::MsgSent(letter.clone())).re(id);
+                e.id = dead_letter_id(std::slice::from_ref(id));
+                if self.publish(e).await {
+                    eprintln!(
+                        "agent-fleet host: {id} handed to the coordinator: {}",
+                        letter.text
+                    );
+                }
+            }
+            // Informational mail to a gone agent is not worth the root's attention: close it
+            // unrung through the same `msg.delivered` shape a stale unrung report uses.
+            for (id, to) in view.state.gone_fyis(&self.cfg.host, now) {
+                let mut e = self
+                    .presence(Known::MsgDelivered(MsgDelivered {
+                        to: to.clone(),
+                        observed: AgentState::Done,
+                        rung: None,
+                        attempts: Some(0),
+                        ack: false,
+                        session: None,
+                    }))
+                    .re(&id);
+                e.id = dead_letter_id(&[id.clone(), "drop-fyi".into()]);
+                if self.publish(e).await {
+                    eprintln!("agent-fleet host: {id} to {to}: gone, FYI dropped");
+                }
+            }
+            // Status reports that waited out a reconnect: one digest per pass, never one each.
+            if let Some((ids, digest)) = view.state.report_digest(&self.cfg.host, now) {
+                let mut e = self.presence(Known::MsgSent(digest));
+                e.id = dead_letter_id(&ids);
+                if self.publish(e).await {
+                    eprintln!(
+                        "agent-fleet host: {} stale reports handed to the coordinator in one digest",
+                        ids.len()
+                    );
+                }
+            }
+            // Unread 10 min by an idle, blocked or hung agent: its sender is told once, in one
+            // letter per recipient; the tells stay queued.
+            for (id, letter) in view.state.escalations(&self.cfg.host, now) {
+                let mut ids = vec![id.clone()];
+                ids.extend(letter.closes.iter().cloned());
+                let n = ids.len();
+                ids.push(crate::state::UNREAD.into());
+                let mut e = self.presence(Known::MsgSent(letter)).re(&id);
+                e.id = dead_letter_id(&ids);
+                if self.publish(e).await {
+                    eprintln!(
+                        "agent-fleet host: {n} tell(s) from {id} on unread by an idle, blocked or hung agent; its sender told"
+                    );
+                }
+            }
+            let dead: HashSet<&String> = dead.iter().map(|(id, _)| id).collect();
+            let (pending, unread) = (view.state.msgs(), view.state.unread());
+            let live = |id: &String| view.state.mail.get(id).is_some_and(Mail::queued);
+            rings.retain(|id, r| {
+                if !live(id)
+                    && let Delivery::Mailed { file, .. } = &r.state
+                    && let Err(err) = std::fs::remove_file(file)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("agent-fleet host: {id}: mailbox: {err}");
+                }
+                live(id)
+            });
+            self.save_unseen(&rings, &mut saved);
+            // Relayed tells to the coordinator are one digest per window, never one ring each.
+            // A pass that just dead-lettered one waits for the fold rather than closing it into
+            // a digest too, and a digest already written but not yet folded is never duplicated.
+            let digest_sec = match self
+                .cfg
+                .config_dir
+                .as_deref()
+                .map(crate::setup::tell_digest_sec)
+            {
+                None => crate::setup::DEFAULT_TELL_DIGEST_SEC,
+                Some(Ok(sec)) => sec,
+                Some(Err(err)) => {
+                    if !digest_cfg_warned {
+                        eprintln!("agent-fleet host: [tells] digest_sec: {err:#}; using default");
+                        digest_cfg_warned = true;
+                    }
+                    crate::setup::DEFAULT_TELL_DIGEST_SEC
+                }
+            };
+            let mut digest_plan = view.state.tell_digest(
+                &self.cfg.host,
+                now,
+                chrono::Duration::seconds(digest_sec as i64),
+            );
+            if digest_plan.held.iter().any(|id| dead.contains(id))
+                || digest_plan
+                    .held
+                    .iter()
+                    .any(|id| rings.get(id).is_some_and(|r| r.state == Delivery::Handed))
+            {
+                digest_plan.digest = None;
+            }
+            if let Some((ids, digest)) = digest_plan.digest.clone() {
+                let mut e = self.presence(Known::MsgSent(digest));
+                e.id = dead_letter_id(&ids);
+                if self.publish(e).await {
+                    for id in &ids {
+                        let ring = rings.entry(id.clone()).or_default();
+                        // Its doorbell leaves the mailbox: the digest stands for it now.
+                        if let Delivery::Mailed { file, .. } = &ring.state
+                            && let Err(err) = std::fs::remove_file(file)
+                            && err.kind() != std::io::ErrorKind::NotFound
+                        {
+                            eprintln!("agent-fleet host: {id}: mailbox: {err}");
+                        }
+                        ring.apply(id, Move::Hand);
+                    }
+                    eprintln!(
+                        "agent-fleet host: {} relayed tells batched for the coordinator in one digest",
+                        ids.len()
+                    );
+                    self.wake.notify_one();
+                }
+            }
+            // Delivered and not read (`msg.read`) once its backoff is up: rung again, like a first
+            // ring, except that its old ring on the screen proves nothing. An expired one rests.
+            let due = unread
+                .iter()
+                .filter(|(_, u)| {
+                    u.rings < u.msg.max_rings()
+                        // 0: its present recipient has had none.
+                        && (u.rings == 0 || now - u.delivered >= retransmit_after(u.rings))
+                        && !u.msg.expired(now)
+                        // A MERGED rung before its merge.done says nothing new since (#456).
+                        && !view.state.merge_already_said(u.msg)
+                        // Stopped on its account, it cannot read: typing again only fails
+                        // again (#460). Its tells ring once it works.
+                        && view
+                            .state
+                            .recipient(&u.msg.to)
+                            .is_none_or(|to| !view.state.stopped_on_account(to))
+                })
+                .map(|(id, u)| (id, u.msg, (u.rings > 0).then_some(u.rings)));
+            for (id, msg, cycle) in pending.iter().map(|(id, m)| (id, *m, None)).chain(due) {
+                let again = cycle.is_some();
+                if dead.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
+                    continue;
+                }
+                // Resolved per pass: a message to `coordinator` follows the role to its holder now.
+                let Some(to) = view.state.recipient(&msg.to) else {
+                    continue;
+                };
+                // A pane outside the fleet tree is rung for its tell once, never again
+                // on the fleet's own initiative.
+                if again && view.state.outside_tree(to) {
+                    continue;
+                }
+                // A status report that waited out a reconnect went in this pass's digest.
+                if msg.stale(now).is_some() && pending.contains_key(id) {
+                    continue;
+                }
+                let target = {
+                    let panes = self.panes.read();
+                    panes
+                        .agents()
+                        .find(|(_, l)| l.agent == to)
+                        .map(|(p, l)| (p.clone(), l.state, l.working, l.name.clone()))
+                };
+                let key = self.key_of(to);
+                let ring = rings.entry(id.clone()).or_default();
+                // A busy agent that cannot take typed input finds its doorbell in its pane's
+                // mailbox, which `hook mail` hands it at its next tool call: taken (gone from
+                // there) is the delivery. Not taken while the agent is working in that pane, it
+                // is taken back and rung as usual.
+                let mailbox = target
+                    .as_ref()
+                    .filter(|(_, state, ..)| {
+                        *state == AgentState::Working
+                            && !crate::state::queues_input(
+                                view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
+                            )
+                    })
+                    // Keyed by herdr's name, as `hook mail` reads it: herdr may call the pane
+                    // otherwise than the fleet does (#760).
+                    .map(|(pane, _, _, name)| {
+                        let name = name.as_deref().unwrap_or(pane);
+                        self.paths().mailbox(pane, name).join(id)
+                    });
+                // A doorbell mailed to an older attempt is withdrawn: whoever took it, it was
+                // not this recipient.
+                if let Delivery::Mailed {
+                    key: k,
+                    cycle: c,
+                    file,
+                    ..
+                } = &ring.state
+                    && (!k.same(&key) || *c != cycle)
+                    && let Err(err) = std::fs::remove_file(file)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("agent-fleet host: {id}: mailbox: {err}");
+                }
+                ring.apply(
+                    id,
+                    Move::Aim {
+                        key: key.clone(),
+                        cycle,
+                    },
+                );
+                // #456: a MERGED to the root that `merge.done` already said is closed unrung.
+                if !again && ring.state == Delivery::Pending && view.state.merge_already_said(msg) {
+                    let delivered = MsgDelivered {
+                        to: to.to_string(),
+                        observed: target.as_ref().map_or(AgentState::Idle, |t| t.1),
+                        rung: None,
+                        attempts: Some(0),
+                        ack: false,
+                        session: None,
+                    };
+                    let how = format!(
+                        "{} to {}, closed unrung: merge.done says it",
+                        how(cycle),
+                        msg.to
+                    );
+                    self.deliver(ring, id, key, cycle, delivered, &how).await;
+                    continue;
+                }
+                if let Delivery::Mailed { file, at, .. } = ring.state.clone() {
+                    let waits = mailbox.as_ref() == Some(&file);
+                    // Only NotFound is a take: any other error (an unreadable dir) proves nothing.
+                    let res = if waits {
+                        file.try_exists().map(|there| !there)
+                    } else {
+                        match std::fs::remove_file(&file) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                            r => r.map(|()| false),
+                        }
+                    };
+                    let taken = res.unwrap_or_else(|err| {
+                        eprintln!("agent-fleet host: {id}: mailbox: {err}; will retry");
+                        false
+                    });
+                    if taken {
+                        let delivered = MsgDelivered {
+                            to: to.to_string(),
+                            observed: AgentState::Working,
+                            rung: Some(at),
+                            attempts: Some(ring.attempts),
+                            ack: true,
+                            session: None,
+                        };
+                        let how = format!("{} to {} at a tool call", how(cycle), msg.to);
+                        self.deliver(ring, id, key, cycle, delivered, &how).await;
+                        continue;
+                    }
+                    if waits || file.exists() {
+                        continue;
+                    }
+                    ring.apply(id, Move::TakeBack);
+                }
+                match &ring.state {
+                    Delivery::Handed => continue,
+                    // Said already, and the fold does not show it yet: write it again only after
+                    // `RETRY_AFTER` (a lost or refused write); never type it again.
+                    Delivery::Delivered { written, .. } => {
+                        if written.is_none_or(|t| t.elapsed() >= RETRY_AFTER) {
+                            let how = format!("{} to {}", how(cycle), msg.to);
+                            self.write_ring(ring, id, &how).await;
+                        }
+                        continue;
+                    }
+                    // Typed once and not seen: acknowledged if it shows, never typed again.
+                    // A retransmit's id is there already (its first ring): no proof.
+                    Delivery::Unseen { cycle: Some(_), .. } => continue,
+                    Delivery::Unseen { .. } => {
+                        let Some((pane, ..)) = &target else {
+                            continue;
+                        };
+                        let shown = crate::stuck::screen_of(&self, pane).await;
+                        if shown.as_deref().is_some_and(|t| has_id(t, id)) && self.still(&key) {
+                            self.ack_seen(ring, id, key, cycle, &msg.to).await;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                if let Some(file) = mailbox {
+                    let text =
+                        doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                    match post_mail(&file, &text) {
+                        Ok(()) => {
+                            let at = chrono::Utc::now();
+                            ring.apply(
+                                id,
+                                Move::Post {
+                                    key,
+                                    cycle,
+                                    file,
+                                    at,
+                                },
+                            );
+                            ring.attempts += 1;
+                            bump(&self.n.rings);
+                            eprintln!(
+                                "agent-fleet host: {id} to {}: working, left in its mailbox for its next tool call",
+                                msg.to
+                            );
+                        }
+                        Err(err) => eprintln!("agent-fleet host: {id}: mailbox: {err}; will retry"),
+                    }
+                    continue;
+                }
+                let Some((pane, state, before, _)) = target else {
+                    continue;
+                };
+                // Never type into a blocked agent, or a busy one that cannot queue input; retry a
+                // failed ring at most once a minute.
+                let queue = state == AgentState::Working
+                    && crate::state::queues_input(
+                        view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
+                    );
+                if !queue && !matches!(state, AgentState::Idle | AgentState::Done) {
+                    if ring.apply(id, Move::Block) {
+                        eprintln!("agent-fleet host: {id} waits: {} is {state:?}", msg.to);
+                    }
+                    continue;
+                }
+                if ring.tried.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                    continue;
+                }
+                ring.tried = Some(Instant::now());
+                // A queued ring types into a pane that may have turned blocked since the snapshot.
+                if queue
+                    && self
+                        .panes
+                        .read()
+                        .running(&pane)
+                        .is_none_or(|l| l.state != AgentState::Working)
+                {
+                    continue;
+                }
+                // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
+                // the screen before any ring, and never ring over one.
+                let shown = crate::stuck::screen_of(&self, &pane).await;
+                if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
+                    if ring.apply(id, Move::Block) {
+                        eprintln!(
+                            "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
+                            msg.to
+                        );
+                    }
+                    continue;
+                }
+                // Already on the screen (a retry after a missed check, or a lost
+                // `msg.delivered`): acknowledge, never type it twice.
+                if queue
+                    && !again
+                    && shown.as_deref().is_some_and(|t| has_id(t, id))
+                    && self.still(&key)
+                {
+                    self.ack_seen(ring, id, key, cycle, &msg.to).await;
+                    continue;
+                }
+                let devin =
+                    view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
+                let text = doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                // A queued ring is already `working`: there is no new turn to wait for.
+                let params = if queue {
+                    json!({ "target": pane, "text": text })
+                } else {
+                    json!({ "target": pane, "text": text, "wait": { "until": ["working"], "timeout_ms": 20000 } })
+                };
+                // The pane may have changed hands while the screen was read.
+                let holds =
+                    self.panes.read().running(&pane).is_some_and(|l| {
+                        l.agent == to && (!queue || l.state == AgentState::Working)
+                    });
+                // As may the role.
+                let role = self
+                    .view()
+                    .is_ok_and(|v| v.state.recipient(&msg.to) == Some(to));
+                if !holds || !role || !self.still(&key) {
+                    ring.tried = None;
+                    continue;
+                }
+                // The type and its record are work a restart would cut short; in `Draining`
+                // the new process rings it again, as no `msg.delivered` was written.
+                let Some(_busy) = self.busy_guard(format!("doorbell {id}")) else {
+                    continue;
+                };
+                ring.attempts += 1;
+                let attempt = ring.attempts;
+                bump(&self.n.rings);
+                let rung = chrono::Utc::now();
+                // A queued ring is written down before it is typed: a host that stops before
+                // it has seen it must not type it again.
+                if queue {
+                    ring.apply(
+                        id,
+                        Move::Unsee {
+                            key: key.clone(),
+                            cycle,
+                        },
+                    );
+                    if !self.save_unseen(&rings, &mut saved) {
+                        if let Some(ring) = rings.get_mut(id) {
+                            ring.apply(id, Move::Untyped);
+                        }
+                        eprintln!("agent-fleet host: {id}: not typed, it cannot be saved first");
+                        continue;
+                    }
+                }
+                let answer = herdr_call(&self.cfg.mux, "agent.prompt", params).await;
+                let Some(ring) = rings.get_mut(id) else {
+                    continue;
+                };
+                match answer {
+                    // A retransmit's id is on the screen already (its first ring): seeing it proves
+                    // nothing, so a retyped one counts as rung and waits for its `msg.read`.
+                    Ok(_)
+                        if queue
+                            && !again
+                            && self.queued_visible(&pane, id).await != Some(true) =>
+                    {
+                        bump(&self.n.ring_failures);
+                        eprintln!(
+                            "agent-fleet host: ALERT {id} to {}: typed into a busy pane, not seen in its input after {}s (or its screen was unreadable); left pending, not typed again",
+                            msg.to,
+                            QUEUE_CHECK.as_secs()
+                        );
+                    }
+                    // herdr may keep a Devin pane `working` throughout (#310): its doorbell in
+                    // the transcript is the delivery, never a second typing.
+                    Ok(_)
+                        if queue
+                            || self.saw_working(&pane, before).await
+                            || (devin && self.queued_visible(&pane, id).await == Some(true)) =>
+                    {
+                        // herdr's `working` after a ring may be only the typing's redraw: a
+                        // wedged codex pane flips back to `done` with no turn (#349). Recorded as
+                        // seen; still acked, so it stays unread and is retransmitted.
+                        let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
+                        let observed = if queue
+                            || (!no_turn.contains(to) && self.took_turn(to, kind, rung).await)
+                        {
+                            AgentState::Working
+                        } else {
+                            no_turn.insert(to.to_string());
+                            bump(&self.n.ring_failures);
+                            eprintln!(
+                                "agent-fleet host: {id} to {}: `working` seen but no `prompt` from its program in {}s; recorded as done",
+                                msg.to,
+                                PROMPT_WAIT.as_secs()
+                            );
+                            AgentState::Done
+                        };
+                        // Replaced while the ring was being confirmed: what was seen is
+                        // the new program's, and it is rung itself.
+                        if !self.still(&key) {
+                            continue;
+                        }
+                        let delivered = MsgDelivered {
+                            to: to.to_string(),
+                            observed,
+                            rung: Some(rung),
+                            attempts: Some(attempt),
+                            ack: true,
+                            session: None,
+                        };
+                        let how = format!("{} to {}", how(cycle), msg.to);
+                        self.deliver(ring, id, key, cycle, delivered, &how).await;
+                        self.save_unseen(&rings, &mut saved);
+                    }
+                    Ok(_) => {
+                        bump(&self.n.ring_failures);
+                        eprintln!(
+                            "agent-fleet host: {id}: prompted, but no `working` seen; will retry"
+                        )
+                    }
+                    Err(err) => {
+                        bump(&self.n.ring_failures);
+                        if queue && err.downcast_ref::<NotTaken>().is_none() {
+                            eprintln!(
+                                "agent-fleet host: {id}: {err}; herdr may have it, not typed again"
+                            );
+                        } else {
+                            eprintln!("agent-fleet host: {id}: {err}; will retry");
+                            if queue {
+                                ring.apply(id, Move::Untyped);
+                                self.save_unseen(&rings, &mut saved);
+                            }
+                        }
+                    }
+                }
+            }
+            self.save_unseen(&rings, &mut saved);
+        }
+    }
+
+    /// `agent`'s program left: every attempt made on it is an older one now.
+    pub(super) fn ended(&self, agent: &str) {
+        let mut inc = self.incarnations.lock().unwrap();
+        *inc.life.entry(agent.to_string()).or_default() += 1;
+        // What herdr was asked before this is about the program that left.
+        inc.asked.insert(agent.to_string(), Instant::now());
+    }
+
+    /// The attempt key of `to` as it is now.
+    pub(super) fn key_of(&self, to: &str) -> Key {
+        let inc = self.incarnations.lock().unwrap();
+        let life = inc.life.get(to).copied().unwrap_or(0);
+        Key {
+            to: to.to_string(),
+            session: inc
+                .session
+                .get(&(to.to_string(), life))
+                .cloned()
+                .unwrap_or_default(),
+            life,
+        }
+    }
+
+    /// herdr says `agent` runs `session`. Another one than it said before is another program.
+    /// The first one said names the attempts made before it, on disk at once: the loop may be
+    /// waiting on another ring, and the host may stop before it passes again.
+    ///
+    /// `asked`: when herdr was asked. `false`: a later answer, or a later end of the program,
+    /// was already heard.
+    pub(super) fn heard_session(&self, agent: &str, session: &str, asked: Instant) -> bool {
+        let mut inc = self.incarnations.lock().unwrap();
+        if inc.asked.get(agent).is_some_and(|t| *t > asked) {
+            return false;
+        }
+        inc.asked.insert(agent.to_string(), asked);
+        let mut life = inc.life.get(agent).copied().unwrap_or(0);
+        match inc.session.get(&(agent.to_string(), life)) {
+            Some(s) if s == session => return true,
+            Some(_) => {
+                inc.owed_up.insert(agent.to_string());
+                life += 1;
+                inc.life.insert(agent.to_string(), life);
+            }
+            None => {
+                let file = self.cfg.data_dir.join(UNSEEN);
+                let named = std::fs::read(&file).ok().and_then(|t| {
+                    let mut saved: BTreeMap<String, Saved> = serde_json::from_slice(&t).ok()?;
+                    let mut any = false;
+                    for (key, _, _) in saved.values_mut() {
+                        if key.to == agent && key.session.is_empty() {
+                            key.session = session.into();
+                            any = true;
+                        }
+                    }
+                    any.then_some(saved)
+                });
+                if let Some(saved) = named
+                    && let Err(e) = write_unseen(&self.cfg.data_dir, &saved)
+                {
+                    eprintln!("agent-fleet host: {UNSEEN}: {e}");
+                }
+            }
+        }
+        inc.session
+            .insert((agent.to_string(), life), session.into());
+        true
+    }
+
+    /// Writes the attempts not to be typed again (`Unseen`, `Delivered`), if they differ from
+    /// `saved`, the last bytes written. `false`: they are not on disk.
+    fn save_unseen(&self, rings: &HashMap<String, Ring>, saved: &mut Vec<u8>) -> bool {
+        // Held over the write: `heard_session` writes the same file.
+        let inc = self.incarnations.lock().unwrap();
+        let unseen: BTreeMap<String, Saved> = rings
+            .iter()
+            .filter_map(|(id, r)| match &r.state {
+                Delivery::Unseen { key, cycle } | Delivery::Delivered { key, cycle, .. } => {
+                    let report = match &r.state {
+                        Delivery::Delivered { ring, .. } => Some(ring.clone()),
+                        _ => None,
+                    };
+                    let mut key = key.clone();
+                    if key.session.is_empty()
+                        && let Some(s) = inc.session.get(&(key.to.clone(), key.life))
+                    {
+                        key.session = s.clone();
+                    }
+                    Some((id.clone(), (key, *cycle, report)))
+                }
+                _ => None,
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&unseen).unwrap_or_default();
+        if bytes == *saved {
+            return true;
+        }
+        match write_unseen(&self.cfg.data_dir, &unseen) {
+            Ok(()) => {
+                *saved = bytes;
+                true
+            }
+            Err(e) => {
+                eprintln!("agent-fleet host: {UNSEEN}: {e}");
+                false
+            }
+        }
+    }
+
+    /// Whether the recipient an attempt was made on is still the one there.
+    fn still(&self, key: &Key) -> bool {
+        self.key_of(&key.to).same(key)
+    }
+
+    /// The ring of `id` reached its recipient: owe the `msg.delivered` and write it.
+    async fn deliver(
+        &self,
+        ring: &mut Ring,
+        id: &str,
+        key: Key,
+        cycle: Option<u32>,
+        delivered: MsgDelivered,
+        how: &str,
+    ) {
+        let delivered = Move::Deliver {
+            key,
+            cycle,
+            ring: delivered,
+        };
+        if ring.apply(id, delivered) {
+            self.write_ring(ring, id, how).await;
+        }
+    }
+
+    /// Writes the `msg.delivered` a `Delivery::Delivered` owes.
+    async fn write_ring(&self, ring: &mut Ring, id: &str, how: &str) {
+        let Delivery::Delivered { ring: owed, .. } = &ring.state else {
+            return;
+        };
+        let mut owed = owed.clone();
+        // The log still has the session before the change: a stamp from it would mislead.
+        if self.owes_up(&owed.to) {
+            return;
+        }
+        owed.session = self.view().ok().and_then(|v| {
+            let a = v.state.agents.get(&owed.to)?;
+            Some(a.session.clone()).filter(|s| !s.is_empty())
+        });
+        // Checked after that read: a replacement is counted before its `agent.up` is written,
+        // so the session read is never one of a program this attempt was not made on.
+        if let Delivery::Delivered { key, .. } = &ring.state
+            && !self.still(key)
+        {
+            return;
+        }
+        let owed = Known::MsgDelivered(owed);
+        if self.publish(self.presence(owed).re(id)).await {
+            ring.apply(id, Move::Written(Instant::now()));
+            eprintln!("agent-fleet host: {how}: {id}");
+        } else {
+            eprintln!(
+                "agent-fleet host: {id}: {how} but msg.delivered was not written; will retry"
+            );
+        }
+    }
+
+    /// A doorbell already on the agent's screen: acknowledged, not retyped.
+    async fn ack_seen(&self, ring: &mut Ring, id: &str, key: Key, cycle: Option<u32>, to: &str) {
+        let delivered = MsgDelivered {
+            to: key.to.clone(),
+            observed: AgentState::Working,
+            rung: None,
+            attempts: Some(ring.attempts.max(1)),
+            ack: true,
+            session: None,
+        };
+        let how = format!("delivered to {to} (seen queued)");
+        self.deliver(ring, id, key, cycle, delivered, &how).await;
+    }
+
+    /// After a queued ring: whether the doorbell's event id shows on the agent's screen (its
+    /// input or queue area) `QUEUE_CHECK` later. Whitespace is dropped: the screen wraps lines.
+    /// This host's data dir.
+    fn paths(&self) -> crate::client::Paths {
+        crate::client::Paths {
+            dir: self.cfg.data_dir.clone(),
+        }
+    }
+
+    async fn queued_visible(&self, pane: &str, id: &str) -> Option<bool> {
+        tokio::time::sleep(QUEUE_CHECK).await;
+        crate::stuck::screen_of(self, pane)
+            .await
+            .map(|t| has_id(&t, id))
+    }
+
+    /// After a ring at `rung`: whether `to`'s program (`kind`) reported the turn it started
+    /// (`prompt`), waiting up to `PROMPT_WAIT`. Only an agent whose program has reported a
+    /// `prompt` under that name before is asked — a pane's name outlives a program swapped in
+    /// it; for any other, herdr's `working` stays the proof.
+    async fn took_turn(&self, to: &str, kind: Option<&str>, rung: DateTime<Utc>) -> bool {
+        let Some(kind) = kind else {
+            return true;
+        };
+        let prompt = |e: &Event| {
+            matches!(&e.body, Body::Known(Known::AgentSignal(d))
+                if d.agent == to && d.signal == "prompt" && d.program == kind)
+        };
+        let seen = |after: bool| {
+            self.view().is_ok_and(|v| {
+                v.events
+                    .iter()
+                    .rev()
+                    .any(|e| prompt(e) && (e.ts >= rung) == after)
+            })
+        };
+        if !seen(false) {
+            return true;
+        }
+        let deadline = Instant::now() + PROMPT_WAIT;
+        loop {
+            if seen(true) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
+    async fn saw_working(&self, pane: &str, before: u64) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let next = self.seen.notified();
+            let now = self.panes.read().running(pane).map(|l| l.working);
+            if now.is_some_and(|n| n > before) {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, next).await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+/// One tell's ring on this host: the state, written by `apply` alone, and its counters.
+#[derive(Default)]
+struct Ring {
+    state: Delivery,
+    /// Ring attempts so far, for `msg.delivered.attempts`.
+    attempts: u32,
+    /// The last typing tried: one per `RETRY_AFTER`.
+    tried: Option<Instant>,
+}
+
+impl Ring {
+    /// Moves, or changes nothing: a move `tell::next_delivery` does not list is refused.
+    fn apply(&mut self, id: &str, event: Move) -> bool {
+        let next = next_delivery(&self.state, &event);
+        if let Some(state) = next {
+            self.state = state;
+            return true;
+        }
+        // `Aim` at the attempt under way, and a second `Block`, are no-ops by design.
+        if !matches!(event, Move::Aim { .. } | Move::Block) {
+            eprintln!(
+                "agent-fleet host: {id}: refused {event:?} in {:?}",
+                self.state
+            );
+        }
+        false
+    }
+}
+
+fn how(cycle: Option<u32>) -> &'static str {
+    if cycle.is_some() {
+        "retransmitted"
+    } else {
+        "delivered"
+    }
+}
+
+/// What a restart must not forget: the tells in a pane's input, seen or not. Typing one again
+/// would show it twice. Each loads as `Delivery::Unseen`, or as `Delivery::Delivered` while its
+/// report is owed.
+const UNSEEN: &str = "unseen-rings.json";
+
+fn load_unseen(dir: &Path) -> HashMap<String, Ring> {
+    let text = match std::fs::read_to_string(dir.join(UNSEEN)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            eprintln!("agent-fleet host: {UNSEEN}: {e}");
+            return HashMap::new();
+        }
+    };
+    let saved: HashMap<String, Saved> = serde_json::from_str(&text).unwrap_or_else(|e| {
+        eprintln!("agent-fleet host: {UNSEEN}: {e}");
+        HashMap::new()
+    });
+    saved
+        .into_iter()
+        .map(|(id, (key, cycle, report))| {
+            let ring = Ring {
+                state: match report {
+                    Some(ring) => Delivery::Delivered {
+                        key,
+                        cycle,
+                        ring,
+                        written: None,
+                    },
+                    None => Delivery::Unseen { key, cycle },
+                },
+                ..Ring::default()
+            };
+            (id, ring)
+        })
+        .collect()
+}
+
+/// An attempt on disk: its key, the fold's ring count it answers, and the report owed.
+type Saved = (Key, Option<u32>, Option<MsgDelivered>);
+
+fn write_unseen(dir: &Path, unseen: &BTreeMap<String, Saved>) -> std::io::Result<()> {
+    let tmp = dir.join(format!(".{UNSEEN}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec(unseen)?)?;
+    std::fs::rename(&tmp, dir.join(UNSEEN))
+}
+
+/// The id of the dead letter (or digest) handing over the tells `ids`: a ULID made from the whole
+/// set, the earliest id's time and a stable hash (FNV-1a, the same on every host) of the sorted
+/// ids. The same set handed over twice is the same event, which the hub keeps once; a larger set is
+/// a new one.
+pub(crate) fn dead_letter_id(ids: &[String]) -> String {
+    let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let fnv = |seed: u64| {
+        sorted.iter().fold(seed, |h, id| {
+            id.bytes()
+                .chain(*b"\n")
+                .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+        })
+    };
+    let random = (u128::from(fnv(0xcbf2_9ce4_8422_2325)) << 64
+        | u128::from(fnv(0x6c62_272e_07bb_0142)))
+        & ((1u128 << 80) - 1);
+    let ms = sorted
+        .first()
+        .and_then(|id| ulid::Ulid::from_string(id).ok())
+        .map_or(0, |u| u.timestamp_ms());
+    ulid::Ulid::from_parts(ms, random).to_string()
+}
+
+/// Leaves a doorbell at `file` in a pane's mailbox, whole or not at all: written aside, then renamed.
+fn post_mail(file: &Path, text: &str) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, file)
+}
+
+/// `hook mail`: takes every doorbell in `mailbox`, oldest first (ids are ULIDs), as the text the
+/// agent is given; `None` with none. Each is renamed before it is read, so this and the host taking
+/// it back (`remove_file`) never both have it: whichever moves it first does.
+pub(crate) fn take_mail(mailbox: &Path) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(mailbox)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    let rings: Vec<String> = names
+        .iter()
+        .filter_map(|n| {
+            let (file, taken) = (mailbox.join(n), mailbox.join(format!(".{n}.taken")));
+            std::fs::rename(&file, &taken).ok()?;
+            match std::fs::read_to_string(&taken) {
+                Ok(text) => {
+                    let _ = std::fs::remove_file(&taken);
+                    Some(text)
+                }
+                // Put back: the host sees it still there and does not count it delivered.
+                Err(err) => {
+                    eprintln!("agent-fleet: mailbox {n}: {err}");
+                    let _ = std::fs::rename(&taken, &file);
+                    None
+                }
+            }
+        })
+        .collect();
+    (!rings.is_empty()).then(|| {
+        format!(
+            "agent-fleet: tells sent to you while you worked. Run `agent-fleet read` now and act on them:\n{}",
+            rings.join("\n")
+        )
+    })
+}
+
+/// `hook mail`'s output, the JSON line for the harness, from the environment `var` reads: only in a
+/// herdr pane, and never under Claude Code (`CLAUDECODE`), which no mailbox is for (a `claude -p`
+/// a busy Devin runs inherits its pane). herdr is asked for the pane's agent only when the pane
+/// has mail, within a second, so a tool call without mail costs two directory reads.
+pub(crate) async fn mail_hook(
+    paths: &crate::client::Paths,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if var("HERDR_ENV").as_deref() != Some("1") || var("CLAUDECODE").is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let pane = var("HERDR_PANE_ID")?;
+    let any = paths.mailbox(&pane, "x");
+    let has_mail = std::fs::read_dir(any.parent()?).ok()?.flatten().any(|d| {
+        std::fs::read_dir(d.path()).is_ok_and(|mut f| {
+            f.any(|e| e.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with('.')))
+        })
+    });
+    if !has_mail {
+        return None;
+    }
+    let sock = var("HERDR_SOCKET_PATH")?;
+    let got = tokio::time::timeout(
+        Duration::from_secs(1),
+        herdr_call(
+            &crate::mux::Mux::herdr(sock),
+            "agent.get",
+            json!({ "target": pane }),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    // Named as the host names it (`agent_up`): herdr's name, else the pane id.
+    let name = got["agent"]["name"].as_str().unwrap_or(&pane);
+    let text = take_mail(&paths.mailbox(&pane, name))?;
+    let out = json!({ "hookSpecificOutput": {
+        "hookEventName": "PostToolUse", "additionalContext": text } });
+    Some(out.to_string())
+}
+
+/// Deliveries after which an unread tell is rung no more (about 2 h 15 min of retransmits): an
+/// agent that never runs `agent-fleet read` is not typed into all day. It stays unread on the board.
+pub(crate) const MAX_RINGS: u32 = 6;
+
+/// How long a delivered tell waits for its `msg.read` after its `rings`-th delivery before it is
+/// rung again: 5 min, doubling, at most an hour.
+pub(crate) fn retransmit_after(rings: u32) -> chrono::Duration {
+    let first = chrono::Duration::minutes(5);
+    (first * 2i32.saturating_pow(rings.saturating_sub(1))).min(chrono::Duration::hours(1))
+}
+
+/// Whether the doorbell's event `id` shows in `screen`; whitespace is dropped, the screen wraps.
+fn has_id(screen: &str, id: &str) -> bool {
+    screen.split_whitespace().collect::<String>().contains(id)
+}
+
+/// The text typed into the agent. The `[agent-fleet …]` prefix marks it as machine-sent, never a human turn.
+pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, id: &str) -> String {
+    format!(
+        "[agent-fleet {}→{}] {kind} {reference}: {text} (event {id}; ack: agent-fleet read)",
+        short(from),
+        short(to)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::tests::{
+        DIALOG, FakeHerdr, agent_info, break_writes, coordinator_role, devin_screen, fake_host,
+        host_on_fake, host_on_fake_msg, host_on_fake_prog, host_with_delivered,
+        host_with_delivered_kind, observed, tell, types, until,
+    };
+
+    #[test]
+    fn doorbell_is_prefixed() {
+        let d = doorbell(
+            "agent:h/s/lead",
+            "agent:h/s/impl",
+            "REVIEW",
+            "task:p/7",
+            "please look",
+            "01ABC",
+        );
+        assert_eq!(
+            d,
+            "[agent-fleet lead→impl] REVIEW task:p/7: please look (event 01ABC; ack: agent-fleet read)"
+        );
+    }
+
+    /// A relayed tell to `coordinator`, as another agent writes it, timestamped `at`.
+    fn relay_to_coordinator(kind: &str, text: &str, at: chrono::DateTime<chrono::Utc>) -> Event {
+        let mut tell = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/worker".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: COORDINATOR.into(),
+                kind: kind.into(),
+                reference: "owner/repo#1".into(),
+                text: text.into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        tell.ts = at;
+        tell
+    }
+
+    async fn host_with_delivered_prog(
+        dir: &Path,
+        status: &str,
+        ago_min: i64,
+        rings: u32,
+        read: bool,
+        program: &str,
+        managed: bool,
+    ) -> (Arc<Host>, Arc<FakeHerdr>) {
+        host_with_delivered_kind(dir, status, ago_min, rings, read, program, managed, "ASK").await
+    }
+
+    /// #504: a tell typed once into an agent that then restarts is rung to the new one.
+    #[tokio::test]
+    async fn an_unseen_ring_is_typed_again_to_a_restarted_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        host.agent_down("w:1", "agent left the pane").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        fake.set("idle").await;
+        host.agent_up("w:1", &info).await;
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+    }
+
+    /// #504: a host restart does not type an unseen ring a second time.
+    #[tokio::test]
+    async fn an_unseen_ring_is_not_typed_again_after_a_host_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        first.abort();
+        let _ = first.await;
+        fake.set("idle").await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+    }
+
+    /// #504: a host that stops between herdr taking a queued ring and seeing it on the screen
+    /// does not type it again.
+    #[tokio::test]
+    async fn a_restart_during_the_queued_check_does_not_type_the_ring_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        first.abort();
+        let _ = first.await;
+        fake.set("idle").await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+    }
+
+    /// #504: a refused queued ring is not left on disk as typed: a restart would never ring it.
+    #[tokio::test]
+    async fn a_refused_queued_ring_is_not_saved_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        *fake.refuse.lock().unwrap() = true;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let saved = std::fs::read_to_string(dir.path().join(UNSEEN)).unwrap();
+        assert_eq!(saved, "{}");
+    }
+
+    /// A fake host and its delivery loop with one tell to `a`; `echo`: the screen shows it.
+    async fn ringing(dir: &Path, echo: bool) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let (host, fake, _) = fake_host(dir, "working", "claude", ("> ", echo)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        (host, fake)
+    }
+
+    /// #504: the pane changes hands while the screen is read: nothing is typed into it.
+    #[tokio::test]
+    async fn a_queued_ring_is_not_typed_into_the_panes_next_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = ringing(dir.path(), true).await;
+        *fake.delay.lock().unwrap() = 1000;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.reads.lock().unwrap().is_empty()).await);
+        host.agent_down("w:1", "agent left the pane").await;
+        let other = json!({ "name": "b", "agent": "claude", "agent_status": "working" });
+        host.agent_up("w:1", &other).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    /// #504: a ring seen but not reported is still not typed again after a restart.
+    #[tokio::test]
+    async fn an_unreported_delivery_is_not_typed_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = ringing(dir.path(), true).await;
+        // Neither the hub nor the spool takes a write.
+        let _ = std::fs::remove_file(dir.path().join("spool.jsonl"));
+        std::fs::create_dir(dir.path().join("spool.jsonl")).unwrap();
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        // One more pass, which saves what the loop holds now.
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        first.abort();
+        let _ = first.await;
+        assert!(observed(&host).is_empty(), "the report was written");
+        *fake.screen.lock().unwrap() = "> ".into();
+        fake.set("idle").await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+    }
+
+    /// #504: a pane seen back at its shell ends the program its ring was typed into.
+    #[tokio::test]
+    async fn a_program_started_after_the_inventory_saw_a_shell_is_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = ringing(dir.path(), false).await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "name": "a", "agent": null })];
+        host.inventory().await.unwrap();
+        fake.set("idle").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+    }
+
+    /// #504: a row of an older `agent.list` does not bring an older session back.
+    #[tokio::test]
+    async fn a_stale_list_row_does_not_change_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        host.agent_up("w:2", &agent_info("b", "idle", "1")).await;
+        let row = |pane: &str, name: &str| {
+            let mut info = agent_info(name, "idle", "1");
+            info["pane_id"] = json!(pane);
+            info
+        };
+        *fake.list.lock().unwrap() = vec![row("w:1", "a"), row("w:2", "b")];
+        *fake.delay.lock().unwrap() = 500;
+        let h = host.clone();
+        let scan = tokio::spawn(async move { h.pane_shells().await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        host.agent_up("w:2", &agent_info("b", "idle", "2")).await;
+        scan.await.unwrap().unwrap();
+        assert_eq!(host.key_of("agent:h/s/b").session, "2");
+    }
+
+    /// #548: the coordinator role moves while the screen is read: the old holder is not typed to.
+    #[tokio::test]
+    async fn a_queued_ring_is_not_typed_to_a_holder_that_handed_the_role_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let other = json!({ "name": "b", "agent": "claude", "agent_status": "blocked" });
+        host.agent_up("w:2", &other).await;
+        // BLOCKED goes direct; any other kind would wait out the root digest (#812).
+        let mut told = tell("BLOCKED");
+        let Known::MsgSent(m) = &mut told.body else {
+            unreachable!()
+        };
+        m.to = COORDINATOR.into();
+        for e in [coordinator_role("agent:h/s/a"), told] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        *fake.delay.lock().unwrap() = 1000;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.reads.lock().unwrap().is_empty()).await);
+        let mut moved = coordinator_role("agent:h/s/b").into_event();
+        moved.ts += chrono::Duration::seconds(1);
+        host.replica.lock().unwrap().append(&moved).unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    /// #548: a queued retransmit is written down before it is typed, like a first ring.
+    #[tokio::test]
+    async fn a_queued_retransmit_is_saved_before_it_is_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) = host_with_delivered(dir.path(), "working", 30, 1, false).await;
+        *fake.hangup.lock().unwrap() = true;
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let saved = std::fs::read_to_string(dir.path().join(UNSEEN)).unwrap();
+        assert_ne!(saved, "{}");
+    }
+
+    /// #548: a report owed at a restart is still written.
+    #[tokio::test]
+    async fn an_owed_report_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = ringing(dir.path(), true).await;
+        break_writes(dir.path(), true);
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        first.abort();
+        let _ = first.await;
+        break_writes(dir.path(), false);
+        *fake.screen.lock().unwrap() = "> ".into();
+        fake.set("idle").await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !observed(&host).is_empty()).await);
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+    }
+
+    /// #548: a list read before a sessionless replacement does not name the replacement.
+    #[tokio::test]
+    async fn a_row_older_than_a_restart_does_not_name_the_new_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let asked = Instant::now();
+        host.agent_down("w:1", "agent left the pane").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        let row = agent_info("a", "idle", "1");
+        host.note_session("agent:h/s/a", "w:1", &row, asked);
+        assert_eq!(host.key_of("agent:h/s/a").session, "");
+    }
+
+    /// #504: what was typed to the old holder of a role says nothing about the new one, whose
+    /// report the fold alone accepts.
+    #[tokio::test]
+    async fn a_new_role_holder_is_rung_after_a_ring_to_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        let other = json!({ "name": "b", "agent": "claude", "agent_status": "blocked" });
+        host.agent_up("w:2", &other).await;
+        // BLOCKED goes direct; any other kind would wait out the root digest (#812).
+        let mut told = tell("BLOCKED");
+        let Known::MsgSent(m) = &mut told.body else {
+            unreachable!()
+        };
+        m.to = COORDINATOR.into();
+        for e in [coordinator_role("agent:h/s/a"), told] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        fake.set("idle").await;
+        host.agent_up(
+            "w:2",
+            &json!({ "name": "b", "agent": "claude", "agent_status": "idle" }),
+        )
+        .await;
+        let mut moved = coordinator_role("agent:h/s/b").into_event();
+        moved.ts += chrono::Duration::seconds(1);
+        host.replica.lock().unwrap().append(&moved).unwrap();
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+    }
+
+    /// #548: an old report rung to the last holder still rings the next one, which no digest
+    /// would tell.
+    #[tokio::test]
+    async fn a_stale_report_rings_the_next_holder_of_the_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let other = json!({ "name": "b", "agent": "claude", "agent_status": "working" });
+        host.agent_up("w:2", &other).await;
+        let mut told = tell("MERGED");
+        told.ts -= chrono::Duration::hours(7);
+        let Known::MsgSent(m) = &mut told.body else {
+            unreachable!()
+        };
+        m.to = COORDINATOR.into();
+        let id = told.id.clone();
+        let mut rung = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+            }),
+        )
+        .re(&id);
+        rung.ts = chrono::Utc::now() - chrono::Duration::hours(1);
+        let mut moved = coordinator_role("agent:h/s/b").into_event();
+        moved.ts += chrono::Duration::seconds(1);
+        for e in [
+            coordinator_role("agent:h/s/a").into_event(),
+            told.into_event(),
+            rung.into_event(),
+            moved,
+        ] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+    }
+
+    /// A queued ring herdr took without answering, on a host whose loop then runs `idle`.
+    #[tokio::test]
+    async fn a_ring_herdr_did_not_answer_for_is_not_typed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        *fake.hangup.lock().unwrap() = true;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        first.abort();
+        let _ = first.await;
+        *fake.hangup.lock().unwrap() = false;
+        fake.set("idle").await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+    }
+
+    /// #504: a queued ring that cannot be written down first is not typed.
+    #[tokio::test]
+    async fn a_queued_ring_that_cannot_be_saved_is_not_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(format!(".{UNSEEN}.tmp"))).unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", true)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 0);
+        drop(host);
+    }
+
+    /// #504: a report owed for one program is not published as its replacement's.
+    #[tokio::test]
+    async fn an_owed_ring_is_not_written_for_a_replaced_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let a = "agent:h/s/a";
+        let mut ring = Ring {
+            state: Delivery::Delivered {
+                key: host.key_of(a),
+                cycle: None,
+                ring: MsgDelivered {
+                    to: a.into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: Some(1),
+                    ack: true,
+                    session: None,
+                },
+                written: None,
+            },
+            ..Ring::default()
+        };
+        host.agent_down("w:1", "agent left the pane").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        host.write_ring(&mut ring, "t", "test").await;
+        assert!(observed(&host).is_empty());
+    }
+
+    /// Rings `a`, whose session herdr has not said, unseen; then herdr says `1`, then `2` (a
+    /// replacement), before the loop passes again. `restart`: the host restarts in between.
+    async fn unidentified_then_replaced(restart: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        if restart {
+            first.abort();
+            let _ = first.await;
+        }
+        fake.set("idle").await;
+        for session in ["1", "2"] {
+            let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle",
+                "agent_session": { "value": session } });
+            host.agent_up("w:1", &info).await;
+        }
+        if restart {
+            tokio::spawn(host.clone().delivery_loop());
+        }
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+    }
+
+    #[tokio::test]
+    async fn an_unidentified_attempt_is_not_taken_over_by_a_later_session() {
+        unidentified_then_replaced(false).await;
+    }
+
+    #[tokio::test]
+    async fn an_unidentified_attempt_keeps_its_first_session_across_a_restart() {
+        unidentified_then_replaced(true).await;
+    }
+
+    /// #504: the program is replaced while its ring is being confirmed: the old ring proves
+    /// nothing about the new one, which is rung itself.
+    #[tokio::test]
+    async fn a_ring_confirmed_after_the_agent_restarted_is_not_its_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", true)).await;
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        host.agent_down("w:1", "agent left the pane").await;
+        fake.set("idle").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        *fake.echo.lock().unwrap() = false;
+        host.agent_up("w:1", &info).await;
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        assert!(observed(&host).is_empty(), "{:?}", observed(&host));
+    }
+
+    /// #504: the old coordinator's hook took the doorbell; the new holder never saw it.
+    #[tokio::test]
+    async fn a_mailbox_take_by_the_old_role_holder_is_not_a_delivery_to_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
+        let other = json!({ "name": "b", "agent": "devin", "agent_status": "working" });
+        host.agent_up("w:2", &other).await;
+        for e in [
+            coordinator_role("agent:h/s/a").into_event(),
+            relay_to_coordinator("ASK", "hi", chrono::Utc::now()),
+        ] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| has_mail(dir.path())).await);
+        let mailbox = crate::client::Paths {
+            dir: dir.path().into(),
+        }
+        .mailbox("w:1", "a");
+        assert!(take_mail(&mailbox).is_some(), "a's hook takes it");
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role("agent:h/s/b").into_event())
+            .unwrap();
+        host.wake.notify_one();
+        let to_b = crate::client::Paths {
+            dir: dir.path().into(),
+        }
+        .mailbox("w:2", "b");
+        assert!(
+            until(|| std::fs::read_dir(&to_b).is_ok_and(|d| d.count() > 0)).await,
+            "posted to the new holder"
+        );
+        assert_eq!(delivered_count(&host), 0);
+    }
+
+    fn delivered_count(host: &Host) -> usize {
+        types(host).iter().filter(|t| *t == "msg.delivered").count()
+    }
+
+    #[tokio::test]
+    async fn an_unread_tell_is_retransmitted_after_its_backoff_and_a_read_one_never_is() {
+        // Delivered 6 min ago, once: past the 5 min first backoff. Idle, so rung as a new turn.
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = host_with_delivered(dir.path(), "idle", 6, 1, false).await;
+        for _ in 0..200 {
+            if !fake.prompts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        fake.set("working").await;
+        for _ in 0..200 {
+            if delivered_count(&host) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("agent-fleet read"), "{prompts:?}");
+        assert_eq!(
+            delivered_count(&host),
+            2,
+            "the retransmit is a second msg.delivered"
+        );
+
+        // #803: a calm kind is retransmitted once, then rests unread.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) =
+            host_with_delivered_kind(dir.path(), "idle", 50, 2, false, "claude", true, "INFO")
+                .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) =
+            host_with_delivered_kind(dir.path(), "idle", 6, 1, false, "claude", true, "INFO").await;
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "its one retransmit"
+        );
+
+        // Read: never retransmitted, however long ago it was delivered, busy or not.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) = host_with_delivered(dir.path(), "working", 50, 1, true).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+
+        // Rung MAX_RINGS times: left unread, never typed again.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) = host_with_delivered(dir.path(), "idle", 120, MAX_RINGS, false).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+
+        // Twice delivered, the last 6 min ago: the backoff is now 10 min, so not yet.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) = host_with_delivered(dir.path(), "idle", 6, 2, false).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    /// #460: an agent stopped on its account cannot read; its unread tell is not typed again
+    /// until it works.
+    #[tokio::test]
+    async fn an_agent_stopped_on_its_account_is_not_rung_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = host_with_delivered(dir.path(), "idle", 6, 1, false).await;
+        // The loop has not run yet (one thread, no await since its spawn).
+        let sig = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentSignal(AgentSignal {
+                agent: "agent:h/s/a".into(),
+                program: "claude".into(),
+                signal: "account".into(),
+                detail: Some("authentication_failed".into()),
+            }),
+        )
+        .into_event();
+        host.replica.lock().unwrap().append(&sig).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unmanaged_pane_is_never_re_rung() {
+        // a is `agent.up` only — no spawn record, no role: its tell's first ring was the
+        // named delivery; the fleet never re-rings it on its own.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) =
+            host_with_delivered_prog(dir.path(), "idle", 6, 1, false, "claude", false).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_busy_claude_agent_gets_an_unread_tell_retyped_though_its_old_ring_is_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = host_with_delivered(dir.path(), "working", 6, 1, false).await;
+        for _ in 0..200 {
+            if delivered_count(&host) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        assert_eq!(delivered_count(&host), 2);
+    }
+
+    #[test]
+    fn a_hand_over_id_is_the_same_for_the_same_set_and_new_for_a_larger_one() {
+        let (a, b, c) = (
+            ulid::Ulid::new().to_string(),
+            ulid::Ulid::new().to_string(),
+            ulid::Ulid::new().to_string(),
+        );
+        let ab = dead_letter_id(&[a.clone(), b.clone()]);
+        assert_eq!(ab, dead_letter_id(&[b.clone(), a.clone()]), "any order");
+        assert_ne!(
+            ab,
+            dead_letter_id(&[a.clone(), b.clone(), c]),
+            "a larger set is a new event"
+        );
+        assert_ne!(ab, dead_letter_id(std::slice::from_ref(&a)));
+        assert!(ulid::Ulid::from_string(&ab).is_ok());
+        let first = ulid::Ulid::from_string(&a).unwrap().timestamp_ms();
+        assert_eq!(ulid::Ulid::from_string(&ab).unwrap().timestamp_ms(), first);
+        // Pinned: every host, every build, computes the same id.
+        assert_eq!(
+            dead_letter_id(&["01M7TX00000000000000000000".into()]),
+            "01M7TX0000HT0BP7S8N0Q4DNT9"
+        );
+    }
+
+    #[test]
+    fn retransmits_back_off_from_five_minutes_doubling_to_an_hour() {
+        let m = chrono::Duration::minutes;
+        let got: Vec<_> = (1..=6).map(retransmit_after).collect();
+        assert_eq!(got, vec![m(5), m(10), m(20), m(40), m(60), m(60)]);
+    }
+
+    #[tokio::test]
+    async fn an_idle_agent_is_rung_once_and_delivery_follows_logged_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        let delivered = || types(&host).contains(&"msg.delivered".to_string());
+        for _ in 0..200 {
+            if !fake.prompts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Prompted, but the agent has not turned working: no delivery may be claimed yet.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!delivered(), "delivered before working was observed");
+        fake.set("working").await;
+        for _ in 0..200 {
+            if delivered() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let t = types(&host);
+        let working = t
+            .iter()
+            .position(|t| t == "agent.state")
+            .expect("working logged");
+        let delivered = t
+            .iter()
+            .position(|t| t == "msg.delivered")
+            .expect("delivered");
+        assert!(working < delivered, "{t:?}");
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].starts_with("[agent-fleet lead→a] FYI x: hi"),
+            "{prompts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_status_report_that_waited_out_a_reconnect_goes_to_the_coordinator_in_a_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake_msg(dir.path(), "idle", "MERGED", 20).await;
+        let digests = || {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Known(Known::MsgSent(m)) if m.kind == "DEADLETTER" => Some(m),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..200 {
+            if !digests().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        for _ in 0..3 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let got = digests();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0]
+                .text
+                .starts_with("1 status report unread over 6 h:\n- 20h"),
+            "{}",
+            got[0].text
+        );
+        assert_eq!(got[0].closes.len(), 1);
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "a 20 h old MERGED rang"
+        );
+        assert!(
+            !types(&host).contains(&"msg.delivered".to_string()),
+            "nothing is closed unrung"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_tell_goes_to_the_coordinator_once_and_is_never_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake_msg(dir.path(), "idle", "ASK", 25).await;
+        let dead = || {
+            let log = host.replica.lock().unwrap().all().unwrap();
+            log.into_iter()
+                .filter(
+                    |e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "DEADLETTER"),
+                )
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..200 {
+            if !dead().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // More passes: it is handed over once, never again.
+        for _ in 0..3 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let got = dead();
+        assert_eq!(got.len(), 1, "{got:?}");
+        let Body::Known(Known::MsgSent(m)) = &got[0].body else {
+            unreachable!()
+        };
+        assert_eq!(m.to, "coordinator");
+        assert!(m.text.contains("from agent:h/s/lead to agent:h/s/a") && m.text.ends_with("] hi"));
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "an expired tell is never rung"
+        );
+        let view = host.view().unwrap();
+        assert!(
+            view.state.msgs().values().all(|m| m.kind == "DEADLETTER"),
+            "the original is closed"
+        );
+        // A replay of the same hand-over is the same event: the hub keeps one.
+        let orig = got[0].re.clone().unwrap();
+        assert_eq!(dead_letter_id(&[orig]), got[0].id);
+    }
+
+    /// `a`'s codex hook reporting `signal`, `ago` before now.
+    fn codex_signal(signal: &str, ago: chrono::Duration) -> Event {
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            },
+            "p",
+            Known::AgentSignal(AgentSignal {
+                agent: "agent:h/s/a".into(),
+                program: "codex".into(),
+                signal: signal.into(),
+                detail: None,
+            }),
+        )
+        .into_event();
+        e.ts -= ago;
+        e
+    }
+
+    /// Rings a `done` codex pane whose hook has reported a prompt before; the ring draws a
+    /// `working` blip, then `prompted` says whether codex reports the turn. The recorded
+    /// `observed` state of the delivery.
+    async fn ring_codex(dir: &Path, prompted: bool) -> (Arc<Host>, Vec<AgentState>) {
+        let (host, fake, _) = fake_host(dir, "done", "codex", ("> ", false)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&codex_signal("prompt", chrono::Duration::hours(1)))
+            .unwrap();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        for _ in 0..200 {
+            if !fake.prompts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        fake.set("working").await;
+        if prompted {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&codex_signal("prompt", chrono::Duration::zero()))
+                .unwrap();
+        }
+        fake.set("done").await;
+        for _ in 0..200 {
+            if delivered_count(&host) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let got = observed(&host);
+        (host, got)
+    }
+
+    #[tokio::test]
+    async fn a_codex_ring_without_its_prompt_signal_is_recorded_as_seen_done() {
+        // #349: a wedged codex pane flips `working` for a second at each ring and takes no
+        // turn. Its hook's `prompt` is the proof; without it the record says what was seen.
+        let dir = tempfile::tempdir().unwrap();
+        let (host, got) = ring_codex(dir.path(), false).await;
+        assert_eq!(got, vec![AgentState::Done]);
+        assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 1);
+        // Still an acked delivery: unread, retransmitted on the usual backoff.
+        assert_eq!(host.view().unwrap().state.unread().len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let (host, got) = ring_codex(dir.path(), true).await;
+        assert_eq!(got, vec![AgentState::Working]);
+        assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn another_programs_old_prompt_proves_no_hook_for_the_agent_now_in_the_pane() {
+        // A pane's name outlives a program swapped in it: claude's prompts under the name say
+        // nothing of the codex now there, so herdr's `working` stays the proof.
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "done", "codex", ("> ", false)).await;
+        let mut old = codex_signal("prompt", chrono::Duration::hours(1));
+        if let Body::Known(Known::AgentSignal(d)) = &mut old.body {
+            d.program = "claude".into();
+        }
+        host.replica.lock().unwrap().append(&old).unwrap();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        for _ in 0..200 {
+            if !fake.prompts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        fake.set("working").await;
+        for _ in 0..200 {
+            if delivered_count(&host) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(observed(&host), vec![AgentState::Working]);
+        assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_busy_claude_agent_gets_the_tell_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake_msg(dir.path(), "working", "OK", 0).await;
+        for _ in 0..200 {
+            if types(&host).contains(&"msg.delivered".to_string()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        assert!(types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_busy_claude_agents_screen_is_read_by_pane_not_by_name() {
+        // A name can be missing or shared across herdr sessions; the pane is the one agent.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", true)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let reads = fake.reads.lock().unwrap().clone();
+        assert!(!reads.is_empty(), "the screen was read");
+        assert!(reads.iter().all(|t| t == "w:1"), "{reads:?}");
+    }
+
+    #[tokio::test]
+    async fn a_busy_claude_agent_on_a_dialog_is_not_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", (DIALOG, true)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed over a dialog"
+        );
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    /// #823: herdr reported `idle` with an `AskUserQuestion` dialog still up, and the ring was
+    /// typed as the human's answer.
+    #[tokio::test]
+    async fn an_idle_agent_on_a_dialog_is_not_rung_until_it_closes() {
+        not_rung_over_a_dialog_until_it_closes("idle").await;
+    }
+
+    #[tokio::test]
+    async fn a_done_agent_on_a_dialog_is_not_rung_until_it_closes() {
+        not_rung_over_a_dialog_until_it_closes("done").await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_agent_whose_screen_cannot_be_read_is_not_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        *fake.unreadable.lock().unwrap() = true;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.reads.lock().unwrap().is_empty()).await,
+            "read"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed unread");
+        assert!(fake.keys.lock().unwrap().is_empty(), "keys sent unread");
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    async fn not_rung_over_a_dialog_until_it_closes(status: &str) {
+        const QUESTION: &str = "Which base?\n❯ 1. main\n  2. dev\n  3. Type something.\n\nEnter to select · ↑/↓ to navigate · Esc to cancel";
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), status, "OK", 0, "claude", (QUESTION, true)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed into a dialog"
+        );
+        assert!(
+            fake.keys.lock().unwrap().is_empty(),
+            "keys sent to a dialog"
+        );
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        // The dialog closes: the ring is typed, once.
+        *fake.screen.lock().unwrap() = "> ".into();
+        tokio::time::sleep(RETRY_AFTER).await;
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_queued_ring_that_never_shows_in_the_input_is_left_undelivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "it was typed once");
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_unseen_queued_ring_is_never_typed_twice_and_is_acked_once_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        // Past RETRY_AFTER, still unseen: no second typing.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "never typed twice");
+        // The text turns up on the screen (a slow redraw): acknowledged without typing again.
+        let typed = fake.prompts.lock().unwrap()[0].clone();
+        *fake.screen.lock().unwrap() = format!("> {typed}");
+        for _ in 0..200 {
+            if types(&host).contains(&"msg.delivered".to_string()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(types(&host).contains(&"msg.delivered".to_string()));
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unseen_queued_ring_is_not_typed_again_when_the_agent_turns_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        fake.set("idle").await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            fake.prompts.lock().unwrap().len(),
+            1,
+            "typed again after idle"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_doorbell_in_a_devin_transcript_is_delivered_once_with_no_working_seen() {
+        // herdr stays `working`, so no state change ever proves the ring: the screen does.
+        let dir = tempfile::tempdir().unwrap();
+        let idle = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&idle, true)).await;
+        host.program_screens(&host.view().unwrap().state).await;
+        host.wake.notify_one();
+        let delivered = || types(&host).contains(&"msg.delivered".to_string());
+        let mut ok = false;
+        for _ in 0..300 {
+            if delivered() {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ok, "delivered off the transcript");
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
+    }
+
+    #[tokio::test]
+    async fn a_busy_agent_is_not_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 1, "devin", ("> ", true)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_busy_agent_that_cannot_queue_gets_the_tell_at_its_next_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("> ", true)).await;
+        let mailbox = crate::client::Paths {
+            dir: dir.path().into(),
+        }
+        .mailbox("w:1", "a");
+        let posted = || std::fs::read_dir(&mailbox).is_ok_and(|d| d.count() > 0);
+        assert!(until(posted).await, "posted to the pane's mailbox");
+        assert!(fake.prompts.lock().unwrap().is_empty(), "never typed");
+        assert_eq!(delivered_count(&host), 0, "not delivered until taken");
+        // `hook mail` at the agent's next tool call takes it: that is the delivery.
+        let got = take_mail(&mailbox).unwrap();
+        assert!(
+            got.contains("[agent-fleet lead→a] OK x: hi") && got.contains("ack: agent-fleet read"),
+            "{got}"
+        );
+        assert!(take_mail(&mailbox).is_none(), "taken once");
+        host.wake.notify_one();
+        assert!(until(|| delivered_count(&host) == 1).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(delivered_count(&host), 1, "delivered once");
+        assert!(take_mail(&mailbox).is_none(), "never posted again");
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_tell_not_taken_is_rung_once_the_agent_turns_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("> ", true)).await;
+        let mailbox = crate::client::Paths {
+            dir: dir.path().into(),
+        }
+        .mailbox("w:1", "a");
+        assert!(until(|| std::fs::read_dir(&mailbox).is_ok_and(|d| d.count() > 0)).await);
+        fake.set("idle").await;
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "rung"
+        );
+        assert!(take_mail(&mailbox).is_none(), "taken back from the mailbox");
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+    }
+
+    fn mail_of(dir: &Path) -> PathBuf {
+        crate::client::Paths { dir: dir.into() }.mailbox("w:1", "a")
+    }
+
+    fn has_mail(dir: &Path) -> bool {
+        std::fs::read_dir(mail_of(dir)).is_ok_and(|d| d.count() > 0)
+    }
+
+    #[tokio::test]
+    async fn a_retransmit_to_a_working_devin_goes_through_its_mailbox_once_per_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            host_with_delivered_prog(dir.path(), "working", 6, 1, false, "devin", true).await;
+        assert!(
+            until(|| has_mail(dir.path())).await,
+            "the retransmit is posted"
+        );
+        assert!(take_mail(&mail_of(dir.path())).is_some());
+        host.wake.notify_one();
+        assert!(until(|| delivered_count(&host) == 2).await);
+        for _ in 0..2 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(delivered_count(&host), 2, "one delivery for the step");
+        assert!(take_mail(&mail_of(dir.path())).is_none(), "posted once");
+        assert!(fake.prompts.lock().unwrap().is_empty(), "never typed");
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_tell_is_taken_back_when_the_agent_blocks_or_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("> ", true)).await;
+        assert!(until(|| has_mail(dir.path())).await);
+        // Blocked on a dialog: taken back, nothing typed; working again, posted again.
+        fake.set("blocked").await;
+        host.wake.notify_one();
+        assert!(until(|| !has_mail(dir.path())).await, "taken back");
+        assert!(fake.prompts.lock().unwrap().is_empty() && delivered_count(&host) == 0);
+        fake.set("working").await;
+        host.wake.notify_one();
+        assert!(until(|| has_mail(dir.path())).await, "posted again");
+        // Read meanwhile (`agent-fleet read`): gone from the mailbox, never handed over.
+        let id = host
+            .view()
+            .unwrap()
+            .state
+            .msgs()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let read = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            },
+            "p",
+            Known::MsgRead(MsgRead {}),
+        )
+        .re(&id)
+        .into_event();
+        host.replica.lock().unwrap().append(&read).unwrap();
+        host.wake.notify_one();
+        assert!(until(|| !has_mail(dir.path())).await, "removed once read");
+        assert_eq!(delivered_count(&host), 0);
+    }
+
+    #[tokio::test]
+    async fn a_doorbell_a_previous_run_left_is_cleared_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = crate::client::Paths {
+            dir: dir.path().into(),
+        }
+        .mailbox("w:9", "gone");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("01OLD"), "old ring").unwrap();
+        let (_host, _fake, _) =
+            host_on_fake_prog(dir.path(), "idle", "OK", 0, "devin", ("> ", true)).await;
+        assert!(until(|| !stale.join("01OLD").exists()).await);
+    }
+
+    #[tokio::test]
+    async fn an_unread_tell_goes_back_to_its_sender_once_and_stays_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "devin", ("> ", true)).await;
+        let lead = json!({ "name": "lead", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:2", &lead).await;
+        // The sender is in the fleet tree (a role chained to the root): the UNREAD letter may ring it.
+        for (agent, level, lead) in [
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/root", Level::RootCoordinator, None),
+        ] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(
+                    &Envelope::new(
+                        Actor {
+                            kind: ActorKind::Agent,
+                            id: agent.into(),
+                        },
+                        "p",
+                        Known::AgentRole(AgentRole {
+                            agent: agent.into(),
+                            level: Some(level),
+                            lead: lead.map(Into::into),
+                            domain: None,
+                        }),
+                    )
+                    .into_event(),
+                )
+                .unwrap();
+        }
+        let mut msg = tell("ASK").into_event();
+        msg.ts -= chrono::Duration::minutes(11);
+        host.replica.lock().unwrap().append(&msg).unwrap();
+        // Delivered 11 min ago and still unread: the recipient had its 10 min.
+        let mut delivered = host
+            .presence(Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Idle,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+            }))
+            .re(&msg.id)
+            .into_event();
+        delivered.ts -= chrono::Duration::minutes(11);
+        host.replica.lock().unwrap().append(&delivered).unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| host.view().unwrap().state.escalated.contains(&msg.id)).await);
+        for _ in 0..2 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let v = host.view().unwrap();
+        let letter = dead_letter_id(&[msg.id.clone(), crate::state::UNREAD.into()]);
+        let back: Vec<&crate::state::Msg> = v
+            .state
+            .queued()
+            .map(|(id, m)| (id, &m.msg))
+            .filter(|(_, m)| m.kind == crate::state::UNREAD)
+            .map(|(id, m)| {
+                assert_eq!(id, &letter, "a stable id");
+                m
+            })
+            .collect();
+        assert_eq!(back.len(), 1, "once");
+        assert_eq!(back[0].to, "agent:h/s/lead");
+        assert!(
+            v.state.msgs().contains_key(&msg.id) || v.state.unread().contains_key(&msg.id),
+            "the tell stays queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_mail_hands_its_own_agent_its_mail_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
+        let paths = crate::client::Paths {
+            dir: dir.path().into(),
+        };
+        let post = |name: &str, id: &str| {
+            post_mail(
+                &paths.mailbox("w:1", name).join(id),
+                &format!("ring for {name}"),
+            )
+            .unwrap()
+        };
+        let sock = dir.path().join("herdr.sock").to_string_lossy().to_string();
+        let env = |extra: &'static [(&'static str, &'static str)]| {
+            let sock = sock.clone();
+            move |k: &str| {
+                let base = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w:1")];
+                if k == "HERDR_SOCKET_PATH" {
+                    return Some(sock.clone());
+                }
+                base.iter()
+                    .chain(extra)
+                    .rev()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(mail_hook(&paths, env(&[])).await.is_none(), "no mail");
+        // The pane's previous agent's mail is not this one's (herdr names it `a`).
+        post("b", "01B");
+        assert!(mail_hook(&paths, env(&[])).await.is_none());
+        post("a", "01A");
+        assert!(
+            mail_hook(&paths, env(&[("HERDR_ENV", "0")]))
+                .await
+                .is_none()
+        );
+        assert!(
+            mail_hook(&paths, env(&[("CLAUDECODE", "1")]))
+                .await
+                .is_none()
+        );
+        let out: Value = serde_json::from_str(&mail_hook(&paths, env(&[])).await.unwrap()).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        let text = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("ring for a") && !text.contains("ring for b"),
+            "{text}"
+        );
+        assert!(paths.mailbox("w:1", "b").join("01B").exists());
+    }
+
+    #[test]
+    fn take_mail_hands_over_each_doorbell_once_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = dir.path().join("w_1");
+        assert!(take_mail(&mailbox).is_none(), "no mailbox, no mail");
+        std::fs::create_dir_all(&mailbox).unwrap();
+        std::fs::write(mailbox.join("01B"), "second").unwrap();
+        std::fs::write(mailbox.join("01A"), "first").unwrap();
+        std::fs::write(mailbox.join(".01C.tmp"), "half written").unwrap();
+        let got = take_mail(&mailbox).unwrap();
+        assert!(got.contains("agent-fleet read"), "{got}");
+        assert!(got.find("first").unwrap() < got.find("second").unwrap());
+        assert!(!got.contains("half written"));
+        assert!(take_mail(&mailbox).is_none());
+    }
+
+    #[tokio::test]
+    async fn relayed_tells_to_a_busy_coordinator_are_rung_as_one_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let root = "agent:h/s/a";
+        let role = coordinator_role(root).into_event();
+        host.replica.lock().unwrap().append(&role).unwrap();
+        let now = chrono::Utc::now();
+        let mut ids = Vec::new();
+        for (n, text) in ["first", "second", "third", "fourth", "fifth"]
+            .into_iter()
+            .enumerate()
+        {
+            let tell = relay_to_coordinator(
+                "INFO",
+                text,
+                now - chrono::Duration::seconds(334 - n as i64),
+            );
+            ids.push(tell.id.clone());
+            host.replica.lock().unwrap().append(&tell).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "the digest was rung"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("TELL-DIGEST digest:"), "{prompts:?}");
+        for (text, id) in ["first", "second", "third", "fourth", "fifth"]
+            .into_iter()
+            .zip(&ids)
+        {
+            assert!(prompts[0].contains(text), "{prompts:?}");
+            assert!(prompts[0].contains(id), "{prompts:?}");
+        }
+        let digests: Vec<MsgSent> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(digests.len(), 1, "{digests:?}");
+        assert_eq!(digests[0].closes, ids);
+    }
+
+    #[tokio::test]
+    async fn a_ready_relay_joins_the_coordinator_digest_after_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let root = "agent:h/s/a";
+        let role = coordinator_role(root).into_event();
+        host.replica.lock().unwrap().append(&role).unwrap();
+        let now = chrono::Utc::now();
+        for (kind, text, age) in [("INFO", "calm", 334), ("READY", "ready for review", 0)] {
+            let tell = relay_to_coordinator(kind, text, now - chrono::Duration::seconds(age));
+            host.replica.lock().unwrap().append(&tell).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "the window flushed both tells"
+        );
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("TELL-DIGEST digest:"), "{prompts:?}");
+        assert!(
+            prompts[0].contains("calm") && prompts[0].contains("ready for review"),
+            "{prompts:?}"
+        );
+    }
+
+    /// #456: a MERGED to the root for a PR whose `merge.done` is logged is closed unrung.
+    #[tokio::test]
+    async fn a_merged_relay_the_log_already_has_is_closed_unrung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let done = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MergeDone(MergeDone {
+                repo: "owner/repo".into(),
+                pr: 1,
+                sha: "abc".into(),
+                commit: None,
+                skip_review: None,
+            }),
+        )
+        .into_event();
+        let tell = relay_to_coordinator("MERGED", "merged", chrono::Utc::now());
+        let id = tell.id.clone();
+        for e in [coordinator_role("agent:h/s/a").into_event(), done, tell] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| delivered_count(&host) == 1).await);
+        let closed = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.body {
+                Body::Known(Known::MsgDelivered(d)) if e.re.as_deref() == Some(id.as_str()) => {
+                    Some(d)
+                }
+                _ => None,
+            });
+        assert_eq!(closed.map(|d| (d.attempts, d.ack)), Some((Some(0), false)));
+        assert!(fake.prompts.lock().unwrap().is_empty(), "never typed");
+        let view = host.view().unwrap();
+        assert!(view.state.unread().is_empty() && view.state.msgs().is_empty());
+    }
+
+    /// #456 (review of 39532c0): a MERGED rung before its merge.done is not rung again after it.
+    #[tokio::test]
+    async fn a_merged_rung_before_its_merge_done_is_not_rung_again_after_it() {
+        for with_done in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+            let now = chrono::Utc::now();
+            let tell = relay_to_coordinator("MERGED", "merged", now - chrono::Duration::hours(1));
+            let mut rung = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/a".into(),
+                    observed: AgentState::Idle,
+                    rung: None,
+                    attempts: Some(1),
+                    ack: true,
+                    session: None,
+                }),
+            )
+            .re(&tell.id)
+            .into_event();
+            rung.ts = now - chrono::Duration::minutes(6);
+            let mut log = vec![coordinator_role("agent:h/s/a").into_event(), tell, rung];
+            if with_done {
+                log.push(
+                    Envelope::new(
+                        Actor {
+                            kind: ActorKind::Host,
+                            id: "host:h".into(),
+                        },
+                        "p",
+                        Known::MergeDone(MergeDone {
+                            repo: "owner/repo".into(),
+                            pr: 1,
+                            sha: "abc".into(),
+                            commit: None,
+                            skip_review: None,
+                        }),
+                    )
+                    .into_event(),
+                );
+            }
+            for e in &log {
+                host.replica.lock().unwrap().append(e).unwrap();
+            }
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            if with_done {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(
+                    fake.prompts.lock().unwrap().is_empty(),
+                    "merge.done said it"
+                );
+            } else {
+                assert!(
+                    until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+                    "unread and unsaid: rung again"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lone_forced_relay_waits_out_the_window_and_rings_as_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let root = "agent:h/s/a";
+        let role = coordinator_role(root).into_event();
+        host.replica.lock().unwrap().append(&role).unwrap();
+        let tell = relay_to_coordinator(
+            "DONE",
+            "done [forced past 1 unread tell: ASK owner/repo#1 from agent:h/s/lead]",
+            chrono::Utc::now() - chrono::Duration::seconds(334),
+        );
+        let id = tell.id.clone();
+        host.replica.lock().unwrap().append(&tell).unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "the forced tell was rung after the window"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(
+            prompts[0].contains("DONE owner/repo#1: done [forced past"),
+            "{prompts:?}"
+        );
+        assert!(prompts[0].contains(&id), "{prompts:?}");
+        assert!(
+            !prompts[0].contains("TELL-DIGEST"),
+            "a lone tell is never wrapped: {prompts:?}"
+        );
+        assert!(
+            !host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .into_iter()
+                .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
+            "no digest written"
+        );
+    }
+}
