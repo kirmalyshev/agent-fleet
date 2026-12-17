@@ -4903,10 +4903,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Kinds that report the work finished: the lead must not get one from an agent that skipped its mail.
-#[cfg(test)]
-const REPORT_KINDS: [&str; 4] = ["DONE", "MERGED", "READY", "REPORT"];
-
 /// The text of a report-kind tell `me` sends. With unread tells it is refused (`Err` holds them,
 /// one per line) unless `force`, which records them in the text so the lead sees it.
 fn report_text(
@@ -6151,8 +6147,15 @@ mod tests {
         let now = Utc::now();
         let send =
             |s: &State, kind: &str, force| report_text(s, me, kind, "shipped".into(), force, now);
+        let mut reports: Vec<&str> = TellKind::NAMED
+            .iter()
+            .filter(|(k, _)| k.is_report())
+            .map(|(_, name)| *name)
+            .collect();
+        reports.sort_unstable();
+        assert_eq!(reports, ["DONE", "MERGED", "READY", "REPORT"]);
         // Clean path: no unread tells.
-        for k in REPORT_KINDS {
+        for &k in &reports {
             assert_eq!(send(&s, k, false).unwrap(), "shipped");
         }
         s.mail.insert(
@@ -6166,7 +6169,7 @@ mod tests {
                 since: Utc::now(),
             }),
         );
-        for k in REPORT_KINDS {
+        for &k in &reports {
             let err = send(&s, k, false).unwrap_err();
             assert!(
                 err.contains("rebase first"),
