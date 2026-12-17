@@ -9,97 +9,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
 use crate::client::{Client, Refused, Sent};
 use crate::event::*;
 pub use crate::mux::Mux;
+use crate::mux::herdr_subscribe;
+pub(crate) use crate::mux::{HERDR_PROTOCOL, NotTaken, herdr_call, mux_gone, running_agent};
 use crate::pane::{Local, Pane, PaneMove, PaneStore, PaneWrite};
 use crate::scan;
 use crate::state::State;
 use crate::store::{Standing, Store, UnknownCursor};
-
-/// herdr socket protocol this build understands.
-pub const HERDR_PROTOCOL: u64 = 22;
-
-// ---------- herdr socket API: newline-delimited JSON, one request per connection ----------
-
-/// An open subscription. herdr ends it when the client hangs up, so the write half lives here
-/// too; Orca's and tmux's are the shared poller's diffs (`mux::Feed`).
-enum Sub {
-    Herdr {
-        lines: Lines<BufReader<OwnedReadHalf>>,
-        _wr: OwnedWriteHalf,
-    },
-    Polled(crate::mux::Feed),
-}
-
-impl Sub {
-    /// The next event line; `None` when the multiplexer ended the subscription.
-    async fn next_line(&mut self) -> Result<Option<String>> {
-        match self {
-            Sub::Herdr { lines, .. } => Ok(lines.next_line().await?),
-            Sub::Polled(f) => Ok(f.next().await),
-        }
-    }
-}
-
-/// A request the multiplexer certainly did not act on: never sent, or refused (herdr's error
-/// answer; an Orca refusal before acting, `mux::REFUSED`). Any other failure leaves it unknown.
-#[derive(Debug)]
-pub(crate) struct NotTaken(pub(crate) String);
-
-impl std::fmt::Display for NotTaken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for NotTaken {}
-
-async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> {
-    let stream = UnixStream::connect(sock)
-        .await
-        .map_err(|e| NotTaken(format!("connect herdr at {}: {e}", sock.display())))?;
-    let (rd, mut wr) = stream.into_split();
-    let req = json!({ "id": "fleet", "method": method, "params": params });
-    wr.write_all(format!("{req}\n").as_bytes()).await?;
-    let mut lines = BufReader::new(rd).lines();
-    let line = lines
-        .next_line()
-        .await?
-        .with_context(|| format!("herdr closed the connection on {method}"))?;
-    let mut res: Value = serde_json::from_str(&line)?;
-    if let Some(err) = res.get("error") {
-        return Err(NotTaken(format!("herdr {method}: {err}")).into());
-    }
-    Ok((res["result"].take(), Sub::Herdr { lines, _wr: wr }))
-}
-
-/// The agent an `agent.get` reply describes, or `None` when its pane holds none: herdr 0.9.5
-/// omits the inner `agent` key for a named pane back at its shell (#402), and may send `null`.
-pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
-    got.get("agent")
-        .filter(|a| a.get("agent").is_some_and(|k| !k.is_null()))
-}
-
-/// Whether the mux refused `e`'s call with one of `codes` — the exact `*_not_found` the call
-/// may answer (`pane_not_found`, Orca's `terminal_not_found`, `workspace_not_found`,
-/// `agent_not_found`): the named thing is already gone, which on a close is the goal met.
-/// Only the refusing error itself is asked — a `not_found` inside any other failure's text
-/// (`method_not_found`, a message quoting a code) is a real error, never "gone".
-pub(crate) fn mux_gone(e: &anyhow::Error, codes: &[&str]) -> bool {
-    e.chain()
-        .filter_map(|c| c.downcast_ref::<NotTaken>())
-        .any(|n| codes.iter().any(|c| n.0.contains(*c)))
-}
 
 /// The workspace label a rename from `old` to `new` gives `label`, when the spawn made it: the
 /// bare name, or the name and its issue (`spawn::label_of`: `name #12`), which keeps its suffix.
@@ -111,29 +36,6 @@ fn relabelled(label: &str, old: &str, new: &str) -> Option<String> {
             .strip_prefix(" #")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     spawned.then(|| format!("{new}{rest}"))
-}
-
-/// One call in herdr's vocabulary, answered by `mux`.
-pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value> {
-    match mux {
-        Mux::Herdr(sock) => Ok(send(sock, method, params).await?.0),
-        Mux::Orca(o) => o.call(method, params).await,
-        Mux::Tmux(t) => t.call(method, params).await,
-    }
-}
-
-async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<Sub> {
-    match mux {
-        Mux::Herdr(sock) => Ok(send(
-            sock,
-            "events.subscribe",
-            json!({ "subscriptions": subscriptions }),
-        )
-        .await?
-        .1),
-        Mux::Orca(o) => Ok(Sub::Polled(o.subscribe(&subscriptions).await?)),
-        Mux::Tmux(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
-    }
 }
 
 /// Whether `w`, canonicalized, is canonical tree `real_t` or inside it. Removing the tree removes either.
@@ -7549,7 +7451,9 @@ fn agent_tree_roots() -> Vec<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
+    use tokio::net::unix::OwnedWriteHalf;
 
     /// `Job`: at most one task runs, `take_finished` collects it once, and a panicked task
     /// returns the job to `Idle` with its `Err` — never stuck `Running`.
@@ -14173,7 +14077,7 @@ profile = "work"
         // tmux makes its trees under herdr's root (`Tmux::worktree_create_in`): a stray there
         // must be provable as an orphan.
         let tmux = Mux::Tmux(std::sync::Arc::new(
-            crate::tmux::Tmux::new("i", "s").unwrap(),
+            crate::mux::Tmux::new("i", "s").unwrap(),
         ));
         assert!(tmux.reads_herdr_ground());
         assert!(herdr_ground(&tmux).is_some());

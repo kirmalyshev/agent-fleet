@@ -1,7 +1,7 @@
 //! The multiplexer port. The host and the CLI speak herdr's RPC vocabulary (`agent.list`,
 //! `pane.send_input`, `events.subscribe` …) to a `Mux`: herdr answers it over its socket, as it
 //! always has; Orca (orca.dev) answers it in `mux/orca.rs`, by translating each method into
-//! `orca … --json` calls and its answer into herdr's reply shape; tmux answers it in `tmux.rs`.
+//! `orca … --json` calls and its answer into herdr's reply shape; tmux answers it in `mux/tmux.rs`.
 //! A method with no equivalent fails with `unknown_method`, never a guess. Neither Orca nor tmux
 //! pushes events on its CLI, so their subscriptions are one shared poller's diffs (`feed`), as
 //! the same event lines herdr sends. This file holds the port, the pane model both CLI adapters
@@ -16,9 +16,15 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+mod herdr;
 mod orca;
+mod tmux;
 
-pub use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
+pub(crate) use herdr::{
+    HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
+};
+pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
+pub(crate) use tmux::Tmux;
 
 /// Which multiplexer a host runs its agents in: machine fleet.toml
 /// `mux = "herdr" | "orca" | "tmux"`.
@@ -29,7 +35,7 @@ pub enum Mux {
     /// Orca, through its CLI.
     Orca(Arc<Orca>),
     /// tmux, through its CLI, on the fleet's own server.
-    Tmux(Arc<crate::tmux::Tmux>),
+    Tmux(Arc<Tmux>),
 }
 
 /// The same herdr socket, or the very same Orca or tmux.
@@ -115,9 +121,7 @@ pub fn for_host(
 ) -> Result<Mux> {
     match (kind, herdr_socket) {
         (crate::setup::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
-        (crate::setup::MuxKind::Tmux, _) => Ok(Mux::Tmux(Arc::new(crate::tmux::Tmux::new(
-            instance, session,
-        )?))),
+        (crate::setup::MuxKind::Tmux, _) => Ok(Mux::Tmux(Arc::new(Tmux::new(instance, session)?))),
         (crate::setup::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
         (crate::setup::MuxKind::Herdr, None) => {
             bail!(

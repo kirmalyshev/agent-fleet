@@ -1,0 +1,108 @@
+//! The herdr side of the port: herdr's socket API, newline-delimited JSON, one request per
+//! connection, and the one call and subscribe every multiplexer answers (`herdr_call`).
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+use super::Mux;
+
+/// herdr socket protocol this build understands.
+pub const HERDR_PROTOCOL: u64 = 22;
+
+/// An open subscription. herdr ends it when the client hangs up, so the write half lives here
+/// too; Orca's and tmux's are the shared poller's diffs (`mux::Feed`).
+pub(crate) enum Sub {
+    Herdr {
+        lines: Lines<BufReader<OwnedReadHalf>>,
+        _wr: OwnedWriteHalf,
+    },
+    Polled(crate::mux::Feed),
+}
+
+impl Sub {
+    /// The next event line; `None` when the multiplexer ended the subscription.
+    pub(crate) async fn next_line(&mut self) -> Result<Option<String>> {
+        match self {
+            Sub::Herdr { lines, .. } => Ok(lines.next_line().await?),
+            Sub::Polled(f) => Ok(f.next().await),
+        }
+    }
+}
+
+/// A request the multiplexer certainly did not act on: never sent, or refused (herdr's error
+/// answer; an Orca refusal before acting, `orca::REFUSED`). Any other failure leaves it unknown.
+#[derive(Debug)]
+pub(crate) struct NotTaken(pub(crate) String);
+
+impl std::fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotTaken {}
+
+async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> {
+    let stream = UnixStream::connect(sock)
+        .await
+        .map_err(|e| NotTaken(format!("connect herdr at {}: {e}", sock.display())))?;
+    let (rd, mut wr) = stream.into_split();
+    let req = json!({ "id": "fleet", "method": method, "params": params });
+    wr.write_all(format!("{req}\n").as_bytes()).await?;
+    let mut lines = BufReader::new(rd).lines();
+    let line = lines
+        .next_line()
+        .await?
+        .with_context(|| format!("herdr closed the connection on {method}"))?;
+    let mut res: Value = serde_json::from_str(&line)?;
+    if let Some(err) = res.get("error") {
+        return Err(NotTaken(format!("herdr {method}: {err}")).into());
+    }
+    Ok((res["result"].take(), Sub::Herdr { lines, _wr: wr }))
+}
+
+/// The agent an `agent.get` reply describes, or `None` when its pane holds none: herdr 0.9.5
+/// omits the inner `agent` key for a named pane back at its shell (#402), and may send `null`.
+pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
+    got.get("agent")
+        .filter(|a| a.get("agent").is_some_and(|k| !k.is_null()))
+}
+
+/// Whether the mux refused `e`'s call with one of `codes` — the exact `*_not_found` the call
+/// may answer (`pane_not_found`, Orca's `terminal_not_found`, `workspace_not_found`,
+/// `agent_not_found`): the named thing is already gone, which on a close is the goal met.
+/// Only the refusing error itself is asked — a `not_found` inside any other failure's text
+/// (`method_not_found`, a message quoting a code) is a real error, never "gone".
+pub(crate) fn mux_gone(e: &anyhow::Error, codes: &[&str]) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<NotTaken>())
+        .any(|n| codes.iter().any(|c| n.0.contains(*c)))
+}
+
+/// One call in herdr's vocabulary, answered by `mux`.
+pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value> {
+    match mux {
+        Mux::Herdr(sock) => Ok(send(sock, method, params).await?.0),
+        Mux::Orca(o) => o.call(method, params).await,
+        Mux::Tmux(t) => t.call(method, params).await,
+    }
+}
+
+pub(crate) async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<Sub> {
+    match mux {
+        Mux::Herdr(sock) => Ok(send(
+            sock,
+            "events.subscribe",
+            json!({ "subscriptions": subscriptions }),
+        )
+        .await?
+        .1),
+        Mux::Orca(o) => Ok(Sub::Polled(o.subscribe(&subscriptions).await?)),
+        Mux::Tmux(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
+    }
+}

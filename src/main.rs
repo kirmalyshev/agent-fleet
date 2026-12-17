@@ -44,7 +44,6 @@ mod sweep;
 mod tell;
 mod tick;
 mod tmpdir;
-mod tmux;
 mod transcripts;
 mod tree;
 mod tui;
