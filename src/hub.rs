@@ -519,16 +519,15 @@ impl Hub {
         })
     }
 
-    /// The board's human channel: the operator answers an open Inbox question. Appends the
-    /// doorbell to the asker (`msg.sent`) and then `ask.answered` naming it, under one lock, so
-    /// the answer is never recorded without its message. `approve` makes it an approval of the
+    /// The board's human channel: the operator answers an open Inbox question, or changes an
+    /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
+    /// one. Appends the doorbell to the asker and then `ask.answered` naming it, under one lock,
+    /// so an answer is never recorded without its message. `approve` makes it an approval of the
     /// exact question text. Only an ask in the Inbox (a lead's or the coordinator's) can be answered.
     pub fn answer(&mut self, ask: &str, answer: &str, approve: bool) -> Result<Accepted, Reject> {
-        let open = match self.state.asks.get(ask) {
-            Some(crate::state::AskState::Answered(_)) => {
-                return Err(Reject::Conflict(format!("{ask} is already answered")));
-            }
-            Some(crate::state::AskState::Open(a)) => a.clone(),
+        let (open, prior) = match self.state.asks.get(ask) {
+            Some(crate::state::AskState::Answered(a)) => (a.ask.clone(), Some(a.answer.clone())),
+            Some(crate::state::AskState::Open(a)) => (a.clone(), None),
             _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
         if !self.state.inbox().iter().any(|i| i.id == ask) {
@@ -545,6 +544,14 @@ impl Hub {
             kind: event::ActorKind::Human,
             id: "human:board".into(),
         };
+        let mut text = if approve {
+            format!("{answer} (approves: {})", open.question)
+        } else {
+            answer.to_string()
+        };
+        if let Some(old) = prior {
+            text = format!("{text} (replaces: {old})");
+        }
         let msg = event::Envelope::new(
             operator.clone(),
             open.project.clone(),
@@ -552,11 +559,7 @@ impl Hub {
                 to: open.by.clone(),
                 kind: if approve { "APPROVED" } else { "ANSWER" }.into(),
                 reference: ask.into(),
-                text: if approve {
-                    format!("{answer} (approves: {})", open.question)
-                } else {
-                    answer.into()
-                },
+                text,
                 closes: Vec::new(),
                 group: None,
             }),
@@ -3337,6 +3340,25 @@ mod tests {
     }
 
     #[test]
+    fn answering_again_replaces_the_answer_and_says_so_in_the_tell() {
+        let mut h = hub();
+        let lead = "agent:h/s/lead";
+        let ask = lead_asks(&mut h, lead, Level::DomainLead);
+        h.answer(&ask, "b", false).unwrap();
+        h.answer(&ask, "c", false).unwrap();
+        let a = h.state.asks[&ask].answered().unwrap();
+        assert_eq!((a.answer.as_str(), a.acked), ("c", None));
+        let msgs = h.state.msgs();
+        assert_eq!(msgs.len(), 2, "one tell per answer");
+        let m = msgs[&a.msg];
+        assert_eq!(
+            (m.to.as_str(), m.kind.as_str(), m.text.as_str()),
+            (lead, "ANSWER", "c (replaces: b)")
+        );
+        assert_eq!(m.reference, ask);
+    }
+
+    #[test]
     fn approve_is_explicit_and_records_what_it_applies_to() {
         let mut h = hub();
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::RootCoordinator);
@@ -3350,7 +3372,7 @@ mod tests {
     }
 
     #[test]
-    fn the_board_does_not_answer_for_implementers_or_twice() {
+    fn the_board_does_not_answer_for_implementers() {
         let mut h = hub();
         let ask = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
         assert!(matches!(
@@ -3369,10 +3391,9 @@ mod tests {
             Err(Reject::BadRequest(_))
         ));
         h.answer(&ask, "a", false).unwrap();
-        assert!(matches!(
-            h.answer(&ask, "b", false),
-            Err(Reject::Conflict(_))
-        ));
+        // A second answer is a re-answer, not a conflict.
+        h.answer(&ask, "b", false).unwrap();
+        assert_eq!(h.state.asks[&ask].answered().unwrap().answer, "b");
     }
 
     /// An `ask.withdrawn` of `ask` written by `actor`.
@@ -3528,14 +3549,17 @@ mod tests {
         assert_eq!(ok.status(), 200);
         let b: Value = board(&http).await.unwrap().json().await.unwrap();
         assert_eq!(b["inbox"][0]["answer"]["answer"], "c");
+        // Answering again is a re-answer, not a conflict.
         let again = http
             .post(format!("{base}/board/answer"))
             .bearer_auth("tok")
-            .json(&body)
+            .json(&json!({ "ask": ask, "answer": "a" }))
             .send()
             .await
             .unwrap();
-        assert_eq!(again.status(), 409);
+        assert_eq!(again.status(), 200);
+        let b: Value = board(&http).await.unwrap().json().await.unwrap();
+        assert_eq!(b["inbox"][0]["answer"]["answer"], "a");
     }
 
     #[test]

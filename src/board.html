@@ -309,6 +309,10 @@ async function refresh() {
       if (typeof pics[key] === "string") URL.revokeObjectURL(pics[key]);
       delete pics[key];
     }
+    // Per-card UI state goes with an ask that left the Inbox.
+    const inboxIds = new Set((data.inbox || []).map(i => i.id));
+    for (const m of [drafts, confirming, changing, sendErr])
+      for (const k of Object.keys(m)) if (!inboxIds.has(k)) delete m[k];
     // The window fold behind /stats reads the whole log — seconds on a long-lived hub. It is
     // never awaited on the paint path, and never asked again while one is in flight; the
     // stats tab fills in when it lands.
@@ -500,10 +504,9 @@ function kanbanCard(c) {
 
 // Inbox: questions from leads and the root coordinator. The hub filters by level; the page only
 // sends the answer. Drafts live outside the DOM because the page redraws every few seconds.
-const drafts = {}, sending = {}, confirming = {};
+const drafts = {}, sending = {}, confirming = {}, changing = {}, sendErr = {};
 // An ask's pictures, fetched with the token (an <img src> cannot send one): `ask/name` → blob URL.
 const pics = {};
-let inboxErr = null;
 const OPEN_ACKED_MS = 10 * 60 * 1000;
 // An option is its own label; `label — detail` gives the button a second line. Clicking it
 // sends the option's full text either way.
@@ -553,18 +556,29 @@ function inboxCard(i) {
   const a = i.ask, id = esc(i.id);
   const head = `<div class="kc-top"><span class="mono" title="${esc(a.by)}">${esc(short(a.by))}</span>${badge("b-dim", i.level)}${a.task ? `<span class="mono dim">${esc(a.task.replace(/^task:/, ""))}</span>` : ""}<span class="meta num" title="asked">${ago(a.since)}</span></div>
     <div class="ic-q">${linkify(a.question)}</div>${a.context ? `<div class="kc-meta ic-ctx">${linkify(a.context)}</div>` : ""}`;
-  if (i.answer) {
+  const st = sending[i.id];
+  const err1 = sendErr[i.id] ? `<div class="ic-err">${esc(sendErr[i.id])}</div>` : "";
+  if (i.answer && !changing[i.id]) {
     const r = i.answer;
-    return `<article class="icard sent">${head}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")}</div></article>`;
+    return `<article class="icard sent">${head}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")} <button class="linkbtn" data-change="${id}"${st ? " disabled" : ""}>Change</button></div>${err1}</article>`;
   }
-  const busy = sending[i.id] ? " disabled" : "";
+  const busy = st ? " disabled" : "";
+  const cur = i.answer?.answer;
   const optsArr = a.options || [];
   const recIdx = a.recommendation ? optsArr.findIndex(o => o === a.recommendation || optParts(o).label === a.recommendation) : -1;
+  // The option the current answer came from: the longest match, so an option that is a prefix
+  // of another ("Deploy" vs "Deploy — canary") never marks both.
+  let curIdx = -1;
+  if (cur) optsArr.forEach((o, j) => {
+    if ((cur === o || cur.startsWith(o + " — ")) && (curIdx < 0 || o.length > optsArr[curIdx].length)) curIdx = j;
+  });
   const opts = optsArr.map((o, i) => {
     const p = optParts(o), r = i === recIdx;
     const label = deurl(p.label), detail = p.detail ? deurl(p.detail) : "";
     const links = (String(o).match(URLS) || []).map(u => link(u.replace(TRAIL, ""), null, "opt-url")).join("");
-    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="recommended"' : ""}><span>${esc(label)}</span>${r ? ` <span class="rec-tag">recommended</span>` : ""}${detail ? `<span class="opt-detail">${esc(detail)}</span>` : ""}</button>${links}</div>`;
+    const picked = st?.opt === o ? ` ${badge(st.sent ? "b-ok" : "b-warn", st.sent ? "sent" : "sending…")}` : "";
+    const held = i === curIdx ? ` <span class="rec-tag">current</span>` : "";
+    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="recommended"' : ""}><span>${esc(label)}</span>${r ? ` <span class="rec-tag">recommended</span>` : ""}${picked}${held}${detail ? `<span class="opt-detail">${esc(detail)}</span>` : ""}</button>${links}</div>`;
   }).join("");
   const rec = a.recommendation && recIdx < 0 ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
   const shots = (data.images?.[i.id] || []).map(n => {
@@ -576,39 +590,52 @@ function inboxCard(i) {
   const approve = confirming[i.id]
     ? `<span class="kc-meta">Approve exactly: “${esc(a.question)}”</span><button class="approve go" data-approve-go="${id}"${busy}>Confirm approval</button><button class="linkbtn" data-approve-no="${id}">Cancel</button>`
     : `<span class="ic-approve-note"><button class="linkbtn" data-approve="${id}"${busy}>Approve…</button><span class="ic-approve-hint">signs off on the exact question text, not an option</span></span>`;
+  const changeBar = i.answer ? `<div class="kc-meta">Changing your answer — the asker gets a new tell saying it replaces the last one. <button class="linkbtn" data-change-no="${id}">Keep it</button></div>` : "";
+  const posting = st && st.opt == null ? `<span class="kc-meta">${st.sent ? "sent" : "sending…"}</span>` : "";
   return `<article class="icard">${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}
-    ${opts ? `<div class="ic-opts">${opts}</div>` : ""}${rec}
-    <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note with your pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${busy}>Send</button></div>
-    <div class="ic-approve">${approve}</div></article>`;
+    ${changeBar}${opts ? `<div class="ic-opts">${opts}</div>` : ""}${rec}
+    <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note with your pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send</button>${posting}</div>
+    <div class="ic-approve">${approve}</div>${err1}</article>`;
 }
 function inboxTab() {
   const { live, sent } = inboxItems();
   live.sort((x, y) => Date.parse(x.ask.since) - Date.parse(y.ask.since));
-  const err1 = inboxErr ? `<div class="ic-err">${esc(inboxErr)}</div>` : "";
   if (!live.length && !sent.length) return empty("Nothing is waiting for you", "Questions from domain leads, implementation leads and the root coordinator (agent-fleet ask) show up here. Implementers go through their lead.");
-  return `<div class="inbox">${err1}${live.map(inboxCard).join("")}${sent.length ? `<div class="kc-meta">Answered</div>${sent.map(inboxCard).join("")}` : ""}</div>`;
+  return `<div class="inbox">${live.map(inboxCard).join("")}${sent.length ? `<div class="kc-meta">Answered</div>${sent.map(inboxCard).join("")}` : ""}</div>`;
 }
-async function sendAnswer(ask, answer, approve) {
+// `opt` is the option's own text when a button sends, null for a typed reply or an approval:
+// the clicked thing gets the sending/sent badge, everything else a status line.
+async function sendAnswer(ask, answer, approve, opt) {
   if (sending[ask]) return;
-  sending[ask] = true; inboxErr = null; render();
+  delete sendErr[ask];
+  sending[ask] = { opt: opt ?? null, sent: false };
+  render();
   try {
     const r = await fetch("/board/answer", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ ask, answer, approve }) });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `The hub answered ${r.status}.`);
-    delete drafts[ask]; delete confirming[ask];
+    sending[ask].sent = true;
+    delete drafts[ask]; delete confirming[ask]; delete changing[ask];
+    render();
     await refresh();
-  } catch (e) { inboxErr = e.message; }
+  } catch (e) { sendErr[ask] = e.message; }
   finally { delete sending[ask]; render(); }
 }
 function bindInbox(app) {
   const on = (sel, f) => app.querySelectorAll(sel).forEach(el => el.onclick = () => f(el));
   // A note in the box rides along with the option picked.
-  on("[data-opt]", b => { const note = (drafts[b.dataset.opt] || "").trim(); sendAnswer(b.dataset.opt, note ? `${b.dataset.ans} — ${note}` : b.dataset.ans, false); });
-  on("[data-send]", b => { const t = (drafts[b.dataset.send] || "").trim(); if (t) sendAnswer(b.dataset.send, t, false); });
+  on("[data-opt]", b => { const note = (drafts[b.dataset.opt] || "").trim(); sendAnswer(b.dataset.opt, note ? `${b.dataset.ans} — ${note}` : b.dataset.ans, false, b.dataset.ans); });
+  on("[data-send]", b => { const t = (drafts[b.dataset.send] || "").trim(); if (t) sendAnswer(b.dataset.send, t, false, null); });
   on("[data-approve]", b => { confirming[b.dataset.approve] = true; render(); });
   on("[data-approve-no]", b => { delete confirming[b.dataset.approveNo]; render(); });
-  on("[data-approve-go]", b => sendAnswer(b.dataset.approveGo, (drafts[b.dataset.approveGo] || "").trim() || "approved", true));
-  app.querySelectorAll("textarea[data-draft]").forEach(t => t.oninput = () => { drafts[t.dataset.draft] = t.value; });
+  on("[data-approve-go]", b => sendAnswer(b.dataset.approveGo, (drafts[b.dataset.approveGo] || "").trim() || "approved", true, null));
+  on("[data-change]", b => { changing[b.dataset.change] = true; render(); });
+  on("[data-change-no]", b => { delete changing[b.dataset.changeNo]; delete sendErr[b.dataset.changeNo]; render(); });
+  app.querySelectorAll("textarea[data-draft]").forEach(t => t.oninput = () => {
+    drafts[t.dataset.draft] = t.value;
+    const b = t.parentElement.querySelector("[data-send]");
+    if (b) b.disabled = !t.value.trim() || !!sending[t.dataset.draft];
+  });
   app.querySelectorAll("[data-pic]").forEach(el => {
     const key = el.dataset.pic;
     if (key in pics) return;  // loading, loaded, or failed and waiting to retry
