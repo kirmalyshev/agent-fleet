@@ -25,6 +25,12 @@ pub struct OpenPr {
     pub mergeable: String,
     #[serde(rename = "statusCheckRollup", default)]
     pub checks: Option<Vec<Check>>,
+    /// The head commit; only the coordinator tick asks for it.
+    #[serde(rename = "headRefOid", default)]
+    pub head: String,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or empty; only the tick asks for it.
+    #[serde(rename = "reviewDecision", default)]
+    pub review: String,
 }
 
 /// A check run (`status`, `conclusion`) or a commit status (`state`).
@@ -72,27 +78,42 @@ impl Health {
 /// Conflicting, else a failed check, else a check still running, else mergeability not yet
 /// known, else ok.
 pub fn health(pr: &OpenPr) -> Health {
-    let checks = pr.checks.iter().flatten();
-    let failed = |c: &Check| {
-        matches!(
-            c.conclusion.as_deref(),
-            Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
-        ) || matches!(c.state.as_deref(), Some("FAILURE" | "ERROR"))
-    };
-    let running = |c: &Check| {
-        c.status.as_deref().is_some_and(|s| s != "COMPLETED")
-            || matches!(c.state.as_deref(), Some("PENDING" | "EXPECTED"))
-    };
+    use crate::event::PrChecks;
     if pr.mergeable == "CONFLICTING" {
         Health::Conflict
-    } else if checks.clone().any(failed) {
+    } else if checks(pr) == Some(PrChecks::Fail) {
         Health::Failing
-    } else if checks.clone().any(running) {
+    } else if checks(pr) == Some(PrChecks::Pending) {
         Health::Pending
     } else if pr.mergeable == "UNKNOWN" {
         Health::Unknown
     } else {
         Health::Ok
+    }
+}
+
+/// A failed check, else a check still running, else passed; `None` without checks.
+pub fn checks(pr: &OpenPr) -> Option<crate::event::PrChecks> {
+    use crate::event::PrChecks;
+    let checks: Vec<&Check> = pr.checks.iter().flatten().collect();
+    let failed = |c: &&Check| {
+        matches!(
+            c.conclusion.as_deref(),
+            Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
+        ) || matches!(c.state.as_deref(), Some("FAILURE" | "ERROR"))
+    };
+    let running = |c: &&Check| {
+        c.status.as_deref().is_some_and(|s| s != "COMPLETED")
+            || matches!(c.state.as_deref(), Some("PENDING" | "EXPECTED"))
+    };
+    if checks.is_empty() {
+        None
+    } else if checks.iter().any(failed) {
+        Some(PrChecks::Fail)
+    } else if checks.iter().any(running) {
+        Some(PrChecks::Pending)
+    } else {
+        Some(PrChecks::Pass)
     }
 }
 

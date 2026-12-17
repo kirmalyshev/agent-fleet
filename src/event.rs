@@ -477,8 +477,8 @@ impl TellKind {
 }
 
 /// #456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can
-/// wake on a state transition instead of a text diff. Reader half: the hub and every host fold
-/// it; no writer sends it yet (the tick switches in a later PR).
+/// wake on a state transition instead of a text diff. The coordinator tick writes one when an
+/// open PR's observation changes, and the merged or closed one when it leaves the open list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PrState {
@@ -505,6 +505,20 @@ pub enum PrPhase {
     Draft,
     Merged,
     Closed,
+}
+
+impl PrPhase {
+    /// The phase table: open and draft move freely and end merged or closed; a closed PR may
+    /// reopen (or merge after a reopen no tick saw); merged is terminal.
+    pub fn may_become(self, next: PrPhase) -> bool {
+        use PrPhase::*;
+        match (self, next) {
+            (Open | Draft, _) => true,
+            (Closed, _) => true,
+            (Merged, Merged) => true,
+            (Merged, Open | Draft | Closed) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

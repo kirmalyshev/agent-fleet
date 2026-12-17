@@ -1287,7 +1287,7 @@
         },
         "PrState": {
           "additionalProperties": false,
-          "description": "wake on a state transition instead of a text diff. Reader half: the hub and every host fold\nit; no writer sends it yet (the tick switches in a later PR).",
+          "description": "wake on a state transition instead of a text diff. The coordinator tick writes one when an\nopen PR's observation changes, and the merged or closed one when it leaves the open list.",
           "properties": {
             "checks": {
               "anyOf": [
@@ -6269,7 +6269,7 @@
         },
         "PrState": {
           "additionalProperties": false,
-          "description": "wake on a state transition instead of a text diff. Reader half: the hub and every host fold\nit; no writer sends it yet (the tick switches in a later PR).",
+          "description": "wake on a state transition instead of a text diff. The coordinator tick writes one when an\nopen PR's observation changes, and the merged or closed one when it leaves the open list.",
           "properties": {
             "checks": {
               "anyOf": [
