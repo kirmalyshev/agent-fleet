@@ -2885,12 +2885,13 @@ async fn main() -> Result<()> {
                     async move { (slug.clone(), tick::open_prs(&gh, &slug).await) }
                 }))
                 .await;
-                let (live, _) = orphanpr::live_branches(&state);
+                // An agent whose branch is unknown might own any PR: then none is unowned.
+                let (live, unknown) = orphanpr::live_branches(&state);
                 for (slug, result) in results {
                     match result {
                         Ok(prs) => {
                             for pr in &prs {
-                                let owned = live.contains(&pr.branch);
+                                let owned = unknown || live.contains(&pr.branch);
                                 snap.add_pr_of(&slug, pr, Some(&before), owned);
                             }
                         }

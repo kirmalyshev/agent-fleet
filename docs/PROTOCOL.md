@@ -755,7 +755,8 @@ draft, and failing a check or conflicting (`branch=<b> health=failing|conflict t
 whoever's PR it is, since a lead has no tick of its own. A green PR's new heads, its opening and
 its merge are its agent's to report and are not in the snapshot, unless no live agent of this
 fleet works on its branch (an agent of another fleet, or one that retired): then nobody here would
-report it, and it stays in as `health=unowned`.
+report it, and a PR that is not red stays in as `health=unowned`. While some agent's branch cannot
+be named, no PR counts as unowned.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The

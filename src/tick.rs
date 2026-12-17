@@ -106,7 +106,8 @@ impl Snapshot {
         self.add_pr_of(slug, pr, before, true);
     }
 
-    /// `add_pr`, and a green PR no live agent of this fleet works on stays in as
+    /// `add_pr`, and a PR that is not red (and not a draft) and that no live agent of this
+    /// fleet works on stays in as
     /// `health=unowned`: nobody here will report it (an agent of another fleet, or one that
     /// retired), so the root would never hear of it.
     pub fn add_pr_of(
