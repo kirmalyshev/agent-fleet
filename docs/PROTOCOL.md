@@ -201,7 +201,10 @@ finished task. The reclaim names the terminal `task.state` it reopens in `re`: a
 before that close but sequenced after it is refused, not silently made the new owner. A second
 claim of an `owned` task is refused except the handoff takeover. The owner, an agent on its lead
 chain or the root coordinator may write `working`/`input-required`, a terminal state, or a
-release for an owned task. Those `task.state` and `task.unassigned` writes name the current
+release for an owned task. A host may write only `completed` or `canceled` for an open task
+whose record a repository it serves holds — the task's project is the repository's name, or
+its url points into it: when GitHub says the issue closed or the pull request ended, the host
+ends the task itself (#785). Those `task.state` and `task.unassigned` writes name the current
 assignment id in `re`, and a handoff takeover names the assignment it takes over; a write naming
 an older attempt is refused. Events written before attempts existed carry no `re`; the fold
 skips the actor and one-PR checks for that history, but the table's other refusals apply to it
@@ -209,8 +212,34 @@ too, so a refold drops a terminal after a terminal, a bare reopen, progress on a
 released task, and a write about a task that was never created. The sequencer refuses a new
 write that omits the attempt once the assignment is a logged event. `submitted` on an owned task, a bare non-terminal state on a
 finished task, and terminal after terminal are refused. A terminal state by the last owner, its
-lead chain or the root coordinator closes an orphaned task; any other progress on one is refused.
+lead chain or the root coordinator closes an orphaned task — and one by the host serving its
+repository, on the same two outcomes; any other progress on one is refused.
 A terminal state closes a still queued task (there is no owner to protect).
+
+Each host asks GitHub once a minute about the records of the open tasks its repositories
+hold — `task:<repo name>/<n>` with `n` all digits is issue `n`, and a task url that is a
+GitHub issue or pull request link is that record. One batched `gh api graphql` read per
+repository — `issueOrPullRequest`, so an issue number that became a pull request still
+answers — with each record's own `errors` entry answering for itself alone. One `task.state`
+write per ended record, naming the current attempt in `re` so a task reassigned meanwhile is
+left alone: a completed issue or a merged pull request writes `completed`, any other close
+writes `canceled`; the task's open blockers resolve with it and its owner and lead are told
+once. A task whose close the fold would refuse is left untouched, blockers and tells with it.
+When more than one host reports serving the repository, the first live one by name writes; a
+skewed clock may pick a second, and the loser's write is refused on `re`. The pass runs off
+the host's loop so a hung `gh` holds nothing up. Its writes need the writer rule above, so a
+host running this build sees its closes refused — logged, retried — until the hub runs it too.
+
+`agent-fleet migrate` is the one-shot pass that folds the backlog accumulated before that
+check into the same rules: run as the root coordinator, it asks GitHub about every open
+task's record and ends the task when the record closed, when the task names no record, or
+when its repository is one no fleet.toml and no host's report names — a host gone quiet is
+not a repository gone — and only ever for a task whose owner is gone for good: a
+`retire.result` that removed it and no later `agent.up` under the same id — a kept retire
+outlives a respawn — or an owner presence no longer remembers: its away record outlived the
+day the log keeps. A merely-away owner's task stays, whatever its record says,
+for the host check and a coming-back owner to finish.
+A dry run counts `closed`, `no-issue`, `repo gone` and `stay` until `--apply` writes the ends.
 
 Attempts are a rolling-upgrade migration, not a second ordering system. Writers that read the
 hub's `/state` and send the current attempt or terminal id can run against an old hub, which
@@ -222,10 +251,15 @@ tasks those writers already own and is not a supported order.
 
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
 already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold and
-resolves the blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
+resolves the blockers open on the tasks that moved — a listing gap is not the work's end, and
+the agent may come back (#785). A domain-lead or root-coordinator task survives `agent.down`,
 because that role survives the restart and its holder comes back under the same id. An explicit
 retire is different: a `retire.result` of `retired`, `stashed` or `gone` releases the owner's open
-tasks and drops its process keeps whatever level it holds; `kept`, `refused` and `expired` release
+tasks and drops its process keeps whatever level it holds — and a released task that names no
+GitHub record (no `task:<project>/<n>` id, no url into an issue or pull request) ends `canceled`,
+because with the owner gone for good and no record to wait on, the owner's end is the work's end;
+that end is a consequence of the fold, so a refold shows `canceled` written by no `task.state`
+event. `kept`, `refused` and `expired` release
 nothing. A request is `requested` until its one answer closes it with that outcome. It pins the
 agent's life (the `agent.up` that began it; a re-up in the same pane keeps it) at the moment it was
 asked: a newer life, or for `idle.auto_retire` new work since, is refused by the host, and a late
@@ -2292,7 +2326,10 @@ git toplevel of `<dir>` (default: the current directory); it refuses a directory
 checkout and a checkout whose `origin` is not a GitHub remote of `<owner/repo>` (compared
 case-insensitively), because the host would create that other repository's worktrees and
 branches. It edits that one line and keeps every comment; adding the same checkout again changes
-nothing. `repo rm <owner/repo>` removes the line, `repo ls` lists the table. `repo add` lists the
+nothing. `repo rm <owner/repo>` removes the line, and — the record now out of that machine's
+sight — ends the repository's open tasks `canceled` (unless another live host still serves it;
+and only what the caller's identity may end: run it as the coordinator for all of them).
+`repo ls` lists the table. `repo add` lists the
 checkout's project-level skills that name a terminal multiplexer the same way, from
 `.claude/skills` and `.codex/skills`. `repo add` needs
 `init` first.
