@@ -3123,13 +3123,16 @@ impl State {
             .filter(|(_, m)| m.msg.kind == "FYI")
             .filter_map(|(id, m)| {
                 let to = self.recipient(&m.msg.to)?;
-                (agent_host(to) == Some(host)
-                    && !self.agents.contains_key(to)
+                let gone = !self.agents.contains_key(to)
                     && self
                         .agents
                         .away_since(to)
-                        .is_some_and(|at| now - at >= GONE_AFTER))
-                .then(|| (id.clone(), to.to_string()))
+                        .is_some_and(|at| now - at >= GONE_AFTER);
+                // The recipient's host drops it; once expired the coordinator's host does too,
+                // so an FYI whose host is gone is not kept forever.
+                let mine = agent_host(to) == Some(host);
+                (gone && (mine || (m.msg.expired(now) && self.coordinator_on(host))))
+                    .then(|| (id.clone(), to.to_string()))
             })
             .collect()
     }
@@ -3364,14 +3367,16 @@ impl State {
             .is_some_and(|c| c.host == host)
     }
 
-    /// Only BLOCKED and ASK bypass the root's five-minute digest. The digest never nests.
+    /// Only BLOCKED, ASK and a human's tell bypass the root's five-minute digest. The digest
+    /// never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
-        m.kind != TELL_DIGEST && !Self::digest_bypass(&m.kind)
+        m.kind != TELL_DIGEST && !Self::digest_bypass(&m.from, &m.kind)
     }
 
-    /// The kinds that wake the root at once instead of waiting for its digest (#812).
-    pub fn digest_bypass(kind: &str) -> bool {
-        ["BLOCKED", "ASK"].contains(&kind)
+    /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK and
+    /// a human's tell, which is rare and must not sit unseen.
+    pub fn digest_bypass(from: &str, kind: &str) -> bool {
+        ["BLOCKED", "ASK"].contains(&kind) || from.starts_with("human:")
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -3425,7 +3430,12 @@ impl State {
             .filter(|m| m.msg.kind == TELL_DIGEST && self.recipient(&m.msg.to) == Some(root))
             .map(|m| m.msg.since)
             .max();
-        let window_start = last_digest.or_else(|| batch.first().map(|(_, m)| m.since));
+        // The window runs from the later of the last digest and this batch's oldest tell: a
+        // lone tell rings as itself and writes no digest, so after a quiet spell the next one
+        // still waits a full window from its own send.
+        let window_start = batch
+            .first()
+            .map(|(_, m)| last_digest.map_or(m.since, |d| d.max(m.since)));
         if window_start.is_some_and(|since| now - since < window) {
             return plan;
         }
@@ -4808,6 +4818,26 @@ impl State {
         } else {
             COORDINATOR.into()
         }
+    }
+
+    /// Who hears that the spawn of `worker` failed: its `lead` and its requester `by`, each
+    /// through `outcome_recipient_for_work`, one tell per recipient. The flag is the `REROUTED`
+    /// marker: set when any copy that recipient gets was rerouted, so an unread one still
+    /// dead-letters to the root.
+    pub fn reject_recipients(
+        &self,
+        lead: Option<&str>,
+        by: &str,
+        worker: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<(String, bool)> {
+        let mut to: BTreeMap<String, bool> = BTreeMap::new();
+        for a in lead.into_iter().chain([by]) {
+            let dest = self.outcome_recipient_for_work(a, worker, now);
+            let rerouted = dest != self.outcome_recipient(a);
+            *to.entry(dest).or_default() |= rerouted;
+        }
+        to.into_iter().collect()
     }
 
     pub fn outcome_recipient_for_work(&self, by: &str, worker: &str, now: DateTime<Utc>) -> String {
@@ -15754,6 +15784,16 @@ mod tests {
         assert_eq!(route(&s, a, root, "READY"), Some(lead.into()));
         assert_eq!(s.outcome_recipient_for_work(root, a, now), lead);
         assert_eq!(s.outcome_recipient_for_work(root, b, now), root);
+        // The root asked for `a`'s spawn under `lead`: the lead hears once, marked rerouted, so
+        // an unread SPAWN-FAILED still falls back to the root.
+        assert_eq!(
+            s.reject_recipients(Some(lead), root, a, now),
+            vec![(lead.to_string(), true)]
+        );
+        assert_eq!(
+            s.reject_recipients(Some(lead), lead, a, now),
+            vec![(lead.to_string(), false)]
+        );
         for kind in ["HANDOFF", "SPAWN-FAILED"] {
             assert_eq!(route(&s, a, COORDINATOR, kind), Some(lead.into()), "{kind}");
         }
@@ -15840,7 +15880,7 @@ mod tests {
     }
 
     #[test]
-    fn digesting_holds_everything_except_blocked_and_ask() {
+    fn digesting_holds_everything_except_blocked_ask_and_a_human() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         let lead = "agent:h/s/lead";
@@ -15869,11 +15909,9 @@ mod tests {
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        assert_eq!(
-            plan.held,
-            BTreeSet::from(["human".into(), "forced".into(), "bug".into()])
-        );
+        assert_eq!(plan.held, BTreeSet::from(["forced".into(), "bug".into()]));
         assert!(!plan.held.contains("ask"));
+        assert!(!plan.held.contains("human"), "a human's tell goes direct");
         assert!(plan.digest.is_some());
     }
 
@@ -15957,6 +15995,38 @@ mod tests {
         assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
     }
 
+    /// After a quiet spell a lone tell does not ring at once: the window runs from the later
+    /// of the last digest and the batch's oldest tell, so lone tells stay one wake per window.
+    #[test]
+    fn lone_tells_after_a_quiet_spell_still_wait_out_their_window() {
+        let t0 = Utc::now();
+        let mut s = digesting_state(t0, "idle");
+        let min = chrono::Duration::minutes;
+        s.mail.insert(
+            "old-digest".into(),
+            crate::tell::Mail::sent(Msg {
+                from: "host:h".into(),
+                to: COORDINATOR.into(),
+                kind: TELL_DIGEST.into(),
+                reference: "digest".into(),
+                text: "earlier batch".into(),
+                since: t0,
+            }),
+        );
+        for (id, kind, at) in [("i6", "INFO", 6), ("d7", "DONE", 7)] {
+            let (id, m) = relay(id, "agent:h/s/worker", kind, "calm", t0 + min(at));
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        }
+        for at in [6, 8, 10] {
+            let plan = s.tell_digest("h", t0 + min(at) + chrono::Duration::seconds(59), min(5));
+            assert_eq!(plan.held.len(), 2, "minute {at}: {plan:?}");
+            assert!(plan.digest.is_none(), "minute {at}: no wake before T+11");
+        }
+        let plan = s.tell_digest("h", t0 + min(11), min(5));
+        let (ids, _) = plan.digest.expect("one wake carries both");
+        assert_eq!(ids, vec!["i6", "d7"]);
+    }
+
     #[test]
     fn two_batches_cannot_wake_the_root_inside_one_window() {
         let now = Utc::now();
@@ -15983,6 +16053,8 @@ mod tests {
         assert!(plan.held.contains("new"));
         assert!(plan.digest.is_none(), "five minutes since the last digest");
         let plan = s.tell_digest("h", now + chrono::Duration::minutes(3), window);
+        assert!(plan.held.contains("new"), "and a window from its own send");
+        let plan = s.tell_digest("h", now + chrono::Duration::minutes(5), window);
         assert!(plan.digest.is_none(), "a lone tell is never wrapped (#456)");
         assert!(
             !plan.held.contains("new"),

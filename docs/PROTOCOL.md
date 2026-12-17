@@ -726,12 +726,14 @@ tells `agent-fleet read` shows (expired and stale ones do not count) and is skip
 note) when the hub is unreachable. `--force` goes before the text.
 
 Tells to the root coordinator are coalesced into at most one wake per five-minute window.
-Only `BLOCKED` and `ASK` go direct at once. Every other kind, including `TICK`, `READY`,
-`HANDOFF`, `SPAWN-FAILED`, `ROTATE`, a human answer and a forced tell, waits in the same digest.
+Only `BLOCKED`, `ASK` and a human's tell (`human:` sender) go direct at once. Every other kind,
+including `TICK`, `READY`, `HANDOFF`, `SPAWN-FAILED`, `ROTATE` and a forced tell, waits in the
+same digest.
 A tell already rung on its own joins a digest only once its retransmit is due (see Read and
-retransmit), which the digest then carries in place of a ring of its own. The first batch waits
-until its oldest tell is `[tells] digest_sec` old (the machine's fleet.toml; default 300 seconds);
-each later batch waits until the previous digest is that old. The host writes one `msg.sent` to `coordinator` with
+retransmit), which the digest then carries in place of a ring of its own. A batch waits until
+`[tells] digest_sec` (the machine's fleet.toml; default 300 seconds) has passed since the later of
+its oldest tell and the previous digest, so after a quiet spell a lone tell still waits a window
+from its own send. The host writes one `msg.sent` to `coordinator` with
 kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:` and one line each, `- <sender>
 <TYPE> <ref>: <text> (event <id>)`, oldest first. A batch that is still one tell when it
 would flush is never wrapped: that tell rings as itself (#456). A digest never nests.

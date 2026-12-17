@@ -4264,31 +4264,16 @@ async fn write_reject(
         crate::host::PublishOutcome::Refused(why) => RejectMove::Refused { event, why },
     };
     if ring {
-        let to: Vec<(String, Option<&str>)> = [r.lead.clone(), Some(sp.by.clone())]
-            .into_iter()
-            .flatten()
-            .map(|a| {
-                let original = s.outcome_recipient(&a);
-                let to = s.outcome_recipient_for_work(&a, &r.agent, Utc::now());
-                (
-                    to.clone(),
-                    (to != original).then_some(crate::state::REROUTED),
-                )
-            })
-            .collect();
-        let mut seen = std::collections::BTreeSet::new();
-        for (to, marker) in to {
-            if !seen.insert(to.clone()) {
-                continue;
-            }
+        for (to, rerouted) in s.reject_recipients(r.lead.as_deref(), &sp.by, &r.agent, Utc::now()) {
             host.publish(host.presence(Known::MsgSent(MsgSent {
                 to,
                 kind: "SPAWN-FAILED".into(),
                 reference: r.name.clone(),
-                text: format!(
-                    "{error}{}",
-                    marker.map_or(String::new(), |m| format!(" {m}"))
-                ),
+                text: if rerouted {
+                    format!("{error} {}", crate::state::REROUTED)
+                } else {
+                    error.to_string()
+                },
                 closes: Vec::new(),
                 group: None,
             })))

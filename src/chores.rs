@@ -1300,6 +1300,10 @@ async fn close_ended(
             let entry = summaries
                 .entry(who)
                 .or_insert_with(|| (project.clone(), Vec::new()));
+            // One summary per recipient: one that spans projects is stamped with none of them.
+            if entry.0 != project {
+                entry.0 = "default".into();
+            }
             if !entry.1.iter().any(|(seen, _)| seen == &id) {
                 entry.1.push((id.clone(), state));
             }

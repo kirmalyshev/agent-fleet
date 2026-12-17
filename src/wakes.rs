@@ -1,5 +1,6 @@
 //! #812's acceptance count: how often the root coordinator wakes in a window of a hub log, as
-//! logged and as the #812 rules would have it. Read-only, counts only: it folds the log with the
+//! logged and, approximately, as the #812 rules would have it (tells the new code would not
+//! have created at all, such as ticks a pending digest suppresses, are still counted). Read-only, counts only: it folds the log with the
 //! binary's own `State::apply` and asks the state's own routing (`lead_route`,
 //! `reporting_lead`, `outcome_recipient_for_work`, `digest_bypass`) what each tell to the root
 //! becomes. The digest window is replayed here, after `State::tell_digest`'s rule.
@@ -21,7 +22,7 @@ pub enum Outcome {
     /// Never sent: a 0 GB sweep INFO, a SLOW before 30 minutes, a task-ended FYI or the
     /// dead letter of an FYI (rules c and d).
     Dropped,
-    /// Wakes the root at once: BLOCKED and ASK (rule b).
+    /// Wakes the root at once: BLOCKED, ASK and a human's tell (rule b).
     Direct,
     /// Waits in the root's one digest per window (rule b).
     Digested,
@@ -92,8 +93,8 @@ pub fn count(events: &[Event], from: DateTime<Utc>, to: DateTime<Utc>, window: D
 }
 
 /// The root's digest window, after `State::tell_digest`: a batch waits until `window` past the
-/// last digest, or past its oldest tell when there was none; a batch of one rings as itself and
-/// writes no digest, so it does not move the window.
+/// later of the last digest and its oldest tell; a batch of one rings as itself and writes no
+/// digest.
 #[derive(Default)]
 struct Digest {
     held: Vec<DateTime<Utc>>,
@@ -105,7 +106,7 @@ impl Digest {
         let Some(oldest) = self.held.iter().min().copied() else {
             return 0;
         };
-        let at = (self.last.unwrap_or(oldest) + window).max(oldest);
+        let at = self.last.map_or(oldest, |l| l.max(oldest)) + window;
         if at > now {
             return 0;
         }
@@ -166,7 +167,7 @@ fn outcome(s: &State, e: &Event, m: &MsgSent, kinds: &HashMap<&str, &str>) -> Op
     {
         return Some(Outcome::Rerouted);
     }
-    Some(if State::digest_bypass(kind) {
+    Some(if State::digest_bypass(from, kind) {
         Outcome::Direct
     } else {
         Outcome::Digested
@@ -329,7 +330,7 @@ mod tests {
         assert_eq!(w.outcomes.get(&Outcome::Direct), Some(&2), "{w:?}");
         assert_eq!(w.outcomes.get(&Outcome::Dropped), Some(&2), "{w:?}");
         assert_eq!(w.outcomes.get(&Outcome::Digested), Some(&4), "{w:?}");
-        // READY, INFO, DONE flush at minute 5; INFO at 7 waits until minute 10.
+        // READY, INFO, DONE flush at minute 5; INFO at 7 waits a window from its own send, to 12.
         assert_eq!(w.digest_wakes, 2, "{w:?}");
         assert_eq!(w.wakes, 4);
         assert_eq!(w.held_at_end, 0);

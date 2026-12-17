@@ -1591,6 +1591,26 @@ mod tests {
         assert!(!due_at(&s, &events, 30).is_empty());
     }
 
+    /// The root stays the fallback: with the lead down, the last rung still reaches it.
+    #[test]
+    fn with_its_lead_down_a_slow_task_still_reaches_the_root() {
+        let mut events = fixture();
+        events.push(event(
+            "lead-down",
+            1,
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: LEAD.into(),
+                reason: None,
+                session: None,
+            }),
+        ));
+        let s = fold(&events);
+        let got: Vec<_> = due_at(&s, &events, 121).into_iter().map(|n| n.to).collect();
+        assert!(got.contains(&ROOT.to_string()), "{got:?}");
+        assert!(!got.contains(&LEAD.to_string()), "{got:?}");
+    }
+
     #[test]
     fn a_lead_owned_slow_task_never_pages_the_root() {
         let events = fixture();
