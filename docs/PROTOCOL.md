@@ -771,7 +771,8 @@ derived from the tell's id, so a retry or a second writer is the same event and 
 once. The coordinator redistributes it. A dead letter never expires itself and waits while no
 agent holds the role; the board counts them. The `FYI` kind alone is the exception for a gone
 recipient: its host writes `msg.delivered` with `attempts: 0` and no ack, which drops it without a
-`DEADLETTER`; `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other kind keep the
+`DEADLETTER` (only that host's drop counts, so an `FYI` to an agent whose host is gone stays
+queued); `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other kind keep the
 dead-letter fallback.
 
 Nothing is closed unrung either. Status reports (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) still

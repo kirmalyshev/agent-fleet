@@ -3123,16 +3123,17 @@ impl State {
             .filter(|(_, m)| m.msg.kind == "FYI")
             .filter_map(|(id, m)| {
                 let to = self.recipient(&m.msg.to)?;
-                let gone = !self.agents.contains_key(to)
+                // Only the recipient's own host: the fold refuses another host's drop, so a
+                // second writer would re-send a refused event every pass. An FYI whose host is
+                // gone stays queued (ponytail: a queue leak, harmless; a fold change to let the
+                // coordinator's host drop it needs the wire rule's two PRs).
+                (agent_host(to) == Some(host)
+                    && !self.agents.contains_key(to)
                     && self
                         .agents
                         .away_since(to)
-                        .is_some_and(|at| now - at >= GONE_AFTER);
-                // The recipient's host drops it; once expired the coordinator's host does too,
-                // so an FYI whose host is gone is not kept forever.
-                let mine = agent_host(to) == Some(host);
-                (gone && (mine || (m.msg.expired(now) && self.coordinator_on(host))))
-                    .then(|| (id.clone(), to.to_string()))
+                        .is_some_and(|at| now - at >= GONE_AFTER))
+                .then(|| (id.clone(), to.to_string()))
             })
             .collect()
     }
