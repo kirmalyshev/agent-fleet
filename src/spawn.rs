@@ -3594,6 +3594,37 @@ async fn run_spawn(
             r.in_place
                 .then(|| crate::scan::real(&checkout.to_string_lossy()))
         });
+    // A test's spawn never reads the operator's own agent configs.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    };
+    let config = home.and_then(|h| {
+        agent_config(&prof.kind, &prof.unset_env, &prof.env, &h, |v| {
+            std::env::var_os(v).filter(|_| !cfg!(test))
+        })
+    });
+    // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused before any
+    // tree or pane is made when the config Claude reads would ask to trust the tree; the screen
+    // read stays the second guard. A fresh tree's path is herdr's to pick: its worktree dir and
+    // the folders above it stand in for the folders above the tree.
+    let tree = existing
+        .clone()
+        .map(PathBuf::from)
+        .or_else(crate::scan::herdr_worktrees)
+        .unwrap_or_default();
+    if prof.kind == "claude"
+        && let Some(c) = config.as_deref()
+        && claude_trusts_tree(c, &checkout, &tree) == Some(false)
+    {
+        bail!(
+            "Claude Code would ask to trust {} on {}, and the fleet never answers: the operator trusts {} once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')",
+            tree.display(),
+            host.cfg.host,
+            r.repo
+        );
+    }
     let res = match &existing {
         Some(wt) => {
             if !Path::new(wt).is_dir() {
@@ -3870,29 +3901,6 @@ async fn run_spawn(
     }
     prof.args
         .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
-    // A test's spawn never reads the operator's own agent configs.
-    let home = if cfg!(test) {
-        crate::tmpdir::base()
-    } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
-    };
-    let config = home.and_then(|h| {
-        agent_config(&prof.kind, &prof.unset_env, &prof.env, &h, |v| {
-            std::env::var_os(v).filter(|_| !cfg!(test))
-        })
-    });
-    // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused here when
-    // the config Claude reads would ask to trust the tree; the screen read stays the second guard.
-    if prof.kind == "claude"
-        && let Some(c) = config.as_deref()
-        && claude_trusts_tree(c, &checkout, Path::new(&wt)) == Some(false)
-    {
-        bail!(
-            "Claude Code would ask to trust {wt} on {}, and the fleet never answers: the operator trusts {} once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')",
-            host.cfg.host,
-            r.repo
-        );
-    }
     let note = match (config, crate::tmpdir::dir(&r.agent)) {
         _ if prof.browser || !matches!(prof.kind.as_str(), "claude" | "codex") => None,
         (Some(config), Some(scratch)) => {
@@ -11193,8 +11201,8 @@ profile = "devin"
         assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
     }
 
-    /// #489: the executing host refuses a claude spawn before `agent.start` when the config its
-    /// pane reads trusts neither the checkout nor the worktree.
+    /// #489: the executing host refuses a claude spawn before it makes any tree or pane when the
+    /// config its pane reads trusts neither the checkout nor a folder the tree would sit in.
     #[tokio::test]
     async fn an_untrusted_claude_spawn_is_refused_before_it_starts() {
         let home = crate::tmpdir::base().unwrap();
@@ -11204,7 +11212,8 @@ profile = "devin"
         let _ = std::fs::remove_file(home.join(".claude.json"));
         let e = r.error.unwrap_or_default();
         assert!(e.contains("Claude Code would ask to trust"), "{e}");
-        assert!(!calls.iter().any(|(m, _)| m == "agent.start"), "{calls:?}");
+        // Refused before anything is made: herdr made no tree, workspace or pane to tear down.
+        assert!(calls.is_empty(), "{calls:?}");
     }
 
     #[test]
