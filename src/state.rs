@@ -3366,7 +3366,12 @@ impl State {
 
     /// Only BLOCKED and ASK bypass the root's five-minute digest. The digest never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
-        ![TELL_DIGEST, "BLOCKED", "ASK"].contains(&m.kind.as_str())
+        m.kind != TELL_DIGEST && !Self::digest_bypass(&m.kind)
+    }
+
+    /// The kinds that wake the root at once instead of waiting for its digest (#812).
+    pub fn digest_bypass(kind: &str) -> bool {
+        ["BLOCKED", "ASK"].contains(&kind)
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -3414,7 +3419,9 @@ impl State {
         }
         plan.held = batch.iter().map(|(id, _)| (*id).clone()).collect();
         batch.sort_by_key(|(id, m)| (m.since, *id));
-        let last_digest = self.mail.values()
+        let last_digest = self
+            .mail
+            .values()
             .filter(|m| m.msg.kind == TELL_DIGEST && self.recipient(&m.msg.to) == Some(root))
             .map(|m| m.msg.since)
             .max();
@@ -14968,28 +14975,50 @@ mod tests {
         let now = Utc::now();
         let gone = "agent:h/s/gone";
         let mut s = State::default();
-        s.agents.insert_away(gone.into(), now - chrono::Duration::minutes(11));
+        s.agents
+            .insert_away(gone.into(), now - chrono::Duration::minutes(11));
         for kind in ["FYI", "READY", "HANDOFF", "SPAWN-FAILED", "BLOCKED", "ASK"] {
-            s.mail.insert(kind.into(), crate::tell::Mail::sent(Msg {
-                from: "host:h".into(),
-                to: gone.into(),
-                kind: kind.into(),
-                reference: "r".into(),
-                text: "task ended".into(),
-                since: now - chrono::Duration::minutes(12),
-            }));
+            s.mail.insert(
+                kind.into(),
+                crate::tell::Mail::sent(Msg {
+                    from: "host:h".into(),
+                    to: gone.into(),
+                    kind: kind.into(),
+                    reference: "r".into(),
+                    text: "task ended".into(),
+                    since: now - chrono::Duration::minutes(12),
+                }),
+            );
         }
         assert_eq!(s.gone_fyis("h", now), vec![("FYI".into(), gone.into())]);
-        let dead: BTreeSet<_> = s.dead_letters("h", now).into_iter().map(|(id, _)| id).collect();
-        assert_eq!(dead, BTreeSet::from(["READY".into(), "HANDOFF".into(), "SPAWN-FAILED".into(), "BLOCKED".into(), "ASK".into()]));
-        let mut drop = ev(ActorKind::Host, Known::MsgDelivered(MsgDelivered {
-            to: gone.into(),
-            observed: AgentState::Done,
-            rung: None,
-            attempts: Some(0),
-            ack: false,
-            session: None,
-        })).re("FYI").into_event();
+        let dead: BTreeSet<_> = s
+            .dead_letters("h", now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            dead,
+            BTreeSet::from([
+                "READY".into(),
+                "HANDOFF".into(),
+                "SPAWN-FAILED".into(),
+                "BLOCKED".into(),
+                "ASK".into()
+            ])
+        );
+        let mut drop = ev(
+            ActorKind::Host,
+            Known::MsgDelivered(MsgDelivered {
+                to: gone.into(),
+                observed: AgentState::Done,
+                rung: None,
+                attempts: Some(0),
+                ack: false,
+                session: None,
+            }),
+        )
+        .re("FYI")
+        .into_event();
         drop.ts = now;
         s.apply(&drop);
         assert_eq!(s.mail_status("FYI"), Some(MailStatus::Dropped));
@@ -15623,7 +15652,11 @@ mod tests {
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert!(plan.digest.is_none(), "READY waits for the window");
-        let plan = s.tell_digest("h", now + chrono::Duration::seconds(91), chrono::Duration::seconds(120));
+        let plan = s.tell_digest(
+            "h",
+            now + chrono::Duration::seconds(91),
+            chrono::Duration::seconds(120),
+        );
         let (ids, _) = plan.digest.expect("one digest after the window");
         assert_eq!(ids, vec!["i1", "r1"]);
     }
@@ -15836,7 +15869,10 @@ mod tests {
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        assert_eq!(plan.held, BTreeSet::from(["human".into(), "forced".into(), "bug".into()]));
+        assert_eq!(
+            plan.held,
+            BTreeSet::from(["human".into(), "forced".into(), "bug".into()])
+        );
         assert!(!plan.held.contains("ask"));
         assert!(plan.digest.is_some());
     }
@@ -15856,9 +15892,18 @@ mod tests {
         );
         m.to = root;
         s.mail.insert(id, crate::tell::Mail::sent(m));
+        let (id, m) = relay(
+            "i1",
+            "agent:h/s/worker",
+            "INFO",
+            "calm",
+            now - chrono::Duration::minutes(3),
+        );
+        s.mail.insert(id, crate::tell::Mail::sent(m));
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert!(plan.held.contains("rot"), "{plan:?}");
-        assert!(plan.digest.is_some());
+        let (ids, _) = plan.digest.expect("one digest after the window");
+        assert!(ids.contains(&"rot".to_string()), "{ids:?}");
     }
 
     /// The scheduler's TICK folds into the same five-minute root digest.
@@ -15930,11 +15975,19 @@ mod tests {
             }),
         );
         let window = chrono::Duration::minutes(5);
-        let plan = s.tell_digest("h", now + chrono::Duration::minutes(2) + chrono::Duration::seconds(59), window);
+        let plan = s.tell_digest(
+            "h",
+            now + chrono::Duration::minutes(2) + chrono::Duration::seconds(59),
+            window,
+        );
         assert!(plan.held.contains("new"));
         assert!(plan.digest.is_none(), "five minutes since the last digest");
         let plan = s.tell_digest("h", now + chrono::Duration::minutes(3), window);
-        assert!(plan.digest.is_some(), "the next window can deliver it");
+        assert!(plan.digest.is_none(), "a lone tell is never wrapped (#456)");
+        assert!(
+            !plan.held.contains("new"),
+            "the next window releases it to ring as itself"
+        );
     }
 
     #[test]

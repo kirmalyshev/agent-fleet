@@ -50,6 +50,7 @@ mod tree;
 mod tui;
 mod ui;
 mod update;
+mod wakes;
 mod watch;
 mod worktree;
 
@@ -618,6 +619,20 @@ enum Cmd {
         /// Fleet vitals instead of the scorecard.
         #[arg(long)]
         log: bool,
+        /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
+        /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
+        /// Counts only.
+        #[arg(long, value_name = "HUB_DB", requires_all = ["from", "to"], conflicts_with = "log")]
+        wakes: Option<PathBuf>,
+        /// Start of the `--wakes` window, RFC 3339 (`2026-12-16T20:37:00Z`).
+        #[arg(long, value_parser = parse_time, requires = "wakes")]
+        from: Option<chrono::DateTime<chrono::Utc>>,
+        /// End of the `--wakes` window, RFC 3339.
+        #[arg(long, value_parser = parse_time, requires = "wakes")]
+        to: Option<chrono::DateTime<chrono::Utc>>,
+        /// The root digest window `--wakes` replays, in seconds (`[tells] digest_sec`).
+        #[arg(long, default_value_t = 300, requires = "wakes")]
+        digest_sec: u64,
         #[arg(long)]
         json: bool,
     },
@@ -771,6 +786,11 @@ fn parse_expect(s: &str) -> Result<i64, String> {
     (n > 0)
         .then_some(n)
         .ok_or_else(|| format!("not a positive duration: {s}"))
+}
+
+fn parse_time(s: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    s.parse()
+        .map_err(|e| format!("{s}: not an RFC 3339 time ({e})"))
 }
 
 fn parse_window(s: &str) -> Result<i64, String> {
@@ -3222,10 +3242,32 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Stats {
+            wakes: Some(db),
+            from: Some(from),
+            to: Some(to),
+            digest_sec,
+            json,
+            ..
+        } => {
+            let events = store::Store::open_readonly(db)?.all()?;
+            let w = wakes::count(
+                &events,
+                *from,
+                *to,
+                chrono::Duration::seconds(*digest_sec as i64),
+            );
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&w)?);
+            } else {
+                print!("{}", wakes::render(&w, *from, *to));
+            }
+        }
+        Cmd::Stats {
             since,
             by,
             log,
             json,
+            ..
         } => {
             let client = ctx.client()?;
             if *log {
@@ -5366,13 +5408,17 @@ fn rotate_acks(
         .collect();
     // A nudge can be inside the root digest. Ack its own id, leaving unrelated tells for
     // the coordinator's normal `read` turn.
-    acks.extend(s.mail.iter().filter_map(|(id, m)| {
-        (m.msg.kind == rotate::NUDGE_KIND
-            && s.recipient(&m.msg.to) == Some(me.id.as_str())
-            && matches!(m.state(), crate::tell::MailState::Digested { .. })
-            && !m.msg.expired(now))
-        .then(|| Envelope::new(me.clone(), project, Known::MsgRead(MsgRead {})).re(id))
-    }));
+    acks.extend(
+        s.mail
+            .iter()
+            .filter(|(_, m)| {
+                m.msg.kind == rotate::NUDGE_KIND
+                    && s.recipient(&m.msg.to) == Some(me.id.as_str())
+                    && matches!(m.state(), crate::tell::MailState::Digested { .. })
+                    && !m.msg.expired(now)
+            })
+            .map(|(id, _)| Envelope::new(me.clone(), project, Known::MsgRead(MsgRead {})).re(id)),
+    );
     acks
 }
 
@@ -6382,9 +6428,13 @@ mod tests {
             delivered("d2", "ask", 37),
         ]);
         let mut folded = s.clone();
-        assert!(folded.mail.get_mut("rot").unwrap().apply(
-            crate::tell::MailEvent::Digest { digest: "batch" }
-        ));
+        assert!(
+            folded
+                .mail
+                .get_mut("rot")
+                .unwrap()
+                .apply(crate::tell::MailEvent::Digest { digest: "batch" })
+        );
         let folded_acks = rotate_acks(&folded, &agent(c), "p", now);
         assert_eq!(folded_acks.len(), 1, "only the digested nudge");
         assert_eq!(folded_acks[0].re.as_deref(), Some("rot"));
@@ -7845,6 +7895,38 @@ mod tests {
     }
 
     #[test]
+    fn stats_wakes_takes_a_hub_log_and_a_window() {
+        let parse = |a: &[&str]| Cli::try_parse_from(a).map(|c| c.cmd);
+        let Ok(Cmd::Stats {
+            wakes: Some(db),
+            from: Some(from),
+            to: Some(to),
+            digest_sec,
+            ..
+        }) = parse(&[
+            "agent-fleet",
+            "stats",
+            "--wakes",
+            "hub.db",
+            "--from",
+            "2026-12-16T20:37:00Z",
+            "--to",
+            "2026-12-16T22:51:00Z",
+        ])
+        else {
+            panic!("not a wakes count");
+        };
+        assert_eq!(db, PathBuf::from("hub.db"));
+        assert_eq!((to - from).num_minutes(), 134);
+        assert_eq!(digest_sec, 300);
+        assert!(
+            parse(&["agent-fleet", "stats", "--wakes", "hub.db"]).is_err(),
+            "a window is required"
+        );
+        assert!(parse(&["agent-fleet", "stats", "--from", "2026-12-16T20:37:00Z"]).is_err());
+    }
+
+    #[test]
     fn stats_defaults_to_the_scorecard_and_log_keeps_the_old_vitals() {
         let stats = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
             Cmd::Stats {
@@ -7852,6 +7934,7 @@ mod tests {
                 by,
                 log,
                 json,
+                ..
             } => (since, by, log, json),
             _ => panic!("not stats"),
         };
