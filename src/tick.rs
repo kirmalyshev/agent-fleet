@@ -222,12 +222,11 @@ pub fn has_pending_tick(s: &crate::state::State) -> bool {
     let Some(root) = s.coordinator() else {
         return false;
     };
-    s.msgs()
-        .values()
-        .any(|m| m.reference == TICK_REF && s.recipient(&m.to) == Some(root))
-        || s.unread()
-            .values()
-            .any(|u| u.msg.reference == TICK_REF && s.recipient(&u.msg.to) == Some(root))
+    s.mail.values().any(|m| {
+        m.msg.reference == TICK_REF
+            && s.recipient(&m.msg.to) == Some(root)
+            && (m.queued() || matches!(m.state(), crate::tell::MailState::Digested { .. }))
+    })
 }
 
 /// Human-readable one-line diff. Keys are never truncated; values are because a probe may be a
@@ -596,6 +595,20 @@ mod tests {
             s.mail.remove(id);
         }
         assert!(!has_pending_tick(&s));
+        let mut tick = crate::tell::Mail::sent(Msg {
+            from: "host:h".into(),
+            to: "coordinator".into(),
+            kind: TICK_KIND.into(),
+            reference: TICK_REF.into(),
+            text: "wake".into(),
+            since: at(),
+        });
+        assert!(tick.apply(crate::tell::MailEvent::Digest { digest: "batch" }));
+        s.mail.insert("folded".into(), tick);
+        assert!(
+            has_pending_tick(&s),
+            "a folded tick still covers later changes"
+        );
     }
 
     fn pr(head: &str, draft: bool, mergeable: &str) -> crate::prs::OpenPr {

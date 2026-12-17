@@ -35,7 +35,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                     # leftover folders under its agent-tree roots
 
 # [tells]                        # host-wide doorbell delivery; only this machine file sets it
-# digest_sec = 300               # seconds a calm relayed tell to the coordinator may batch
+# digest_sec = 300               # seconds between root digests; BLOCKED, ASK and humans bypass it
 
 # [sweep]                        # stale cargo target caches under ~/.cache; only this machine file sets it
 # target_cache_free_gb = 15      # removed only while free disk is under this
