@@ -72,6 +72,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | File | What |
 |---|---|
 | `src/main.rs` | The CLI. |
+| `src/cli.rs` | The command line's clap definitions (`Cli`, `Cmd` and every subcommand enum) and the parsers of argument values (`--expect`, `--until`, `--repo`, …). |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table, its wire maps, `may_withdraw`, and the lead-level inbox. |
