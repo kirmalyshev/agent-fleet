@@ -971,6 +971,9 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   directory. The next write from any `agent-fleet` process on that machine, and the host agent's sync
   loop, replay it in order before anything new. One process replays at a time; the spool is
   rewritten by write-then-rename, and replay is idempotent, so a crash mid-replay is harmless.
+  A writer that finds replay busy appends while holding the spool lock, so a later direct write
+  cannot overtake it. The replayer keeps draining lines appended during replay until the spool
+  is empty or the hub gives a transient failure.
   Only a verdict (400, 403, 409, 413, 415, 422 with the hub's error body) or an unreadable line
   moves an event to `spool.rejected.jsonl`. While events wait, every later write says why.
   A refusal also goes to `spool.verdicts.jsonl` (id, status, reason), for the host's replica.
