@@ -9914,6 +9914,29 @@ pub(crate) mod tests {
         assert!(crate::stuck::dialog_open(
             "│ Do you want to proceed?\n│ ❯ 1. Yes\n│   2. No\n│ Esc to cancel"
         ));
+        // An agent's own numbered list, then its question.
+        assert!(!crate::stuck::dialog_open(
+            "⏺ Two ways on:\n\n  1. Merge now.\n  2. Wait for review.\n\n  Do you want to merge it now?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(!crate::stuck::dialog_open("────────────\n❯ \n────────────"));
+        // Fixtures from rotate.rs (`/exit`), spawn.rs (claude's select, codex's switch picker).
+        for screen in [
+            "  Background work is running\n  ❯ 1. Exit and stop tasks\n    2. Move to background and exit\n    3. Stay\n  Enter to confirm · Esc to cancel\n",
+            " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n",
+            "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n\n  Press enter to confirm or esc to go back\n",
+        ] {
+            assert!(crate::stuck::dialog_open(screen), "{screen}");
+        }
+        // A tall question with the cursor moved to option 2 and option 1 out of the tail: the
+        // cursor alone, and the footer alone, each show it.
+        let tall = format!(
+            "  1. main{}\n❯ 2. dev\n  3. Type something.",
+            "\n    preview".repeat(30)
+        );
+        assert!(crate::stuck::dialog_open(&tall));
+        assert!(crate::stuck::dialog_open(&format!(
+            "{tall}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel"
+        )));
         let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
         assert!(
             !crate::stuck::dialog_open(&old),
