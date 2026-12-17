@@ -58,10 +58,21 @@ impl Check {
     }
 }
 
-/// The name of the first failed check, for a tell that says which one.
-pub fn failing(pr: &OpenPr) -> Option<&str> {
+/// The first failed check, for a tell that says which one: its name, and `cancelled` or
+/// `failed`.
+pub fn failing(pr: &OpenPr) -> Option<(&str, &'static str)> {
     let c = pr.checks.iter().flatten().find(|c| c.failed())?;
-    c.name.as_deref().or(c.context.as_deref())
+    let name = c
+        .name
+        .as_deref()
+        .or(c.context.as_deref())
+        .unwrap_or("a check");
+    let word = if c.conclusion.as_deref() == Some("CANCELLED") {
+        "cancelled"
+    } else {
+        "failed"
+    };
+    Some((name, word))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

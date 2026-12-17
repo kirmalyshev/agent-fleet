@@ -409,12 +409,14 @@ pub enum TellKind {
     Stop,
     Hold,
     OrphanPr,
+    /// #848: the coordinator tick's word to a PR's agent that its checks ended.
+    Checks,
     Other,
 }
 
 impl TellKind {
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 50] = [
+    pub const NAMED: [(TellKind, &'static str); 51] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -465,7 +467,20 @@ impl TellKind {
         (Self::Stop, "STOP"),
         (Self::Hold, "HOLD"),
         (Self::OrphanPr, "orphan-pr"),
+        (Self::Checks, "CHECKS"),
     ];
+
+    /// The wire spelling of a named kind; `Other` has none, so naming it fails the build.
+    pub const fn wire(self) -> &'static str {
+        let mut i = 0;
+        while i < Self::NAMED.len() {
+            if Self::NAMED[i].0 as u8 == self as u8 {
+                return Self::NAMED[i].1;
+            }
+            i += 1;
+        }
+        panic!("TellKind::Other has no wire spelling")
+    }
 
     /// A kind an agent sends with `tell` or `broadcast`. The rest are the fleet's own (host
     /// notices, digests, dead letters, the tick, the hub's answers), written by the fleet

@@ -2914,7 +2914,8 @@ async fn main() -> Result<()> {
                     }
                 }
                 observed = tick::pr_observations(&state, &results);
-                rings = tick::checks_rings(&state, &results);
+                rings =
+                    tick::checks_rings(&state, &results, &tick::spooled_tells(&ctx.paths.spool()));
             }
             // Same gate as the pr.state writes: on the replica each tick would ring again.
             if *dry_run || replica.is_some() {
@@ -3027,17 +3028,13 @@ async fn main() -> Result<()> {
             }
             for ring in rings {
                 let what = format!("{} {} to {}", ring.kind, ring.reference, ring.to);
-                // An unwritten ring is owed again by the next tick.
-                match ctx
-                    .write(Envelope::new(
-                        host.clone(),
-                        &ctx.cli.project,
-                        Known::MsgSent(ring),
-                    ))
-                    .await
-                {
-                    Ok(_) => println!("coordinator tick: {what}"),
-                    Err(e) => eprintln!("agent-fleet: tick: {what} not written: {e:#}"),
+                println!("coordinator tick: {what}");
+                // The write prints whether it was sent or spooled; a spooled ring is not built
+                // again while it waits, and an unwritten one is owed again by the next tick.
+                let body = Known::MsgSent(ring);
+                let e = Envelope::new(host.clone(), &ctx.cli.project, body);
+                if let Err(e) = ctx.write(e).await {
+                    eprintln!("agent-fleet: tick: {what} not written: {e:#}");
                 }
             }
             woke?;
