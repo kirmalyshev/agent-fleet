@@ -639,9 +639,9 @@ program (the agent's current kind) has reported a `prompt` signal before, the ho
 like any acked delivery: the tell stays unread and is retransmitted on its usual backoff, and the
 deaf-agent `STALLED` is what tells the lead. herdr's state lags a dialog, and it can report `idle`
 or `done` with one still up (#823): so before any ring the host reads the screen, and while it
-shows a selection dialog (in its last 25 lines, the cursor `❯` or `›` on a numbered option, or
-a line that starts with the footer `Enter to select` or `Esc to cancel`; an agent's prose
-question or numbered list is not one) or cannot be read, nothing is typed and the tell stays pending. A busy `claude` agent is the one exception. It queues input
+shows a selection dialog (in its last 25 lines, the last `❯` or `›` line is a numbered option, the
+cursor, or a line starts with the footer `Enter to select` or `Esc to cancel`; an agent's prose
+question or numbered list is not one, nor a past prompt, which has the input line below it) or cannot be read, nothing is typed and the tell stays pending. A busy `claude` agent is the one exception. It queues input
 typed mid-turn, so it is rung at once (its pane re-read as `working`) and `msg.delivered` is
 written once the doorbell's event id shows on its screen 2 s later. It is never rung while its
 screen shows a selection dialog: the tell stays pending, since an Enter there would answer the

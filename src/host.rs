@@ -9919,11 +9919,25 @@ pub(crate) mod tests {
             "⏺ Two ways on:\n\n  1. Merge now.\n  2. Wait for review.\n\n  Do you want to merge it now?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
         ));
         assert!(!crate::stuck::dialog_open("────────────\n❯ \n────────────"));
-        // Fixtures from rotate.rs (`/exit`), spawn.rs (claude's select, codex's switch picker).
+        // A past human prompt that starts with a number, the input line below it.
+        assert!(!crate::stuck::dialog_open(
+            "❯ 0.9.5 broke the ring, look\n\n⏺ Looking.\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(!crate::stuck::dialog_open(
+            "› 1. Fix the ring\n\n• Fixing.\n\n› Ask Codex to do anything\n\n  gpt medium · Ready"
+        ));
+        // The footer alone, its cursor's option out of the tail.
+        assert!(crate::stuck::dialog_open(&format!(
+            "❯ 1. main{}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
+            "\n    preview".repeat(30)
+        )));
+        // Fixtures from rotate.rs (`/exit`), spawn.rs (claude's select, codex's switch picker and
+        // hooks dialog).
         for screen in [
             "  Background work is running\n  ❯ 1. Exit and stop tasks\n    2. Move to background and exit\n    3. Stay\n  Enter to confirm · Esc to cancel\n",
             " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n",
             "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n\n  Press enter to confirm or esc to go back\n",
+            "  Hooks need review\n\n  1 hook is new or changed.\n\n› 1. Review hooks\n  2. Trust all and continue\n\n  enter confirm · esc skip\n",
         ] {
             assert!(crate::stuck::dialog_open(screen), "{screen}");
         }

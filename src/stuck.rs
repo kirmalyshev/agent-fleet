@@ -1360,19 +1360,26 @@ pub(crate) fn background_shell(screen: &str) -> bool {
 /// the agent's behalf. Only the last lines count, so prose higher up cannot trip it.
 pub(crate) fn dialog_open(screen: &str) -> bool {
     // Only what prose cannot produce counts (#825): the program's footer at the start of a line
-    // (maybe behind a box border), or its cursor on a numbered option (any one: it moves).
-    screen.lines().rev().take(25).any(|l| {
-        let t = l.trim_start_matches([' ', '│', '┃']);
-        if t.starts_with("Enter to select") || t.starts_with("Esc to cancel") {
-            return true;
-        }
-        let Some(rest) = t.strip_prefix(['❯', '›']) else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        n > 0 && rest[n..].starts_with(['.', ')'])
-    })
+    // (maybe behind a box border), or its cursor on a numbered option (any one: it moves). The
+    // cursor is the last `❯`/`›` line: a past prompt has the program's input line below it.
+    let tail: Vec<&str> = screen
+        .lines()
+        .rev()
+        .take(25)
+        .map(|l| l.trim_start_matches([' ', '│', '┃']))
+        .collect();
+    let footer = tail
+        .iter()
+        .any(|t| t.starts_with("Enter to select") || t.starts_with("Esc to cancel"));
+    let cursor = tail
+        .iter()
+        .find_map(|t| t.strip_prefix(['❯', '›']))
+        .is_some_and(|rest| {
+            let rest = rest.trim_start();
+            let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            n > 0 && rest[n..].starts_with(['.', ')'])
+        });
+    footer || cursor
 }
 
 /// The agy log scanner's memory: bytes already read per agent, and when a quota signal was last
