@@ -4990,14 +4990,16 @@ async fn main() -> Result<()> {
             let s = ctx.state().await.with_context(|| {
                 format!("wrote the verdict but cannot confirm the fold keeps it: {key}")
             })?;
-            let config_repo = s
-                .open_pr(&repo, pr)
-                .and_then(|open| open.ready.as_ref())
-                .and_then(|ready| ready.repo.as_deref())
-                .unwrap_or(&repo);
-            let cfg = spawn::find_for(&ctx.cli.instance, config_repo)
-                .ok()
-                .map(|found| found.0);
+            let refusal_cfg = || {
+                let config_repo = s
+                    .open_pr(&repo, pr)
+                    .and_then(|open| open.ready.as_ref())
+                    .and_then(|ready| ready.repo.as_deref())
+                    .unwrap_or(&repo);
+                spawn::config_for_repo_checkout(&ctx.cli.instance, config_repo)
+                    .ok()
+                    .flatten()
+            };
             use crate::pr_lifecycle::VerdictState;
             let is_mine = |at: &str, by: &str, kept: event::Verdict| {
                 by == me.id && kept == v && at.eq_ignore_ascii_case(sha)
@@ -5008,6 +5010,7 @@ async fn main() -> Result<()> {
                 Some(VerdictState::Changes { sha: at, by, .. })
                     if is_mine(at, by, event::Verdict::Changes) => {}
                 Some(VerdictState::Refused { by, why, .. }) if by == &me.id => {
+                    let cfg = refusal_cfg();
                     let why = verdict_refusal_with_config(s.open_pr(&repo, pr), why, cfg.as_ref());
                     bail!("the verdict is refused: {why}")
                 }
@@ -5020,6 +5023,7 @@ async fn main() -> Result<()> {
                     &at[..8.min(at.len())]
                 ),
                 Some(VerdictState::Refused { by, why, .. }) => {
+                    let cfg = refusal_cfg();
                     let why = verdict_refusal_with_config(s.open_pr(&repo, pr), why, cfg.as_ref());
                     bail!(
                         "the kept verdict for {key} is a refused one by {by} ({why}); this one counts for nothing"
@@ -5062,14 +5066,15 @@ async fn main() -> Result<()> {
                 format!("wrote the review but cannot confirm the fold keeps it: {repo}#{pr}")
             })?;
             let open = s.open_pr(&repo, pr);
-            let config_repo = open
-                .and_then(|open| open.ready.as_ref())
-                .and_then(|ready| ready.repo.as_deref())
-                .unwrap_or(&repo);
-            let cfg = spawn::find_for(&ctx.cli.instance, config_repo)
-                .ok()
-                .map(|found| found.0);
-            match review_post_outcome(open, &me.id, sha, *findings, cfg.as_ref()) {
+            match review_post_outcome(open, &me.id, sha, *findings, || {
+                let config_repo = open
+                    .and_then(|open| open.ready.as_ref())
+                    .and_then(|ready| ready.repo.as_deref())
+                    .unwrap_or(&repo);
+                spawn::config_for_repo_checkout(&ctx.cli.instance, config_repo)
+                    .ok()
+                    .flatten()
+            }) {
                 Ok(None) => {}
                 Ok(Some(note)) => eprintln!("{repo}#{pr}: {note}"),
                 Err(why) => bail!("{repo}#{pr}: {why}"),
@@ -5768,7 +5773,9 @@ fn review_refusal_cause(
     if let Some(reviewer) = open.review.reviewer_named_at(sha) {
         return format!("the lifecycle names {reviewer} as reviewer at this sha");
     }
-    if let Some(current) = open.review.sha().filter(|at| !same_sha(at, sha)) {
+    if open.review.has_reviewer()
+        && let Some(current) = open.review.sha().filter(|at| !same_sha(at, sha))
+    {
         return format!(
             "the sha moved: the lifecycle reviews {}, not {}",
             short_sha(current),
@@ -5806,7 +5813,7 @@ fn review_post_outcome(
     me: &str,
     sha: &str,
     findings: u64,
-    cfg: Option<&spawn::FleetConfig>,
+    cfg: impl FnOnce() -> Option<spawn::FleetConfig>,
 ) -> std::result::Result<Option<String>, String> {
     use crate::pr_lifecycle::{ReviewState, same_sha, short_sha};
     let review = open.map(|o| &o.review);
@@ -5834,10 +5841,11 @@ fn review_post_outcome(
         }
         _ => {}
     }
+    let cfg = cfg();
     Err(format!(
         "the review does not count at {}: {}; the lead or the root may give the verdict",
         short_sha(sha),
-        review_refusal_cause(open, sha, cfg)
+        review_refusal_cause(open, sha, cfg.as_ref())
     ))
 }
 
@@ -5958,14 +5966,16 @@ mod tests {
             }],
             ..Default::default()
         };
-        let note = review_post_outcome(Some(&open), me, &sha, 2, None)
-            .expect("pending is not a refusal")
-            .expect("pending is said");
+        let note = review_post_outcome(Some(&open), me, &sha, 2, || {
+            panic!("fleet.toml is read only for a refusal")
+        })
+        .expect("pending is not a refusal")
+        .expect("pending is said");
         assert!(
             note.contains("pending until its spawn result lands"),
             "{note}"
         );
-        let e = review_post_outcome(Some(&open), "agent:h/s/other", &sha, 2, None).unwrap_err();
+        let e = review_post_outcome(Some(&open), "agent:h/s/other", &sha, 2, || None).unwrap_err();
         assert!(
             e.contains(&format!("the lifecycle names {me} as reviewer at this sha")),
             "{e}"
@@ -6005,8 +6015,8 @@ mod tests {
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
-        let e =
-            review_post_outcome(Some(&open), "agent:h/s/rv-7", &sha, 2, Some(&cfg)).unwrap_err();
+        let e = review_post_outcome(Some(&open), "agent:h/s/rv-7", &sha, 2, || Some(cfg.clone()))
+            .unwrap_err();
         assert!(
             e.contains(&format!(
                 "the lifecycle names {reviewer} as reviewer at this sha"
@@ -6034,8 +6044,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let e =
-            review_post_outcome(Some(&open), "agent:h/s/rv-7", &sha, 2, Some(&cfg)).unwrap_err();
+        let e = review_post_outcome(Some(&open), "agent:h/s/rv-7", &sha, 2, || Some(cfg.clone()))
+            .unwrap_err();
         assert!(
             e.contains("the lifecycle names none: no `review` profile is set for devin"),
             "{e}"
@@ -6087,6 +6097,46 @@ mod tests {
         );
     }
 
+    /// #860: a Due review has no reviewer whose sha could move. When fleet.toml proves the
+    /// READY writer's profile has no `review`, that missing setting is the cause even when the
+    /// verdict or post names another sha.
+    #[test]
+    fn a_due_review_at_another_sha_with_no_review_profile_says_none_is_owed() {
+        use crate::pr_lifecycle::{OpenPr, Ready, ReviewState};
+        let ready_sha = "01234567".repeat(5);
+        let head_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        let now = chrono::Utc::now();
+        let open = OpenPr {
+            ready: Some(Ready {
+                sha: ready_sha.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
+                lead: None,
+                at: now,
+            }),
+            review: ReviewState::Due {
+                sha: ready_sha,
+                worker: "agent:h/s/dv-7".into(),
+                since: now,
+            },
+            ..Default::default()
+        };
+        let cfg = spawn::FleetConfig::parse(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        let e = review_post_outcome(Some(&open), "agent:h/s/rv-7", &head_sha, 2, || {
+            Some(cfg.clone())
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("the lifecycle names none: no `review` profile is set for devin"),
+            "{e}"
+        );
+        assert!(!e.contains("sha moved"), "{e}");
+    }
+
     /// #704: when the reviewer is right but the sha is not, the refusal says the sha moved —
     /// and names the sha the lifecycle is reviewing.
     #[test]
@@ -6108,7 +6158,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let e = review_post_outcome(Some(&open), me, moved, 2, None).unwrap_err();
+        let e = review_post_outcome(Some(&open), me, moved, 2, || None).unwrap_err();
         assert!(e.contains("the sha moved"), "{e}");
         assert!(e.contains(&current[..8]), "{e}");
         assert!(!e.contains("not the reviewer"), "{e}");

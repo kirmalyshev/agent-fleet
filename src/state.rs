@@ -4658,11 +4658,17 @@ impl State {
                 .or(open.ready.as_ref().map(|ready| ready.sha.as_str()))
         });
         if let Some(current) = sha_moved.filter(|at| !same_sha(at, &d.sha)) {
-            return format!(
-                "the sha moved: the lifecycle reviews {}, not {}",
-                short_sha(current),
-                short_sha(&d.sha)
-            );
+            let reviewer_exists = open.is_some_and(|open| open.review.has_reviewer())
+                || self
+                    .reviewer_spawn_before(&d.repo, d.pr, current, at)
+                    .is_some();
+            if reviewer_exists {
+                return format!(
+                    "the sha moved: the lifecycle reviews {}, not {}",
+                    short_sha(current),
+                    short_sha(&d.sha)
+                );
+            }
         }
         "the lifecycle names no reviewer at this sha".into()
     }
@@ -19551,6 +19557,29 @@ mod tests {
         assert!(why.contains("the sha moved"), "{why}");
         assert!(why.contains(&sha[..8]), "{why}");
         assert!(!why.contains("not the reviewer"), "{why}");
+    }
+
+    /// #860: Due is evidence that no reviewer exists yet, not evidence that one is reviewing
+    /// the READY's sha. A verdict at another sha must not be misdiagnosed as a sha move.
+    #[test]
+    fn a_verdict_at_another_sha_while_review_is_due_is_not_a_sha_move() {
+        let ready_sha = "0123456789abcdef0123456789abcdef01234567";
+        let head_sha = "fedcba9876543210fedcba9876543210fedcba98";
+        let mut s = State::default();
+        s.apply(&role_led(
+            "agent:h/s/x",
+            Level::Implementer,
+            Some("agent:h/s/root"),
+        ));
+        s.apply(&ready_by("agent:h/s/x", "o/r", 7, ready_sha));
+        let why = s
+            .verdict_refused("agent:h/s/rv-7", &ready_verdict(head_sha), Utc::now())
+            .expect("a hand-spawned reviewer's verdict is refused");
+        assert!(
+            why.contains("the lifecycle names no reviewer at this sha"),
+            "{why}"
+        );
+        assert!(!why.contains("sha moved"), "{why}");
     }
 
     #[test]

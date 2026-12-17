@@ -184,6 +184,15 @@ impl ReviewState {
         }
     }
 
+    /// Whether this attempt has a reviewer at any sha. `Due` is only the obligation to spawn
+    /// one, and `Gone` keeps no name, so neither is evidence a reviewer exists.
+    pub(crate) fn has_reviewer(&self) -> bool {
+        matches!(
+            self,
+            Self::Requested { .. } | Self::Running { .. } | Self::Reviewed { .. }
+        )
+    }
+
     /// The reviewer the lifecycle names at exactly this sha, while the review is owed or once
     /// it has posted. `Gone` keeps no name: nobody can still post it.
     pub(crate) fn reviewer_named_at(&self, sha: &str) -> Option<&str> {

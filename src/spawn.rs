@@ -303,10 +303,10 @@ fn review_marked(name: &str, title: &str) -> bool {
     let rv_name = lower
         .strip_prefix("rv")
         .is_some_and(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphabetic());
-    let review_title = title.split_whitespace().next().is_some_and(|word| {
-        word.trim_matches(|c: char| !c.is_ascii_alphanumeric())
-            .eq_ignore_ascii_case("review")
-    });
+    let review_title = title
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("review"));
     rv_name || review_title
 }
 
@@ -319,7 +319,8 @@ pub(crate) fn handmade_review_note(
     title: &str,
     reviewer_profile: &str,
 ) -> Option<String> {
-    if !review_marked(name, title)
+    if reviewer_profile == "reviewer"
+        || !review_marked(name, title)
         || cfg
             .profiles
             .values()
@@ -752,6 +753,25 @@ pub fn checkout_for(
         .get(repo)
         .cloned()
         .or_else(|| (top_slug == Some(repo)).then(|| top.to_path_buf()))
+}
+
+/// The fleet config of this machine's checkout of `repo`, when there is one. Unlike `find_for`,
+/// this never falls back to the current checkout's or the machine's file for another repository:
+/// callers explaining evidence about `repo` must not attribute another repo's `review` setting to it.
+pub(crate) fn config_for_repo_checkout(instance: &str, repo: &str) -> Result<Option<FleetConfig>> {
+    let machine = machine_dir(instance);
+    let registered = match &machine {
+        Some(m) => crate::setup::registered(m)?,
+        None => BTreeMap::new(),
+    };
+    let checkout = match toplevel() {
+        Ok(top) => checkout_for(repo, &registered, &top, slug_of(&top).as_deref()),
+        Err(_) => registered.get(repo).cloned(),
+    };
+    let Some(checkout) = checkout else {
+        return Ok(None);
+    };
+    load_in(&checkout, machine.as_deref()).map(|found| Some(found.0))
 }
 
 /// The fleet.toml a spawn or handoff on `repo` routes by: the one the host reads, `repo`'s
@@ -4505,6 +4525,14 @@ pub(crate) mod tests {
             "a review title marks a reviewer"
         );
         assert!(handmade_review_note(&cfg, "im-7", "fix the bug", "opus").is_none());
+        assert!(
+            handmade_review_note(&cfg, "im-7", "review: explain refusals", "opus").is_none(),
+            "a review:-prefixed issue title does not mark a hand-made reviewer"
+        );
+        assert!(
+            handmade_review_note(&cfg, "rv-7", "fix the bug", "reviewer").is_none(),
+            "the legacy reviewer profile is a lead or root's deliberate reviewer escape hatch"
+        );
 
         let cfg = FleetConfig::parse(&toml.replace(
             "[profiles.devin]\nkind = \"devin\"",
