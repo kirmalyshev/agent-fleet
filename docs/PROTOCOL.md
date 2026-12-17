@@ -570,9 +570,11 @@ gone, `coordinator` while no agent that is up holds the role) is refused with a 
 and nothing is written. `coordinator` stays in the event: the host resolves it at each delivery
 attempt to the up agent holding the `root-coordinator` role (of several, the latest declared),
 so a message already queued follows a coordinator that restarts in another pane or hands over.
-An agent whose lead (its role's, else its spawn's) is an up domain lead, not the root, that tells
-`coordinator` or the root's id is told so on stderr and the tell goes to that lead instead; a
-`BLOCKED` still goes to the root.
+An agent whose lead (its role's, else its spawn's) is a declared domain or implementation lead
+below the root, up and able to read (not stopped on its account, not parked on a rate limit or
+quota), that sends a report or a calm kind (`READY`, `REPORT`, `DONE`, `INFO`, ... the digest's
+list below) to `coordinator` or the root's id is told so on stderr, and the tell goes to that lead
+instead. `BLOCKED`, `ASK`, `QUESTION`, `ANSWER` and any other kind still go to the root.
 The host agent of the recipient's machine types it into the agent as
 
 ```
@@ -653,8 +655,9 @@ retransmit, written as another `msg.delivered`) 5 min after its delivery, then 1
 retransmit follows the rules of a first ring, except that its old ring on the screen proves
 nothing: once typed it counts as rung, and it is typed at most once per backoff step, even when
 its `msg.delivered` has to be written again. A tell to a pane outside the fleet tree is rung
-once, never retransmitted, and so is a calm kind (the digest's list below: a report, an `IDLE`,
-an `INFO`): its first ring showed it, and ringing it again asks nothing new.
+once, never retransmitted. A calm kind (the digest's list below: a report, an `IDLE`, an `INFO`)
+is retransmitted once, in case its first ring was dropped from a queue, then rests unread: more
+rings would only repeat what the recipient most likely saw.
 A tell still unread 10 min after it was sent and 10 min after it was delivered (one never
 delivered is rung first, not bounced, unless the recipient is blocked: then 10 min after the later of the send and the block, `blocked (ring not delivered)`), while its recipient is idle, blocked or done (the letter
 says `idle` for done), or has been `working` for over 60 min without a turn boundary (likely hung), goes
@@ -703,8 +706,9 @@ act on: per host, whether it is under its disk floor (`pressure=disk`, else `-`;
 swap are left out), each quota's exhaustion, probes, and each open PR the root owns while it is
 red: not a draft, and failing a check or conflicting (`branch=<b> health=failing|conflict
 title=<t>`). A green PR's new heads, its opening and its merge are its agent's to report and are
-not in the snapshot; a PR whose agent's lead is a domain lead is that lead's to watch and is not
-in it at all.
+not in the snapshot. A PR on the branch of an up agent whose lead takes its reports (as `tell`
+above; the agent's spawn names the repository) is that lead's to watch and is not in it at
+all.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
@@ -1177,9 +1181,11 @@ An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
 comes again only after the agent works or changes state. While the agent is parked on a rate
-limit or an exhausted quota that has not reset (its stop episode, or its account's quota on its
-host), it gets no `IDLE`, its task no `SLOW` and it no `STALLED`; the ladder resumes once the
-reset passes. A `HELD` repeats every `2 x stale_min` while the agent stays held, except that a
+limit or an exhausted quota that has not reset, it gets no `IDLE`, its task no `SLOW` and it no
+`STALLED`; the ladder resumes once the reset passes. Parked means its own stop episode names the
+limit (a reset it does not name is 5 min for a rate limit, 30 min for a quota after the stop), or,
+while it is not working, its account on its host is out (devin's shared rate limit, any
+program's exhausted quota). A `HELD` repeats every `2 x stale_min` while the agent stays held, except that a
 `HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
 gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over.
 `ref` is the agent's full id and the host's ring is what the reducer
@@ -1510,8 +1516,7 @@ queued tell reaches a busy `claude` only at its turn boundary, and a turn can la
 each tool call the hook reads the hub's `/state` once (1 s cap), and if the pane's agent (found as
 `hook signal` finds it) is a `claude` with unread tells, it writes one `msg.read` per tell, as
 `agent-fleet read` does, then prints them as `hookSpecificOutput.additionalContext`
-(`hookEventName: PostToolUse`). A tell already rung into that agent's pane reached its prompt: it
-is acked and not printed again. The acks are queued in the spool before the tells are printed, so
+(`hookEventName: PostToolUse`). The acks are queued in the spool before the tells are printed, so
 a failed ack shows a tell twice, never zero times. With none, a hub that does not answer, outside
 herdr, for a Claude Code subagent (its hook input has `agent_id`), for a pane whose agent is not
 `claude` (Devin keeps `hook mail`: both would show a tell twice) or on any error it prints nothing

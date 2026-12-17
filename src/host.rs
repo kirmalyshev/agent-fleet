@@ -6155,10 +6155,9 @@ impl Host {
             let due = unread
                 .iter()
                 .filter(|(_, u)| {
-                    u.rings < MAX_RINGS
+                    u.rings < u.msg.max_rings()
                         // 0: its present recipient has had none.
-                        && (u.rings == 0
-                            || (!u.msg.rings_once() && now - u.delivered >= retransmit_after(u.rings)))
+                        && (u.rings == 0 || now - u.delivered >= retransmit_after(u.rings))
                         && !u.msg.expired(now)
                         // Stopped on its account, it cannot read: typing again only fails
                         // again (#460). Its tells ring once it works.
@@ -9451,13 +9450,20 @@ pub(crate) mod tests {
             "the retransmit is a second msg.delivered"
         );
 
-        // #803: a calm kind its first ring showed is never rung again, read or not.
+        // #803: a calm kind is retransmitted once, then rests unread.
         let dir = tempfile::tempdir().unwrap();
         let (_host, fake) =
-            host_with_delivered_kind(dir.path(), "idle", 50, 1, false, "claude", true, "INFO")
+            host_with_delivered_kind(dir.path(), "idle", 50, 2, false, "claude", true, "INFO")
                 .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(fake.prompts.lock().unwrap().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) =
+            host_with_delivered_kind(dir.path(), "idle", 6, 1, false, "claude", true, "INFO").await;
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "its one retransmit"
+        );
 
         // Read: never retransmitted, however long ago it was delivered, busy or not.
         let dir = tempfile::tempdir().unwrap();

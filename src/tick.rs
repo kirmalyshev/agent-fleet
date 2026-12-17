@@ -187,14 +187,43 @@ impl Snapshot {
     }
 }
 
-/// Whether the open PR on `branch` belongs to an up agent whose lead is not the root: its heads,
-/// health and merge are that lead's to watch, so the root's tick leaves it out (#803).
-pub fn lead_owned(s: &crate::state::State, branch: &str) -> bool {
+/// Whether the open PR on `branch` of `slug` belongs to an up agent with a `reporting_lead` (a
+/// declared lead below the root, up and able to read): its heads, health and merge are that
+/// lead's to watch, so the root's tick leaves it out (#803). The agent's spawn names its
+/// repository; one with no spawn matches by branch alone.
+pub fn lead_owned(
+    s: &crate::state::State,
+    slug: &str,
+    branch: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     s.agents.iter().any(|(id, a)| {
         crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
             == Some(branch)
-            && s.tree_lead(id).is_some_and(|l| !s.is_root(&l))
+            && s.spawn_of(id)
+                .is_none_or(|sp| sp.request.repo.eq_ignore_ascii_case(slug))
+            && s.reporting_lead(id, now).is_some()
     })
+}
+
+impl Snapshot {
+    /// Add `slug`'s open PRs (`add_pr`) but those a domain lead's agent works on
+    /// (`lead_owned`).
+    pub fn add_prs(
+        &mut self,
+        s: &crate::state::State,
+        slug: &str,
+        prs: &[crate::prs::OpenPr],
+        before: Option<&Snapshot>,
+    ) {
+        let now = chrono::Utc::now();
+        for pr in prs
+            .iter()
+            .filter(|pr| !lead_owned(s, slug, &pr.branch, now))
+        {
+            self.add_pr(slug, pr, before);
+        }
+    }
 }
 
 /// What one scheduler run does with a nonempty diff. The snapshot is written only after a wake
@@ -600,9 +629,34 @@ mod tests {
                 .unwrap(),
             );
         }
-        assert!(lead_owned(&s, "dv-a"));
-        assert!(!lead_owned(&s, "dv-b"));
-        assert!(!lead_owned(&s, "no-agent"));
+        assert!(lead_owned(&s, "o/r", "dv-a", at()));
+        assert!(!lead_owned(&s, "o/r", "dv-b", at()));
+        assert!(!lead_owned(&s, "o/r", "no-agent", at()));
+        let red = |n: u64, branch: &str| -> crate::prs::OpenPr {
+            serde_json::from_str(&format!(
+                r#"{{"number":{n},"title":"t","headRefName":"{branch}","isDraft":false,"url":"u","mergeable":"CONFLICTING"}}"#
+            ))
+            .unwrap()
+        };
+        let mut snap = Snapshot::default();
+        snap.add_prs(&s, "o/r", &[red(1, "dv-a"), red(2, "dv-b")], None);
+        assert_eq!(
+            snap.entries.keys().collect::<Vec<_>>(),
+            vec!["pr.o/r#2"],
+            "only the root's PR"
+        );
+        // A spawn names the agent's repository: the same branch in another one is not its.
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-a", "profile": "p", "brief": "", "why": "t"
+        }))
+        .unwrap();
+        s.spawns.insert(
+            "sp".into(),
+            crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), at()),
+        );
+        assert!(lead_owned(&s, "o/r", "dv-a", at()));
+        assert!(!lead_owned(&s, "o/other", "dv-a", at()));
     }
 
     #[test]

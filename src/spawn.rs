@@ -16753,6 +16753,35 @@ profile = "devin"
         assert_eq!(msgs(&host).len(), 1);
     }
 
+    /// #808: an agent whose account is out of quota on its host gets no STALLED; with the
+    /// quota back, it does.
+    #[tokio::test]
+    async fn a_stall_of_an_agent_out_of_quota_pages_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let now = Utc::now();
+        let quota = |exhausted: bool| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now),
+        };
+        s.quotas.insert("h:devin".into(), quota(true));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(
+            !msgs(&host).iter().any(|m| m.kind == "STALLED"),
+            "{:?}",
+            msgs(&host)
+        );
+        s.quotas.insert("h:devin".into(), quota(false));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(msgs(&host).iter().any(|m| m.kind == "STALLED"));
+    }
+
     #[tokio::test]
     async fn a_stall_goes_to_the_lead_else_the_root_else_nobody() {
         let dir = tempfile::tempdir().unwrap();

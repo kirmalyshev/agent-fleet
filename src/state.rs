@@ -2894,10 +2894,15 @@ impl Msg {
 }
 
 impl Msg {
-    /// A calm kind (a report, an `IDLE`, an `INFO`) is rung once per recipient: ringing it again
-    /// because it went unread only repeats what the recipient already saw (#803).
-    pub fn rings_once(&self) -> bool {
-        DIGEST_CALM_KINDS.contains(&self.kind.as_str())
+    /// How many rings a tell gets while unread. A calm kind (a report, an `IDLE`, an `INFO`)
+    /// gets one retransmit, in case its first was dropped from a queue, not the whole backoff:
+    /// ringing it on only repeats what the recipient most likely saw (#803).
+    pub fn max_rings(&self) -> u32 {
+        if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
+            2
+        } else {
+            crate::host::MAX_RINGS
+        }
     }
 
     /// Unread `MSG_EXPIRE` after it was sent: no longer rung, it goes to the coordinator. A dead
@@ -4595,14 +4600,37 @@ impl State {
                 .is_some_and(|r| r.level == Level::RootCoordinator)
     }
 
-    /// Where a tell `from` an agent to the root goes instead (#803): to its lead when that lead
-    /// is up and is not the root, unless it is a `BLOCKED` the root must decide.
-    pub fn lead_route(&self, from: &str, to: &str, kind: &str) -> Option<String> {
-        if kind.eq_ignore_ascii_case("BLOCKED") || !self.is_root(to) || self.is_root(from) {
+    /// `id`'s lead when that is a declared lead below the root (domain or implementation lead)
+    /// that is up and can read: not stopped on its account, not parked on a limit. What owns
+    /// `id`'s reports and PRs instead of the root (#803); `None` leaves them the root's.
+    pub fn reporting_lead(&self, id: &str, now: DateTime<Utc>) -> Option<String> {
+        self.tree_lead(id).filter(|l| {
+            l != id
+                && !self.is_root(l)
+                && self.agents.contains_key(l)
+                && self.roles.get(l).is_some_and(|r| {
+                    matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                })
+                && !self.stopped_on_account(l)
+                && !crate::stuck::limited(self, l, now)
+        })
+    }
+
+    /// Where a report `from` an agent to the root goes instead (#803): to its `reporting_lead`.
+    /// Only reports and calm kinds move; a `BLOCKED`, an `ASK`, a `QUESTION` or an `ANSWER` to
+    /// the root's own question stays the root's.
+    pub fn lead_route(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let report = DIGEST_CALM_KINDS.contains(&kind) || kind == "READY";
+        if !report || !self.is_root(to) || self.is_root(from) {
             return None;
         }
-        self.tree_lead(from)
-            .filter(|l| !self.is_root(l) && l != from && self.agents.contains_key(l))
+        self.reporting_lead(from, now)
     }
 
     /// The agent a `msg.sent` to `to` goes to now: `coordinator` is the role's current holder.
@@ -15299,18 +15327,49 @@ mod tests {
             .insert(a.into(), role(Level::Implementer, Some(lead)));
         s.roles
             .insert(b.into(), role(Level::Implementer, Some(root)));
-        assert_eq!(s.lead_route(a, COORDINATOR, "DONE"), Some(lead.into()));
-        assert_eq!(s.lead_route(a, root, "READY"), Some(lead.into()));
-        assert_eq!(s.lead_route(a, COORDINATOR, "BLOCKED"), None);
-        assert_eq!(s.lead_route(a, lead, "DONE"), None, "not to the root");
-        assert_eq!(
-            s.lead_route(b, COORDINATOR, "DONE"),
-            None,
-            "the root leads it"
+        let route = |s: &State, from: &str, to: &str, kind: &str| s.lead_route(from, to, kind, now);
+        assert_eq!(route(&s, a, COORDINATOR, "DONE"), Some(lead.into()));
+        assert_eq!(route(&s, a, root, "READY"), Some(lead.into()));
+        for kind in ["BLOCKED", "ASK", "QUESTION", "ANSWER"] {
+            assert_eq!(
+                route(&s, a, COORDINATOR, kind),
+                None,
+                "{kind} stays the root's"
+            );
+        }
+        assert_eq!(route(&s, a, lead, "DONE"), None, "not to the root");
+        assert_eq!(route(&s, b, COORDINATOR, "DONE"), None, "the root leads it");
+        assert_eq!(route(&s, lead, COORDINATOR, "DONE"), None);
+        assert_eq!(route(&s, "host:h", COORDINATOR, "DONE"), None, "a host");
+        assert_eq!(route(&s, "human:k", COORDINATOR, "DONE"), None, "a person");
+        // A lead that cannot read keeps nothing: parked on a rate limit, the root has it.
+        s.episodes.insert(
+            lead.into(),
+            Stop {
+                cause: EpisodeCause::RateLimit {
+                    until: Some(now + chrono::Duration::hours(1)),
+                },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: now,
+                session: String::new(),
+            },
         );
-        assert_eq!(s.lead_route(lead, COORDINATOR, "DONE"), None);
+        assert_eq!(route(&s, a, COORDINATOR, "DONE"), None, "lead limited");
+        s.episodes.clear();
+        // An implementer is no lead: the helper it spawned reports to the root.
+        s.roles
+            .insert(lead.into(), role(Level::Implementer, Some(root)));
+        assert_eq!(
+            route(&s, a, COORDINATOR, "DONE"),
+            None,
+            "not a declared lead"
+        );
+        s.roles
+            .insert(lead.into(), role(Level::DomainLead, Some(root)));
         s.agents.remove(lead);
-        assert_eq!(s.lead_route(a, COORDINATOR, "DONE"), None, "lead down");
+        assert_eq!(route(&s, a, COORDINATOR, "DONE"), None, "lead down");
     }
 
     #[test]

@@ -369,6 +369,30 @@ mod tests {
         }
     }
 
+    /// #808: a quota stop with no reset named holds for `QUOTA_WAIT`, never for good; and the
+    /// spawn gate's stricter agy rules (no fresh quota report) do not silence an agy agent.
+    #[test]
+    fn a_quota_stop_with_no_reset_lifts_after_quota_wait_and_agy_is_not_the_spawn_gate() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Quota { until: None },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: t0(),
+                session: String::new(),
+            },
+        );
+        assert!(acts(&s, 29, Config::default()).is_empty());
+        assert_eq!(acts(&s, 31, Config::default()).len(), 1);
+        s.episodes.clear();
+        s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
+        assert_eq!(acts(&s, 30, Config::default()).len(), 1, "no quota report");
+    }
+
     /// #460: an agent stopped by a login or billing problem is not finished: no "retire?"
     /// while its `account` signal stands; once it works again it is judged as before.
     #[test]

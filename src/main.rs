@@ -2494,12 +2494,7 @@ async fn main() -> Result<()> {
                 for (slug, result) in results {
                     match result {
                         Ok(prs) => {
-                            for pr in prs
-                                .iter()
-                                .filter(|pr| !tick::lead_owned(&state, &pr.branch))
-                            {
-                                snap.add_pr(&slug, pr, Some(&before));
-                            }
+                            snap.add_prs(&state, &slug, &prs, Some(&before));
                         }
                         Err(e) => {
                             // A network or gh blip is not fleet state. Keep the previous entries
@@ -4801,9 +4796,7 @@ async fn main() -> Result<()> {
             {
                 // An agent under a domain lead reports to it, not to the root (#803).
                 let me = ctx.me().await?;
-                if me.kind == event::ActorKind::Agent
-                    && let Some(lead) = state.lead_route(&me.id, &to, kind)
-                {
+                if let Some(lead) = state.lead_route(&me.id, &to, kind, chrono::Utc::now()) {
                     eprintln!(
                         "agent-fleet: {kind} goes to your lead {}, not the root (BLOCKED on a root decision still goes to the root)",
                         short(&lead)

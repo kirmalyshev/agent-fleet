@@ -225,35 +225,29 @@ pub async fn hook(
 const UNREAD_CACHE: Duration = Duration::from_secs(2);
 
 /// `hook unread`'s JSON line for the harness: `me`'s unread tells as `additionalContext`, and the
-/// `msg.read` for each (what `agent-fleet read` writes), so none is handed over twice. A tell
-/// already rung to `me` reached its prompt: it is acked, not shown again (#803), so the line is
-/// `None` when every tell was rung. `None` overall with no tells.
+/// `msg.read` for each (what `agent-fleet read` writes), so none is handed over twice. `None` with
+/// none.
 pub fn unread_output(
     s: &State,
     me: &Actor,
     project: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<(Option<String>, Vec<Envelope<Known>>)> {
-    let mail = s.unread_for(&me.id, now);
-    if mail.is_empty() {
-        return None;
-    }
-    let rung = s.unread();
-    let lines: Vec<String> = mail
+) -> Option<(String, Vec<Envelope<Known>>)> {
+    let lines: Vec<String> = s
+        .unread_for(&me.id, now)
         .iter()
-        .filter(|(id, _)| rung.get(*id).is_none_or(|u| u.rings == 0))
         .map(|(id, m)| crate::ui::mail_line(id, m))
         .collect();
-    let out = (!lines.is_empty()).then(|| {
-        let text = format!(
-            "agent-fleet: tells sent to you while you worked (now marked read; act on them):\n{}",
-            lines.join("\n")
-        );
-        json!({ "hookSpecificOutput": {
-            "hookEventName": "PostToolUse", "additionalContext": text } })
-        .to_string()
-    });
-    Some((out, crate::read_acks(s, me, project, now)))
+    if lines.is_empty() {
+        return None;
+    }
+    let text = format!(
+        "agent-fleet: tells sent to you while you worked (now marked read; act on them):\n{}",
+        lines.join("\n")
+    );
+    let out = json!({ "hookSpecificOutput": {
+        "hookEventName": "PostToolUse", "additionalContext": text } });
+    Some((out.to_string(), crate::read_acks(s, me, project, now)))
 }
 
 /// `hook unread`: one `/state` read from the hub, then the acks, then the tells. A tell is never
@@ -273,7 +267,7 @@ pub async fn unread_with(
     if acks.iter().all(|a| client.queue(a).is_ok()) {
         let _ = tokio::time::timeout(HOOK_BUDGET, client.flush_spool()).await;
     }
-    out
+    Some(out)
 }
 
 /// The cache stamp of `pane`: one per pane, so one agent's empty check never silences another's.
@@ -677,7 +671,7 @@ mod tests {
     fn unread_output_is_post_tool_use_additional_context_with_the_acks() {
         let (_, b, es) = tell_to_b("push gated: wait for review");
         let (out, acks) = unread_output(&fold(&es), &b, "p", chrono::Utc::now()).unwrap();
-        let v: Value = serde_json::from_str(&out.unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         let text = v["hookSpecificOutput"]["additionalContext"]
             .as_str()
@@ -700,20 +694,6 @@ mod tests {
             s.apply(&a.into_event());
         }
         assert!(unread_output(&s, &b, "p", chrono::Utc::now()).is_none());
-    }
-
-    /// #803: a tell its ring already typed into the prompt is acked by the hook, not repeated.
-    #[test]
-    fn unread_output_acks_a_rung_tell_without_showing_it_again() {
-        let (_, b, es) = tell_to_b("already on screen");
-        let mut s = fold(&es);
-        let at = chrono::Utc::now();
-        let msg = s.mail[&es[0].id].msg.clone();
-        s.mail
-            .insert(es[0].id.clone(), crate::tell::Mail::delivered(msg, at, 1));
-        let (out, acks) = unread_output(&s, &b, "p", at).unwrap();
-        assert!(out.is_none(), "{out:?}");
-        assert_eq!(acks.len(), 1);
     }
 
     #[test]
