@@ -261,7 +261,7 @@ pub struct TellsConfig {
 }
 
 /// The coordinator tell digest window when `[tells]` is absent.
-pub const DEFAULT_TELL_DIGEST_SEC: u64 = 120;
+pub const DEFAULT_TELL_DIGEST_SEC: u64 = 300;
 
 fn default_tell_digest_sec() -> u64 {
     DEFAULT_TELL_DIGEST_SEC

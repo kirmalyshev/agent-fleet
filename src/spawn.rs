@@ -5768,6 +5768,8 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
         // An intentional hold and a resource wait are no stall, and an agent stopped on its
         // account waits on a login (#460): no push, no escalation. Its ACCOUNT notice says so.
         let suppressed = state.stopped_on_account(id)
+            // Parked on a rate limit or quota that has not lifted: nothing to page (#808).
+            || crate::stuck::limited(state, id, now)
             || cause
                 .as_ref()
                 .is_some_and(|(c, _)| matches!(c.kind, StuckCause::Held | StuckCause::Resource));
@@ -16749,6 +16751,35 @@ profile = "devin"
         }
         stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1);
+    }
+
+    /// #808: an agent whose account is out of quota on its host gets no STALLED; with the
+    /// quota back, it does.
+    #[tokio::test]
+    async fn a_stall_of_an_agent_out_of_quota_pages_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let now = Utc::now();
+        let quota = |exhausted: bool| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now - chrono::Duration::hours(1)),
+        };
+        s.quotas.insert("h:devin".into(), quota(true));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(
+            !msgs(&host).iter().any(|m| m.kind == "STALLED"),
+            "{:?}",
+            msgs(&host)
+        );
+        s.quotas.insert("h:devin".into(), quota(false));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(msgs(&host).iter().any(|m| m.kind == "STALLED"));
     }
 
     #[tokio::test]

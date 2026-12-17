@@ -6155,7 +6155,7 @@ impl Host {
             let due = unread
                 .iter()
                 .filter(|(_, u)| {
-                    u.rings < MAX_RINGS
+                    u.rings < u.msg.max_rings()
                         // 0: its present recipient has had none.
                         && (u.rings == 0 || now - u.delivered >= retransmit_after(u.rings))
                         && !u.msg.expired(now)
@@ -8752,10 +8752,8 @@ pub(crate) mod tests {
         rings: u32,
         read: bool,
     ) -> (Arc<Host>, Arc<FakeHerdr>) {
-        host_with_delivered_prog(dir, status, ago_min, rings, read, "claude", true).await
+        host_with_delivered_kind(dir, status, ago_min, rings, read, "claude", true, "ASK").await
     }
-    /// As `host_with_delivered`, the agent being a `program`; `managed` gives it a role
-    /// chained to a root (without one the pane is outside the fleet tree).
     async fn host_with_delivered_prog(
         dir: &Path,
         status: &str,
@@ -8765,9 +8763,24 @@ pub(crate) mod tests {
         program: &str,
         managed: bool,
     ) -> (Arc<Host>, Arc<FakeHerdr>) {
+        host_with_delivered_kind(dir, status, ago_min, rings, read, program, managed, "ASK").await
+    }
+    /// As `host_with_delivered`, the agent being a `program` and the tell a `kind`; `managed`
+    /// gives it a role chained to a root (without one the pane is outside the fleet tree).
+    #[allow(clippy::too_many_arguments)]
+    async fn host_with_delivered_kind(
+        dir: &Path,
+        status: &str,
+        ago_min: i64,
+        rings: u32,
+        read: bool,
+        program: &str,
+        managed: bool,
+        kind: &str,
+    ) -> (Arc<Host>, Arc<FakeHerdr>) {
         let (host, fake, _) = fake_host(dir, status, program, ("> ", true)).await;
         let now = chrono::Utc::now();
-        let mut sent = tell("ASK").into_event();
+        let mut sent = tell(kind).into_event();
         sent.ts = now - chrono::Duration::hours(1);
         // The first ring is still in the scrollback: that is no proof it was read.
         *fake.screen.lock().unwrap() = format!("{} (event {})\n> ", "old ring", sent.id);
@@ -9435,6 +9448,21 @@ pub(crate) mod tests {
             delivered_count(&host),
             2,
             "the retransmit is a second msg.delivered"
+        );
+
+        // #803: a calm kind is retransmitted once, then rests unread.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) =
+            host_with_delivered_kind(dir.path(), "idle", 50, 2, false, "claude", true, "INFO")
+                .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) =
+            host_with_delivered_kind(dir.path(), "idle", 6, 1, false, "claude", true, "INFO").await;
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "its one retransmit"
         );
 
         // Read: never retransmitted, however long ago it was delivered, busy or not.
@@ -11720,7 +11748,7 @@ pub(crate) mod tests {
             let tell = relay_to_coordinator(
                 "INFO",
                 text,
-                now - chrono::Duration::seconds(134 - n as i64),
+                now - chrono::Duration::seconds(334 - n as i64),
             );
             ids.push(tell.id.clone());
             host.replica.lock().unwrap().append(&tell).unwrap();
