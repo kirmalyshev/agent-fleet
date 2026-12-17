@@ -1623,8 +1623,9 @@ async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
 
 /// `migrate`: the one-shot #785 pass over every open task. GitHub is the record: a task
 /// whose record closed ends, a task that names no record ends when its repository is gone
-/// — and every end needs the owner retired: live work and a merely-away owner's task stay,
-/// the latter for the host check and the owner to finish. A dry run lists the buckets;
+/// — and every end needs the owner gone for good, retired or remembered no more: live work
+/// and a merely-away owner's task stay, the latter for the host check and the owner to
+/// finish. A dry run lists the buckets;
 /// `--apply` writes the ends as the caller, who must be the root coordinator for the writes
 /// to land.
 async fn migrate_tasks(
@@ -1670,13 +1671,14 @@ async fn migrate_tasks(
         if t.state().is_terminal() {
             continue;
         }
-        // Live work and queued intent stay whatever the record says, and so does the task
-        // of an owner that is merely away — a listing gap is not gone. A task ends only
-        // when its owner retired (or it never had one and is not queued intent).
+        // Live work stays whatever the record says, and so does the task of an owner
+        // that is merely away — a listing gap is not gone. A task ends only when its
+        // owner is gone for good: a `retire.result` removed it, or presence no longer
+        // remembers it — an away record outlives the day the log keeps.
         let owner_gone = match t.owner_or_last_owner() {
             Some(owner) => {
-                !state.agents.contains_key(owner)
-                    && state
+                !state.agents.remembers(owner)
+                    || state
                         .retires
                         .values()
                         .any(|r| r.request.agent == owner && r.removed())
@@ -1685,10 +1687,14 @@ async fn migrate_tasks(
         };
         match chores::record_of(id, t.url.as_deref(), &connected) {
             Some(rec) if connected.contains_key(&rec.repo) => {
-                by_repo
-                    .entry(rec.repo.clone())
-                    .or_default()
-                    .push((id.clone(), rec, owner_gone));
+                // The record decides a task nobody holds — a live or merely-away owner's
+                // stay is the host check's to end and to tell about; a bare line or a
+                // repository gone stays the queue's call below.
+                by_repo.entry(rec.repo.clone()).or_default().push((
+                    id.clone(),
+                    rec,
+                    owner_gone || t.owner_or_last_owner().is_none(),
+                ));
             }
             Some(_) => {
                 if owner_gone {
@@ -7026,7 +7032,9 @@ mod tests {
                 "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
                 "\"r1\":{\"issueState\":\"OPEN\",\"stateReason\":null},",
                 "\"r2\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
-                "\"r3\":{\"prState\":\"MERGED\"}}}}'\n"
+                "\"r3\":{\"issueState\":\"CLOSED\",\"stateReason\":\"NOT_PLANNED\"},",
+                "\"r4\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r5\":{\"prState\":\"MERGED\"}}}}'\n"
             ),
         );
         let seed = Client::new(&base, "tok".into(), data.join("spool"));
@@ -7150,6 +7158,14 @@ mod tests {
         seed.write_exclusive(&assign("task:p/6", "p", "agent:h/s/away"))
             .await
             .unwrap();
+        // `vanish` never came up and was never retired: presence remembers nothing of it,
+        // and the day an away record keeps is long past — it is gone for good.
+        seed.write_exclusive(&assign("task:p/8", "p", "agent:h/s/vanish"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/vanish", "p", "agent:h/s/vanish"))
+            .await
+            .unwrap();
         seed.write_exclusive(&assign("task:p/fix", "p", "agent:h/s/dead"))
             .await
             .unwrap();
@@ -7187,6 +7203,23 @@ mod tests {
         seed.write_exclusive(&assign("task:y/adhoc", "y", "agent:h/s/live"))
             .await
             .unwrap();
+        // Queued intent: `p/9` names a record (it decides the task), `p/queued` names
+        // none (the queue drops its own line).
+        for (id, url) in [("task:p/9", None), ("task:p/queued", None::<&str>)] {
+            seed.write(
+                &Envelope::new(
+                    actor(coord, ActorKind::Agent),
+                    "p",
+                    Known::TaskCreated(TaskCreated {
+                        title: "queued".into(),
+                        url: url.map(str::to_string),
+                    }),
+                )
+                .task(id),
+            )
+            .await
+            .unwrap();
+        }
         let cli = Cli::try_parse_from(vec![
             "agent-fleet".into(),
             "--hub".into(),
@@ -7221,6 +7254,16 @@ mod tests {
             TaskState::Completed,
             "the merged pull request completes its task"
         );
+        assert_eq!(
+            s.tasks["task:p/8"].state(),
+            TaskState::Canceled,
+            "an owner presence no longer remembers is gone: its record's close ends the task"
+        );
+        assert_eq!(
+            s.tasks["task:p/vanish"].state(),
+            TaskState::Canceled,
+            "a vanished owner's bare task ends with it"
+        );
         assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Canceled);
         assert_eq!(s.tasks["task:z/9"].state(), TaskState::Canceled);
         assert_eq!(
@@ -7249,6 +7292,16 @@ mod tests {
             s.tasks["task:y/adhoc"].state(),
             TaskState::Working,
             "live work stays even where the project names no connected repository"
+        );
+        assert_eq!(
+            s.tasks["task:p/9"].state(),
+            TaskState::Completed,
+            "queued intent names a record and the record decides it"
+        );
+        assert_eq!(
+            s.tasks["task:p/queued"].state(),
+            TaskState::Submitted,
+            "queued intent that names no record stays"
         );
         server.abort();
     }

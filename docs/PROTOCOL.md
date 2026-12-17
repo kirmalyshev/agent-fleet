@@ -235,7 +235,8 @@ check into the same rules: run as the root coordinator, it asks GitHub about eve
 task's record and ends the task when the record closed, when the task names no record, or
 when its repository is one no fleet.toml and no host's report names — a host gone quiet is
 not a repository gone — and only ever for a task whose owner is gone for good: a
-`retire.result` that removed it. A merely-away owner's task stays, whatever its record says,
+`retire.result` that removed it, or an owner presence no longer remembers — its away record
+outlived the day the log keeps. A merely-away owner's task stays, whatever its record says,
 for the host check and a coming-back owner to finish.
 A dry run counts `closed`, `no-issue`, `repo gone` and `stay` until `--apply` writes the ends.
 
