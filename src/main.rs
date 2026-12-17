@@ -3757,9 +3757,9 @@ async fn main() -> Result<()> {
             // same-attempt check before TERM instead of being judged as the process it replaced.
             let pinned = scan::Procs::read();
             let t = kill::table()?;
-            // The machine's registered instances, under the platform base — never a
-            // caller-relative root: absence from a list the caller's environment truncated
-            // is no proof of anything.
+            // The registered instances, under the platform base: it ignores
+            // AGENT_FLEET_HOME but on Linux follows the caller's XDG_DATA_HOME, so absence
+            // from this list is no proof of anything — only the location evidence is.
             let registered = Paths::instance_dirs();
             let me = std::process::id();
             let host = ctx.host_name();

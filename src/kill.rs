@@ -84,27 +84,28 @@ fn flag_value<'a>(args: &'a str, flag: &str) -> Option<&'a str> {
 
 /// The directories a throwaway data root provably lives under: the fixed temp roots
 /// (resolved — callers compare against resolved paths). The caller's `$TMPDIR` counts only
-/// when it is itself disposable space — inside a fixed root or the caller's home, never a
-/// bare `/` or a shared dir a stray `TMPDIR=/srv` would smuggle in. Callers add the trees
-/// they hold: a daemon's data dir inside a worktree the caller owns is as disposable as the
-/// tree itself.
+/// when it is itself disposable space — strictly inside a fixed root or the fleet's per-agent
+/// scratch root (`tmpdir`), never a bare `/`, a dir elsewhere in `HOME` (which may hold the
+/// platform data dir) or a shared dir a stray `TMPDIR=/srv` would smuggle in. Callers add the
+/// trees they hold: a daemon's data dir inside a worktree the caller owns is as disposable as
+/// the tree itself.
 pub fn temp_roots() -> Vec<String> {
-    let mut out: Vec<String> = [
-        PathBuf::from("/tmp"),
-        PathBuf::from("/var/tmp"),
-        PathBuf::from("/var/folders"),
-    ]
-    .into_iter()
-    .map(|p| crate::scan::real(&p.to_string_lossy()))
-    .collect();
-    let tmp = crate::scan::real(&std::env::temp_dir().to_string_lossy());
+    temp_roots_in(
+        &std::env::temp_dir(),
+        crate::tmpdir::cache_base().as_deref(),
+    )
+}
+
+/// `temp_roots` for a given `$TMPDIR` and scratch root.
+fn temp_roots_in(tmp: &Path, scratch: Option<&Path>) -> Vec<String> {
+    let real = |p: &Path| crate::scan::real(&p.to_string_lossy());
+    let mut out: Vec<String> = ["/tmp", "/var/tmp", "/var/folders"]
+        .into_iter()
+        .map(|p| real(Path::new(p)))
+        .collect();
+    let tmp = real(tmp);
     let under = |root: &str| tmp != root && crate::scan::inside(&tmp, root);
-    if out.iter().any(|r| under(r))
-        || std::env::var("HOME")
-            .ok()
-            .filter(|h| Path::new(h).is_absolute())
-            .is_some_and(|h| under(&crate::scan::real(&h)))
-    {
+    if out.iter().any(|r| under(r)) || scratch.map(real).is_some_and(|s| under(&s)) {
         out.push(tmp);
     }
     out
@@ -140,8 +141,9 @@ fn data_dir_of(env: &dyn Fn(&str) -> Option<String>, instance: &str) -> Option<(
 /// registered dirs and none another instance under the daemon's own data root owns either,
 /// and — positive evidence, not absence — its data dir sits under one of `grounds` (the
 /// machine's temp roots, a tree the caller holds). `registered` pairs each listed instance's
-/// name with its resolved data dir (`client::Paths::instance_dirs`, the machine's platform
-/// base, never a caller-relative root). An argv or environment `kill` cannot read proves
+/// name with its resolved data dir (`client::Paths::instance_dirs`: the platform base, which
+/// ignores `AGENT_FLEET_HOME` but on Linux follows the caller's `XDG_DATA_HOME`, so absence
+/// from it is never evidence). An argv or environment `kill` cannot read proves
 /// nothing: the process stays a daemon.
 pub fn test_daemon(
     name: &str,
@@ -1049,6 +1051,8 @@ mod tests {
             (607, "agent-fleet --instance bench hub"),
             (608, "agent-fleet --instance bench hub"),
             (609, "agent-fleet --instance bench hub"),
+            (610, "agent-fleet --instance tmpi hub"),
+            (611, "agent-fleet --instance bench hub"),
         ] {
             t.insert(
                 pid,
@@ -1076,10 +1080,11 @@ mod tests {
                 "HOME" => Some("/tmp/t1".into()),
                 _ => None,
             },
+            // Isolated by XDG_DATA_HOME alone: a Linux spelling, which macOS ignores.
             603 => match k {
                 "AGENT_FLEET_INSTANCE" => Some("throw".into()),
                 "XDG_DATA_HOME" => Some("/tmp/h3".into()),
-                "HOME" => Some("/tmp/h3".into()),
+                "HOME" => Some("/u".into()),
                 _ => None,
             },
             604 => match k {
@@ -1107,6 +1112,17 @@ mod tests {
                 "AGENT_FLEET_HOME" => Some("/tmp/h9".into()),
                 _ => None,
             },
+            // A registered name on a throwaway dir: only the name refuses it.
+            610 => match k {
+                "HOME" => Some("/tmp/a1".into()),
+                _ => None,
+            },
+            // On Linux XDG_DATA_HOME, not HOME, spells the data dir: here a real one.
+            611 => match k {
+                "XDG_DATA_HOME" => Some("/srv".into()),
+                "HOME" => Some("/tmp/e1".into()),
+                _ => None,
+            },
             _ => None,
         };
         let grounds: Vec<String> = vec!["/tmp".into(), "/w".into()];
@@ -1122,9 +1138,12 @@ mod tests {
         };
         // A throwaway instance on a throwaway data root: a test hub (601), named only in
         // its environment a test host (603), and a throwaway `AGENT_FLEET_HOME` (609).
+        // On macOS 603's XDG_DATA_HOME spells nothing: its data dir is the real platform
+        // base's, and it stays refused (fails closed); 611's HOME is what macOS reads.
         assert!(test(601));
-        assert!(test(603));
+        assert_eq!(test(603), !cfg!(target_os = "macos"));
         assert!(test(609));
+        assert_eq!(test(611), cfg!(target_os = "macos"));
         // The default instance's own hub, a dir a registered instance owns, an environment
         // that spells no home and a dir under no temp root or held tree: daemons still.
         assert!(!test(602));
@@ -1133,6 +1152,7 @@ mod tests {
         assert!(!test(606));
         assert!(!test(607));
         assert!(!test(608));
+        assert!(!test(610));
         let homes = Homes {
             mine: Some("/w".into()),
             ..Homes::default()
@@ -1146,10 +1166,10 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            judge_in(&t, ME, 603, |_| false, &homes, &cwd, &test),
-            Ok(())
+            judge_in(&t, ME, 603, |_| false, &homes, &cwd, &test).is_ok(),
+            !cfg!(target_os = "macos")
         );
-        for pid in [602, 604, 605, 606, 607, 608] {
+        for pid in [602, 604, 605, 606, 607, 608, 610] {
             let why = judge_in(&t, ME, pid, |_| false, &homes, &cwd, &test).unwrap_err();
             assert!(why.contains("agent-fleet daemon"), "{pid}: {why}");
         }
@@ -1164,6 +1184,107 @@ mod tests {
         assert!(why.contains("another agent"), "{why}");
         // And the watch and the sweep still never signal one.
         assert!(never_killable(&t, 601).is_some());
+    }
+
+    /// #840: the proof reads real paths. A temp path that is a symlink to a registered dir
+    /// is that dir, and a real `instances/<name>` tree under the daemon's own data root
+    /// refuses a daemon on that name, though the caller's list never saw it.
+    #[test]
+    fn a_test_daemon_proof_resolves_links_and_reads_its_own_root() {
+        let t = tempfile::Builder::new()
+            .prefix("af-proof-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = t.path();
+        let real = root.join("platform");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let own = root.join("own");
+        std::fs::create_dir_all(own.join("instances/bench")).unwrap();
+        let registered = vec![(
+            "default".to_string(),
+            crate::scan::real(&real.to_string_lossy()),
+        )];
+        // Lexical and resolved: on macOS /tmp is /private/tmp.
+        let grounds = vec!["/tmp".to_string(), crate::scan::real("/tmp")];
+        let test = |home: &Path| {
+            let home = home.to_string_lossy().to_string();
+            test_daemon(
+                "agent-fleet",
+                Some("agent-fleet --instance bench hub"),
+                &registered,
+                &|k| (k == "AGENT_FLEET_HOME").then(|| home.clone()),
+                &grounds,
+            )
+        };
+        // A plain throwaway fleet home is a test daemon; the link to the registered dir,
+        // and the root that holds a real `bench`, are not.
+        assert!(test(&root.join("plain")));
+        assert!(!test(&link));
+        assert!(!test(&own));
+    }
+
+    /// #840: a relative data root resolves against the daemon's own cwd, which `kill` cannot
+    /// read: it proves no dir at all, whatever `kill`'s own cwd would make of it.
+    #[test]
+    fn a_relative_data_root_proves_no_dir() {
+        for (k, v) in [
+            ("HOME", "u"),
+            ("AGENT_FLEET_HOME", "fleet"),
+            ("XDG_DATA_HOME", "data"),
+        ] {
+            let env = |q: &str| (q == k).then(|| v.to_string());
+            assert_eq!(data_dir_of(&env, "bench"), None, "{k}={v}");
+        }
+        // A relative XDG_DATA_HOME falls back to an absolute HOME, as `directories` does.
+        let env = |q: &str| match q {
+            "XDG_DATA_HOME" => Some("data".into()),
+            "HOME" => Some("/h".into()),
+            _ => None,
+        };
+        assert!(data_dir_of(&env, "bench").is_some_and(|(b, _)| b.starts_with("/h")));
+    }
+
+    /// #840: `$TMPDIR` is a ground only strictly inside a fixed temp root or the fleet's
+    /// scratch root; a fixed root itself, `/`, a dir elsewhere in a home (where the platform
+    /// data dir lives) and a shared dir are not.
+    #[test]
+    fn a_tmpdir_is_a_ground_only_inside_disposable_space() {
+        let t = tempfile::Builder::new()
+            .prefix("af-roots-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let fixed: Vec<String> = ["/tmp", "/var/tmp", "/var/folders"]
+            .into_iter()
+            .map(crate::scan::real)
+            .collect();
+        let extra = |tmp: &str, scratch: Option<&str>| {
+            let mut out = temp_roots_in(Path::new(tmp), scratch.map(Path::new));
+            assert_eq!(out[..3], fixed[..], "{tmp}");
+            out.drain(..3);
+            out
+        };
+        // Strictly inside a fixed root (resolved: on macOS /tmp is /private/tmp).
+        let inside = t.path().to_string_lossy().to_string();
+        assert_eq!(extra(&inside, None), [crate::scan::real(&inside)]);
+        // Strictly inside the scratch root (paths that do not exist resolve as given).
+        let scratch = "/af-none/u/.cache/agent-fleet/tmp";
+        let agent = "/af-none/u/.cache/agent-fleet/tmp/s/a";
+        assert_eq!(extra(agent, Some(scratch)), [agent]);
+        // A fixed root or the scratch root itself, `/`, a shared dir, and a dir elsewhere
+        // in the home — `.local` holds the platform data dir — are no ground.
+        for tmp in [
+            "/tmp",
+            "/",
+            "/srv",
+            scratch,
+            "/af-none/u/.local",
+            "/af-none/u",
+        ] {
+            assert!(extra(tmp, Some(scratch)).is_empty(), "{tmp}");
+        }
+        assert!(extra(agent, None).is_empty());
     }
 
     /// #840: a lead's anywhere-in-an-unclaimed-tree orphan rule never applies to a test

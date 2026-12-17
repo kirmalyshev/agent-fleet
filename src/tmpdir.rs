@@ -19,7 +19,8 @@ pub fn base() -> Option<PathBuf> {
     cache_base()
 }
 
-fn cache_base() -> Option<PathBuf> {
+/// The real scratch root, also under `cfg(test)`.
+pub fn cache_base() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.cache_dir().join("agent-fleet").join("tmp"))
 }
 

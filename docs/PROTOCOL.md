@@ -1736,11 +1736,13 @@ refuses, killing nothing, when any pid is:
   every agent. `kill` accepts a stray and says so in its `killed` line (#302). An `agent-fleet` whose argv `kill` cannot read stays
   protected. An `agent-fleet hub` or `host` is also no daemon when it proves a test
   one: its instance (argv `--instance`, else `AGENT_FLEET_INSTANCE` in its environment) is
-  none `agent-fleet instances` lists (the machine's platform base, never a caller-relative
-  data root), its data dir (`AGENT_FLEET_HOME`, else the platform data dir its
+  none `agent-fleet instances` lists (the platform base: it ignores `AGENT_FLEET_HOME`, but on
+  Linux it follows the caller's `XDG_DATA_HOME`, so absence from it is never evidence), its data dir (`AGENT_FLEET_HOME`, else the platform data dir its
   `XDG_DATA_HOME`/`HOME` spell) is none of the registered instances' directories and none
   another instance under the daemon's own data root owns either, and — evidence, not
-  absence — the data dir sits under a temp root or inside a worktree the caller holds. An
+  absence — the data dir sits under a temp root (`/tmp`, `/var/tmp`, `/var/folders`, or the
+  caller's `TMPDIR` when it lies strictly inside one of them or the fleet's per-agent scratch
+  root) or inside a worktree the caller holds. An
   unprovable dir (a relative `AGENT_FLEET_HOME` or `HOME` included), a name `--instance`
   would reject, an unreadable environment and an instance's real daemons all stay refused.
   On macOS `XDG_DATA_HOME` is ignored, so a test hub isolated only by it writes into the
