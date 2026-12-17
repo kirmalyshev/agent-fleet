@@ -32,8 +32,8 @@ nested rules file). Classify the changed files and activate only the matching re
 | Reviewer | Files | Owns |
 |---|---|---|
 | Protocol & state | `src/event.rs`, `src/state.rs`, `docs/PROTOCOL.md`, `schema/**` | event shape, reducer purity, protocol table and generated schema agree |
-| Hub, host & lifecycle | `src/hub.rs`, `src/host.rs`, `src/client.rs`, `src/spawn.rs`, `src/merge.rs` | sequencing, tokens, spawn and merge safety, approved-head handling |
-| Machine scanning | `src/scan.rs`, `src/watch.rs`, `src/worktree.rs`, `src/doctor.rs` | ownership checks, no raw kills, stale worktree and process classification |
+| Hub, host & lifecycle | `src/hub.rs`, `src/host.rs`, `src/client.rs`, `src/spawn.rs`, `src/merge.rs` + `src/merge/**` | sequencing, tokens, spawn and merge safety, approved-head handling |
+| Machine scanning | `src/scan.rs` + `src/scan/**`, `src/watch.rs`, `src/worktree.rs`, `src/doctor.rs` | ownership checks, no raw kills, stale worktree and process classification |
 | CLI, docs & UX | `src/main.rs`, `README.md`, `docs/**`, `.agents/**`, `.claude/**`, `AGENTS.md`, `CONTRIBUTING.md` | help, docs, skills and command behaviour agree |
 | Tests | `tests/**`, `src/**` test modules | pure reducer tests use folded events; integration tests use temp dirs only |
 | Security & privacy | all non-test code, workflows, schema | public-repo hygiene, no hostnames, users, home paths, tokens or private project names |
