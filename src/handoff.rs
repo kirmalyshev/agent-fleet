@@ -3,11 +3,16 @@
 //! The state lives on the spawn record of the agent being replaced, keyed by that spawn's
 //! request id, so a later incarnation of the same agent id starts at `None`. `next` is the one
 //! transition table: pure, no I/O, no clock. Writers ask it before requesting a replacement,
-//! and the fold asks it again so a refused or late event changes nothing.
+//! and the fold asks it again so a refused or late event changes nothing. The request a handoff
+//! writes and the tree it takes are in `handoff/request.rs`.
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+mod request;
+
+pub(crate) use request::*;
 
 /// Who initiated the handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
