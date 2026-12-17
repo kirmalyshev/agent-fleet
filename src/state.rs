@@ -5461,6 +5461,46 @@ impl State {
         !self.lead_or_root(id) && !lifecycle_reviewer && self.reviewer_of(repo, pr, id).is_none()
     }
 
+    /// The lifecycle's exact reviewer fact at `sha`, for a refusal: the reviewer it names,
+    /// the sha it is really reviewing, or that no reviewer exists there. fleet.toml is host
+    /// configuration, not hub evidence, so the missing-`review` case is the CLI's to explain.
+    fn verdict_lifecycle_cause(
+        &self,
+        d: &crate::event::ReviewVerdict,
+        at: DateTime<Utc>,
+    ) -> String {
+        use crate::pr_lifecycle::same_sha;
+        use crate::pr_lifecycle::short_sha;
+        let open = self.open_pr(&d.repo, d.pr);
+        if let Some(open) = open
+            && let Some(reviewer) = open.review.reviewer_named_at(&d.sha)
+        {
+            return format!("the lifecycle names {reviewer} as reviewer at this sha");
+        }
+        // A lead or root's hand spawn with the reviewer profile counts as review evidence even
+        // though the host-spawned review lifecycle does not own it (#516). Name it by the same
+        // sha proof the acceptance rule uses.
+        if let Some(spawn) = self.reviewer_spawn_before(&d.repo, d.pr, &d.sha, at) {
+            return format!(
+                "the lifecycle names {} as reviewer at this sha",
+                spawn.request.agent
+            );
+        }
+        let sha_moved = open.and_then(|open| {
+            open.review
+                .sha()
+                .or(open.ready.as_ref().map(|ready| ready.sha.as_str()))
+        });
+        if let Some(current) = sha_moved.filter(|at| !same_sha(at, &d.sha)) {
+            return format!(
+                "the sha moved: the lifecycle reviews {}, not {}",
+                short_sha(current),
+                short_sha(&d.sha)
+            );
+        }
+        "the lifecycle names no reviewer at this sha".into()
+    }
+
     /// Why a `review.verdict` written by `writer` does not count for `<repo>#<pr>` at `sha`:
     /// the writer is the PR's own implementer, or neither the reviewer spawned for
     /// it at this sha nor a lead or root (the implementer's chain, or a domain-lead or
@@ -5484,7 +5524,10 @@ impl State {
         // reviewer is a degenerate self-review. A handoff predecessor is still an implementer of
         // the same work, never newly independent of it.
         if implementer == Some(writer) || predecessor {
-            return Some(format!("{writer} is {}#{}'s implementer", d.repo, d.pr));
+            return Some(format!(
+                "{writer} is {}#{}'s implementer; the lead or the root may give the verdict",
+                d.repo, d.pr
+            ));
         }
         if self.lead_or_root_before(writer, at) {
             return None;
@@ -5531,8 +5574,11 @@ impl State {
             return None;
         }
         Some(format!(
-            "{writer} is no reviewer, lead or root for {}#{}",
-            d.repo, d.pr
+            "{writer} is no reviewer, lead or root for {}#{} at {}: {}; the lead or the root may give the verdict",
+            d.repo,
+            d.pr,
+            crate::pr_lifecycle::short_sha(&d.sha),
+            self.verdict_lifecycle_cause(d, at)
         ))
     }
 
@@ -13121,7 +13167,12 @@ mod tests {
             assert_eq!(
                 s.verdict_refused(writer, &ready_verdict(new_sha), Utc::now())
                     .as_deref(),
-                Some(format!("{writer} is o/r#7's implementer").as_str()),
+                Some(
+                    format!(
+                        "{writer} is o/r#7's implementer; the lead or the root may give the verdict"
+                    )
+                    .as_str()
+                ),
                 "a handoff must not launder either implementer's own verdict"
             );
         }
@@ -13186,7 +13237,10 @@ mod tests {
                 s.verdict_of("o/r", 7)
             )
         };
-        assert_eq!(why, &format!("{a2} is o/r#7's implementer"));
+        assert_eq!(
+            why,
+            &format!("{a2} is o/r#7's implementer; the lead or the root may give the verdict")
+        );
     }
 
     #[test]
@@ -22681,9 +22735,16 @@ mod tests {
             s.verdict_refused("agent:h/s/v-x", &ready_verdict(sha), Utc::now())
                 .is_some()
         );
+        let why = s
+            .verdict_refused("agent:h/s/v-o", &ready_verdict(sha), Utc::now())
+            .expect("a hand-spawned reviewer's verdict is refused");
         assert!(
-            s.verdict_refused("agent:h/s/v-o", &ready_verdict(sha), Utc::now())
-                .is_some()
+            why.contains("the lifecycle names no reviewer at this sha"),
+            "{why}"
+        );
+        assert!(
+            why.contains("the lead or the root may give the verdict"),
+            "{why}"
         );
         let req = spawn("agent:h/s/root", "reviewer", "v-7");
         let id = req.id.clone();
@@ -22711,11 +22772,21 @@ mod tests {
             s.verdict_refused("agent:h/s/v-7", &ready_verdict(sha), Utc::now()),
             None
         );
-        let other = "fedcba9876543210fedcba9876543210fedcba98";
+        let why = s
+            .verdict_refused("agent:h/s/rv-7", &ready_verdict(sha), Utc::now())
+            .expect("another hand-spawned reviewer's verdict is refused");
         assert!(
-            s.verdict_refused("agent:h/s/v-7", &ready_verdict(other), Utc::now())
-                .is_some()
+            why.contains("the lifecycle names agent:h/s/v-7 as reviewer at this sha"),
+            "{why}"
         );
+        assert!(!why.contains("sha moved"), "{why}");
+        let other = "fedcba9876543210fedcba9876543210fedcba98";
+        let why = s
+            .verdict_refused("agent:h/s/v-7", &ready_verdict(other), Utc::now())
+            .expect("the same reviewer at another sha is refused");
+        assert!(why.contains("the sha moved"), "{why}");
+        assert!(why.contains(&sha[..8]), "{why}");
+        assert!(!why.contains("not the reviewer"), "{why}");
     }
 
     #[test]
@@ -22754,7 +22825,9 @@ mod tests {
         assert_eq!(v.by, "agent:h/s/dv-7");
         assert_eq!(
             v.refused.as_deref(),
-            Some("agent:h/s/dv-7 is o/r#7's implementer")
+            Some(
+                "agent:h/s/dv-7 is o/r#7's implementer; the lead or the root may give the verdict"
+            )
         );
         // So is any other agent that is no reviewer, lead or root.
         s.apply(&verdict_by(
@@ -22856,7 +22929,9 @@ mod tests {
         let v = kept_verdict(&s);
         assert_eq!(
             v.refused.as_deref(),
-            Some("agent:h/s/dv-7 is o/r#7's implementer")
+            Some(
+                "agent:h/s/dv-7 is o/r#7's implementer; the lead or the root may give the verdict"
+            )
         );
         // The reviewer a host spawned for the PR at that sha counts too.
         let mut s = State::default();

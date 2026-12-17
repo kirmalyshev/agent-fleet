@@ -488,7 +488,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
     std::fs::write(
         repo.join(".agent-fleet/fleet.toml"),
-        "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\n[[rules]]\nprofile = \"devin\"\n",
+        "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\n[profiles.opus]\nkind = \"devin\"\nprefix = \"o-\"\n[[rules]]\nprofile = \"devin\"\n",
     )
     .unwrap();
     std::fs::write(repo.join(".agent-fleet/b.md"), "do @@ISSUE@@").unwrap();
@@ -688,6 +688,23 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     let out = spawn(&["--name", "im-2", "--dry-run"]);
     let says = String::from_utf8_lossy(&out.stdout);
     assert!(says.contains("worktree"), "{says}");
+
+    // #704: a hand-spawned reviewer is told at dry-run time, and warned when it is really
+    // spawned, that no lifecycle reviewer binding makes its verdict count.
+    let out = spawn(&["--name", "rv-2", "--profile", "opus", "--dry-run"]);
+    let says = String::from_utf8_lossy(&out.stdout);
+    assert!(says.contains("verdict will not count"), "{says}");
+    assert!(says.contains("review = \"opus\""), "{says}");
+    let out = spawn(&["--name", "rv-3", "--profile", "opus", "--no-wait"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning:"), "{err}");
+    assert!(err.contains("verdict will not count"), "{err}");
+    assert!(err.contains("review = \"opus\""), "{err}");
 }
 
 /// Writes an executable script from a child process: a write descriptor held here would be

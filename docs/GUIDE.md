@@ -794,10 +794,14 @@ branch, so a PR cannot change the rules that route it).
    starts the program in a herdr pane and types the brief into it.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
-4. **Pull request and verdict.** The agent opens a PR and the reviewer or a lead ends it
-   with `agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`, which logs the
-   `review.verdict` the gate reads and posts the `VERDICT:` comment as the trail. Without the
-   event, or if the head has moved, `merge` refuses; the PR's own implementer cannot give it.
+4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead
+   or the root ends it with `agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`,
+   which logs the `review.verdict` the gate reads and posts the `VERDICT:` comment as the
+   trail. The host spawns the reviewer when the worker's profile in fleet.toml carries
+   `review = "sonnet"` (or another reviewer profile); a reviewer started by hand with
+   `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count.
+   Without the event, or if the head has moved, `merge` refuses; the PR's own implementer
+   cannot give it.
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
    step 3.
