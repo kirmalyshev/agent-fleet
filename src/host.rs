@@ -6393,34 +6393,37 @@ impl Host {
                     continue;
                 }
                 ring.tried = Some(Instant::now());
-                // A queued ring types into a pane that may have turned blocked since the snapshot,
-                // and herdr's state lags a dialog: read the screen, and never ring over one.
-                if queue {
-                    if self
+                // A queued ring types into a pane that may have turned blocked since the snapshot.
+                if queue
+                    && self
                         .panes
                         .read()
                         .running(&pane)
                         .is_none_or(|l| l.state != AgentState::Working)
-                    {
-                        continue;
+                {
+                    continue;
+                }
+                // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
+                // the screen before any ring, and never ring over one.
+                let shown = crate::stuck::screen_of(&self, &pane).await;
+                if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
+                    if ring.apply(id, Move::Block) {
+                        eprintln!(
+                            "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
+                            msg.to
+                        );
                     }
-                    let shown = crate::stuck::screen_of(&self, &pane).await;
-                    if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
-                        if ring.apply(id, Move::Block) {
-                            eprintln!(
-                                "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
-                                msg.to
-                            );
-                        }
-                        continue;
-                    }
-                    // Already on the screen (a retry after a missed check, or a lost
-                    // `msg.delivered`): acknowledge, never type it twice.
-                    if !again && shown.as_deref().is_some_and(|t| has_id(t, id)) && self.still(&key)
-                    {
-                        self.ack_seen(ring, id, key, cycle, &msg.to).await;
-                        continue;
-                    }
+                    continue;
+                }
+                // Already on the screen (a retry after a missed check, or a lost
+                // `msg.delivered`): acknowledge, never type it twice.
+                if queue
+                    && !again
+                    && shown.as_deref().is_some_and(|t| has_id(t, id))
+                    && self.still(&key)
+                {
+                    self.ack_seen(ring, id, key, cycle, &msg.to).await;
+                    continue;
                 }
                 let devin =
                     view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
@@ -8437,6 +8440,8 @@ pub(crate) mod tests {
         hangup: Mutex<bool>,
         /// `agent.prompt` answers with an error.
         refuse: Mutex<bool>,
+        /// `agent.read` answers with an error.
+        unreadable: Mutex<bool>,
         /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
         screen: Mutex<String>,
         echo: Mutex<bool>,
@@ -8533,12 +8538,15 @@ pub(crate) mod tests {
                             let text = fake.screen.lock().unwrap().clone();
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
-                            wr.write_all(
+                            let answer = if *fake.unreadable.lock().unwrap() {
+                                format!(
+                                    "{}\n",
+                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
+                                )
+                            } else {
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
-                                    .as_bytes(),
-                            )
-                            .await
-                            .unwrap();
+                            };
+                            wr.write_all(answer.as_bytes()).await.unwrap();
                         }
                         "agent.prompt" => {
                             let text: String = req["params"]["text"].as_str().unwrap().into();
@@ -9919,6 +9927,50 @@ pub(crate) mod tests {
         assert!(!crate::stuck::dialog_open(
             "⏺ I will ask: Do you want to proceed? later\n\n────────────\n❯ \n────────────"
         ));
+        // A turn that ends on its own question, indented as a message's later lines are.
+        assert!(!crate::stuck::dialog_open(
+            "⏺ Done, PR #12 is up.\n\n  Do you want to merge it now, or wait for review?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(crate::stuck::dialog_open(
+            "│ Do you want to proceed?\n│ ❯ 1. Yes\n│   2. No\n│ Esc to cancel"
+        ));
+        // An agent's own numbered list, then its question.
+        assert!(!crate::stuck::dialog_open(
+            "⏺ Two ways on:\n\n  1. Merge now.\n  2. Wait for review.\n\n  Do you want to merge it now?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(!crate::stuck::dialog_open("────────────\n❯ \n────────────"));
+        // A past human prompt that starts with a number, the input line below it.
+        assert!(!crate::stuck::dialog_open(
+            "❯ 0.9.5 broke the ring, look\n\n⏺ Looking.\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(!crate::stuck::dialog_open(
+            "› 1. Fix the ring\n\n• Fixing.\n\n› Ask Codex to do anything\n\n  gpt medium · Ready"
+        ));
+        // The footer alone, its cursor's option out of the tail.
+        assert!(crate::stuck::dialog_open(&format!(
+            "❯ 1. main{}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
+            "\n    preview".repeat(30)
+        )));
+        // Fixtures from rotate.rs (`/exit`), spawn.rs (claude's select, codex's switch picker and
+        // hooks dialog).
+        for screen in [
+            "  Background work is running\n  ❯ 1. Exit and stop tasks\n    2. Move to background and exit\n    3. Stay\n  Enter to confirm · Esc to cancel\n",
+            " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n",
+            "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n\n  Press enter to confirm or esc to go back\n",
+            "  Hooks need review\n\n  1 hook is new or changed.\n\n› 1. Review hooks\n  2. Trust all and continue\n\n  enter confirm · esc skip\n",
+        ] {
+            assert!(crate::stuck::dialog_open(screen), "{screen}");
+        }
+        // A tall question with the cursor moved to option 2 and option 1 out of the tail: the
+        // cursor alone, and the footer alone, each show it.
+        let tall = format!(
+            "  1. main{}\n❯ 2. dev\n  3. Type something.",
+            "\n    preview".repeat(30)
+        );
+        assert!(crate::stuck::dialog_open(&tall));
+        assert!(crate::stuck::dialog_open(&format!(
+            "{tall}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel"
+        )));
         let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
         assert!(
             !crate::stuck::dialog_open(&old),
@@ -9949,6 +10001,63 @@ pub(crate) mod tests {
             "typed over a dialog"
         );
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    /// #823: herdr reported `idle` with an `AskUserQuestion` dialog still up, and the ring was
+    /// typed as the human's answer.
+    #[tokio::test]
+    async fn an_idle_agent_on_a_dialog_is_not_rung_until_it_closes() {
+        not_rung_over_a_dialog_until_it_closes("idle").await;
+    }
+
+    #[tokio::test]
+    async fn a_done_agent_on_a_dialog_is_not_rung_until_it_closes() {
+        not_rung_over_a_dialog_until_it_closes("done").await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_agent_whose_screen_cannot_be_read_is_not_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        *fake.unreadable.lock().unwrap() = true;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.reads.lock().unwrap().is_empty()).await,
+            "read"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed unread");
+        assert!(fake.keys.lock().unwrap().is_empty(), "keys sent unread");
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    async fn not_rung_over_a_dialog_until_it_closes(status: &str) {
+        const QUESTION: &str = "Which base?\n❯ 1. main\n  2. dev\n  3. Type something.\n\nEnter to select · ↑/↓ to navigate · Esc to cancel";
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), status, "OK", 0, "claude", (QUESTION, true)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed into a dialog"
+        );
+        assert!(
+            fake.keys.lock().unwrap().is_empty(),
+            "keys sent to a dialog"
+        );
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        // The dialog closes: the ring is typed, once.
+        *fake.screen.lock().unwrap() = "> ".into();
+        tokio::time::sleep(RETRY_AFTER).await;
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -1359,31 +1359,27 @@ pub(crate) fn background_shell(screen: &str) -> bool {
 /// `AskUserQuestion` menu, a plan approval): an Enter typed there would pick an option on
 /// the agent's behalf. Only the last lines count, so prose higher up cannot trip it.
 pub(crate) fn dialog_open(screen: &str) -> bool {
-    let tail: Vec<&str> = screen.lines().rev().take(25).collect();
-    let option = |l: &&str| {
-        let t = l
-            .trim_start()
-            .trim_start_matches(['❯', '>', '❭', '›'])
-            .trim_start();
-        t.starts_with("1.") || t.starts_with("1)")
-    };
-    // The program's own lines open with the phrase (maybe behind a box border); an agent's
-    // prose quoting it does not.
-    let phrase = |l: &&str| {
-        let t = l.trim_start_matches([' ', '│', '┃']);
-        [
-            "Do you want to",
-            "Would you like to proceed",
-            "Esc to cancel",
-            "Enter to select",
-        ]
+    // Only what prose cannot produce counts (#825): the program's footer at the start of a line
+    // (maybe behind a box border), or its cursor on a numbered option (any one: it moves). The
+    // cursor is the last `❯`/`›` line: a past prompt has the program's input line below it.
+    let tail: Vec<&str> = screen
+        .lines()
+        .rev()
+        .take(25)
+        .map(|l| l.trim_start_matches([' ', '│', '┃']))
+        .collect();
+    let footer = tail
         .iter()
-        .any(|p| t.starts_with(p))
-    };
-    tail.iter().any(phrase)
-        || tail
-            .iter()
-            .any(|l| l.trim_start().starts_with('❯') && option(l))
+        .any(|t| t.starts_with("Enter to select") || t.starts_with("Esc to cancel"));
+    let cursor = tail
+        .iter()
+        .find_map(|t| t.strip_prefix(['❯', '›']))
+        .is_some_and(|rest| {
+            let rest = rest.trim_start();
+            let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            n > 0 && rest[n..].starts_with(['.', ')'])
+        });
+    footer || cursor
 }
 
 /// The agy log scanner's memory: bytes already read per agent, and when a quota signal was last
