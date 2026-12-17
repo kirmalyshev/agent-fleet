@@ -1,0 +1,1167 @@
+//! The command line: the clap definitions of every command and subcommand, and the parsers of
+//! their argument values.
+
+use crate::*;
+
+/// One event log for a fleet of coding agents: presence, tasks, blockers, asks and doorbells.
+#[derive(Parser)]
+#[command(version = env!("AGENT_FLEET_VERSION"), about)]
+pub(crate) struct Cli {
+    /// Which fleet: one instance per project or product, each with its own hub, log, token,
+    /// spool, replica and fleet.toml [default: in a herdr pane, the instance named after its
+    /// session when that instance has a hub file; else `default`].
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_FLEET_INSTANCE",
+        default_value = client::DEFAULT_INSTANCE,
+        hide_default_value = true
+    )]
+    pub(crate) instance: String,
+    /// Hub URL [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
+    #[arg(long, global = true, env = "AGENT_FLEET_HUB")]
+    pub(crate) hub: Option<String>,
+    /// Bearer token file [default: <data dir>/token].
+    #[arg(long, global = true, env = "AGENT_FLEET_TOKEN_FILE")]
+    pub(crate) token_file: Option<PathBuf>,
+    /// Who is writing: `agent:<host>/<session>/<name>`. Derived from herdr when run inside a pane.
+    #[arg(long = "as", global = true, env = "AGENT_FLEET_AGENT")]
+    pub(crate) me: Option<String>,
+    /// Project for events that do not name one through a task id.
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_FLEET_PROJECT",
+        default_value = "default"
+    )]
+    pub(crate) project: String,
+    /// This machine's name in agent and host ids; `agent-fleet host` and the CLI must agree on it
+    /// [default: the system hostname].
+    #[arg(long, global = true, env = "AGENT_FLEET_HOST")]
+    pub(crate) host_name: Option<String>,
+    #[command(subcommand)]
+    pub(crate) cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Cmd {
+    /// Run the hub: the log, the fold and the sequencer, over HTTP + SSE.
+    Hub {
+        /// Repeat to bind several addresses; clients on this host get the loopback one.
+        #[arg(long, default_value = "127.0.0.1:7710")]
+        listen: Vec<SocketAddr>,
+        /// [default: <data dir>/hub.db]
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Read the log and fold it, read-only, and exit 0 when this binary can run it. A hub
+        /// follows a replaced binary only after this passes.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the
+    /// agents on that host), into the hub's token table. Run it where the hub runs.
+    MintToken {
+        /// `host:<name>` or `agent:<name>`.
+        scope: String,
+        /// A new file (mode 0600) to write the token to; copy it to that host.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
+    /// doorbell delivery, and spawn requests for this host.
+    Host {
+        /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"` or `"tmux"`.
+        #[arg(long, env = "HERDR_SOCKET_PATH")]
+        herdr_socket: Option<PathBuf>,
+        #[arg(long, env = "HERDR_SESSION")]
+        session: String,
+        /// A repository whose worktrees to watch even when no agent works in it, as
+        /// `<owner/repo>=<checkout>` also the checkout a `spawn.requested` runs against.
+        /// Repeatable. Adds to the repos connected with `agent-fleet repo add` (re-read at each
+        /// spawn and scan); a flag wins over the config for the same repo.
+        #[arg(long = "repo", value_parser = parse_repo)]
+        repos: Vec<(Option<String>, PathBuf)>,
+        /// A lock directory to report as a resource, `<name>=<dir>`. Repeatable.
+        #[arg(long = "lock", value_parser = parse_lock)]
+        locks: Vec<(String, PathBuf)>,
+        /// Minutes an agent may idle or block after working before its lead is told STALLED.
+        #[arg(long = "stall-min", default_value_t = spawn::STALL_MIN)]
+        stall_min: u64,
+        /// Minutes an idle agent's BLOCKED/QUESTION may go unanswered before its lead is re-rung.
+        #[arg(long = "waiting-min", default_value_t = 10)]
+        waiting_min: u64,
+        /// Act on a stuck agent — Enter/Escape/continue keystrokes and handoffs. Off, the
+        /// host only classifies, records `agent.stuck`, and tells the lead.
+        #[arg(long)]
+        stuck_act: bool,
+    },
+    /// Protocol metadata.
+    Api {
+        #[command(subcommand)]
+        cmd: ApiCmd,
+    },
+    /// What every agent is doing.
+    Ps,
+    /// Every host that is up pulls `main` in the clone its binary was built from, rebuilds and
+    /// restarts when the pulled commits change the binary, and prints the commit each one then
+    /// runs. A dirty clone or one not on `main` refuses.
+    SelfUpdate,
+    /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
+    /// its own, past its timers and pressure triggers (stale target caches go even with room;
+    /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
+    /// on each filesystem, what it removed, and what it kept and why.
+    Sweep {
+        /// Only this host.
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// The agent-fleet instances on this machine and the hub each one uses.
+    Instances,
+    /// Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir
+    /// (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent
+    /// program on PATH and one default rule. Never overwrites an existing file. Lists the
+    /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
+    Init,
+    /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
+    /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
+    /// with the project rules to read for it. With `claude` or `omp`, start that program in this
+    /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
+    /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
+    /// and probes and wakes the coordinator only on change.
+    #[command(args_conflicts_with_subcommands = true)]
+    Coordinator {
+        #[command(subcommand)]
+        cmd: Option<CoordinatorCmd>,
+        /// The agent program to start (`claude` or `omp`). Omit to print the prompt.
+        program: Option<String>,
+        /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
+        #[arg(long, requires = "program")]
+        pane: Option<String>,
+    },
+    /// Connect a repository to the fleet on this machine: `add` records its checkout in the
+    /// machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a
+    /// restart.
+    Repo {
+        #[command(subcommand)]
+        cmd: RepoCmd,
+    },
+    /// Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`,
+    /// `status` …: each worktree gets a slot with its own ports and values, runs its own services,
+    /// and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`,
+    /// `clean`), and the agents and PRs on them (`agents`, `prs`).
+    Dev {
+        #[command(subcommand)]
+        cmd: dev::Cmd,
+    },
+    /// The fleet on one screen, live: agents, hosts, worktrees, tasks, findings, resources, asks; `:` runs
+    /// any command from it. `--all`: every instance on this machine.
+    Tui {
+        /// Every instance `agent-fleet instances` lists, each read from its own hub with its own
+        /// token (or its replica), all named with their counts under the title; `[` and `]`
+        /// switch the one on screen, which every action and command goes to. Refuses --hub,
+        /// --token-file, AGENT_FLEET_HOME and AGENT_FLEET_CONFIG_DIR.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename`
+    /// changes the slug or title.
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+    /// Dependencies between tasks: <task> is blocked by <on>.
+    Dep {
+        #[command(subcommand)]
+        cmd: DepCmd,
+    },
+    /// Raise a blocker on a task. Prints the blocker id.
+    Block {
+        task: String,
+        what: String,
+        /// Who or what has to act.
+        #[arg(long)]
+        owner: Option<String>,
+        /// The condition that clears it.
+        #[arg(long)]
+        until: Option<String>,
+        /// A local process it waits on (a lock holder): resolved once that process is gone.
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+    /// Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's
+    /// daemons and anything above them, your own ancestors and other agents' processes; kills
+    /// only your own processes, orphans `doctor` proved, and processes the watch reported hung
+    /// that a 5 s sample finds idle — a provable test daemon (a hub/host whose instance and
+    /// data dir no registered instance owns, the dir under a temp root or your tree) counts
+    /// as your own like anything else. A refusal kills nothing and is logged.
+    Kill {
+        #[arg(required = true)]
+        pids: Vec<u32>,
+        /// Seconds between TERM and KILL.
+        #[arg(long, default_value_t = 5)]
+        grace: u64,
+    },
+    /// Declare a process on this host intentional: it — and each descendant of it,
+    /// whatever the descendant's working directory — gets no ORPHAN verdict or kill
+    /// suggestion while the keep holds — until `--until` passes, the process exits, the
+    /// owning agent retires, or, with no `--until` set, the owner stays down past a
+    /// restart's length. Only the agent
+    /// whose assigned worktree it runs in, or its
+    /// lead, may keep it. A process no worktree owns is kept for `--for` — default: the
+    /// caller — and only the named agent itself, a domain-lead or the root-coordinator may
+    /// write that keep. The keeper may be an agent of another host (a job it started here
+    /// over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it
+    /// kept, with `--why`.
+    Keep {
+        /// The process to keep.
+        pid: u32,
+        /// Why it runs on purpose, e.g. "serving the review build".
+        #[arg(long)]
+        why: String,
+        /// When the keep lapses: `HH:MM` today, local time, or an RFC 3339 timestamp.
+        #[arg(long, value_parser = parse_until)]
+        until: Option<DateTime<Utc>>,
+        /// The agent the keep belongs to when no worktree owns the process; default: the
+        /// caller. A full `agent:` id or the short name of an agent that is up. Only a
+        /// domain-lead or the root-coordinator may name another agent.
+        #[arg(long = "for")]
+        for_agent: Option<String>,
+    },
+    /// Run a command detached, in its own process group, recorded as this agent's job: the
+    /// `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the
+    /// group id; its start time pins the record against pid reuse) attribute it and its whole
+    /// subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers
+    /// it, and your retire stops the group. For long jobs — dev stacks, release gates — that
+    /// must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log.
+    /// With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue,
+    /// then runs in the foreground with inherited stdio and its exit code.
+    Run {
+        /// Wait on the machine's heavy-job queue (`[heavy]` in the machine's root
+        /// fleet.toml) before running; with no section set, runs at once.
+        #[arg(long)]
+        heavy: bool,
+        /// Detach the job from this shell; required for a `run` without `--heavy` — only a
+        /// heavy job may run in the foreground.
+        #[arg(long, required_unless_present = "heavy")]
+        detach: bool,
+        /// The command to run, after `--`.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// Hooks for agent harnesses.
+    Hook {
+        #[command(subcommand)]
+        cmd: HookCmd,
+    },
+    /// Capacity rules for the resources hosts report.
+    Resource {
+        #[command(subcommand)]
+        cmd: ResourceCmd,
+    },
+    /// Resolve a blocker by its id.
+    Unblock {
+        blocker: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
+    /// `ls` lists them, `withdraw` drops one that went stale without answering it.
+    Ask {
+        #[command(subcommand)]
+        cmd: Option<AskCmd>,
+        task: Option<String>,
+        question: Option<String>,
+        /// An option the operator picks; repeatable. Its text is the button, so write it
+        /// self-contained ("push the branch", not "b") and never restate the options in the
+        /// question. "label — one-line detail" puts the detail under the label on the card,
+        /// and a URL in the text links under the button.
+        #[arg(long = "option")]
+        options: Vec<String>,
+        /// The recommended option: its text, or its label before " — ". It is the card's
+        /// primary button.
+        #[arg(long = "rec")]
+        recommendation: Option<String>,
+        /// Context shown under the question; its http(s) URLs become links, and a
+        /// "Label: <url>" line becomes an "Open <label>" link.
+        #[arg(long)]
+        context: Option<String>,
+        /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask
+        /// is then sent, never spooled: its pictures go up right after it.
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
+    },
+    /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
+    /// implementation-lead, implementer), or with no level show its role, its chain of leads
+    /// and its direct reports.
+    Role {
+        /// `me`, a full `agent:` id, or the short name of an agent that is up.
+        agent: String,
+        /// `root-coordinator`, `domain-lead`, `implementation-lead` or `implementer`.
+        #[arg(value_name = "LEVEL", value_parser = parse_level)]
+        level: Option<Level>,
+        /// Whom the agent reports to [default: the caller, when it is not the subject].
+        #[arg(long, conflicts_with = "clear")]
+        lead: Option<String>,
+        /// What a domain lead owns, e.g. `payments`.
+        #[arg(long, conflicts_with = "clear")]
+        domain: Option<String>,
+        /// Remove the agent's role.
+        #[arg(long, conflicts_with = "level")]
+        clear: bool,
+    },
+    /// Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile
+    /// and host, the host agent runs it (worktree, env scrub, agent start, the brief) and
+    /// answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for
+    /// the host's load or disk is queued, not lost: this host starts it once the limits allow.
+    Spawn {
+        /// `<owner/repo>#<issue>`, or `<owner/repo>` with `--title`
+        target: String,
+        /// What the work is, for a target with no issue: the task's title and `@@TITLE@@`.
+        #[arg(long)]
+        title: Option<String>,
+        /// Extra context for the rules and the `@@SCOPE@@` token.
+        #[arg(long)]
+        scope: Option<String>,
+        /// The agent's name [default: the profile's prefix + the issue number, or the title's words].
+        #[arg(long)]
+        name: Option<String>,
+        /// The new worktree's branch [default: the name].
+        #[arg(long, conflicts_with = "in_place")]
+        branch: Option<String>,
+        /// Run in the host's own checkout of the repo: no worktree, no branch. Retire closes the
+        /// pane and never touches the checkout. The default for a domain-lead or root-coordinator;
+        /// --branch opts out.
+        #[arg(long)]
+        in_place: bool,
+        /// Send this file as the brief, as written, instead of rendering `.agent-fleet/brief.md`.
+        #[arg(long)]
+        brief: Option<PathBuf>,
+        /// Skip the rules and use this profile.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Spawn on this host [default: the rule's, else this machine].
+        #[arg(long)]
+        host: Option<String>,
+        /// The agent.role level [default: the rule's, else implementer].
+        #[arg(long, value_parser = parse_level)]
+        level: Option<Level>,
+        /// How long the task is expected to stay open (`30m`, `2h`, `1d`) before `SLOW` rings.
+        #[arg(long, value_parser = parse_expect)]
+        expect: Option<i64>,
+        /// An extra brief token, `KEY=VALUE`. Repeatable.
+        #[arg(long = "set", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+        /// Print the decision and the rendered brief; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write `spawn.requested` and return without waiting for the result.
+        #[arg(long)]
+        no_wait: bool,
+        /// Fail (exit 75) instead of queueing a spawn refused because the host is over its load,
+        /// disk, memory or swap limit. Without it the refusal is queued: this host retries it
+        /// until the limits allow, for up to 2 h, then tells you.
+        #[arg(long)]
+        no_queue: bool,
+        /// The `spawn.queued` this request retries (`re` = its id): the host's own queue retry
+        /// sets it, nothing else may.
+        #[arg(long, hide = true, value_name = "ID")]
+        queued: Option<String>,
+    },
+    /// Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester.
+    Unqueue {
+        /// The `spawn.queued` event id.
+        id: String,
+    },
+    /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
+    /// (default: its profile's fallback), then close the replaced agent's pane and workspace.
+    Handoff {
+        /// The agent: a name or full id with a spawn record.
+        agent: String,
+        /// The profile to hand to.
+        #[arg(long = "to")]
+        to: Option<String>,
+        /// Added to the handoff note.
+        #[arg(long)]
+        note: Option<String>,
+        /// A brief token, `KEY=VALUE`. Unlike `spawn`, it (and fleet.toml's `[vars]`) wins
+        /// over the REF and TASK the agent's issue or tasks give; NAME, KIND, LEAD, HANDOFF
+        /// and the other tokens the handoff sets itself stay its own. Repeatable.
+        #[arg(long = "set", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+        /// Once its recorded worktree is gone: hand over this tree instead, for example the one
+        /// it works in now. It must be a live worktree a fleet spawn of the repo made, that no
+        /// other agent works in or a newer spawn holds, and clean unless the agent works in it.
+        #[arg(long, conflicts_with = "fresh")]
+        worktree: Option<String>,
+        /// Once its recorded worktree is gone: hand over a new worktree on the agent's branch
+        /// (origin's if only origin has it, else from the base), as `spawn` makes one. Refused
+        /// while the branch is checked out in a live tree.
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Close a spawned agent and retire its worktree, locked: real uncommitted changes stop the
+    /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
+    /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
+    /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
+    /// through the hub, so the request and the host's result are in the log.
+    /// `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's
+    /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
+    /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
+    /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
+    /// `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover
+    /// the handoff could not close; the worktree is the replacement's.
+    Retire {
+        /// The agent: a name or full id with a spawn record.
+        #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
+        agent: Option<String>,
+        /// A worktree to retire by path instead, locally and with no agent lifecycle record.
+        /// The tree still has to prove the fleet made it: a spawn's record, or the marker a
+        /// spawn left in its git admin dir.
+        #[arg(long)]
+        worktree: Option<String>,
+        /// What to do with real uncommitted changes: delete, keep, or stash.
+        #[arg(long)]
+        decide: Option<retire::Decide>,
+        /// Replace a standing lead (domain-lead or root-coordinator); the reason is logged.
+        #[arg(long, value_name = "REASON", conflicts_with = "worktree")]
+        replace_lead: Option<String>,
+        /// Only of an agent a handoff replaced: close its pane — the leftover the handoff or a
+        /// lead could not close — and nothing else; the worktree is the replacement's.
+        #[arg(long, conflicts_with_all = ["worktree", "decide", "replace_lead"])]
+        pane_only: bool,
+    },
+    /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
+    /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
+    /// agent holds and a name already up in another pane.
+    Adopt {
+        /// The herdr pane id, e.g. `w1:p1`.
+        pane: String,
+        /// The agent's name.
+        name: String,
+    },
+    /// Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the
+    /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
+    /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
+    /// domain's lead or the root coordinator may; a name already up or still named by a record,
+    /// one herdr refuses, or an agent on a host too old to follow renames is refused.
+    Rename {
+        /// The agent: its short name or full id, old or new.
+        agent: String,
+        /// The new name: a lowercase letter, then lowercase letters, digits, `-` or `_`, 1-32
+        /// characters.
+        new_name: String,
+    },
+    /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
+    /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
+    /// The fold counts it when the writer is the reviewer the host spawned for the PR at this
+    /// sha, or a lead or root; the PR's own implementer's verdict is refused, naming its
+    /// writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the
+    /// pane's agent; a `--as` that disagrees is refused.
+    Verdict {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// `READY` or `CHANGES`.
+        verdict: String,
+        /// The reviewed head's full sha (40 hex digits).
+        sha: String,
+    },
+    /// Record the independent reviewer's posted review: the durable `review.posted` evidence
+    /// `merge` reads. The reviewer still posts its findings on the PR as the human-readable
+    /// trail; this event is what the fold keeps. Only the reviewer the lifecycle names for the
+    /// PR at this sha counts.
+    ReviewPosted {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// The reviewed head's full sha (40 hex digits).
+        sha: String,
+        /// The findings count the review comment's last line carries.
+        findings: u64,
+    },
+    /// Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` READY at the
+    /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
+    /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
+    /// still `sha`, a due independent reviewer has written `review.posted` (unless
+    /// `--skip-review <reason>` overrides), no submodule pin moves backwards, and the
+    /// repository's gate (`[merge] gate` in the base branch's fleet.toml) or else its required
+    /// checks pass (a required check cancelled before any step of its job ran is re-run once per
+    /// merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host`
+    /// names the host it runs on, asked through the hub.
+    Merge {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// The approved head sha (7 to 40 hex digits).
+        sha: String,
+        /// Let a submodule pin move backwards, with the reason printed.
+        #[arg(long, value_name = "REASON")]
+        allow_pin_rewind: Option<String>,
+        /// Merge without a due independent review, with the reason printed, posted and logged.
+        #[arg(long, value_name = "REASON")]
+        skip_review: Option<String>,
+    },
+    /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
+    /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
+    /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
+    Tell {
+        /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
+        /// whoever holds the role when the message is delivered.
+        agent: String,
+        /// An agent's tell kind (`READY`, `DONE`, `ASK`, `BLOCKED`, `FYI`, `STOP`, `HOLD`, ...);
+        /// any case. Another, or one only the fleet sends, is refused with the list.
+        #[arg(value_name = "TYPE")]
+        kind: String,
+        #[arg(value_name = "REF")]
+        reference: String,
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+        text: Vec<String>,
+        /// Send a DONE, MERGED, READY or REPORT past unread tells (emergency; the text records it).
+        /// Put it before the text: after it, it is part of the text.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it),
+    /// `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other
+    /// agent it goes to its lead as one `ASK` carrying the audience, type and text.
+    Broadcast {
+        #[arg(long, conflicts_with_all = ["repo", "holders", "host", "leads"])]
+        all: bool,
+        /// Every agent of this `owner/repo`.
+        #[arg(long, value_name = "OWNER/REPO", conflicts_with = "holders")]
+        repo: Option<String>,
+        /// The holders and waiters of this resource (a lock the hosts watch).
+        #[arg(long, value_name = "RESOURCE")]
+        holders: Option<String>,
+        /// Every agent on this host; with `--holders`, only that host's resource.
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        /// The root coordinator and the domain and implementation leads that are up.
+        #[arg(long, conflicts_with_all = ["all", "repo", "holders", "host"])]
+        leads: bool,
+        #[arg(value_name = "TYPE")]
+        kind: String,
+        #[arg(value_name = "REF")]
+        reference: String,
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    /// Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered
+    /// or not, oldest first with its original sender and time; each is then acked (`msg.read`),
+    /// so it stops being rung again. Run it at every turn start.
+    Read,
+    /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
+    /// read yet), `read`, `dead-lettered` or `dropped`.
+    Sent,
+    /// Slow work now: per lead the five open tasks furthest past their expected time, the
+    /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
+    Digest,
+    /// Scorecard per routing profile (or agent program): speed, quality and predictability,
+    /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
+    /// instead: doorbell latency and loss, event lag, host and hub load.
+    Stats {
+        /// Window back from now: `90s`, `30m`, `24h`, `7d`. Default `14d` (`24h` with `--log`).
+        #[arg(long, value_parser = parse_window)]
+        since: Option<i64>,
+        /// One row per routing profile, or per agent program.
+        #[arg(long, value_enum, default_value = "profile")]
+        by: scorecard::By,
+        /// Fleet vitals instead of the scorecard.
+        #[arg(long)]
+        log: bool,
+        /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
+        /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
+        /// Counts only.
+        #[arg(long, value_name = "HUB_DB", requires_all = ["from", "to"], conflicts_with = "log")]
+        wakes: Option<PathBuf>,
+        /// Start of the `--wakes` window, RFC 3339 (`2026-12-16T20:37:00Z`).
+        #[arg(long, value_parser = parse_time, requires = "wakes")]
+        from: Option<chrono::DateTime<chrono::Utc>>,
+        /// End of the `--wakes` window, RFC 3339.
+        #[arg(long, value_parser = parse_time, requires = "wakes")]
+        to: Option<chrono::DateTime<chrono::Utc>>,
+        /// The root digest window `--wakes` replays, in seconds (`[tells] digest_sec`).
+        #[arg(long, default_value_t = 300, requires = "wakes")]
+        digest_sec: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What the log says of a process on this host: `hung`, `orphan`, `waiting` (in a lock's
+    /// queue), `no report` (not hung, or not watched), or `gone`.
+    Proc { pid: u32 },
+    /// What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees,
+    /// unpushed commits.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+        /// Close each `orphan-pr` a newer merged PR supersedes (comment, branch kept) and tell the
+        /// root coordinator about the others (not again while its last tell is pending).
+        #[arg(long)]
+        apply: bool,
+    },
+    /// One-shot #785 migration: end every open task the record already decided — one whose
+    /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
+    /// live host serves — and print the counts of each kind and of what stays. A dry run
+    /// until `--apply`; run it as the root coordinator.
+    Migrate {
+        /// Write the ends it lists instead of only counting them.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races.
+    Bench {
+        #[arg(long, default_value_t = 1000)]
+        events: usize,
+        #[arg(long, default_value_t = 8)]
+        concurrency: usize,
+    },
+    /// The folded state.
+    State {
+        #[arg(long, required = true)]
+        json: bool,
+    },
+    /// The board in the browser (live, every status), or with --text here.
+    Ui {
+        /// Print the board here instead of opening it in the browser.
+        #[arg(long)]
+        text: bool,
+        /// Print the board's address instead of opening it (the token is not in it).
+        #[arg(long, conflicts_with = "text")]
+        url: bool,
+    },
+}
+
+fn parse_expect(s: &str) -> Result<i64, String> {
+    let n = parse_window(s)?;
+    (n > 0)
+        .then_some(n)
+        .ok_or_else(|| format!("not a positive duration: {s}"))
+}
+
+fn parse_time(s: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    s.parse()
+        .map_err(|e| format!("{s}: not an RFC 3339 time ({e})"))
+}
+
+fn parse_window(s: &str) -> Result<i64, String> {
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: i64 = n.parse().map_err(|_| format!("not a window: {s}"))?;
+    match unit {
+        "" | "s" => Ok(n),
+        "m" => Ok(n * 60),
+        "h" => Ok(n * 3600),
+        "d" => Ok(n * 86400),
+        _ => Err(format!("unknown unit in {s}; use s, m, h or d")),
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ApiCmd {
+    /// Print the JSON Schema of events and state.
+    Schema,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum CoordinatorCmd {
+    /// Hand the root-coordinator role to a fresh Claude session in this herdr pane, under the same
+    /// name, so its role and unread tells carry over. Run it as the coordinator, after writing
+    /// the handover (open asks, in-flight work, decisions pending, standing leads) to
+    /// `coordinator-handover.md` in the config dir. Then end the turn: once this session is
+    /// idle it gets `/exit`, and a new one starts in the pane with the coordinator prompt plus
+    /// the handover. The swap's progress goes to `coordinator-rotate.log` beside it.
+    Rotate {
+        /// The detached second half: the pane to swap the session in.
+        #[arg(long, hide = true, value_name = "PANE")]
+        finish: Option<String>,
+    },
+    /// Snapshot host pressure, quota exhaustion, probes and open PRs; tell the coordinator only
+    /// when the snapshot changed. This is the cheap script a scheduler runs instead of a model turn.
+    Tick {
+        /// Print the diff; write no snapshot and send no tell.
+        #[arg(long)]
+        dry_run: bool,
+        /// Store this snapshot as the baseline without waking the coordinator.
+        #[arg(long, conflicts_with = "dry_run")]
+        baseline: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RepoCmd {
+    /// Record `<dir>`'s checkout (default: the one holding the current directory) as
+    /// `<owner/repo>`'s. Refuses a directory outside a git checkout and a checkout whose
+    /// `origin` remote is another repository. Lists the checkout's Claude and Codex skills that
+    /// drive terminals (herdr, tmux, cmux).
+    Add {
+        /// `owner/repo`.
+        repo: String,
+        dir: Option<PathBuf>,
+    },
+    /// The connected repositories and their checkouts.
+    Ls,
+    /// Disconnect a repository; its checkout is left alone. Its open tasks end canceled —
+    /// the record is out of this machine's sight — unless another live host still serves it,
+    /// and only what the caller's identity may end (run as the coordinator for all of it).
+    Rm { repo: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TaskCmd {
+    /// Create a task if new and assign it. Refused (409) if someone holds it; never spooled.
+    /// `--queued` only records it, with no owner, as work that waits its turn; `--after`
+    /// records what it waits on (`dep add`), so the fleet can ring the root when the chain stalls.
+    Add {
+        task: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        /// Assignee [default: you].
+        #[arg(long, conflicts_with = "queued")]
+        to: Option<String>,
+        #[arg(long)]
+        lead: Option<String>,
+        /// Record the task with no owner: planned work, not started.
+        #[arg(long)]
+        queued: bool,
+        /// A task this one waits on; repeat for several.
+        #[arg(long, value_name = "TASK")]
+        after: Vec<String>,
+    },
+    /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
+    Done {
+        task: String,
+        #[arg(long)]
+        failed: bool,
+    },
+    /// Cancel a task, with --release only give it up, or with --orphaned cancel every open
+    /// task whose owner is gone or which is ownerless past submitted.
+    Rm {
+        #[arg(required_unless_present = "orphaned", conflicts_with = "orphaned")]
+        task: Option<String>,
+        #[arg(long)]
+        release: bool,
+        #[arg(long, conflicts_with = "release")]
+        orphaned: bool,
+    },
+    Ls {
+        /// Include completed, failed and canceled tasks.
+        #[arg(long)]
+        all: bool,
+    },
+    Show {
+        task: String,
+    },
+    /// Change a task's slug, its title, or both. Its state, history, blockers, asks and owner
+    /// stay with it, and the old slug still names it. An owned task is its owner's, the owner's
+    /// lead chain's or the root coordinator's to rename.
+    Rename {
+        /// The task: its slug, `<project>/<slug>` or `task:<project>/<slug>`.
+        task: String,
+        /// The new slug, in the same project: no `/`, `:` or spaces.
+        #[arg(required_unless_present = "title")]
+        new_slug: Option<String>,
+        /// The new title.
+        #[arg(long)]
+        title: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AskCmd {
+    /// The open asks: id, age, task, asker and the head of each question.
+    Ls,
+    /// Withdraw an open ask that went stale, without answering it — it decides nothing, so
+    /// the asker, an agent on its lead chain or the root coordinator may; the hub refuses
+    /// anyone else and an ask already answered or withdrawn. <ask> is the `ask.raised` id,
+    /// or a task with exactly one open ask.
+    Withdraw {
+        ask: String,
+        /// Why the ask no longer needs an answer.
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum HookCmd {
+    /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
+    /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
+    /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
+    Bash,
+    /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
+    /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
+    /// passes its stdout through. Always exits 0.
+    Statusline {
+        /// The status line to wrap, as `-- <cmd> <args>…`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// Harness hook (Claude Code `StopFailure`/`Notification`/`PreCompact`/`Stop`/
+    /// `UserPromptSubmit`, and any harness whose payload matches): maps the hook JSON on
+    /// stdin to an `agent.signal` event and writes it. Never fails; outside herdr it exits 0.
+    Signal {
+        /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// PostToolUse hook for Claude Code and Devin CLI: hands the agent the tells its host left in
+    /// its pane's mailbox while it was busy (`additionalContext`). Always exits 0.
+    Mail {
+        /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// PostToolUse hook for Claude Code: when the agent has unread tells, prints them and marks them read, so a tell sent during a
+    /// long turn arrives at the next tool call. Silent with none. Always exits 0.
+    Unread {
+        /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ResourceCmd {
+    /// At most --max worktrees hold any of <resources> at once; `doctor` flags a breach.
+    Limit {
+        name: String,
+        #[arg(required = true)]
+        resources: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        max: u32,
+        /// Expiry: `HH:MM` today, local time, or an RFC 3339 timestamp.
+        #[arg(long, value_parser = parse_until)]
+        until: Option<DateTime<Utc>>,
+        /// [default: this machine]
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Remove a rule.
+    Unlimit {
+        name: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+}
+
+fn parse_until(s: &str) -> Result<DateTime<Utc>, String> {
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Ok(t.with_timezone(&Utc));
+    }
+    let t = chrono::NaiveTime::parse_from_str(s, "%H:%M")
+        .map_err(|_| format!("not HH:MM or RFC 3339: {s}"))?;
+    chrono::Local::now()
+        .date_naive()
+        .and_time(t)
+        .and_local_timezone(chrono::Local)
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+        .ok_or_else(|| format!("{s} does not exist today"))
+}
+
+fn parse_level(s: &str) -> Result<Level, String> {
+    serde_json::from_value(json!(s)).map_err(|_| {
+        format!(
+            "not a level: {s} (root-coordinator, domain-lead, implementation-lead, implementer)"
+        )
+    })
+}
+
+fn parse_lock(s: &str) -> Result<(String, PathBuf), String> {
+    match s.split_once('=') {
+        Some((name, dir)) if !name.is_empty() && !dir.is_empty() => {
+            Ok((name.to_string(), PathBuf::from(dir)))
+        }
+        _ => Err(format!("not <name>=<dir>: {s}")),
+    }
+}
+
+/// `owner/repo` exactly: one slash, two non-empty parts, not a path.
+fn is_repo_slug(s: &str) -> bool {
+    !s.starts_with('/') && s.split('/').count() == 2 && s.split('/').all(|p| !p.is_empty())
+}
+
+/// `<owner/repo>=<checkout>` (watched and spawnable) or a bare `<dir>` (watched only). An `=`
+/// whose left side is not `owner/repo` is part of the path.
+fn parse_repo(s: &str) -> Result<(Option<String>, PathBuf), String> {
+    match s.split_once('=') {
+        Some((slug, dir)) if is_repo_slug(slug) && !dir.is_empty() => {
+            Ok((Some(slug.to_string()), PathBuf::from(dir)))
+        }
+        _ if !s.is_empty() => Ok((None, PathBuf::from(s))),
+        _ => Err(format!("not <owner/repo>=<dir> or <dir>: {s}")),
+    }
+}
+
+fn parse_set(s: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = s.split_once('=') else {
+        return Err(format!("not KEY=VALUE: {s}"));
+    };
+    if k.is_empty()
+        || !k
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(format!("brief keys are A-Z, 0-9 and _: {k}"));
+    }
+    Ok((k.to_string(), v.to_string()))
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DepCmd {
+    Add { task: String, on: String },
+    Rm { task: String, on: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repo_arg_with_an_equals_inside_a_path_stays_a_path() {
+        assert_eq!(
+            parse_repo("o/r=/co/dir").unwrap(),
+            (Some("o/r".into()), PathBuf::from("/co/dir"))
+        );
+        assert_eq!(
+            parse_repo("/plain/dir").unwrap(),
+            (None, PathBuf::from("/plain/dir"))
+        );
+        // `foo=2` is a path containing '=', not a slug: `foo` has no slash.
+        assert_eq!(parse_repo("foo=2").unwrap(), (None, PathBuf::from("foo=2")));
+        // `/p=2`: the left side starts with '/', so it is a path.
+        assert_eq!(parse_repo("/p=2").unwrap(), (None, PathBuf::from("/p=2")));
+    }
+
+    #[test]
+    fn tell_force_parses_before_the_text_and_defaults_off() {
+        let f = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Tell { force, text, .. } => (force, text),
+            _ => panic!("not a tell"),
+        };
+        let (force, text) = f(&[
+            "agent-fleet",
+            "tell",
+            "--force",
+            "lead",
+            "DONE",
+            "r",
+            "all",
+            "done",
+        ]);
+        assert!(force && text == ["all", "done"]);
+        assert!(!f(&["agent-fleet", "tell", "lead", "DONE", "r", "t"]).0);
+    }
+
+    #[test]
+    fn coordinator_rotate_is_a_subcommand_and_a_program_still_parses() {
+        let f = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Coordinator { cmd, program, .. } => (cmd, program),
+            _ => panic!("not coordinator"),
+        };
+        let (cmd, program) = f(&["agent-fleet", "coordinator", "rotate"]);
+        assert!(matches!(cmd, Some(CoordinatorCmd::Rotate { finish: None })) && program.is_none());
+        let (cmd, program) = f(&["agent-fleet", "coordinator", "tick", "--dry-run"]);
+        assert!(
+            matches!(
+                cmd,
+                Some(CoordinatorCmd::Tick {
+                    dry_run: true,
+                    baseline: false
+                })
+            ) && program.is_none()
+        );
+        let (cmd, program) = f(&["agent-fleet", "coordinator", "claude", "--pane", "p1"]);
+        assert!(cmd.is_none() && program.as_deref() == Some("claude"));
+        assert!(f(&["agent-fleet", "coordinator"]).0.is_none());
+    }
+
+    #[test]
+    fn dev_clean_yes_is_execute() {
+        let exec = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Dev {
+                cmd: dev::Cmd::Clean { execute, .. },
+            } => execute,
+            _ => panic!("not dev clean"),
+        };
+        assert!(!exec(&["agent-fleet", "dev", "clean"]));
+        assert!(exec(&["agent-fleet", "dev", "clean", "--execute"]));
+        assert!(exec(&["agent-fleet", "dev", "clean", "--yes"]));
+    }
+
+    #[test]
+    fn ask_keeps_its_raise_shape_and_gains_ls_and_withdraw() {
+        // `ask <task> <question>` still raises; `ls` and `withdraw` are subcommands.
+        let raised = Cli::try_parse_from([
+            "agent-fleet",
+            "ask",
+            "task:p/1",
+            "which one?",
+            "--option",
+            "a",
+        ])
+        .unwrap();
+        match raised.cmd {
+            Cmd::Ask {
+                cmd: None,
+                task,
+                question,
+                options,
+                ..
+            } => {
+                assert_eq!(task.as_deref(), Some("task:p/1"));
+                assert_eq!(question.as_deref(), Some("which one?"));
+                assert_eq!(options, ["a"]);
+            }
+            _ => panic!("not a raise"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["agent-fleet", "ask", "ls"])
+                .unwrap()
+                .cmd,
+            Cmd::Ask {
+                cmd: Some(AskCmd::Ls),
+                ..
+            }
+        ));
+        match Cli::try_parse_from([
+            "agent-fleet",
+            "ask",
+            "withdraw",
+            "task:p/1",
+            "--reason",
+            "moot",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Cmd::Ask {
+                cmd: Some(AskCmd::Withdraw { ask, reason }),
+                ..
+            } => {
+                assert_eq!(ask, "task:p/1");
+                assert_eq!(reason, "moot");
+            }
+            _ => panic!("not ask withdraw"),
+        }
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "ask", "withdraw", "x"]).is_err(),
+            "--reason is required"
+        );
+    }
+
+    #[test]
+    fn task_rm_orphaned_is_a_mode_not_a_single_task() {
+        let orphaned = Cli::try_parse_from(["agent-fleet", "task", "rm", "--orphaned"]).unwrap();
+        let Cmd::Task {
+            cmd:
+                TaskCmd::Rm {
+                    task,
+                    release,
+                    orphaned,
+                },
+        } = orphaned.cmd
+        else {
+            panic!("not task rm")
+        };
+        assert!(orphaned && !release && task.is_none());
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "task", "rm", "task:p/1", "--orphaned"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "task", "rm", "--orphaned", "--release"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["agent-fleet", "task", "rm"]).is_err());
+    }
+
+    #[test]
+    fn hook_mail_eats_any_arguments() {
+        assert!(Cli::try_parse_from(["agent-fleet", "hook", "mail", "--bogus", "x"]).is_ok());
+    }
+
+    #[test]
+    fn spawn_expect_is_a_positive_duration() {
+        let expect = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Spawn { expect, .. } => expect,
+            _ => panic!("not spawn"),
+        };
+        assert_eq!(
+            expect(&["agent-fleet", "spawn", "o/r#1", "--expect", "30m"]),
+            Some(30 * 60)
+        );
+        assert!(Cli::try_parse_from(["agent-fleet", "spawn", "o/r#1", "--expect", "0m"]).is_err());
+    }
+
+    #[test]
+    fn stats_wakes_takes_a_hub_log_and_a_window() {
+        let parse = |a: &[&str]| Cli::try_parse_from(a).map(|c| c.cmd);
+        let Ok(Cmd::Stats {
+            wakes: Some(db),
+            from: Some(from),
+            to: Some(to),
+            digest_sec,
+            ..
+        }) = parse(&[
+            "agent-fleet",
+            "stats",
+            "--wakes",
+            "hub.db",
+            "--from",
+            "2026-12-16T20:37:00Z",
+            "--to",
+            "2026-12-16T22:51:00Z",
+        ])
+        else {
+            panic!("not a wakes count");
+        };
+        assert_eq!(db, PathBuf::from("hub.db"));
+        assert_eq!((to - from).num_minutes(), 134);
+        assert_eq!(digest_sec, 300);
+        assert!(
+            parse(&["agent-fleet", "stats", "--wakes", "hub.db"]).is_err(),
+            "a window is required"
+        );
+        assert!(parse(&["agent-fleet", "stats", "--from", "2026-12-16T20:37:00Z"]).is_err());
+    }
+
+    #[test]
+    fn stats_defaults_to_the_scorecard_and_log_keeps_the_old_vitals() {
+        let stats = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Stats {
+                since,
+                by,
+                log,
+                json,
+                ..
+            } => (since, by, log, json),
+            _ => panic!("not stats"),
+        };
+        assert_eq!(
+            stats(&["agent-fleet", "stats"]),
+            (None, scorecard::By::Profile, false, false)
+        );
+        assert_eq!(
+            stats(&["agent-fleet", "stats", "--log", "--since", "7d", "--json"]),
+            (Some(7 * 86400), scorecard::By::Profile, true, true)
+        );
+        assert_eq!(
+            stats(&["agent-fleet", "stats", "--by", "kind"]).1,
+            scorecard::By::Kind
+        );
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--by", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn hook_unread_eats_any_arguments() {
+        assert!(Cli::try_parse_from(["agent-fleet", "hook", "unread"]).is_ok());
+        assert!(Cli::try_parse_from(["agent-fleet", "hook", "unread", "--bogus", "-f"]).is_ok());
+    }
+
+    #[test]
+    fn hook_signal_eats_any_arguments() {
+        // Exit 2 from a Stop or UserPromptSubmit hook blocks Claude Code — `hook signal`
+        // parses whatever comes after `signal` and always exits 0.
+        assert!(Cli::try_parse_from(["agent-fleet", "hook", "signal"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "hook", "signal", "--bogus", "x", "-f"]).is_ok()
+        );
+    }
+}
