@@ -224,11 +224,8 @@ impl HostRule {
 /// reset is far away. The weekly bucket must have at least 15% left. The figures are the issue's
 /// measured operating floor: two heavy agents can drain half a 5-hour bucket in under an hour.
 pub const AGY_5H_MIN_REMAINING_PCT: f64 = 50.0;
-
 pub const AGY_WEEK_MIN_REMAINING_PCT: f64 = 15.0;
-
 pub const AGY_FAR_RESET: chrono::Duration = chrono::Duration::minutes(30);
-
 pub const AGY_QUOTA_STALE: chrono::Duration = chrono::Duration::minutes(10);
 
 fn agy_window<'a>(q: &'a crate::state::Quota, name: &str) -> Option<&'a QuotaWindow> {
