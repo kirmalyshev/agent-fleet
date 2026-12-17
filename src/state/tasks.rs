@@ -949,6 +949,112 @@ impl State {
     }
 }
 
+impl State {
+    /// The fold of the events only tasks read: a task's creation, assignment and state, its
+    /// dependencies and blockers, and a handoff's task move.
+    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
+    /// variants only.
+    pub(super) fn fold_tasks(&mut self, e: &Event, k: &Known) {
+        let ts = e.ts;
+        match k {
+            Known::TaskCreated(d) => {
+                // A task still titled with its id takes the title from the next `task.created`;
+                // once it has another title, a racing duplicate does not rename it.
+                if let Some(id) = &e.task {
+                    let t = self.task_mut(id, &e.project, ts);
+                    if t.title == *id {
+                        t.title = d.title.clone();
+                    }
+                    t.url = t.url.take().or(d.url.clone());
+                }
+            }
+            Known::TaskAssigned(d) => {
+                let id = e.task.as_deref();
+                let before = id.and_then(|id| self.tasks.get(id).map(|t| t.phase.clone()));
+                if let Some(id) = id {
+                    let existed = before.is_some();
+                    let current = before.unwrap_or(TaskPhase::Queued);
+                    if let Ok(next) = self.next_task(&current, TaskMove::Event(e))
+                        && (next != current || existed)
+                    {
+                        let t = self.task_mut(id, &e.project, ts);
+                        let before_state = t.state();
+                        if next != t.phase {
+                            t.phase = next;
+                            if t.state() != before_state {
+                                t.since = ts;
+                            }
+                        }
+                        if d.expect.is_some() {
+                            t.expect = d.expect;
+                        }
+                        if d.lead.is_some() {
+                            t.lead = d.lead.clone();
+                        }
+                    }
+                }
+            }
+            Known::TaskUnassigned(_) | Known::TaskState(_) => {
+                let id = e.task.as_deref();
+                let before = id.and_then(|id| self.tasks.get(id).map(|t| t.phase.clone()));
+                if let Some(id) = id {
+                    let existed = before.is_some();
+                    let current = before.unwrap_or(TaskPhase::Queued);
+                    if let Some(Ok(next)) = self.checked_task_move(e)
+                        && (next != current || existed)
+                    {
+                        let t = self.task_mut(id, &e.project, ts);
+                        let before_state = t.state();
+                        if next != t.phase {
+                            t.phase = next;
+                            if t.state() != before_state {
+                                t.since = ts;
+                            }
+                        }
+                    }
+                }
+            }
+            Known::DepAdded(d) => {
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
+                    t.blocked_by.insert(d.on.clone());
+                }
+            }
+            Known::DepRemoved(d) => {
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
+                    t.blocked_by.remove(&d.on);
+                }
+            }
+            Known::BlockerRaised(d) => {
+                self.blockers.insert(
+                    e.id.clone(),
+                    Blocker {
+                        task: e.task.clone(),
+                        what: d.what.clone(),
+                        owner: d.owner.clone(),
+                        unblocks_when: d.unblocks_when.clone(),
+                        pid: d.pid,
+                        started: d.started,
+                        by: e.actor.id.clone(),
+                        since: ts,
+                    },
+                );
+            }
+            Known::BlockerResolved(_) => {
+                if let Some(re) = &e.re {
+                    self.blockers.remove(re);
+                }
+            }
+            Known::Handoff(_) => {
+                let event_id = e.id.clone();
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
+                    t.handoffs.push(event_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

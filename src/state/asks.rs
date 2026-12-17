@@ -273,6 +273,54 @@ impl State {
     }
 }
 
+impl State {
+    /// The fold of the events only asks read: an ask raised, answered or withdrawn.
+    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
+    /// variants only.
+    pub(super) fn fold_asks(&mut self, e: &Event, k: &Known) {
+        let ts = e.ts;
+        match k {
+            Known::AskRaised(d) => {
+                self.asks.insert(
+                    e.id.clone(),
+                    AskState::Open(Ask {
+                        project: e.project.clone(),
+                        task: e.task.clone(),
+                        by: e.actor.id.clone(),
+                        question: d.question.clone(),
+                        options: d.options.clone(),
+                        recommendation: d.recommendation.clone(),
+                        context: d.context.clone(),
+                        cause: d.cause.clone(),
+                        since: ts,
+                    }),
+                );
+            }
+            Known::AskAnswered(d) => {
+                if let Some(re) = &e.re
+                    && let Some(ask) = self.asks.get_mut(re)
+                    && let Some(next) = ask.next(&AskMove::Answered { d, at: ts })
+                {
+                    *ask = next;
+                }
+            }
+            Known::AskWithdrawn(d) => {
+                if let Some(re) = &e.re
+                    && let Some(ask) = self.asks.get_mut(re)
+                    && let Some(next) = ask.next(&AskMove::Withdrawn {
+                        reason: &d.reason,
+                        by: &e.actor.id,
+                        at: ts,
+                    })
+                {
+                    *ask = next;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

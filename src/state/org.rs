@@ -544,6 +544,60 @@ impl State {
     }
 }
 
+impl State {
+    /// The fold of the events only the org chart reads: renames and roles.
+    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
+    /// variants only.
+    pub(super) fn fold_org(&mut self, e: &Event, k: &Known) {
+        let ts = e.ts;
+        match k {
+            // `agent-fleet rename`: the live agent and everything that names it move to the new
+            // id, in its incarnation (#711).
+            Known::AgentRenamed(d) if d.rule == RENAME => {
+                if self.refuses_rename(e).is_none()
+                    && let Some(from) = &d.from
+                {
+                    self.rename(from, &d.agent);
+                }
+            }
+            // The `agent.up` after a rename carries the new id; the role, and every role that
+            // names the old id as its lead, move with it (#268).
+            Known::AgentRenamed(d) => {
+                if let Some(from) = d.from.as_deref().filter(|f| *f != d.agent) {
+                    // The newer of the two roles wins.
+                    if let Some(r) = self.roles.remove(from)
+                        && self.roles.get(&d.agent).is_none_or(|n| n.since <= r.since)
+                    {
+                        self.roles.insert(d.agent.clone(), r);
+                    }
+                    for r in self.roles.values_mut() {
+                        if r.lead.as_deref() == Some(from) {
+                            r.lead = Some(d.agent.clone());
+                        }
+                    }
+                }
+            }
+            Known::AgentRole(d) => {
+                if let Some(level) = d.level {
+                    self.roles.insert(
+                        d.agent.clone(),
+                        Role {
+                            level,
+                            lead: d.lead.clone(),
+                            domain: d.domain.clone(),
+                            by: e.actor.id.clone(),
+                            since: ts,
+                        },
+                    );
+                } else {
+                    self.roles.remove(&d.agent);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
