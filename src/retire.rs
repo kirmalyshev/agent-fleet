@@ -3602,7 +3602,7 @@ mod tests {
             ),
         ];
         let env = |pid: u32, k: &str| match (pid, k) {
-            (40 | 42 | 43 | 45 | 46 | 47 | 50, "XDG_DATA_HOME") => Some("/tmp/t1".into()),
+            (40 | 42 | 43 | 45 | 46 | 47 | 50, "HOME") => Some("/tmp/t1".into()),
             (48, "AGENT_FLEET_HOME") => Some("/srv/fleet".into()),
             (_, "HOME") => Some("/u".into()),
             _ => None,

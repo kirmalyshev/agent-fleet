@@ -171,16 +171,12 @@ pub fn test_daemon(
     // The daemon's own data root may be a deployment the caller's list never saw: every
     // other instance under it registers — the daemon's own entry proves nothing. A dir that
     // is itself a fleet home (`AGENT_FLEET_HOME`) always meets one.
-    !crate::client::Paths::instances_in(Path::new(&base))
+    // An `instances/` that cannot be listed whole proves nothing.
+    let Some(siblings) = crate::client::Paths::instance_dirs_in(Path::new(&base)) else {
+        return false;
+    };
+    !siblings
         .into_iter()
-        .map(|(n, _)| {
-            (
-                n.clone(),
-                crate::scan::real(
-                    &crate::client::instance_dir(Path::new(&base), &n).to_string_lossy(),
-                ),
-            )
-        })
         .any(|(n, d)| (n == instance || d == dir) && !(n == instance && d == dir))
 }
 
@@ -829,7 +825,8 @@ pub fn judge_in(
             name(t, a)
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
-        None if proved(false) => Ok(()),
+        // A doctor proof covers any unowned tree; a test daemon stays the owner's or lead's.
+        None if proved(false) && !test_daemon(pid) => Ok(()),
         None if !interactive(t, pid, &homes.sessions)
             && (held_in(homes, cwd(pid).as_deref()).is_some() || homes.marked.contains(&pid)) =>
         {
@@ -1058,11 +1055,12 @@ mod tests {
         .map(|(n, d)| (n.to_string(), d.to_string()))
         .collect();
         let envs = |pid: u32, k: &str| match pid {
+            // Isolated by HOME: the spelling both platforms read.
             601 => match k {
-                "XDG_DATA_HOME" => Some("/tmp/t1".into()),
-                "HOME" => Some("/u".into()),
+                "HOME" => Some("/tmp/t1".into()),
                 _ => None,
             },
+            // Isolated by XDG_DATA_HOME alone: a Linux spelling, which macOS ignores.
             603 => match k {
                 "AGENT_FLEET_INSTANCE" => Some("throw".into()),
                 "XDG_DATA_HOME" => Some("/tmp/h3".into()),
@@ -1085,8 +1083,7 @@ mod tests {
             },
             // A data dir nowhere disposable: no evidence of a test.
             608 => match k {
-                "XDG_DATA_HOME" => Some("/srv".into()),
-                "HOME" => Some("/u".into()),
+                "HOME" => Some("/srv".into()),
                 _ => None,
             },
             _ => None,
@@ -1103,9 +1100,10 @@ mod tests {
             )
         };
         // A throwaway instance on a throwaway data root: a test hub (601) and, named only in
-        // its environment, a test host (603).
+        // its environment, a test host (603). On macOS 603's XDG_DATA_HOME spells nothing:
+        // its data dir is the real platform base's, and it stays refused (fails closed).
         assert!(test(601));
-        assert!(test(603));
+        assert_eq!(test(603), !cfg!(target_os = "macos"));
         // The default instance's own hub, a dir a registered instance owns, an environment
         // that spells no home and a dir under no temp root or held tree: daemons still.
         assert!(!test(602));
@@ -1127,8 +1125,8 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            judge_in(&t, ME, 603, |_| false, &homes, &cwd, &test),
-            Ok(())
+            judge_in(&t, ME, 603, |_| false, &homes, &cwd, &test).is_ok(),
+            !cfg!(target_os = "macos")
         );
         for pid in [602, 604, 605, 606, 607, 608] {
             let why = judge_in(&t, ME, pid, |_| false, &homes, &cwd, &test).unwrap_err();
@@ -1164,8 +1162,7 @@ mod tests {
         let registered: Vec<(String, String)> =
             vec![("default".into(), "/data/agent-fleet".into())];
         let envs = |_: u32, k: &str| match k {
-            "XDG_DATA_HOME" => Some("/tmp/t1".into()),
-            "HOME" => Some("/u".into()),
+            "HOME" => Some("/tmp/t1".into()),
             _ => None,
         };
         let grounds: Vec<String> = vec!["/tmp".into()];
@@ -1190,6 +1187,8 @@ mod tests {
         let cwd = |_: u32| Some("/elsewhere".to_string());
         let why = judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test).unwrap_err();
         assert!(!why.is_empty(), "{why}");
+        // Nor does a doctor orphan proof, which covers any unowned tree, widen it.
+        assert!(judge_in(&t, ME, 601, |_| true, &homes, &cwd, &test).is_err());
         let cwd = |_: u32| Some("/w".to_string());
         assert_eq!(
             judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test),
