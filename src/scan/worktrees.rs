@@ -1,0 +1,531 @@
+//! The git worktrees on this machine: discovery (`git worktree list`, herdr's worktree dir, linked
+//! trees under a root), the fleet's spawn mark, and each tree's state for `worktree.state`.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+
+use super::real;
+use crate::event::{MAX_FILES, WorktreeState};
+
+async fn git(dir: &str, args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        // Never take the index lock an agent's own git may need.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .await
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The main checkout of the repository `dir` is in.
+pub async fn repo_of(dir: &str) -> Option<String> {
+    let common = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    let common = Path::new(common.trim());
+    match common.file_name()?.to_str()? {
+        ".git" => Some(common.parent()?.to_str()?.to_string()),
+        _ => None, // a bare repository has no main checkout to look at
+    }
+}
+
+/// `git worktree list --porcelain` → (path, head, branch) of each worktree still on disk.
+pub fn parse_worktrees(s: &str) -> Vec<(String, String, Option<String>)> {
+    let mut out = Vec::new();
+    for block in s.split("\n\n") {
+        let (mut path, mut head, mut branch, mut skip) = (None, None, None, false);
+        for line in block.lines() {
+            match line.split_once(' ').unwrap_or((line, "")) {
+                ("worktree", p) => path = Some(p.to_string()),
+                ("HEAD", h) => head = Some(h.to_string()),
+                ("branch", b) => {
+                    branch = Some(b.trim_start_matches("refs/heads/").to_string());
+                }
+                ("bare", _) | ("prunable", _) => skip = true,
+                _ => {}
+            }
+        }
+        if let (Some(path), Some(head), false) = (path, head, skip) {
+            out.push((path, head, branch));
+        }
+    }
+    out
+}
+
+/// File names in `git status --porcelain` output (the new name of a rename).
+pub fn parse_status(s: &str) -> Vec<String> {
+    s.lines()
+        .filter_map(|l| l.get(3..))
+        .map(|f| {
+            f.rsplit(" -> ")
+                .next()
+                .unwrap_or(f)
+                .trim_matches('"')
+                .to_string()
+        })
+        .collect()
+}
+
+/// herdr's worktree directory: `[worktrees] directory` in its config, else `~/.herdr/worktrees`.
+pub fn herdr_worktrees() -> Option<PathBuf> {
+    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("herdr/config.toml");
+    let config = std::fs::read_to_string(config).unwrap_or_default();
+    Some(herdr_dir(&config, &home))
+}
+
+/// The linked worktrees under herdr's worktree directory: a tree straight in it (`<root>/<tree>`)
+/// or one inside a repo directory (`<root>/<repo>/<tree>`), recognised by the `.git` pointer file
+/// a linked worktree carries. A main checkout's `.git` directory does not count. The scan is two
+/// levels deep at most, never a recursive walk.
+pub fn linked_worktrees_under(root: &Path) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.join(".git").is_file() {
+            found.insert(path);
+            continue;
+        }
+        for nested in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            if !nested.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let path = nested.path();
+            if path.join(".git").is_file() {
+                found.insert(path);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|p| real(&p.to_string_lossy()))
+        .collect()
+}
+
+/// The file a spawn leaves in the worktree's git admin dir — `…/.git/worktrees/<name>/agent-fleet`.
+/// It is the durable proof the fleet made the tree: it survives the spawn record's 24 h
+/// pruning and a manual `rm -rf` of the tree itself, `git status` never sees it, and no
+/// worktree anyone else made can have one.
+pub const SPAWN_MARK: &str = "agent-fleet";
+
+/// The git admin dir of the worktree at `path` (`<wt>/.git` is a `gitdir:` pointer file in a
+/// linked worktree); `None` when the tree is gone or not a worktree.
+pub fn worktree_gitdir(path: &str) -> Option<PathBuf> {
+    let dot = std::fs::read_to_string(Path::new(path).join(".git")).ok()?;
+    let gitdir = PathBuf::from(dot.trim().strip_prefix("gitdir:")?.trim());
+    Some(if gitdir.is_absolute() {
+        gitdir
+    } else {
+        Path::new(path).join(gitdir)
+    })
+}
+
+/// Whether a spawn left its marker on this worktree: read the on-disk `.git` pointer when the
+/// tree exists; for a deleted tree guess the admin dir from its main checkout `repo` and
+/// basename — the marker outlives `rm -rf` of the tree, `git worktree remove` takes it away.
+/// The guessed admin dir must prove it is that tree's — its `gitdir` file still names the
+/// tree's `.git` — or a stray marker file would mark any tree with a colliding basename.
+pub fn fleet_marked(path: &str, repo: Option<&str>) -> bool {
+    if let Some(gd) = worktree_gitdir(path)
+        && gd.join(SPAWN_MARK).is_file()
+    {
+        return true;
+    }
+    let Some(repo) = repo else { return false };
+    let gd = Path::new(repo)
+        .join(".git/worktrees")
+        .join(Path::new(path).file_name().unwrap_or_default());
+    let back = gd.join("gitdir");
+    gd.join(SPAWN_MARK).is_file()
+        && std::fs::read_to_string(back)
+            .is_ok_and(|s| s.trim() == Path::new(path).join(".git").to_string_lossy())
+}
+
+/// The agent name a spawn's marker carries on this worktree's admin dir, if the tree is on
+/// disk and marked. A fresh spawn writes it before `spawn.result` exists — the marker names
+/// an in-flight spawn's agent where the record cannot name the tree yet.
+pub fn marked_agent(path: &str) -> Option<String> {
+    std::fs::read_to_string(worktree_gitdir(path)?.join(SPAWN_MARK))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn herdr_dir(config: &str, home: &Path) -> PathBuf {
+    let dir = config
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|t| Some(t.get("worktrees")?.get("directory")?.as_str()?.to_string()))
+        .unwrap_or_else(|| "~/.herdr/worktrees".into());
+    match dir.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(dir),
+    }
+}
+
+/// Of `known`, the trees of one repo that are gone. When the repo answered (`found`): the ones
+/// it no longer lists. When it did not: only the ones with surely no `.git` left (removed or
+/// emptied), so a repo that never answers cannot keep a dead tree. A stat error is no proof: a
+/// transient git or mount failure is not `rm -rf`.
+pub fn gone_trees<'a>(
+    known: impl IntoIterator<Item = &'a str>,
+    found: Option<&[&str]>,
+) -> Vec<String> {
+    known
+        .into_iter()
+        .filter(|k| match found {
+            Some(f) => !f.contains(k),
+            None => matches!(Path::new(k).join(".git").try_exists(), Ok(false)),
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
+/// `None` when the repo did not answer — the caller must not count its trees as gone on a
+/// transient git failure.
+pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<Vec<WorktreeState>> {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
+    let mut out = Vec::new();
+    for (path, head, branch) in parse_worktrees(&list) {
+        let Some(last) = git(&path, &["log", "-1", "--format=%cI"]).await else {
+            continue;
+        };
+        let Ok(last_commit) = DateTime::parse_from_rfc3339(last.trim()) else {
+            continue;
+        };
+        let dirty = parse_status(
+            &git(&path, &["status", "--porcelain"])
+                .await
+                .unwrap_or_default(),
+        );
+        let unpushed = git(
+            &path,
+            &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+        )
+        .await
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0);
+        let base = git(&path, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
+            .await
+            .map_or_else(|| "origin/main".to_string(), |b| b.trim().to_string());
+        let changed = git(&path, &["diff", "--name-only", &format!("{base}...HEAD")])
+            .await
+            .unwrap_or_default();
+        // A submodule pointer moves on most branches; it is shared plumbing, not overlapping work.
+        let gitmodules = ["config", "--file", ".gitmodules", "--get-regexp", "path"];
+        let submodules: Vec<String> = git(&path, &gitmodules)
+            .await
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+            .collect();
+        // Of what the branch changed, only what still differs from the default branch is its own
+        // work: a merged or squashed branch differs in nothing it changed.
+        let differs: BTreeSet<String> = git(&path, &["diff", "--name-only", &base, "HEAD"])
+            .await
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let own: BTreeSet<String> = changed
+            .lines()
+            .filter(|f| differs.contains(*f) && !submodules.iter().any(|s| s == f))
+            .map(str::to_string)
+            .collect();
+        let in_main = own.is_empty();
+        let files: BTreeSet<String> = own
+            .into_iter()
+            .chain(dirty.iter().filter(|&f| !submodules.contains(f)).cloned())
+            .collect();
+        out.push(WorktreeState {
+            host: host.to_string(),
+            herdr: path != repo && herdr.is_some_and(|d| Path::new(&path).starts_with(d)),
+            path,
+            repo: repo.to_string(),
+            branch,
+            head,
+            unpushed,
+            dirty: dirty.len() as u32,
+            dirty_submodules: dirty.iter().filter(|&f| submodules.contains(f)).count() as u32,
+            files: files.into_iter().take(MAX_FILES).collect(),
+            last_commit: last_commit.with_timezone(&Utc),
+            in_main,
+        });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #455 follow-up: four emptied trees of a repo that never answered stayed in the state and
+    /// were asked about as orphans.
+    #[test]
+    fn a_tree_is_gone_when_unlisted_or_when_its_silent_repo_left_no_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = |name: &str, git: bool| {
+            let p = dir.path().join(name);
+            std::fs::create_dir(&p).unwrap();
+            if git {
+                std::fs::write(p.join(".git"), "gitdir: x").unwrap();
+            }
+            p.to_string_lossy().into_owned()
+        };
+        let (live, emptied, unlisted) = (
+            tree("live", true),
+            tree("emptied", false),
+            tree("unlisted", true),
+        );
+        let removed = dir.path().join("nowhere").to_string_lossy().into_owned();
+        let known = [live.as_str(), &emptied, &unlisted, &removed];
+        assert_eq!(
+            gone_trees(known, None),
+            [emptied.clone(), removed.clone()],
+            "a repo that did not answer"
+        );
+        // A repo that answers is trusted: a listed tree with no `.git` (a submodule's or a
+        // separate git dir's main tree) is live.
+        assert_eq!(
+            gone_trees(known, Some(&[live.as_str(), &emptied])),
+            [unlisted.clone(), removed.clone()],
+            "a repo that answered"
+        );
+        // A stat error proves nothing (root reads anything: then there is nothing to check).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked");
+            std::fs::create_dir_all(locked.join("tree")).unwrap();
+            let tree = locked.join("tree").to_string_lossy().into_owned();
+            let mode =
+                |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+            mode(0o000);
+            let (probe, got) = (
+                Path::new(&tree).join(".git").try_exists(),
+                gone_trees([tree.as_str()], None),
+            );
+            mode(0o755);
+            if probe.is_err() {
+                assert!(got.is_empty(), "{got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn worktree_list_skips_bare_and_prunable() {
+        let s = "worktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\n\
+                 worktree /w/x\nHEAD bbb\ndetached\n\n\
+                 worktree /w/gone\nHEAD ccc\nbranch refs/heads/y\nprunable gitdir file points to non-existent location\n";
+        assert_eq!(
+            parse_worktrees(s),
+            vec![
+                ("/r/main".into(), "aaa".into(), Some("main".into())),
+                ("/w/x".into(), "bbb".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn status_names_take_the_new_side_of_a_rename() {
+        assert_eq!(
+            parse_status(" M src/a.ts\n?? new file.md\nR  old.ts -> new.ts\n"),
+            vec!["src/a.ts", "new file.md", "new.ts"]
+        );
+    }
+
+    #[test]
+    fn linked_worktrees_under_finds_flat_and_nested_worktrees_but_no_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for d in ["repo/wt", "flat", "repo/main", "repo/plain"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("repo/wt/.git"), "gitdir: x").unwrap();
+        std::fs::write(root.join("flat/.git"), "gitdir: x").unwrap();
+        std::fs::create_dir(root.join("repo/main/.git")).unwrap();
+        let found = linked_worktrees_under(root);
+        let want: Vec<String> = ["flat", "repo/wt"]
+            .into_iter()
+            .map(|p| real(&root.join(p).to_string_lossy()))
+            .collect();
+        assert_eq!(found, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktrees_under_never_follows_a_symlinked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside/wt");
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(".git"), "gitdir: x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("repo/link")).unwrap();
+        assert!(
+            linked_worktrees_under(&root).is_empty(),
+            "a symlink can point outside the worktrees root"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_squash_merged_branch_holds_no_work_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = |cmd: &str| {
+            let ok = std::process::Command::new("sh")
+                .args(["-c", cmd])
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{cmd}");
+        };
+        sh(
+            "git init -q --bare o.git && git init -q -b main r && cd r && git remote add origin ../o.git \
+            && git commit -q --allow-empty -m base && git push -q origin main \
+            && git worktree add -q ../sq -b sq && cd ../sq && echo v > c.txt && git add c.txt && git commit -q -m feature \
+            && cd ../r && git worktree add -q ../wip -b wip && cd ../wip && echo w > d.txt && git add d.txt && git commit -q -m wip \
+            && cd ../r && echo v > c.txt && git add c.txt && git commit -q -m 'feature (#1)' && git push -q origin main",
+        );
+        let r = dir.path().join("r");
+        let wts = worktrees("h", r.to_str().unwrap(), None).await.unwrap();
+        let by = |b: &str| wts.iter().find(|w| w.branch.as_deref() == Some(b)).unwrap();
+        assert!(
+            by("sq").in_main && by("sq").files.is_empty(),
+            "{:?}",
+            by("sq")
+        );
+        assert!(
+            !by("wip").in_main && by("wip").files == vec!["d.txt".to_string()],
+            "{:?}",
+            by("wip")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_with_unpushed_and_dirty_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        let sh = |cmd: &str| {
+            let ok = std::process::Command::new("sh")
+                .args(["-c", cmd])
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{cmd}");
+        };
+        sh(
+            "git init -q -b main r && cd r && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one \
+            && echo x > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t commit -q -m two \
+            && git worktree add -q ../w -b feat && echo y > ../w/b.txt \
+            && printf '[submodule \"lib\"]\\n\\tpath = lib\\n\\turl = x\\n' > ../w/.gitmodules && touch ../w/lib",
+        );
+        // git resolves the repo path; on macOS the temp dir is reached through a symlink.
+        let repo = repo.canonicalize().unwrap();
+        let r = repo.to_str().unwrap();
+        assert_eq!(repo_of(&format!("{}/../w", r)).await.as_deref(), Some(r));
+        let mut wts = worktrees("h", r, repo.parent()).await.unwrap();
+        wts.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(wts.len(), 2, "{wts:#?}");
+        let w = wts
+            .iter()
+            .find(|w| w.branch.as_deref() == Some("feat"))
+            .unwrap();
+        assert_eq!(
+            (w.unpushed, w.dirty, w.dirty_submodules),
+            (2, 3, 1),
+            "no remote has either commit; three files are dirty, one a submodule"
+        );
+        assert!(w.herdr, "a linked worktree under the herdr directory");
+        let main = wts.iter().find(|w| w.path == r).unwrap();
+        assert!(!main.herdr, "a main checkout is never herdr's");
+        let none = worktrees("h", r, None).await.unwrap();
+        assert!(none.iter().all(|w| !w.herdr), "no herdr directory known");
+        assert!(w.files.contains(&"b.txt".to_string()), "{:?}", w.files);
+        assert!(
+            !w.files.contains(&"lib".to_string()),
+            "a submodule path is not work: {:?}",
+            w.files
+        );
+        assert!(w.files.contains(&".gitmodules".to_string()));
+    }
+
+    #[test]
+    fn herdrs_worktree_directory_comes_from_its_config() {
+        let home = Path::new("/u");
+        assert_eq!(herdr_dir("", home), Path::new("/u/.herdr/worktrees"));
+        assert_eq!(
+            herdr_dir("[ui]\nx = 1", home),
+            Path::new("/u/.herdr/worktrees")
+        );
+        assert_eq!(
+            herdr_dir("[worktrees]\ndirectory = \"~/wt\"", home),
+            Path::new("/u/wt")
+        );
+        assert_eq!(
+            herdr_dir("[worktrees]\ndirectory = \"/srv/wt\"", home),
+            Path::new("/srv/wt")
+        );
+    }
+
+    #[test]
+    fn fleet_marked_reads_the_pointer_then_the_gone_trees_admin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let gd = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&gd).unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+        let (w, r) = (
+            wt.to_str().unwrap().to_string(),
+            repo.to_str().unwrap().to_string(),
+        );
+        assert!(!fleet_marked(&w, Some(&r)), "no marker yet");
+        std::fs::write(gd.join(SPAWN_MARK), "agent-x").unwrap();
+        assert!(fleet_marked(&w, Some(&r)), "the pointer finds the marker");
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(
+            !fleet_marked(&w, Some(&r)),
+            "a marker alone proves nothing: the admin dir must name the tree back"
+        );
+        std::fs::write(
+            gd.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        assert!(
+            fleet_marked(&w, Some(&r)),
+            "rm -rf of the tree leaves the marker in the admin dir"
+        );
+        assert!(
+            !fleet_marked(&w, None),
+            "without the repo there is nothing to guess from"
+        );
+    }
+}
