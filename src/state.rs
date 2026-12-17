@@ -6514,6 +6514,9 @@ impl State {
                 if !self.agents.apply(&d.agent, up) {
                     break 'up;
                 }
+                // A size is one incarnation's: a rotated lead's old size must not hand off its
+                // fresh session before that session's own first sample.
+                self.context.remove(&d.agent);
                 // A handoff's replacement continues its predecessor's PR only once the
                 // current incarnation's handoff proof names it (#477, #553).
                 if old.is_none() {
@@ -9996,8 +9999,8 @@ mod tests {
         );
     }
 
-    /// #458 reader half: `agent.usage` `context_tokens` folds into `State.context`, an old-shape
-    /// usage still reads and folds nothing there, and the size goes with the agent; `ps` and
+    /// #458: `agent.usage` `context_tokens` folds into `State.context`, an old-shape usage still
+    /// reads and folds nothing there, a new incarnation and a down drop the size; `ps` and
     /// `doctor` show it.
     #[test]
     fn a_usage_context_size_folds_and_ps_and_doctor_show_it() {
@@ -10038,6 +10041,32 @@ mod tests {
         let f = crate::doctor::context_findings(&s, 150_000);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(crate::doctor::context_findings(&s, 200_000).is_empty());
+        let up = |s: &mut State| {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentUp(AgentUp {
+                        agent: a.into(),
+                        host: "h".into(),
+                        kind: Some("claude".into()),
+                        state: AgentState::Idle,
+                        pane: None,
+                    }),
+                )
+                .into_event(),
+            )
+        };
+        up(&mut s);
+        assert!(
+            s.context.is_empty(),
+            "a new incarnation starts without the old size"
+        );
+        let new: AgentUsage = serde_json::from_value(serde_json::json!({
+            "agent": a, "context_tokens": 20_000, "context_session": "cs2"
+        }))
+        .unwrap();
+        s.apply(&ev(ActorKind::Host, Known::AgentUsage(new)).into_event());
+        assert_eq!(s.context[a].tokens, 20_000);
         s.apply(
             &ev(
                 ActorKind::Host,

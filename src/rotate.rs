@@ -1605,9 +1605,14 @@ pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
     })
 }
 
-/// #458: every known context size: the wire's (`State.context`), and until `agent.usage`
-/// carries `context_tokens` the fresh local statusline snapshot of an agent of this host the
-/// wire has none for, so `ps`, `doctor` and the lead rotation see a size today.
+/// The session's snapshot if the hook wrote it in the last `SNAPSHOT_FRESH`.
+pub fn fresh_context(data_dir: &Path, agent: &str, now: DateTime<Utc>) -> Option<ContextSnapshot> {
+    read_context(data_dir, agent).filter(|c| now - c.read_at <= SNAPSHOT_FRESH)
+}
+
+/// #458: every known context size: the wire's (`State.context`, from the hosts' `agent.usage`),
+/// and the fresh local statusline snapshot of an agent of this host the wire has none for yet
+/// (before its host's next usage scan).
 pub fn context_sizes(
     state: &State,
     host: &str,
@@ -1619,7 +1624,7 @@ pub fn context_sizes(
         if a.host != host || sizes.contains_key(id) {
             continue;
         }
-        if let Some(c) = read_context(data_dir, id).filter(|c| now - c.read_at <= SNAPSHOT_FRESH) {
+        if let Some(c) = fresh_context(data_dir, id, now) {
             sizes.insert(
                 id.clone(),
                 crate::state::ContextSize {

@@ -402,7 +402,7 @@
               ]
             },
             "context_tokens": {
-              "description": "Reader half: folded into `State.context`; no writer sends it yet.",
+              "description": "The host's usage scan sets it from the agent's fresh statusline snapshot.",
               "format": "uint64",
               "minimum": 0,
               "title": "458: the program's live context size in tokens (claude: the last request's input).",

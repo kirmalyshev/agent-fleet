@@ -756,7 +756,7 @@ pub struct AgentUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     /// #458: the program's live context size in tokens (claude: the last request's input).
-    /// Reader half: folded into `State.context`; no writer sends it yet.
+    /// The host's usage scan sets it from the agent's fresh statusline snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     /// #458: the program's own session id (claude's `session_id`) the context size is of.
