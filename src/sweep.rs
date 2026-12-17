@@ -390,8 +390,10 @@ pub struct Report {
 
 impl Report {
     /// Keep a full sweep report on disk, but wake the coordinator only when space was freed.
+    /// Worth an INFO only when the text says something was freed: under 0.1 GB it reads
+    /// "freed 0.0 GB".
     pub fn info_worthy(&self) -> bool {
-        self.freed > 0
+        self.freed >= 100_000_000
     }
 
     pub fn empty(&self) -> bool {
@@ -3505,6 +3507,13 @@ mod tests {
         report.ran.push("o/r: ran, freed 0.0 GB".into());
         assert!(!report.info_worthy());
         report.freed = 1;
+        assert!(
+            !report.info_worthy(),
+            "a few bytes still read as freed 0.0 GB"
+        );
+        report.freed = 99_999_999;
+        assert!(!report.info_worthy());
+        report.freed = 100_000_000;
         assert!(report.info_worthy());
     }
     #[tokio::test]
