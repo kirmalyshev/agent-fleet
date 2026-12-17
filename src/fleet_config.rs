@@ -270,6 +270,44 @@ pub struct Profile {
     pub review: Option<String>,
 }
 
+/// Whether a hand-written spawn presents itself as review work: an `rv` agent-name prefix, or
+/// a title whose first word is `review`. Host-made reviewers carry their profile prefix before
+/// `rv`, so this deliberately marks only names an operator chose.
+fn review_marked(name: &str, title: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let rv_name = lower
+        .strip_prefix("rv")
+        .is_some_and(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphabetic());
+    let review_title = title
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("review"));
+    rv_name || review_title
+}
+
+/// The warning for a reviewer spawned by hand while no worker profile routes its independent
+/// review to this profile. Such a reviewer is otherwise an ordinary implementer: the lifecycle
+/// never names it, so its review evidence and READY verdict cannot count.
+pub(crate) fn handmade_review_note(
+    cfg: &FleetConfig,
+    name: &str,
+    title: &str,
+    reviewer_profile: &str,
+) -> Option<String> {
+    if reviewer_profile == "reviewer"
+        || !review_marked(name, title)
+        || cfg
+            .profiles
+            .values()
+            .any(|profile| profile.review.as_deref() == Some(reviewer_profile))
+    {
+        return None;
+    }
+    Some(format!(
+        "no `review` profile applies to this hand-spawned reviewer: its verdict will not count; set `review = \"{reviewer_profile}\"` on the worker's profile, or the lead gives the verdict"
+    ))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -661,6 +699,25 @@ pub fn checkout_for(
         .or_else(|| (top_slug == Some(repo)).then(|| top.to_path_buf()))
 }
 
+/// The fleet config of this machine's checkout of `repo`, when there is one. Unlike `find_for`,
+/// this never falls back to the current checkout's or the machine's file for another repository:
+/// callers explaining evidence about `repo` must not attribute another repo's `review` setting to it.
+pub(crate) fn config_for_repo_checkout(instance: &str, repo: &str) -> Result<Option<FleetConfig>> {
+    let machine = machine_dir(instance);
+    let registered = match &machine {
+        Some(m) => crate::setup::registered(m)?,
+        None => BTreeMap::new(),
+    };
+    let checkout = match toplevel() {
+        Ok(top) => checkout_for(repo, &registered, &top, slug_of(&top).as_deref()),
+        Err(_) => registered.get(repo).cloned(),
+    };
+    let Some(checkout) = checkout else {
+        return Ok(None);
+    };
+    load_in(&checkout, machine.as_deref()).map(|found| Some(found.0))
+}
+
 /// The fleet.toml a spawn or handoff on `repo` routes by: the one the host reads, `repo`'s
 /// checkout on this machine (`checkout_for`), else the machine's, so the CLI never picks a
 /// profile from another repo's file (#249). With no checkout of `repo` here, the current
@@ -763,6 +820,39 @@ pub(crate) mod tests {
             checkout_for("o/other", &registered, here, Some("o/caller")),
             None
         );
+    }
+
+    /// #704: a hand-made reviewer is only warned when no worker profile routes independent
+    /// review to the profile it was spawned with.
+    #[test]
+    fn a_handmade_reviewer_warning_marks_name_or_title_and_stops_once_review_applies() {
+        let toml = "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[profiles.opus]\nkind = \"claude\"\n[[rules]]\nprofile = \"devin\"\n";
+        let cfg = FleetConfig::parse(toml).unwrap();
+        let note = handmade_review_note(&cfg, "rv-7", "fix the bug", "opus")
+            .expect("an rv name marks a reviewer");
+        assert!(note.contains("verdict will not count"), "{note}");
+        assert!(note.contains("review = \"opus\""), "{note}");
+        assert!(note.contains("the lead gives the verdict"), "{note}");
+        assert!(
+            handmade_review_note(&cfg, "im-7", "Review PR #7", "opus").is_some(),
+            "a review title marks a reviewer"
+        );
+        assert!(handmade_review_note(&cfg, "im-7", "fix the bug", "opus").is_none());
+        assert!(
+            handmade_review_note(&cfg, "im-7", "review: explain refusals", "opus").is_none(),
+            "a review:-prefixed issue title does not mark a hand-made reviewer"
+        );
+        assert!(
+            handmade_review_note(&cfg, "rv-7", "fix the bug", "reviewer").is_none(),
+            "the legacy reviewer profile is a lead or root's deliberate reviewer escape hatch"
+        );
+
+        let cfg = FleetConfig::parse(&toml.replace(
+            "[profiles.devin]\nkind = \"devin\"",
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"opus\"",
+        ))
+        .unwrap();
+        assert!(handmade_review_note(&cfg, "rv-7", "fix the bug", "opus").is_none());
     }
 
     #[test]
