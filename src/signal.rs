@@ -801,6 +801,22 @@ mod tests {
         let (_, b, es) = tell_to_b("gate: DECIDE");
         let none = unread_with(&c, &b, "p").await;
         assert!(none.is_none(), "no tells yet");
+        // The hub takes a tell only to an agent it knows (#456).
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: b.id.clone(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            }),
+        );
+        c.write(&up).await.unwrap();
         c.write(&es[0]).await.unwrap();
         let t = std::time::Instant::now();
         let out = unread_with(&c, &b, "p").await.expect("the tell");

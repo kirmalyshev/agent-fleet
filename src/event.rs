@@ -350,6 +350,169 @@ pub enum Known {
     RotateStarted(RotateStarted),
     #[serde(rename = "rotate.failed")]
     RotateFailed(RotateFailed),
+    #[serde(rename = "pr.state")]
+    PrState(PrState),
+}
+
+/// #456 point 8: the tell kinds the fleet writes or classifies, in one list. Reader half:
+/// `msg.sent` `kind` stays a free string on the wire, and a kind this list lacks parses as
+/// `Other`, which reads exactly as before; a later PR has `tell` refuse it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TellKind {
+    Ready,
+    Done,
+    Merged,
+    Report,
+    Retire,
+    Open,
+    Fix,
+    Ack,
+    Info,
+    Fyi,
+    Note,
+    Ask,
+    Answer,
+    Decide,
+    Decision,
+    Blocked,
+    Handoff,
+    HandoffAsk,
+    Continue,
+    Resume,
+    Idle,
+    Slow,
+    Stalled,
+    Hung,
+    Orphan,
+    Unread,
+    StillWaiting,
+    Deadletter,
+    TellDigest,
+    Tick,
+    Rotate,
+    Account,
+    Quota,
+    RateLimit,
+    SpawnFailed,
+    NeverStarted,
+    Escalated,
+    Update,
+    Held,
+    Unmanaged,
+    Review,
+    Other,
+}
+
+impl TellKind {
+    /// Every named kind and its wire spelling.
+    pub const NAMED: [(TellKind, &'static str); 41] = [
+        (Self::Ready, "READY"),
+        (Self::Done, "DONE"),
+        (Self::Merged, "MERGED"),
+        (Self::Report, "REPORT"),
+        (Self::Retire, "RETIRE"),
+        (Self::Open, "OPEN"),
+        (Self::Fix, "FIX"),
+        (Self::Ack, "ACK"),
+        (Self::Info, "INFO"),
+        (Self::Fyi, "FYI"),
+        (Self::Note, "NOTE"),
+        (Self::Ask, "ASK"),
+        (Self::Answer, "ANSWER"),
+        (Self::Decide, "DECIDE"),
+        (Self::Decision, "DECISION"),
+        (Self::Blocked, "BLOCKED"),
+        (Self::Handoff, "HANDOFF"),
+        (Self::HandoffAsk, "HANDOFF?"),
+        (Self::Continue, "CONTINUE"),
+        (Self::Resume, "RESUME"),
+        (Self::Idle, "IDLE"),
+        (Self::Slow, "SLOW"),
+        (Self::Stalled, "STALLED"),
+        (Self::Hung, "HUNG"),
+        (Self::Orphan, "ORPHAN"),
+        (Self::Unread, "UNREAD"),
+        (Self::StillWaiting, "STILL-WAITING"),
+        (Self::Deadletter, "DEADLETTER"),
+        (Self::TellDigest, "TELL-DIGEST"),
+        (Self::Tick, "TICK"),
+        (Self::Rotate, "ROTATE"),
+        (Self::Account, "ACCOUNT"),
+        (Self::Quota, "QUOTA"),
+        (Self::RateLimit, "RATE_LIMIT"),
+        (Self::SpawnFailed, "SPAWN-FAILED"),
+        (Self::NeverStarted, "NEVER_STARTED"),
+        (Self::Escalated, "ESCALATED"),
+        (Self::Update, "UPDATE"),
+        (Self::Held, "HELD"),
+        (Self::Unmanaged, "UNMANAGED"),
+        (Self::Review, "REVIEW"),
+    ];
+
+    /// The kind a wire string names; exact, as the fold compares kinds.
+    pub fn parse(kind: &str) -> Self {
+        Self::NAMED
+            .iter()
+            .find(|(_, k)| *k == kind)
+            .map_or(Self::Other, |(t, _)| *t)
+    }
+
+    /// A status report: nothing for the recipient to act on now, nor for its sender if unread.
+    pub fn is_status(self) -> bool {
+        matches!(
+            self,
+            Self::Merged | Self::Done | Self::Retire | Self::Open | Self::Fix
+        )
+    }
+
+    /// Informational: nothing for the recipient to act on, nor for its sender if unread.
+    pub fn is_informational(self) -> bool {
+        matches!(self, Self::Ack | Self::Info | Self::Fyi)
+    }
+
+    /// Reports the work finished: refused from an agent that skipped its mail.
+    pub fn is_report(self) -> bool {
+        matches!(self, Self::Done | Self::Merged | Self::Ready | Self::Report)
+    }
+}
+
+/// #456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can
+/// wake on a state transition instead of a text diff. Reader half: the hub and every host fold
+/// it; no writer sends it yet (the tick switches in a later PR).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrState {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    pub state: PrPhase,
+    /// The head commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<PrChecks>,
+    /// GitHub's review decision, e.g. `approved`, `changes_requested`, `review_required`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mergeable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrPhase {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrChecks {
+    Pending,
+    Pass,
+    Fail,
 }
 
 /// The host asked the root coordinator `agent` to rotate its `session` (an `agent.up` id), for
@@ -485,10 +648,11 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
     /// Of those, the ones whose checkout Claude Code would ask to trust ("Is this a project you
-    /// trust?") for one of the repository's claude profiles: the fleet never answers it, so no
-    /// claude reviewer of that repository is placed on this host (#487). Sent by every host that
-    /// can read its config, empty or not: absent (an older host) proves nothing, so no reviewer
-    /// is moved there.
+    /// trust?") for one of the repository's claude review profiles, or whose fleet.toml does not
+    /// load: the fleet never answers it, so no claude reviewer of that repository is placed on
+    /// this host (#487, #489). Sent, empty or not, by every host that can read its home and its
+    /// connected repositories: absent (an older host, or one that could not read them) proves
+    /// nothing, so no reviewer is moved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -591,6 +755,13 @@ pub struct AgentUsage {
     /// Absent from older writers: then whichever session is up takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// #458: the program's live context size in tokens (claude: the last request's input).
+    /// Reader half: folded into `State.context`; no writer sends it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// #458: the program's own session id (claude's `session_id`) the context size is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_session: Option<String>,
 }
 
 /// An agent's declared level and the lead it reports to. Without `level` the agent's role is
@@ -1823,6 +1994,7 @@ impl Known {
             Self::RotateNudged(_) => "rotate.nudged",
             Self::RotateStarted(_) => "rotate.started",
             Self::RotateFailed(_) => "rotate.failed",
+            Self::PrState(_) => "pr.state",
         }
     }
 
@@ -1876,6 +2048,8 @@ impl Known {
             // The rotating session reports its own failures; its host may report the one
             // failure the session cannot — the detached finish process is already gone.
             Self::RotateFailed(_) => &[Agent, Host],
+            // The coordinator's tick reads GitHub as the coordinator or its host.
+            Self::PrState(_) => &[Agent, Host],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
@@ -2137,6 +2311,30 @@ pub fn api_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #456 point 8: every named kind reads back as itself, no spelling is listed twice, and a
+    /// free-form kind still reads, as `Other`, classified as nothing.
+    #[test]
+    fn tell_kinds_parse_from_their_wire_spelling_and_an_unknown_one_still_reads() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (k, wire) in TellKind::NAMED {
+            assert_eq!(TellKind::parse(wire), k, "{wire}");
+            assert!(seen.insert(wire), "{wire} twice");
+        }
+        let other = TellKind::parse("SOMETHING-NEW");
+        assert_eq!(other, TellKind::Other);
+        assert!(!other.is_status() && !other.is_informational() && !other.is_report());
+        assert_eq!(
+            TellKind::parse("ready"),
+            TellKind::Other,
+            "exact, as the fold compares"
+        );
+        let m: MsgSent = serde_json::from_value(serde_json::json!({
+            "to": "coordinator", "kind": "SOMETHING-NEW", "ref": "r", "text": "t"
+        }))
+        .unwrap();
+        assert_eq!(m.kind, "SOMETHING-NEW", "the wire keeps a free string");
+    }
 
     #[test]
     fn both_shapes_of_an_update_answer_and_ask_parse_and_the_new_one_is_written() {

@@ -3106,7 +3106,8 @@ async fn main() -> Result<()> {
             let checkouts = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::registered(&d).ok())
                 .unwrap_or_default();
-            let s = ctx.state().await?;
+            let mut s = ctx.state().await?;
+            s.context = rotate::context_sizes(&s, &ctx.host_name(), &ctx.paths.dir, now);
             // Detached jobs beyond the records: the reparented roots this host's
             // attribution gives to a live agent show under their owner too (#449).
             let host = ctx.host_name();
@@ -3327,7 +3328,14 @@ async fn main() -> Result<()> {
             let state = ctx.state().await?;
             // The `worktree.procs` records are already vetted at publish: a pid a live
             // agent still owns was never recorded as killable (#449).
+            let mut state = state;
+            state.context = rotate::context_sizes(&state, &ctx.host_name(), &ctx.paths.dir, now);
             let mut f = doctor::findings(&state, now);
+            if let Some(t) = spawn::machine_dir(&ctx.cli.instance)
+                .and_then(|d| setup::coordinator_rotate_at_tokens(&d).ok().flatten())
+            {
+                f.extend(doctor::context_findings(&state, t));
+            }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
@@ -5297,9 +5305,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Kinds that report the work finished: the lead must not get one from an agent that skipped its mail.
-const REPORT_KINDS: [&str; 4] = ["DONE", "MERGED", "READY", "REPORT"];
-
 /// The text of a report-kind tell `me` sends. With unread tells it is refused (`Err` holds them,
 /// one per line) unless `force`, which records them in the text so the lead sees it.
 fn report_text(
@@ -5311,11 +5316,7 @@ fn report_text(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String, String> {
     let mail = s.unread_for(me, now);
-    if !REPORT_KINDS
-        .iter()
-        .any(|k| k.eq_ignore_ascii_case(kind.trim()))
-        || mail.is_empty()
-    {
+    if !TellKind::parse(&kind.trim().to_ascii_uppercase()).is_report() || mail.is_empty() {
         return Ok(text);
     }
     if !force {
@@ -6548,8 +6549,15 @@ mod tests {
         let now = Utc::now();
         let send =
             |s: &State, kind: &str, force| report_text(s, me, kind, "shipped".into(), force, now);
+        let mut reports: Vec<&str> = TellKind::NAMED
+            .iter()
+            .filter(|(k, _)| k.is_report())
+            .map(|(_, name)| *name)
+            .collect();
+        reports.sort_unstable();
+        assert_eq!(reports, ["DONE", "MERGED", "READY", "REPORT"]);
         // Clean path: no unread tells.
-        for k in REPORT_KINDS {
+        for &k in &reports {
             assert_eq!(send(&s, k, false).unwrap(), "shipped");
         }
         s.mail.insert(
@@ -6563,7 +6571,7 @@ mod tests {
                 since: Utc::now(),
             }),
         );
-        for k in REPORT_KINDS {
+        for &k in &reports {
             let err = send(&s, k, false).unwrap_err();
             assert!(
                 err.contains("rebase first"),

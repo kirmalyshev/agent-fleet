@@ -203,6 +203,13 @@ pub struct State {
     /// session or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.
     #[serde(default)]
     pub rotations: BTreeMap<String, Rotation>,
+    /// #458: each up agent's latest context size, from `agent.usage` (`context_tokens`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context: BTreeMap<String, ContextSize>,
+    /// #456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is
+    /// refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pr_states: BTreeMap<String, PrObserved>,
     /// Ids a rename replaced (`agent.renamed` rule `rename`, `task.renamed`), old id -> the id
     /// it has now (#711). The hub writes a later event that names an old id that nothing holds
     /// now under the current one, so a queued tell or a late task write still lands.
@@ -2162,6 +2169,23 @@ pub struct Unmanaged {
     pub ts: Option<DateTime<Utc>>,
 }
 
+/// An agent's context size: tokens, the program session they are of, and when it was read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextSize {
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// One `pr.state` observation: what the PR looked like, who read it and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PrObserved {
+    pub state: crate::event::PrState,
+    pub by: String,
+    pub at: DateTime<Utc>,
+}
+
 /// A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come
 /// from the request's envelope. The answer's result and time live together on the terminal
 /// phase, and the host run lives on `Running`: no combination the machine cannot reach is
@@ -2885,13 +2909,14 @@ impl Msg {
     /// waited out a host reconnect. Questions and instructions (`ASK`, `BLOCKED`, ...) never go
     /// stale; past `MSG_EXPIRE` every tell goes to the coordinator instead (`dead_letters`).
     pub fn stale(&self, now: DateTime<Utc>) -> Option<String> {
-        (STATUS_KINDS.contains(&self.kind.as_str()) && now - self.since > MSG_FRESH).then(|| {
-            format!(
-                "{} sent {}h ago, before this host came back",
-                self.kind,
-                (now - self.since).num_hours()
-            )
-        })
+        (crate::event::TellKind::parse(&self.kind).is_status() && now - self.since > MSG_FRESH)
+            .then(|| {
+                format!(
+                    "{} sent {}h ago, before this host came back",
+                    self.kind,
+                    (now - self.since).num_hours()
+                )
+            })
     }
 }
 
@@ -3015,11 +3040,11 @@ fn hang_next(stored: Option<&ProcessHung>, d: &ProcessHung, ts: DateTime<Utc>) -
 /// A `working` agent with no turn boundary this long is likely hung: unread tells to it go back.
 pub const WORKING_HUNG: chrono::Duration = chrono::Duration::minutes(60);
 
-/// Status reports: nothing for the recipient to act on now, nor for their sender if unread.
-const STATUS_KINDS: [&str; 5] = ["MERGED", "DONE", "RETIRE", "OPEN", "FIX"];
-
-/// Informational tells: nothing for the recipient to act on, nor for their sender if unread.
-const INFORMATIONAL_KINDS: [&str; 3] = ["ACK", "INFO", "FYI"];
+/// A status report or an informational tell: nothing for anyone to act on (#456: `TellKind`).
+fn quiet_kind(kind: &str) -> bool {
+    let k = crate::event::TellKind::parse(kind);
+    k.is_status() || k.is_informational()
+}
 
 /// A tell whose recipient is not up this long after it was sent goes to the coordinator.
 pub const GONE_AFTER: chrono::Duration = chrono::Duration::minutes(10);
@@ -3193,8 +3218,7 @@ impl State {
             .filter(|(id, m, _)| {
                 !self.escalated.contains(*id)
                     && ![DEADLETTER, UNREAD].contains(&m.kind.as_str())
-                    && !STATUS_KINDS.contains(&m.kind.as_str())
-                    && !INFORMATIONAL_KINDS.contains(&m.kind.as_str())
+                    && !quiet_kind(&m.kind)
                     && now - m.since >= UNREAD_ESCALATE
                     && !m.expired(now)
                     && self.agents.contains_key(&m.from)
@@ -3306,8 +3330,7 @@ impl State {
                     && self.recipient(&u.msg.to) == Some(id)
                     && u.msg.from != id
                     && ![DEADLETTER, UNREAD].contains(&u.msg.kind.as_str())
-                    && !STATUS_KINDS.contains(&u.msg.kind.as_str())
-                    && !INFORMATIONAL_KINDS.contains(&u.msg.kind.as_str())
+                    && !quiet_kind(&u.msg.kind)
                     && !u.msg.expired(now)
             })
             .map(|u| u.msg)
@@ -3396,6 +3419,11 @@ impl State {
         batch.sort_by_key(|(id, m)| (m.since, *id));
         let oldest = batch.first().map(|(_, m)| m.since);
         if !urgent && oldest.is_none_or(|since| now - since < window) {
+            return plan;
+        }
+        // A digest of one tell is that tell in another envelope (#456): it goes direct.
+        if batch.len() == 1 {
+            plan.held.clear();
             return plan;
         }
         let n = batch.len();
@@ -3689,8 +3717,7 @@ impl State {
                 && self.recipient(&u.msg.to) == Some(agent)
                 && u.msg.from != agent
                 && ![DEADLETTER, UNREAD].contains(&u.msg.kind.as_str())
-                && !STATUS_KINDS.contains(&u.msg.kind.as_str())
-                && !INFORMATIONAL_KINDS.contains(&u.msg.kind.as_str())
+                && !quiet_kind(&u.msg.kind)
         })
     }
 
@@ -4202,6 +4229,18 @@ impl State {
                 TaskPhase::Finished { .. } => Err("a finished task has no owner to release".into()),
             },
             Known::TaskState(d) => {
+                // #460: a reviewer's task is done only with its REVIEW. The sequencer refuses a
+                // `completed` without it (a reviewer stopped on its account, or one that ends
+                // without posting); a cancel or fail stays the lead's call. An old log replays
+                // as it was written.
+                if strict_attempts
+                    && d.state == TaskState::Completed
+                    && let Some(sha) = e.task.as_deref().and_then(|t| self.review_task_unposted(t))
+                {
+                    return Err(format!(
+                        "no REVIEW at {sha} yet: post it and run `agent-fleet review-posted` first, or the lead cancels the task"
+                    ));
+                }
                 let outcome = match d.state {
                     TaskState::Completed => Some(TaskOutcome::Completed),
                     TaskState::Failed => Some(TaskOutcome::Failed),
@@ -4944,6 +4983,33 @@ impl State {
     /// READY and keeps it until `merge.done`; ordinary later tells cannot erase it.
     pub fn implementer_of(&self, repo: &str, pr: u64) -> Option<&str> {
         self.open_pr(repo, pr)?.implementer.as_deref()
+    }
+
+    /// The sha an open PR's reviewer still owes a REVIEW at, when `task` is that reviewer's
+    /// task: its attempt is requested or running, and no `review.posted` moved it on (#460). A
+    /// post kept pending until the spawn result lands counts as posted.
+    pub fn review_task_unposted(&self, task: &str) -> Option<&str> {
+        use crate::pr_lifecycle::{PrLifecycle, ReviewState, same_sha};
+        self.prs.values().find_map(|p| match p {
+            PrLifecycle::Open(open) => match &open.review {
+                ReviewState::Requested {
+                    sha,
+                    task: t,
+                    reviewer,
+                    ..
+                } if t == task
+                    && !open
+                        .review_posts
+                        .iter()
+                        .any(|p| &p.by == reviewer && same_sha(&p.sha, sha)) =>
+                {
+                    Some(sha.as_str())
+                }
+                ReviewState::Running { sha, task: t, .. } if t == task => Some(sha.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
@@ -6375,9 +6441,18 @@ impl State {
                         ts,
                     },
                 };
-                if self.agents.apply(&d.agent, usage)
-                    && let Some(a) = self.agents.get(&d.agent)
-                {
+                let took = self.agents.apply(&d.agent, usage);
+                if took && let Some(tokens) = d.context_tokens {
+                    self.context.insert(
+                        d.agent.clone(),
+                        ContextSize {
+                            tokens,
+                            session: d.context_session.clone(),
+                            at: ts,
+                        },
+                    );
+                }
+                if took && let Some(a) = self.agents.get(&d.agent) {
                     // Only the agent's own host fixes where it was first seen.
                     if let Some(cwd) = d.cwd.clone().filter(|_| {
                         e.actor.kind == crate::event::ActorKind::Host
@@ -7769,6 +7844,19 @@ impl State {
             // counts. A legacy report without either is ambiguous by design — it can be the late
             // report of an old incarnation — so the fold leaves it in the log but changes no
             // rotation state.
+            Known::PrState(d) => {
+                let key = Self::verdict_key(&d.repo, d.pr);
+                if self.pr_states.get(&key).is_none_or(|o| o.at <= ts) {
+                    self.pr_states.insert(
+                        key,
+                        PrObserved {
+                            state: d.clone(),
+                            by: e.actor.id.clone(),
+                            at: ts,
+                        },
+                    );
+                }
+            }
             Known::RotateFailed(d) => {
                 let host_report =
                     agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"));
@@ -7883,6 +7971,15 @@ impl State {
                     ))
         });
         self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
+        let up = &self.agents;
+        self.context.retain(|id, _| up.contains_key(id));
+        // A merged or closed PR's last observation is kept a day; an open one while it stands.
+        self.pr_states.retain(|_, o| {
+            matches!(
+                o.state.state,
+                crate::event::PrPhase::Open | crate::event::PrPhase::Draft
+            ) || e.ts - o.at <= SPAWN_KEPT
+        });
         self.early_spawn_results.retain(|_, answers| {
             answers.retain(|answer| e.ts - answer.at <= SPAWN_KEPT);
             !answers.is_empty()
@@ -7895,6 +7992,7 @@ impl State {
         });
         self.spawn_started
             .retain(|id, _| self.spawns.contains_key(id));
+        self.lapse_handoffs(e.ts);
         // `Left` is the queue's proof of the outcome — a refused request, a won drop — for
         // SPAWN_KEPT after it closed; open entries stay (their `MAX_WAIT` is `due`'s business).
         self.queued.retain(|_, q| match &q.phase {
@@ -7905,6 +8003,57 @@ impl State {
             evs.retain(|ev| e.ts - ev.at <= SPAWN_KEPT);
             !evs.is_empty()
         });
+    }
+
+    /// Whether the log knows `agent` at all: up, away, down or gone, asked for or named the
+    /// lead of a spawn, given a role or named a role's lead, or renamed from (#456). The hub
+    /// refuses a tell to anything else unless its log still holds the id.
+    pub fn knows_agent(&self, agent: &str, now: DateTime<Utc>) -> bool {
+        !matches!(self.life(agent, now), crate::presence::Life::Unknown)
+            || self.agents.contains_key(agent)
+            || self.renamed.contains_key(agent)
+            || self
+                .roles
+                .iter()
+                .any(|(id, r)| id == agent || r.lead.as_deref() == Some(agent))
+            || self
+                .spawns
+                .values()
+                .any(|s| s.request.agent == agent || s.request.lead.as_deref() == Some(agent))
+    }
+
+    /// #503: a replacement request nobody will answer stops holding its agent's handoff open.
+    /// It lapses once its record is pruned, or while it was never started past the window a
+    /// host still begins a request in, its agent not up. A late answer still lands through the
+    /// table (`Failed -> Replaced` for the same spawn).
+    fn lapse_handoffs(&mut self, now: DateTime<Utc>) {
+        let lapsed: Vec<(String, String)> = self
+            .spawns
+            .iter()
+            .filter_map(|(id, sp)| match &sp.handoff {
+                crate::handoff::Handoff::Requested { spawn, .. } => {
+                    let dead = match self.spawns.get(spawn) {
+                        None => true,
+                        Some(r) => {
+                            r.start().is_none()
+                                && r.result().is_none()
+                                && now - r.since > crate::spawn::REQUEST_MAX_AGE
+                                && !self.agents.contains_key(&r.request.agent)
+                        }
+                    };
+                    dead.then(|| (id.clone(), spawn.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, spawn) in lapsed {
+            let input = crate::handoff::Input::Lapsed { spawn, at: now };
+            if let Some(sp) = self.spawns.get_mut(&id)
+                && let Some(next) = crate::handoff::next(&sp.handoff, &input)
+            {
+                sp.handoff = next;
+            }
+        }
     }
 
     /// The (repo, worktree, issue) to retire when `agent`'s last pane on `host` closes: the worktree of
@@ -9659,6 +9808,62 @@ mod tests {
         );
     }
 
+    /// #458 reader half: `agent.usage` `context_tokens` folds into `State.context`, an old-shape
+    /// usage still reads and folds nothing there, and the size goes with the agent; `ps` and
+    /// `doctor` show it.
+    #[test]
+    fn a_usage_context_size_folds_and_ps_and_doctor_show_it() {
+        let a = "agent:h/s/lead";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        let old: AgentUsage =
+            serde_json::from_value(serde_json::json!({"agent": a, "cwd": "/w"})).unwrap();
+        s.apply(&ev(ActorKind::Host, Known::AgentUsage(old)).into_event());
+        assert!(
+            s.context.is_empty(),
+            "an old writer's usage says nothing of context"
+        );
+        let new: AgentUsage = serde_json::from_value(serde_json::json!({
+            "agent": a, "context_tokens": 160_000, "context_session": "cs1"
+        }))
+        .unwrap();
+        s.apply(&ev(ActorKind::Host, Known::AgentUsage(new)).into_event());
+        assert_eq!(s.context[a].tokens, 160_000);
+        assert_eq!(s.context[a].session.as_deref(), Some("cs1"));
+        let ps = crate::ui::ps(&s, Utc::now(), &Default::default());
+        assert!(
+            ps.contains("CONTEXT") && ps.contains("160000") && ps.contains("cs1"),
+            "{ps}"
+        );
+        let f = crate::doctor::context_findings(&s, 150_000);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(crate::doctor::context_findings(&s, 200_000).is_empty());
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.context.is_empty(), "the size goes with the agent");
+    }
+
     #[test]
     fn a_hand_started_agents_root_is_where_its_host_first_saw_it() {
         let a = "agent:h/s/a".to_string();
@@ -9672,6 +9877,8 @@ mod tests {
                     procs: None,
                     cwd: Some(cwd.into()),
                     session: None,
+                    context_tokens: None,
+                    context_session: None,
                 }),
             )
         };
@@ -15373,6 +15580,20 @@ mod tests {
     fn a_relayed_tell_already_rung_stays_out_of_the_digest() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
+        // Alone it is never wrapped (#456): it rings as itself.
+        let (id, m) = relay(
+            "u0",
+            "agent:h/s/worker",
+            "INFO",
+            "alone",
+            now - chrono::Duration::minutes(3),
+        );
+        s.mail.insert(
+            id,
+            crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(2), 1),
+        );
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
         let (id, m) = relay(
             "u1",
             "agent:h/s/worker",
@@ -15393,9 +15614,8 @@ mod tests {
         );
         s.mail.insert(id, crate::tell::Mail::sent(m));
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        let (ids, digest) = plan.digest.expect("the unrung relay batches");
-        assert_eq!(ids, vec!["n1"]);
-        assert!(!digest.text.contains("u1"), "{}", digest.text);
+        // n1 alone is not wrapped (#456); u1 was rung lately and stays out (#803).
+        assert!(plan.digest.is_none(), "{plan:?}");
         assert!(!plan.held.contains("u1"));
         // Due its retransmit (5 min after its first ring), it rides in the digest instead.
         let plan = s.tell_digest(
@@ -15403,8 +15623,8 @@ mod tests {
             now + chrono::Duration::minutes(4),
             chrono::Duration::seconds(120),
         );
-        let (ids, _) = plan.digest.expect("both");
-        assert_eq!(ids, vec!["n1", "u1"]);
+        let (ids, _) = plan.digest.expect("all three");
+        assert_eq!(ids, vec!["n1", "u0", "u1"]);
     }
 
     /// #803: an agent under a domain lead reports to it; the root keeps a BLOCKED, and an
@@ -15630,10 +15850,9 @@ mod tests {
         let plan = s.tell_digest("h", now, window);
         assert_eq!(plan.held, BTreeSet::from(["one".to_string()]));
         assert!(plan.digest.is_none(), "inside the window");
+        // The window is up and it is still alone: it rings as itself, never wrapped (#456).
         let plan = s.tell_digest("h", now + chrono::Duration::seconds(111), window);
-        let (ids, digest) = plan.digest.expect("the window is up");
-        assert_eq!(ids, vec!["one"]);
-        assert!(digest.text.starts_with("1 relayed tell:"), "{digest:?}");
+        assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
     }
 
     #[test]
@@ -15663,11 +15882,9 @@ mod tests {
             now - chrono::Duration::seconds(10),
         );
         s.mail.insert(id, crate::tell::Mail::sent(m));
+        // A busy coordinator gets it now too, as itself: a lone tell is never wrapped (#456).
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        let (ids, _) = plan
-            .digest
-            .expect("a busy coordinator gets it as a digest now");
-        assert_eq!(ids, vec!["one"]);
+        assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
     }
 
     /// #504: only the recipient's host reports a ring; a batched tell can be read on its own.
@@ -22625,6 +22842,65 @@ mod tests {
         );
     }
 
+    /// #456 reader half: `pr.state` folds the newest observation per PR, refuses an older
+    /// one, prunes a closed PR's a day later, and a snapshot from before the field still loads.
+    #[test]
+    fn pr_state_keeps_the_newest_observation_per_pr() {
+        use crate::event::{PrChecks, PrPhase, PrState};
+        let obs = |mins: i64, state: PrPhase, checks| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::PrState(PrState {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    state,
+                    head: Some("abc".into()),
+                    checks: Some(checks),
+                    review: None,
+                    mergeable: None,
+                }),
+            )
+            .into_event();
+            e.ts = DateTime::from_timestamp(1_700_000_000 + mins * 60, 0).unwrap();
+            e
+        };
+        let mut s = State::default();
+        s.apply(&obs(10, PrPhase::Open, PrChecks::Pass));
+        s.apply(&obs(5, PrPhase::Open, PrChecks::Fail));
+        let key = State::verdict_key("o/r", 7);
+        assert_eq!(
+            s.pr_states[&key].state.checks,
+            Some(PrChecks::Pass),
+            "older refused"
+        );
+        s.apply(&obs(20, PrPhase::Merged, PrChecks::Pass));
+        assert_eq!(s.pr_states[&key].state.state, PrPhase::Merged);
+        let mut later = obs(20 + 25 * 60, PrPhase::Merged, PrChecks::Pass);
+        later.body = Body::Known(Known::PrState(PrState {
+            repo: "o/r".into(),
+            pr: 8,
+            state: PrPhase::Open,
+            head: None,
+            checks: None,
+            review: None,
+            mergeable: None,
+        }));
+        let mut t = State::default();
+        t.apply(&obs(20, PrPhase::Closed, PrChecks::Pass));
+        t.apply(&later);
+        assert!(
+            !t.pr_states.contains_key(&key),
+            "a closed PR's is pruned a day on"
+        );
+        let mut snapshot = serde_json::to_value(&s).unwrap();
+        snapshot.as_object_mut().unwrap().remove("pr_states");
+        let old: State = serde_json::from_value(snapshot).unwrap();
+        assert!(
+            old.pr_states.is_empty(),
+            "a snapshot from before the field loads"
+        );
+    }
+
     #[test]
     fn reviewer_events_move_the_review_lifecycle_and_closing_without_one_ends_it_gone() {
         use crate::pr_lifecycle::ReviewState;
@@ -22672,18 +22948,26 @@ mod tests {
             .task(&task)
             .into_event(),
         );
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::TaskAssigned(TaskAssigned {
-                    expect: None,
-                    agent: reviewer.clone(),
-                    lead: Some("agent:h/s/lead".into()),
-                }),
-            )
-            .task(&task)
-            .into_event(),
-        );
+        let assigned = ev(
+            ActorKind::Host,
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: reviewer.clone(),
+                lead: Some("agent:h/s/lead".into()),
+            }),
+        )
+        .task(&task)
+        .into_event();
+        let assignment = assigned.id.clone();
+        s.apply(&assigned);
+        // #460: the sequencer refuses the reviewer's `completed` until its REVIEW exists; a
+        // cancel stays the lead's call.
+        let state_change = |state| {
+            from(&reviewer, Known::TaskState(TaskStateChanged { state }))
+                .task(&task)
+                .re(&assignment)
+                .into_event()
+        };
         // Another agent's `review.posted` is not the independent reviewer's evidence.
         s.apply(
             &from(
@@ -22701,6 +22985,32 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             ReviewState::Requested { .. }
         ));
+        assert!(
+            s.refuses_task_event(&state_change(TaskState::Completed))
+                .is_some()
+        );
+        // The reviewer's own post, kept pending until its spawn result lands, counts.
+        let mut pending = s.clone();
+        pending.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            pending.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Requested { .. }
+        ));
+        assert_eq!(
+            pending.refuses_task_event(&state_change(TaskState::Completed)),
+            None
+        );
         s.apply(
             &from(
                 "host:h",
@@ -22719,6 +23029,14 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             ReviewState::Running { .. }
         ));
+        let why = s
+            .refuses_task_event(&state_change(TaskState::Completed))
+            .expect("a completed review task without its REVIEW is refused");
+        assert!(why.contains("no REVIEW at"), "{why}");
+        assert!(
+            s.refuses_task_event(&state_change(TaskState::Canceled))
+                .is_none()
+        );
         // Closing the task before the evidence lands is Gone; in the other ordering the
         // reviewer posts first and the same close changes nothing.
         let mut closed = s.clone();
@@ -22752,6 +23070,11 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             ReviewState::Reviewed { findings: 2, .. }
         ));
+        assert!(
+            s.refuses_task_event(&state_change(TaskState::Completed))
+                .is_none(),
+            "with its REVIEW the reviewer closes its task"
+        );
         s.apply(
             &from(
                 &reviewer,

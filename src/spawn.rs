@@ -2922,8 +2922,18 @@ async fn brief_send(
                 }
             }
             Brief::Nudged { n } => {
+                // The Enter is a key like the brief: a dialog that came up after the stalled
+                // send would take it as an answer, so the screen is read before it too (#489).
                 if claude {
                     claude_ready_wait(sock, pane).await?;
+                } else {
+                    let screen = screen_text(sock, pane)
+                        .await
+                        .context("cannot read the screen before the Enter")?;
+                    if let Some(cause) = blocking_screen(Some(kind), &screen) {
+                        state = Brief::Blocked { cause };
+                        continue;
+                    }
                 }
                 let _ = herdr_call(
                     sock,
@@ -3158,9 +3168,28 @@ pub(crate) fn claude_trusts(config: &Path, dir: &Path) -> bool {
         .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
 }
 
+/// Whether Claude Code reading `config` starts in the worktree `wt` of `checkout` without asking
+/// "Is this a project you trust?" (#489): the checkout's own key is trusted, or `wt` or a folder
+/// above it is (raw or real path; Claude Code 2.1.346 walks up from its working directory).
+/// `None` when the config cannot be read: nothing is known, and the screen stays the guard.
+pub(crate) fn claude_trusts_tree(config: &Path, checkout: &Path, wt: &Path) -> Option<bool> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    let trusted = |d: &Path| {
+        let real = std::fs::canonicalize(d).ok();
+        [Some(d), real.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
+    };
+    Some(trusted(checkout) || wt.ancestors().any(trusted))
+}
+
 /// The repositories of `checkouts` (slug → checkout) that Claude Code would ask to trust for one
-/// of the repository's claude profiles, each read with the config its pane sees
-/// (`agent_config`). `host.health` reports them so no claude agent is placed there (#487).
+/// of the repository's claude review profiles (a profile some profile names as its `review`),
+/// each read with the config its pane sees (`agent_config`). `host.health` reports them so no
+/// claude reviewer is placed there (#487). Another claude profile's trust does not refuse a
+/// reviewer it would not concern, and a fleet.toml that does not load is listed: nothing proves
+/// Claude would not ask there (#489).
 pub(crate) fn claude_untrusted(
     checkouts: &BTreeMap<String, PathBuf>,
     machine: Option<&Path>,
@@ -3170,15 +3199,21 @@ pub(crate) fn claude_untrusted(
     checkouts
         .iter()
         .filter(|(_, dir)| {
-            load_in(dir, machine).is_ok_and(|(cfg, _)| {
-                cfg.profiles
-                    .values()
-                    .filter(|p| p.kind == "claude")
-                    .any(|p| {
-                        agent_config("claude", &p.unset_env, &p.env, home, &env)
-                            .is_some_and(|c| !claude_trusts(&c, dir))
-                    })
-            })
+            let Ok((cfg, _)) = load_in(dir, machine) else {
+                return true;
+            };
+            let reviewers: BTreeSet<&str> = cfg
+                .profiles
+                .values()
+                .filter_map(|p| p.review.as_deref())
+                .collect();
+            cfg.profiles
+                .iter()
+                .filter(|(name, p)| p.kind == "claude" && reviewers.contains(name.as_str()))
+                .any(|(_, p)| {
+                    agent_config("claude", &p.unset_env, &p.env, home, &env)
+                        .is_some_and(|c| !claude_trusts(&c, dir))
+                })
         })
         .map(|(slug, _)| slug.clone())
         .collect()
@@ -3574,6 +3609,37 @@ async fn run_spawn(
             r.in_place
                 .then(|| crate::scan::real(&checkout.to_string_lossy()))
         });
+    // A test's spawn never reads the operator's own agent configs.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    };
+    let config = home.and_then(|h| {
+        agent_config(&prof.kind, &prof.unset_env, &prof.env, &h, |v| {
+            std::env::var_os(v).filter(|_| !cfg!(test))
+        })
+    });
+    // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused before any
+    // tree or pane is made when the config Claude reads would ask to trust the tree; the screen
+    // read stays the second guard. A fresh tree's path is herdr's to pick: its worktree dir and
+    // the folders above it stand in for the folders above the tree.
+    let tree = existing
+        .clone()
+        .map(PathBuf::from)
+        .or_else(crate::scan::herdr_worktrees)
+        .unwrap_or_default();
+    if prof.kind == "claude"
+        && let Some(c) = config.as_deref()
+        && claude_trusts_tree(c, &checkout, &tree) == Some(false)
+    {
+        bail!(
+            "Claude Code would ask to trust {} on {}, and the fleet never answers: the operator trusts {} once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')",
+            tree.display(),
+            host.cfg.host,
+            r.repo
+        );
+    }
     let res = match &existing {
         Some(wt) => {
             if !Path::new(wt).is_dir() {
@@ -3850,17 +3916,6 @@ async fn run_spawn(
     }
     prof.args
         .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
-    // A test's spawn never reads the operator's own agent configs.
-    let home = if cfg!(test) {
-        crate::tmpdir::base()
-    } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
-    };
-    let config = home.and_then(|h| {
-        agent_config(&prof.kind, &prof.unset_env, &prof.env, &h, |v| {
-            std::env::var_os(v).filter(|_| !cfg!(test))
-        })
-    });
     let note = match (config, crate::tmpdir::dir(&r.agent)) {
         _ if prof.browser || !matches!(prof.kind.as_str(), "claude" | "codex") => None,
         (Some(config), Some(scratch)) => {
@@ -5716,6 +5771,13 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
     let now = Utc::now();
     for m in
         crate::stuck::account_resumes(state, events, &host.cfg.host, &prefix, host.cfg.stuck_act)
+            .into_iter()
+            .chain(crate::stuck::account_notices(
+                state,
+                events,
+                &host.cfg.host,
+                &prefix,
+            ))
     {
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
@@ -5772,6 +5834,78 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
             let why = format!("the host's own handoff failed: {err:#}");
             let m = crate::stuck::handoff_suggestion(state, id, None, &why);
             host.publish(host.presence(Known::MsgSent(m))).await;
+        }
+    }
+    // #458: a domain-lead past `rotate_at_tokens` is asked to hand itself over; idle at twice
+    // that, or idle 4 h past it, its host hands it over.
+    let threshold = host
+        .cfg
+        .config_dir
+        .as_deref()
+        .and_then(|d| crate::setup::coordinator_rotate_at_tokens(d).ok().flatten());
+    if let Some(threshold) = threshold {
+        let now = chrono::Utc::now();
+        let sizes = crate::rotate::context_sizes(state, &host.cfg.host, &host.cfg.data_dir, now);
+        let due = crate::rotate::lead_rotations(
+            state,
+            events,
+            &sizes,
+            &host.cfg.host,
+            &prefix,
+            threshold,
+            now,
+        );
+        for r in due {
+            match r {
+                crate::rotate::LeadRotation::HandOff { agent, why, .. } if host.cfg.stuck_act => {
+                    let Some((old_spawn, sp)) = state.spawn_entry_of(&agent) else {
+                        continue;
+                    };
+                    let note = format!("{why}; a fresh session continues from its handover");
+                    if let Err(err) = hand_off(
+                        host,
+                        state,
+                        old_spawn,
+                        sp,
+                        &sp.request.profile,
+                        &note,
+                        crate::handoff::Why::Worn,
+                    )
+                    .await
+                    {
+                        eprintln!("agent-fleet host: {agent}: lead handoff: {err:#}");
+                        let why = format!("{why}; the host's own handoff failed: {err:#}");
+                        let m = crate::stuck::handoff_suggestion(state, &agent, None, &why);
+                        host.publish(host.presence(Known::MsgSent(m))).await;
+                    }
+                }
+                crate::rotate::LeadRotation::HandOff { agent, why, .. } => {
+                    let why = format!("{why}; this host does not act, no --stuck-act");
+                    let m = crate::stuck::handoff_suggestion(state, &agent, None, &why);
+                    host.publish(host.presence(Known::MsgSent(m))).await;
+                }
+                crate::rotate::LeadRotation::Nudge {
+                    agent,
+                    tokens,
+                    session,
+                } => {
+                    let name = state
+                        .spawn_of(&agent)
+                        .map_or(agent.clone(), |sp| sp.request.name.clone());
+                    let m = MsgSent {
+                        to: agent,
+                        kind: "ROTATE".into(),
+                        reference: crate::rotate::lead_rotate_ref(&session),
+                        text: format!(
+                            "your context is at {tokens} tokens, past rotate_at_tokens {threshold}. At your next turn boundary write your handover (open work, decisions, who waits on you) and run `agent-fleet handoff {name} --note '<handover>'`. Idle at {}, or idle 4 h past {threshold}, your host hands you over itself",
+                            2 * threshold
+                        ),
+                        closes: Vec::new(),
+                        group: None,
+                    };
+                    host.publish(host.presence(Known::MsgSent(m))).await;
+                }
+            }
         }
     }
     for (id, a) in &state.agents {
@@ -11004,6 +11138,8 @@ profile = "devin"
                 "agent.start",
                 "agent.wait",
                 "agent.prompt",
+                // the screen is read before the Enter (#489)
+                "pane.read",
                 "agent.send_keys",
                 "agent.wait",
                 "pane.read"
@@ -11022,11 +11158,92 @@ profile = "devin"
         assert!(result(&host).unwrap().ok);
     }
 
+    /// #489: a dialog that comes up after the stalled send gets no Enter: the screen is read
+    /// before the Enter as before the brief, and the spawn fails with the dialog's cause.
+    #[tokio::test]
+    async fn a_dialog_after_a_stalled_brief_gets_no_enter() {
+        let (calls, r) = program_spawn(
+            "codex",
+            &[
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                (
+                    "pane.read",
+                    vec![pane_read("› Ask Codex"), pane_read(HOOK_REVIEW)],
+                ),
+            ],
+        )
+        .await;
+        assert!(
+            !calls.iter().any(|(m, _)| m == "agent.send_keys"),
+            "{calls:?}"
+        );
+        assert!(!r.ok);
+        assert!(
+            r.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(HOOK_REVIEW_CAUSE),
+            "{r:?}"
+        );
+    }
+
     /// codex's startup screen for a hook it has not reviewed (#368).
     const HOOK_REVIEW: &str = "  ⚠ 1 hook needs review before it can run\n\n  (SessionStart: 3 installed, 1 needs review)   t trust all · enter review\n";
 
     /// codex 0.172's first startup dialog for a new or changed hook (#368).
     const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
+
+    /// #489: the executing host's check before a claude starts: the checkout's own key, or the
+    /// worktree or a folder above it; a trusted folder above the checkout only is not enough,
+    /// and an unreadable config decides nothing.
+    #[test]
+    fn a_claude_spawn_is_trusted_by_its_checkout_key_or_a_folder_over_its_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let (co, wt) = (t.path().join("src/repo"), t.path().join("trees/repo-7"));
+        std::fs::create_dir_all(&co).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        let cfg = t.path().join(".claude.json");
+        let trust = |dirs: &[&Path]| {
+            let projects: serde_json::Map<String, Value> = dirs
+                .iter()
+                .map(|d| {
+                    (
+                        d.to_string_lossy().into_owned(),
+                        json!({ "hasTrustDialogAccepted": true }),
+                    )
+                })
+                .collect();
+            std::fs::write(&cfg, json!({ "projects": projects }).to_string()).unwrap();
+        };
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), None, "no config");
+        trust(&[]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(false));
+        trust(&[&t.path().join("src")]);
+        assert_eq!(
+            claude_trusts_tree(&cfg, &co, &wt),
+            Some(false),
+            "a folder above the checkout only"
+        );
+        trust(&[&co]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+        trust(&[&t.path().join("trees")]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+    }
+
+    /// #489: the executing host refuses a claude spawn before it makes any tree or pane when the
+    /// config its pane reads trusts neither the checkout nor a folder the tree would sit in.
+    #[tokio::test]
+    async fn an_untrusted_claude_spawn_is_refused_before_it_starts() {
+        let home = crate::tmpdir::base().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".claude.json"), r#"{"projects":{}}"#).unwrap();
+        let (calls, r) = program_spawn("claude", &[]).await;
+        let _ = std::fs::remove_file(home.join(".claude.json"));
+        let e = r.error.unwrap_or_default();
+        assert!(e.contains("Claude Code would ask to trust"), "{e}");
+        // Refused before anything is made: herdr made no tree, workspace or pane to tear down.
+        assert!(calls.is_empty(), "{calls:?}");
+    }
 
     /// #487, #489: the repositories `host.health` reports Claude Code would ask to trust: a
     /// checkout not trusted under its own key, in the config the repo's claude profile reads. A
@@ -11040,7 +11257,9 @@ profile = "devin"
             std::fs::create_dir_all(dir.join(".agent-fleet")).unwrap();
             std::fs::write(
                 dir.join(".agent-fleet/fleet.toml"),
-                format!("session = \"s\"\nbrief = \"b.md\"\n{profile}[[rules]]\nprofile = \"p\"\n"),
+                format!(
+                    "session = \"s\"\nbrief = \"b.md\"\n[profiles.w]\nkind = \"devin\"\nreview = \"p\"\n{profile}[[rules]]\nprofile = \"w\"\n"
+                ),
             )
             .unwrap();
             dir.to_path_buf()
@@ -11074,6 +11293,21 @@ profile = "devin"
                 "o/cfgdir".to_string(),
                 fleet(&co("cfgdir"), "[profiles.p]\nkind = \"claude\"\n"),
             ),
+            // An untrusted claude profile no profile reviews with: no reviewer it concerns.
+            (
+                "o/notreview".to_string(),
+                fleet(
+                    &t.path().join("else/notreview"),
+                    "[profiles.p]\nkind = \"devin\"\n[profiles.c]\nkind = \"claude\"\n",
+                ),
+            ),
+            // A fleet.toml that does not load proves nothing: listed.
+            ("o/broken".to_string(), {
+                let d = t.path().join("else/broken/.agent-fleet");
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("fleet.toml"), "not = [toml").unwrap();
+                t.path().join("else/broken")
+            }),
         ]);
         let trust = |cfg: &Path, dirs: &[(PathBuf, bool)]| {
             let projects: serde_json::Map<String, Value> = dirs
@@ -11106,13 +11340,14 @@ profile = "devin"
         let env = |v: &str| (v == "CLAUDE_CONFIG_DIR").then(|| other.clone().into_os_string());
         assert_eq!(
             claude_untrusted(&checkouts, None, &home, env),
-            ["o/asks", "o/cfgdir", "o/declined", "o/parent"],
+            ["o/asks", "o/broken", "o/cfgdir", "o/declined", "o/parent"],
             "exact, real: trusted under their own key; parent: only a folder above it is; devin: \
-             no claude profile; cfgdir: its pane reads $CLAUDE_CONFIG_DIR, which trusts nothing"
+             no claude profile; cfgdir: its pane reads $CLAUDE_CONFIG_DIR, which trusts nothing; \
+             notreview: its claude profile reviews nothing; broken: its fleet.toml does not load"
         );
-        // A home with no config at all: claude asks everywhere.
+        // A home with no config at all: claude asks wherever a claude reviewer would run.
         let bare = t.path().join("bare");
-        assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 6);
+        assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 7);
     }
 
     /// Claude Code 2.1's input box at rest, as a fresh pane shows it.
@@ -11278,6 +11513,15 @@ profile = "devin"
             e.contains("Select login method"),
             "the screen rides along: {e}"
         );
+        let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!names.contains(&"agent.prompt"), "{names:?}");
+        assert!(!names.contains(&"agent.send_keys"), "{names:?}");
+        // A screen that cannot be read before the brief gets no key either, and says why
+        // (#489).
+        let (calls, r) =
+            program_spawn("claude", &[("pane.read", vec![err("pane_not_found")])]).await;
+        let e = r.error.unwrap();
+        assert!(e.contains("cannot read the screen before the brief"), "{e}");
         let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
         assert!(!names.contains(&"agent.prompt"), "{names:?}");
         assert!(!names.contains(&"agent.send_keys"), "{names:?}");
@@ -11625,7 +11869,7 @@ profile = "devin"
         );
         let e = stalled_with_screen(err("pane_not_found")).await;
         assert!(
-            e.contains("cannot read the screen before the re-send")
+            e.contains("cannot read the screen before the Enter")
                 && e.contains("(unreadable: herdr pane.read"),
             "{e}"
         );
@@ -11645,11 +11889,16 @@ profile = "devin"
         let co = checkout(dir.path());
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
+        // Only claude needs its browser tools left on here (its browser-off args read a config
+        // the test home lacks); codex keeps the browser-off path its profiles run (#489).
+        let browser = if kind == "claude" {
+            "browser = true\n"
+        } else {
+            ""
+        };
         std::fs::write(
             &toml_path,
-            format!(
-                "{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\nbrowser = true\n"
-            ),
+            format!("{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\n{browser}"),
         )
         .unwrap();
         let wt = co.join("wt");
@@ -14609,6 +14858,69 @@ profile = "devin"
             s.apply(e);
         }
         assert!(replacement_open(&s, "agent:h/s/dv-7"));
+    }
+
+    /// #503: a replacement no host ever starts does not hold the handoff open forever. It
+    /// lapses once no host would still begin it; a late ok for the same request still lands.
+    #[test]
+    fn an_unanswered_replacement_lapses_and_frees_the_agent_for_retry() {
+        let mut s = State::default();
+        for e in spawned_old("agent:h/s/dv-7") {
+            s.apply(&e);
+        }
+        let mut r = req(None);
+        r.agent = "agent:h/s/dv-7-2".into();
+        r.replaces = Some("agent:h/s/dv-7".into());
+        let ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        s.apply(&ev);
+        let later = |min: i64| {
+            let mut e = Envelope::new(
+                actor(),
+                "p",
+                Known::MsgSent(crate::event::MsgSent {
+                    to: "agent:h/s/x".into(),
+                    kind: "NOTE".into(),
+                    reference: "r".into(),
+                    text: "t".into(),
+                    closes: vec![],
+                    group: None,
+                }),
+            )
+            .into_event();
+            e.ts = ev.ts + chrono::Duration::minutes(min);
+            e
+        };
+        s.apply(&later(10));
+        assert!(
+            replacement_open(&s, "agent:h/s/dv-7"),
+            "still within the window"
+        );
+        s.apply(&later(16));
+        assert!(!replacement_open(&s, "agent:h/s/dv-7"), "nobody began it");
+        let old = s.spawn_of("agent:h/s/dv-7").unwrap();
+        assert!(crate::handoff::may_request(
+            &old.handoff,
+            crate::handoff::Why::Worn
+        ));
+        let mut ok = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-7-2".into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&ev.id)
+        .into_event();
+        ok.ts = ev.ts + chrono::Duration::minutes(17);
+        s.apply(&ok);
+        assert!(
+            replacement_open(&s, "agent:h/s/dv-7"),
+            "the late ok replaces"
+        );
     }
 
     #[test]

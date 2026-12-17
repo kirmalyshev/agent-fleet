@@ -394,6 +394,23 @@
             "agent": {
               "type": "string"
             },
+            "context_session": {
+              "title": "458: the program's own session id (claude's `session_id`) the context size is of.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "context_tokens": {
+              "description": "Reader half: folded into `State.context`; no writer sends it yet.",
+              "format": "uint64",
+              "minimum": 0,
+              "title": "458: the program's live context size in tokens (claude: the last request's input).",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "cpu_pct": {
               "description": "CPU since the previous sample, in percent of one core.",
               "format": "uint32",
@@ -791,7 +808,7 @@
               ]
             },
             "claude_untrusted": {
-              "description": "Of those, the ones whose checkout Claude Code would ask to trust (\"Is this a project you\ntrust?\") for one of the repository's claude profiles: the fleet never answers it, so no\nclaude reviewer of that repository is placed on this host (#487). Sent by every host that\ncan read its config, empty or not: absent (an older host) proves nothing, so no reviewer\nis moved there.",
+              "description": "Of those, the ones whose checkout Claude Code would ask to trust (\"Is this a project you\ntrust?\") for one of the repository's claude review profiles, or whose fleet.toml does not\nload: the fleet never answers it, so no claude reviewer of that repository is placed on\nthis host (#487, #489). Sent, empty or not, by every host that can read its home and its\nconnected repositories: absent (an older host, or one that could not read them) proves\nnothing, so no reviewer is moved there.",
               "items": {
                 "type": "string"
               },
@@ -1249,6 +1266,78 @@
             "agent",
             "command"
           ],
+          "type": "object"
+        },
+        "PrChecks": {
+          "enum": [
+            "pending",
+            "pass",
+            "fail"
+          ],
+          "type": "string"
+        },
+        "PrPhase": {
+          "enum": [
+            "open",
+            "draft",
+            "merged",
+            "closed"
+          ],
+          "type": "string"
+        },
+        "PrState": {
+          "additionalProperties": false,
+          "description": "wake on a state transition instead of a text diff. Reader half: the hub and every host fold\nit; no writer sends it yet (the tick switches in a later PR).",
+          "properties": {
+            "checks": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrChecks"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "head": {
+              "description": "The head commit.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mergeable": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "review": {
+              "description": "GitHub's review decision, e.g. `approved`, `changes_requested`, `review_required`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/PrPhase"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "state"
+          ],
+          "title": "456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can",
           "type": "object"
         },
         "ProcessDetached": {
@@ -4033,6 +4122,22 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/PrState"
+            },
+            "type": {
+              "const": "pr.state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -4360,6 +4465,31 @@
           "required": [
             "count",
             "last"
+          ],
+          "type": "object"
+        },
+        "ContextSize": {
+          "description": "An agent's context size: tokens, the program session they are of, and when it was read.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "session": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "tokens",
+            "at"
           ],
           "type": "object"
         },
@@ -6041,6 +6171,14 @@
             }
           ]
         },
+        "PrChecks": {
+          "enum": [
+            "pending",
+            "pass",
+            "fail"
+          ],
+          "type": "string"
+        },
         "PrEnded": {
           "description": "The terminal end of the PR's merge lifecycle.",
           "properties": {
@@ -6098,6 +6236,91 @@
               "type": "object"
             }
           ]
+        },
+        "PrObserved": {
+          "description": "One `pr.state` observation: what the PR looked like, who read it and when.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/PrState"
+            }
+          },
+          "required": [
+            "state",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
+        "PrPhase": {
+          "enum": [
+            "open",
+            "draft",
+            "merged",
+            "closed"
+          ],
+          "type": "string"
+        },
+        "PrState": {
+          "additionalProperties": false,
+          "description": "wake on a state transition instead of a text diff. Reader half: the hub and every host fold\nit; no writer sends it yet (the tick switches in a later PR).",
+          "properties": {
+            "checks": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrChecks"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "head": {
+              "description": "The head commit.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mergeable": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "review": {
+              "description": "GitHub's review decision, e.g. `approved`, `changes_requested`, `review_required`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/PrPhase"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "state"
+          ],
+          "title": "456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can",
+          "type": "object"
         },
         "ProcProof": {
           "description": "One process attempt's proof state. `Unproved` is stored too: its `last_started` and the\nrecord's `at` are what refuse a late proof or clear of the attempt that just ended.",
@@ -9096,6 +9319,13 @@
           "title": "457: each up agent's automatic context compactions this incarnation (`agent.signal`",
           "type": "object"
         },
+        "context": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ContextSize"
+          },
+          "title": "458: each up agent's latest context size, from `agent.usage` (`context_tokens`).",
+          "type": "object"
+        },
         "delivered": {
           "additionalProperties": {
             "$ref": "#/$defs/Delivered"
@@ -9308,6 +9538,14 @@
           },
           "default": {},
           "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
+          "type": "object"
+        },
+        "pr_states": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PrObserved"
+          },
+          "description": "refused.",
+          "title": "456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is",
           "type": "object"
         },
         "proofs": {

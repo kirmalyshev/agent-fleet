@@ -76,7 +76,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `bug`.
+    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -417,6 +417,25 @@ pub const TARGET_MAX: u64 = 5 << 30;
 /// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
 /// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
 /// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
+/// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
+pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
+    s.context
+        .iter()
+        .filter(|(id, c)| c.tokens >= threshold && s.agents.contains_key(id))
+        .map(|(id, c)| {
+            finding(
+                "context",
+                id.clone(),
+                format!(
+                    "{} tokens of context (session {}), past rotate_at_tokens {threshold}: hand it over (`agent-fleet handoff`) or let it rotate",
+                    c.tokens,
+                    c.session.as_deref().unwrap_or("unknown")
+                ),
+            )
+        })
+        .collect()
+}
+
 pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
     let mut trees: Vec<&str> = s
         .worktrees
@@ -750,7 +769,8 @@ pub fn hung(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<String
 /// Who a stuck agent's notice goes to: its declared lead, else an up root-coordinator, else
 /// nobody — and never the agent itself.
 pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
-    // A lead that is down, gone or retired passes the notice up its own chain (#268); one the
+    // A lead that is down, gone or retired passes the notice to its replacement when a handoff
+    // replaced it (#458), else up its own chain (#268); one the
     // log knows nothing of, or whose respawn is in flight or booting, is still addressed, so
     // its tells wait for it.
     let now = Utc::now();
@@ -773,7 +793,11 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
             break;
         }
         seen.push(l);
-        next = s.roles.get(l).and_then(|r| r.lead.as_deref());
+        // #458: a lead handed to a fresh session is reached at its replacement.
+        next = match s.spawn_of(l).map(|sp| &sp.handoff) {
+            Some(crate::handoff::Handoff::Replaced { by, .. }) => Some(by.as_str()),
+            _ => s.roles.get(l).and_then(|r| r.lead.as_deref()),
+        };
     }
     // Nobody up above: the recorded lead still gets it, so its tell dead-letters to the
     // coordinator later instead of never being written.
@@ -1842,6 +1866,45 @@ mod tests {
         assert_eq!(escalate(&s, worker), Some(root));
     }
 
+    /// #458: a lead its host handed to a fresh session is reached at the replacement, not
+    /// skipped up the chain, even while a sub-agent's role still names the old id.
+    #[test]
+    fn a_dead_lead_replaced_by_a_handoff_is_reached_at_its_replacement() {
+        let now = Utc::now();
+        let role = |lead: Option<&str>| crate::state::Role {
+            level: Level::Implementer,
+            lead: lead.map(str::to_string),
+            domain: None,
+            by: "agent:h/s/root".into(),
+            since: now,
+        };
+        let (worker, lead, fresh, root) = (
+            "agent:h/s/w",
+            "agent:h/s/lead",
+            "agent:h/s/lead-2",
+            "agent:h/s/root",
+        );
+        let mut s = State::default();
+        s.roles.insert(worker.into(), role(Some(lead)));
+        s.roles.insert(lead.into(), role(Some(root)));
+        s.roles.insert(root.into(), role(None));
+        s.agents
+            .insert(root.into(), agent(AgentState::Idle, now, "/w/r", 0, 1));
+        let mut sp = crate::cache::tests::spawn(lead, "h", true);
+        sp.set_result_for_test(Some(
+            serde_json::from_value(serde_json::json!({"agent": lead, "ok": false})).unwrap(),
+        ));
+        s.spawns.insert("sp".into(), sp);
+        assert_eq!(escalate(&s, worker), Some(root), "dead, nobody replaced it");
+        s.spawns.get_mut("sp").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: fresh.into(),
+            old_closed: true,
+        };
+        s.agents
+            .insert(fresh.into(), agent(AgentState::Idle, now, "/w/l", 0, 1));
+        assert_eq!(escalate(&s, worker), Some(fresh));
+    }
+
     #[test]
     fn a_lead_whose_spawn_can_no_longer_run_is_dead() {
         // An unanswered request past `DEAD_AFTER` is dead:
@@ -2171,6 +2234,8 @@ mod tests {
                 procs: None,
                 cwd: Some(cwd.into()),
                 session: None,
+                context_tokens: None,
+                context_session: None,
             })
         };
         // First seen elsewhere: the tree is not its home.
@@ -2184,6 +2249,8 @@ mod tests {
                 procs: None,
                 cwd: Some("/w/gone/src".into()),
                 session: None,
+                context_tokens: None,
+                context_session: None,
             }),
         ));
         assert_eq!(
@@ -2201,6 +2268,8 @@ mod tests {
                 procs: None,
                 cwd: Some("/w/other".into()),
                 session: None,
+                context_tokens: None,
+                context_session: None,
             }),
         ));
         assert_eq!(

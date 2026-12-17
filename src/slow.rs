@@ -229,7 +229,10 @@ pub fn due(
         // A role lead goes through `escalate`, which passes a dead one up its chain.
         let lead = lead_of(s, owner, t);
         // An owner — and an escalation — outside the fleet tree is never rung.
-        let recipients = [Some(owner), lead, s.coordinator()].map(|o| o.filter(|t| s.in_tree(t)));
+        // An owner that waits on someone else is not the one who is slow (#456): its lead and
+        // the root still hear on their rungs.
+        let owner_rung = waiting_on(s, owner, task_id, t).is_none().then_some(owner);
+        let recipients = [owner_rung, lead, s.coordinator()].map(|o| o.filter(|t| s.in_tree(t)));
         let text = text(s, owner, assigned_at, expect, now);
         let mut seen = std::collections::BTreeSet::new();
         for to in recipients
@@ -255,6 +258,37 @@ pub fn due(
         }
     }
     out
+}
+
+/// What the open task `id`'s owner waits on from someone else, if anything (#456): the task
+/// asks for input, a blocker or ask it raised on this task is open, or a PR it sent `READY` for
+/// while on this task waits on its review, verdict or merge with no `changes` verdict at that sha.
+pub fn waiting_on(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> Option<String> {
+    if t.state() == crate::event::TaskState::InputRequired {
+        return Some("input from its lead".into());
+    }
+    let this = |task: &Option<String>| task.as_deref() == Some(id);
+    if let Some(b) = s.blockers.values().find(|b| b.by == owner && this(&b.task)) {
+        return Some(format!("its blocker: {}", b.what));
+    }
+    if s.asks
+        .values()
+        .any(|a| matches!(a, crate::state::AskState::Open(a) if a.by == owner && this(&a.task)))
+    {
+        return Some("an answer to its ask".into());
+    }
+    // ponytail: a READY names no task, so "of this task" is a READY sent since the assignment.
+    let since = t.assigned_at()?;
+    s.prs.iter().find_map(|(key, p)| match p {
+        crate::pr_lifecycle::PrLifecycle::Open(open) => {
+            let r = open.ready.as_ref()?;
+            let changes = matches!(&open.verdict, crate::pr_lifecycle::VerdictState::Changes { sha, .. }
+                if crate::pr_lifecycle::same_sha(sha, &r.sha));
+            (r.worker == owner && r.at >= since && !changes)
+                .then(|| format!("the review and merge of {key}"))
+        }
+        _ => None,
+    })
 }
 
 /// A task owner's lead: a role lead goes through `escalate`, which passes a dead one up its
@@ -1309,6 +1343,107 @@ mod tests {
             let s = fold(&events);
             assert!(due_at(&s, &events, 121).is_empty(), "{level:?}");
         }
+    }
+
+    /// #456: no SLOW to an owner that waits on someone else; its lead's rung still goes.
+    #[test]
+    fn an_owner_waiting_on_someone_else_gets_no_slow() {
+        let s = fold(&fixture());
+        let to_owner = |s: &State, mins| {
+            due_at(s, &[], mins)
+                .iter()
+                .filter(|n| n.to == WORKER)
+                .count()
+        };
+        assert_eq!(to_owner(&s, 121), 1, "a plain slow task rings its owner");
+        let mut events = fixture();
+        let mut input = Envelope::new(
+            actor(),
+            "r",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::InputRequired,
+            }),
+        )
+        .task(TASK);
+        input.ts = at(1);
+        let mut input = input.into_event();
+        input.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        input.re = Some("assign".into());
+        events.push(input);
+        let s = fold(&events);
+        assert!(waiting_on(&s, WORKER, TASK, &s.tasks[TASK]).is_some());
+        assert_eq!(to_owner(&s, 121), 0);
+        assert!(
+            due_at(&s, &events, 10_000).iter().any(|n| n.to == LEAD),
+            "the lead still hears"
+        );
+        // A READY for an open PR: it waits on the review and the merge.
+        let mut events = fixture();
+        let mut ready = report("ready", 2, WORKER, "READY");
+        if let Body::Known(Known::MsgSent(m)) = &mut ready.body {
+            m.reference = "o/r#7".into();
+            m.text = "gates green at 0123456789abcdef0123456789abcdef01234567".into();
+        }
+        events.push(ready.clone());
+        let s = fold(&events);
+        assert!(
+            waiting_on(&s, WORKER, TASK, &s.tasks[TASK]).is_some_and(|w| w.contains("o/r#7")),
+            "{:?}",
+            s.prs
+        );
+        assert_eq!(to_owner(&s, 121), 0);
+        // A changes verdict at that READY's sha: the next move is the owner's own.
+        let mut changes = event(
+            "verdict",
+            3,
+            "r",
+            Known::ReviewVerdict(ReviewVerdict {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                verdict: Verdict::Changes,
+                at_head: None,
+            }),
+        );
+        changes.actor = Actor {
+            kind: ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let mut with_changes = events.clone();
+        with_changes.push(changes);
+        let s = fold(&with_changes);
+        assert_eq!(
+            waiting_on(&s, WORKER, TASK, &s.tasks[TASK]),
+            None,
+            "{:?}",
+            s.prs
+        );
+        assert_eq!(to_owner(&s, 121), 1);
+        // A READY from before this task was assigned is another task's PR.
+        let mut old = fixture();
+        old.retain(|e| e.id != "assign");
+        let mut early = ready;
+        early.ts = at(-30);
+        old.insert(0, early);
+        old.push(assigned(0));
+        let s = fold(&old);
+        assert!(matches!(
+            s.prs.get("o/r#7"),
+            Some(crate::pr_lifecycle::PrLifecycle::Open(_))
+        ));
+        assert_eq!(waiting_on(&s, WORKER, TASK, &s.tasks[TASK]), None);
+        // An ask or a blocker the owner raised on another task does not hold this one.
+        let mut other = fixture();
+        other.push(ask(WORKER, 5, Some("task:r/2")));
+        let s = fold(&other);
+        assert_eq!(waiting_on(&s, WORKER, TASK, &s.tasks[TASK]), None);
+        let mut mine = fixture();
+        mine.push(ask(WORKER, 5, Some(TASK)));
+        let s = fold(&mine);
+        assert!(waiting_on(&s, WORKER, TASK, &s.tasks[TASK]).is_some());
     }
 
     #[test]

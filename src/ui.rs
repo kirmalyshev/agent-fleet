@@ -261,6 +261,22 @@ HOSTS
             hosts(s, now)
         );
     }
+    if !s.context.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<44} {:>8}  {:<8} SESSION",
+            "CONTEXT", "TOKENS", "READ"
+        );
+        for (id, c) in &s.context {
+            let _ = writeln!(
+                out,
+                "{id:<44} {:>8}  {:<8} {}",
+                c.tokens,
+                ago(now, c.at),
+                c.session.as_deref().unwrap_or("-")
+            );
+        }
+    }
     let res = resources(s, now);
     if !res.is_empty() {
         let _ = write!(out, "\n{:<24} HOLDER / QUEUE\n{res}", "RESOURCE");
