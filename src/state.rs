@@ -3119,7 +3119,7 @@ impl State {
         let up: BTreeSet<String> = p.agents.keys().cloned().collect();
         let mut visible_roles = up.clone();
         for t in p.tasks.values() {
-            if let Some(owner) = t.owner_or_finisher() {
+            if let Some(owner) = t.owner_or_last_owner() {
                 visible_roles.insert(owner.into());
             }
             if let Some(lead) = &t.lead {

@@ -1417,8 +1417,10 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
                     return false;
                 }
                 !parts.any(|p| {
-                    let p = p.trim();
-                    p == "q=0" || p == "q=0.0" || p == "q=0.00" || p == "q=0.000"
+                    p.trim()
+                        .strip_prefix("q=")
+                        .and_then(|q| q.parse::<f32>().ok())
+                        .is_some_and(|q| q <= 0.0)
                 })
             })
         })
