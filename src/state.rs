@@ -1266,7 +1266,9 @@ pub(crate) fn task_for_test(
 /// successful retire do not write fields behind its back.
 enum TaskMove<'a> {
     Event(&'a Event),
-    OwnerEnded(&'a str, DateTime<Utc>),
+    /// `agent` ended (down, retire): `record` is whether the task names a GitHub record —
+    /// a record's task orphans and waits for its close; a bare task ends with the owner.
+    OwnerEnded(&'a str, DateTime<Utc>, bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2919,6 +2921,17 @@ impl Msg {
 }
 
 impl Msg {
+    /// How many rings a tell gets while unread. A calm kind (a report, an `IDLE`, an `INFO`)
+    /// gets one retransmit, in case its first was dropped from a queue, not the whole backoff:
+    /// ringing it on only repeats what the recipient most likely saw (#803).
+    pub fn max_rings(&self) -> u32 {
+        if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
+            2
+        } else {
+            crate::host::MAX_RINGS
+        }
+    }
+
     /// Unread `MSG_EXPIRE` after it was sent: no longer rung, it goes to the coordinator. A dead
     /// letter itself never expires.
     pub fn expired(&self, now: DateTime<Utc>) -> bool {
@@ -2928,6 +2941,14 @@ impl Msg {
 
 /// The kind of the tell that hands an expired or orphaned tell to the coordinator.
 pub const DEADLETTER: &str = "DEADLETTER";
+
+/// The end `agent-fleet tell` gives a report it sent to the sender's lead instead of the root
+/// (`State::lead_route`): the lead sees why, and the host hands it to the root after
+/// `REROUTED_RINGS` unread rings.
+pub const REROUTED: &str = "[sent to the root; rerouted to you, its sender's lead]";
+
+/// Unread rings after which a rerouted report goes to the root.
+pub const REROUTED_RINGS: u32 = 2;
 
 /// The kind of the host-written tell that represents a batch of relayed tells to the coordinator.
 pub const TELL_DIGEST: &str = "TELL-DIGEST";
@@ -3120,6 +3141,15 @@ impl State {
                         .is_some_and(|at| now - at >= GONE_AFTER)
                 {
                     "recipient gone"
+                } else if mine
+                    && m.text.ends_with(REROUTED)
+                    && matches!(mail.state(), MailState::Delivered { at, rings, .. }
+                        if *rings >= REROUTED_RINGS
+                            && now - *at >= crate::host::retransmit_after(*rings))
+                {
+                    // A report the root's tell sent to a lead instead: unread there after its
+                    // rings, it goes to the root after all, not a day later (#803).
+                    "unread by the lead"
                 } else {
                     return None;
                 };
@@ -3352,8 +3382,21 @@ impl State {
         if agent_host(root) != Some(host) {
             return plan;
         }
+        // Not yet rung, or rung, unread and due its retransmit, which the digest then carries
+        // instead of a ring of its own. A tell rung lately is not shown again (#803).
+        let unread = self.unread();
+        let due = |id: &String, m: &Mail| match m.state() {
+            MailState::Sent => true,
+            MailState::Delivered { .. } => unread.get(id).is_some_and(|u| {
+                u.rings < m.msg.max_rings()
+                    && (u.rings == 0 || now - u.delivered >= crate::host::retransmit_after(u.rings))
+            }),
+            _ => false,
+        };
         let mut batch: Vec<(&String, &Msg)> = self
-            .queued()
+            .mail
+            .iter()
+            .filter(|(id, m)| due(id, m))
             .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| {
                 self.recipient(&m.to) == Some(root)
@@ -3962,6 +4005,31 @@ impl State {
                 .is_some_and(|r| r.level == Level::RootCoordinator)
     }
 
+    /// Whether `actor` is `host:<h>` where `h` reports serving the repository the task's record
+    /// resolves to — the same resolution `close_ended` makes before it writes, against every
+    /// connected repo. The fold trusts each host's last reported repo list; a stale write is
+    /// still refused on `re`. The right reaches `completed` and `canceled` only — the host ends
+    /// the task when the record says the work is over, it never reports progress for it.
+    fn host_serves_task(&self, actor: &str, task: &str) -> bool {
+        let (Some(h), Some(t)) = (
+            actor.strip_prefix("host:").and_then(|h| self.hosts.get(h)),
+            self.tasks.get(task),
+        ) else {
+            return false;
+        };
+        let connected: BTreeMap<String, std::path::PathBuf> = self
+            .hosts
+            .values()
+            .flat_map(|h| {
+                h.repos
+                    .iter()
+                    .map(|r| (r.clone(), std::path::PathBuf::new()))
+            })
+            .collect();
+        crate::chores::record_of(task, t.url.as_deref(), &connected)
+            .is_some_and(|rec| h.repos.contains(&rec.repo))
+    }
+
     /// Whether a state or release event names the task's current ownership attempt. Events from
     /// before attempts existed carry no `re`; for those the actor check is the only guard.
     fn current_attempt(e: &Event, phase: &TaskPhase) -> bool {
@@ -3986,18 +4054,43 @@ impl State {
         mv: TaskMove<'_>,
         strict_attempts: bool,
     ) -> Result<TaskPhase, String> {
-        if let TaskMove::OwnerEnded(agent, at) = mv {
+        if let TaskMove::OwnerEnded(agent, at, record) = mv {
             return Ok(match current {
                 TaskPhase::Owned {
                     owner,
                     assignment,
                     sub,
                     ..
-                } if owner == agent => TaskPhase::Orphaned {
-                    last_owner: owner.clone(),
-                    assignment: assignment.clone(),
-                    released_at: at,
-                    sub: *sub,
+                } if owner == agent => {
+                    if record {
+                        TaskPhase::Orphaned {
+                            last_owner: owner.clone(),
+                            assignment: assignment.clone(),
+                            released_at: at,
+                            sub: *sub,
+                        }
+                    } else {
+                        TaskPhase::Finished {
+                            outcome: TaskOutcome::Canceled,
+                            last_owner: Some(owner.clone()),
+                            by: agent.into(),
+                            assignment: Some(assignment.clone()),
+                            // A bare task has no closing `task.state`; a reclaim names the
+                            // assignment it reopens instead.
+                            terminal: Some(assignment.clone()),
+                        }
+                    }
+                }
+                TaskPhase::Orphaned {
+                    last_owner,
+                    assignment,
+                    ..
+                } if !record && last_owner == agent => TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    last_owner: Some(last_owner.clone()),
+                    by: agent.into(),
+                    assignment: Some(assignment.clone()),
+                    terminal: Some(assignment.clone()),
                 },
                 _ => current.clone(),
             });
@@ -4154,6 +4247,10 @@ impl State {
                     TaskState::Canceled => Some(TaskOutcome::Canceled),
                     _ => None,
                 };
+                // A host ends a task of a repository it serves when the record says it is
+                // over; it has no other say in the task's state.
+                let host_close = matches!(d.state, TaskState::Completed | TaskState::Canceled)
+                    && self.host_serves_task(actor, e.task.as_deref().unwrap_or_default());
                 match current {
                     TaskPhase::Owned {
                         owner,
@@ -4161,7 +4258,7 @@ impl State {
                         assigned_at,
                         ..
                     } => {
-                        if !legacy && !self.may_write_task(actor, owner) {
+                        if !legacy && !(self.may_write_task(actor, owner) || host_close) {
                             Err(format!("{actor} does not own the task and is not its lead"))
                         } else {
                             let owned = |sub| TaskPhase::Owned {
@@ -4195,8 +4292,9 @@ impl State {
                     } => {
                         if let Some(outcome) = outcome {
                             // The last owner's late finish still lands (its pane may have closed
-                            // first); nobody outside its lead chain closes the work it left.
-                            if !legacy && !self.may_write_task(actor, last_owner) {
+                            // first); nobody outside its lead chain closes the work it left —
+                            // but the host that serves its repository.
+                            if !legacy && !(self.may_write_task(actor, last_owner) || host_close) {
                                 Err(format!("{actor} did not own the task and is not its lead"))
                             } else {
                                 Ok(TaskPhase::Finished {
@@ -4615,6 +4713,60 @@ impl State {
             .map(|(id, _)| id.as_str())
     }
 
+    /// Whether `id` names the root: `coordinator`, or an agent holding the root role.
+    pub fn is_root(&self, id: &str) -> bool {
+        id == COORDINATOR
+            || self
+                .roles
+                .get(id)
+                .is_some_and(|r| r.level == Level::RootCoordinator)
+    }
+
+    /// `id`'s lead when that is a declared lead below the root (domain or implementation lead)
+    /// that is up and can read: not stopped on its account, not parked on a limit. What owns
+    /// `id`'s reports and PRs instead of the root (#803); `None` leaves them the root's.
+    pub fn reporting_lead(&self, id: &str, now: DateTime<Utc>) -> Option<String> {
+        self.tree_lead(id).filter(|l| {
+            l != id
+                && !self.is_root(l)
+                && self.agents.contains_key(l)
+                && self.roles.get(l).is_some_and(|r| {
+                    matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                })
+                && !self.stopped_on_account(l)
+                && !crate::stuck::limited(self, l, now)
+        })
+    }
+
+    /// Where a report `from` an agent to the root goes instead (#803): to its `reporting_lead`.
+    /// Only reports and calm kinds move; a `BLOCKED`, an `ASK`, a `QUESTION` or an `ANSWER`
+    /// stays the root's. So does a reply: the root told `from` something since `from`'s last
+    /// report, or told it something under the same `reference` (a tell is kept a day after it
+    /// is read).
+    pub fn lead_route(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        reference: &str,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let report = DIGEST_CALM_KINDS.contains(&kind) || kind == "READY";
+        if !report || !self.is_root(to) || self.is_root(from) {
+            return None;
+        }
+        let last = self.reports.get(from).map(|r| r.since);
+        let asked = self.mail.values().map(|m| &m.msg).any(|m| {
+            self.is_root(&m.from)
+                && self.recipient(&m.to) == Some(from)
+                && (last.is_none_or(|l| m.since > l) || m.reference == reference)
+        });
+        if asked {
+            return None;
+        }
+        self.reporting_lead(from, now)
+    }
+
     /// The agent a `msg.sent` to `to` goes to now: `coordinator` is the role's current holder.
     pub fn recipient<'a>(&'a self, to: &'a str) -> Option<&'a str> {
         match to {
@@ -4627,7 +4779,7 @@ impl State {
     /// (`spawn::lead_of`, which falls back to `coordinator`). A requester pane that is
     /// itself outside the fleet — an agent id with no role and no spawn — acts for the
     /// coordinator: the spawn joins the tree under it.
-    fn tree_lead(&self, id: &str) -> Option<String> {
+    pub(crate) fn tree_lead(&self, id: &str) -> Option<String> {
         if let Some(l) = self.roles.get(id).and_then(|r| r.lead.as_deref()) {
             return Some(l.to_string());
         }
@@ -7548,7 +7700,7 @@ impl State {
                             r.answer(&e.actor.id, d, respawned) && r.removed()
                         });
                 if release {
-                    self.release_tasks_of(&d.agent, ts);
+                    self.release_tasks_of(&d.agent, ts, true);
                     let keys: Vec<String> = self
                         .proofs
                         .iter()
@@ -8414,7 +8566,9 @@ impl State {
     /// survives the pane, and the lead comes back under the same id.
     fn release_tasks_of_gone(&mut self, agent: &str, at: DateTime<Utc>) {
         if !self.lead_task_owner(agent) {
-            self.release_tasks_of(agent, at);
+            // An `agent.down` — even `gone from herdr` — is a listing gap the agent may come
+            // back from: its tasks orphan, none of them ends (#785).
+            self.release_tasks_of(agent, at, false);
         }
     }
 
@@ -8424,22 +8578,31 @@ impl State {
         respawned(&self.spawns, agent, since)
     }
 
-    /// Release every open task `agent` owns and resolve the blockers open on those tasks.
-    fn release_tasks_of(&mut self, agent: &str, at: DateTime<Utc>) {
+    /// Release every open task `agent` owns or last owned and resolve the blockers open on
+    /// the tasks that changed. `gone` is the difference between a retire and a down: a retire
+    /// ends a task that names no GitHub record — with the record gone from the question there
+    /// is nothing left to wait on — while a down orphans it like the rest (#785).
+    fn release_tasks_of(&mut self, agent: &str, at: DateTime<Utc>, gone: bool) {
         let releases: Vec<(String, TaskPhase)> = self
             .tasks
             .iter()
-            .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(agent))
+            .filter(|(_, t)| !t.state().is_terminal() && t.owner_or_last_owner() == Some(agent))
             .filter_map(|(id, t)| {
-                self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at))
+                let record = crate::chores::names_record(id, t.url.as_deref()) || !gone;
+                self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at, record))
                     .ok()
+                    .filter(|next| *next != t.phase)
                     .map(|phase| (id.clone(), phase))
             })
             .collect();
         let released: BTreeSet<String> = releases.iter().map(|(id, _)| id.clone()).collect();
         for (id, phase) in releases {
             if let Some(t) = self.tasks.get_mut(&id) {
+                let before = t.state();
                 t.phase = phase;
+                if t.state() != before {
+                    t.since = at;
+                }
             }
         }
         if !released.is_empty() {
@@ -15412,8 +15575,9 @@ mod tests {
         assert_eq!(ids, vec!["i1", "r1"]);
     }
 
+    /// #803: a tell its own ring already showed is not shown a second time in a digest.
     #[test]
-    fn a_relayed_tell_already_unread_joins_the_digest_instead_of_ringing_again() {
+    fn a_relayed_tell_already_rung_stays_out_of_the_digest() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         // Alone it is never wrapped (#456): it rings as itself.
@@ -15441,14 +15605,147 @@ mod tests {
             id,
             crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(2), 1),
         );
-        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        let (ids, digest) = plan.digest.expect("the unread relay batches");
-        assert_eq!(ids, vec!["u0", "u1"]);
-        assert!(
-            digest.text.starts_with("2 relayed tells:"),
-            "{}",
-            digest.text
+        let (id, m) = relay(
+            "n1",
+            "agent:h/s/worker",
+            "INFO",
+            "not rung yet",
+            now - chrono::Duration::minutes(3),
         );
+        s.mail.insert(id, crate::tell::Mail::sent(m));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        // n1 alone is not wrapped (#456); u1 was rung lately and stays out (#803).
+        assert!(plan.digest.is_none(), "{plan:?}");
+        assert!(!plan.held.contains("u1"));
+        // Due its retransmit (5 min after its first ring), it rides in the digest instead.
+        let plan = s.tell_digest(
+            "h",
+            now + chrono::Duration::minutes(4),
+            chrono::Duration::seconds(120),
+        );
+        let (ids, _) = plan.digest.expect("all three");
+        assert_eq!(ids, vec!["n1", "u0", "u1"]);
+    }
+
+    /// #803: an agent under a domain lead reports to it; the root keeps a BLOCKED, and an
+    /// agent the root leads, or a lead that is down, changes nothing.
+    #[test]
+    fn a_tell_to_the_root_from_a_domain_leads_agent_goes_to_that_lead() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let (root, lead, a, b) = (
+            "agent:h/s/root",
+            "agent:h/s/lead",
+            "agent:h/s/a",
+            "agent:h/s/b",
+        );
+        for id in [lead, a, b] {
+            s.agents.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "host": "h", "state": "idle", "since": now
+                }))
+                .unwrap(),
+            );
+        }
+        let role = |level, lead: Option<&str>| Role {
+            level,
+            lead: lead.map(str::to_string),
+            domain: None,
+            by: "x".into(),
+            since: now,
+        };
+        s.roles
+            .insert(lead.into(), role(Level::DomainLead, Some(root)));
+        s.roles
+            .insert(a.into(), role(Level::Implementer, Some(lead)));
+        s.roles
+            .insert(b.into(), role(Level::Implementer, Some(root)));
+        let route = |s: &State, from: &str, to: &str, kind: &str| {
+            s.lead_route(from, to, kind, "o/r#1", now)
+        };
+        assert_eq!(route(&s, a, COORDINATOR, "DONE"), Some(lead.into()));
+        assert_eq!(route(&s, a, root, "READY"), Some(lead.into()));
+        for kind in ["BLOCKED", "ASK", "QUESTION", "ANSWER"] {
+            assert_eq!(
+                route(&s, a, COORDINATOR, kind),
+                None,
+                "{kind} stays the root's"
+            );
+        }
+        assert_eq!(route(&s, a, lead, "DONE"), None, "not to the root");
+        assert_eq!(route(&s, b, COORDINATOR, "DONE"), None, "the root leads it");
+        assert_eq!(route(&s, lead, COORDINATOR, "DONE"), None);
+        assert_eq!(route(&s, "host:h", COORDINATOR, "DONE"), None, "a host");
+        assert_eq!(route(&s, "human:k", COORDINATOR, "DONE"), None, "a person");
+        // A lead that cannot read keeps nothing: parked on a rate limit, the root has it.
+        s.episodes.insert(
+            lead.into(),
+            Stop {
+                cause: EpisodeCause::RateLimit {
+                    until: Some(now + chrono::Duration::hours(1)),
+                },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: now,
+                session: String::new(),
+            },
+        );
+        assert_eq!(route(&s, a, COORDINATOR, "DONE"), None, "lead limited");
+        s.episodes.clear();
+        // A reply to the root stays the root's: it asked since a's last report, or on that ref.
+        s.reports.insert(
+            a.into(),
+            Report {
+                kind: "OPEN".into(),
+                reference: "o/r#1".into(),
+                text: "pr".into(),
+                since: now - chrono::Duration::minutes(30),
+            },
+        );
+        let ask = |ref_: &str, since| {
+            crate::tell::Mail::sent(Msg {
+                from: root.into(),
+                to: a.into(),
+                kind: "ASK".into(),
+                reference: ref_.into(),
+                text: "status?".into(),
+                since,
+            })
+        };
+        s.mail.insert(
+            "q1".into(),
+            ask("o/r#9", now - chrono::Duration::minutes(5)),
+        );
+        assert_eq!(
+            route(&s, a, COORDINATOR, "REPORT"),
+            None,
+            "asked since its report"
+        );
+        s.mail
+            .insert("q1".into(), ask("o/r#9", now - chrono::Duration::hours(1)));
+        assert_eq!(
+            route(&s, a, COORDINATOR, "REPORT"),
+            Some(lead.into()),
+            "an old ask"
+        );
+        s.mail
+            .insert("q1".into(), ask("o/r#1", now - chrono::Duration::hours(1)));
+        assert_eq!(route(&s, a, COORDINATOR, "REPORT"), None, "the same ref");
+        s.mail.clear();
+        // An implementer is no lead: the helper it spawned reports to the root.
+        s.roles
+            .insert(lead.into(), role(Level::Implementer, Some(root)));
+        assert_eq!(
+            route(&s, a, COORDINATOR, "DONE"),
+            None,
+            "not a declared lead"
+        );
+        s.roles
+            .insert(lead.into(), role(Level::DomainLead, Some(root)));
+        s.agents.remove(lead);
+        assert_eq!(route(&s, a, COORDINATOR, "DONE"), None, "lead down");
     }
 
     #[test]
@@ -17237,6 +17534,7 @@ mod tests {
             "failed",
             "canceled",
             "owner-ended",
+            "owner-ended-bare",
         ];
         // Rows are the phases above, columns the moves, each written by the owner naming the
         // current attempt (a reclaim names the terminal state), with no handoff in the context.
@@ -17254,6 +17552,7 @@ mod tests {
                 "finished/failed",
                 "finished/canceled",
                 "queued",
+                "queued",
             ],
             [
                 "-",
@@ -17265,6 +17564,7 @@ mod tests {
                 "finished/failed",
                 "finished/canceled",
                 "orphaned/input-required",
+                "finished/canceled",
             ],
             [
                 "owned/input-required",
@@ -17276,6 +17576,7 @@ mod tests {
                 "finished/failed",
                 "finished/canceled",
                 "orphaned/input-required",
+                "finished/canceled",
             ],
             [
                 "owned/working",
@@ -17286,6 +17587,7 @@ mod tests {
                 "-",
                 "-",
                 "-",
+                "finished/completed",
                 "finished/completed",
             ],
         ];
@@ -17306,12 +17608,12 @@ mod tests {
             for (col, mv) in moves.iter().enumerate() {
                 let state = |state| Known::TaskState(TaskStateChanged { state });
                 let body = match *mv {
-                    "owner-ended" => {
+                    "owner-ended" | "owner-ended-bare" => {
                         for strict in [false, true] {
                             assert_eq!(
                                 shape(s.next_task_mode(
                                     phase,
-                                    TaskMove::OwnerEnded(owner, at),
+                                    TaskMove::OwnerEnded(owner, at, *mv == "owner-ended"),
                                     strict
                                 )),
                                 table[row][col],
@@ -17602,6 +17904,161 @@ mod tests {
             schema["properties"]["state"].get("enum").is_some(),
             "the compatibility state schema must not reference a definition Task does not have"
         );
+    }
+
+    /// `host` reports it serves `repos` (`owner/name` slugs, as `host.health` carries them).
+    fn host_serves(s: &mut State, host: &str, repos: &[&str]) {
+        s.hosts.insert(
+            host.into(),
+            serde_json::from_value(serde_json::json!({
+                "disk_free": 0, "disk_total": 0, "agents": 0,
+                "ts": Utc::now(), "repos": repos,
+            }))
+            .unwrap(),
+        );
+    }
+
+    /// A host ends an open task of a repository it serves when GitHub, the record, says the
+    /// work is over: `completed` and `canceled` only, and only its own repositories' tasks.
+    #[test]
+    fn a_serving_host_closes_an_owned_task_of_its_repo() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = assign_ev(a, a).into_event();
+        s.apply(&assigned);
+        let host_write = |state| {
+            by("host:h", Known::TaskState(TaskStateChanged { state }))
+                .task("task:p/1")
+                .re(&assigned.id)
+        };
+        for (state, ok) in [
+            (TaskState::Completed, true),
+            (TaskState::Canceled, true),
+            (TaskState::Failed, false),
+            (TaskState::Working, false),
+        ] {
+            let e = host_write(state).into_event();
+            assert_eq!(
+                s.refuses_task_event(&e).is_none(),
+                ok,
+                "{state:?} by a serving host"
+            );
+        }
+        s.apply(&host_write(TaskState::Completed).into_event());
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert_eq!(s.tasks["task:p/1"].owner_or_finisher(), Some(a));
+    }
+
+    #[test]
+    fn a_serving_host_closes_an_orphaned_task_of_its_repo() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        s.apply(&assigned);
+        s.apply(&release);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task("task:p/1")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_none());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/1"].owner_or_finisher(), Some(a));
+    }
+
+    #[test]
+    fn a_host_of_another_repo_cannot_close_the_task() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/q"]);
+        let assigned = assign_ev(a, a).into_event();
+        s.apply(&assigned);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task("task:p/1")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_some());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_serving_host_closes_a_task_whose_url_its_repo_records() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: a.into(),
+            },
+            "x",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }),
+        )
+        .task("task:x/review-fix")
+        .into_event();
+        s.apply(&assigned);
+        let t = s.tasks.get_mut("task:x/review-fix").unwrap();
+        t.url = Some("https://github.com/o/p/pull/7".into());
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task("task:x/review-fix")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_none());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:x/review-fix"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_serving_host_does_not_close_a_task_the_record_does_not_name() {
+        // A bare task is nobody's record to end: matching the project's name is not enough.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: a.into(),
+            lead: None,
+        }))
+        .task("task:p/fix")
+        .into_event();
+        s.apply(&assigned);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task("task:p/fix")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_some());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Working);
     }
 
     #[test]
@@ -18257,6 +18714,374 @@ mod tests {
             s.orphaned_tasks().is_empty(),
             "a submitted task that never had an owner is queued work, not orphaned"
         );
+    }
+
+    #[test]
+    fn a_down_orphans_what_only_a_retire_ends() {
+        // #785: GitHub is the record — a record's task waits for its close as an orphan. A
+        // down is a gap the agent may come back from: every task waits. A retire ends the
+        // bare ones.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        s.apply(&assign("task:p/1"));
+        s.apply(&assign("task:p/fix"));
+        s.apply(&assign("task:x/review"));
+        s.tasks.get_mut("task:x/review").unwrap().url =
+            Some("https://github.com/o/p/issues/7".into());
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: Some("gone from herdr".into()),
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        for id in ["task:p/1", "task:p/fix", "task:x/review"] {
+            assert!(
+                matches!(s.tasks[id].phase, TaskPhase::Orphaned { .. }),
+                "{id} orphans on a down, record or not"
+            );
+        }
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: a.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        assert!(
+            matches!(
+                s.tasks["task:p/fix"].phase,
+                TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    ..
+                }
+            ),
+            "a bare task ends canceled with the retire"
+        );
+        assert!(
+            matches!(s.tasks["task:p/1"].phase, TaskPhase::Orphaned { .. }),
+            "an issue task still waits on its record"
+        );
+        assert!(
+            matches!(s.tasks["task:x/review"].phase, TaskPhase::Orphaned { .. }),
+            "a url-named record keeps the task waiting too"
+        );
+        assert_eq!(
+            s.tasks["task:p/fix"].owner_or_last_owner(),
+            Some(a),
+            "the close remembers who it ended with"
+        );
+    }
+
+    #[test]
+    fn a_bare_task_waited_through_a_down_reopens_when_the_owner_comes_back() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assigned = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&assigned);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: Some("gone from herdr".into()),
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Working,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let reclaim = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&reclaim);
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Owned { .. }
+        ));
+        s.apply(
+            &task_ev(
+                a,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task("task:p/fix")
+            .re(&reclaim.id)
+            .into_event(),
+        );
+        assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_released_bare_task_still_ends_with_its_owner() {
+        // Already orphaned when the owner retires is still bare: nothing to wait on (#785).
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        let bare = assign("task:p/fix");
+        let issue = assign("task:p/2");
+        s.apply(&bare);
+        s.apply(&issue);
+        for t in [&bare, &issue] {
+            s.apply(
+                &agent_ev(Known::TaskUnassigned(TaskUnassigned { reason: None }))
+                    .task(t.task.clone().unwrap())
+                    .re(&t.id)
+                    .into_event(),
+            );
+        }
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: a.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        assert!(
+            matches!(
+                s.tasks["task:p/fix"].phase,
+                TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    ..
+                }
+            ),
+            "a released bare task ends with its last owner's retire"
+        );
+        assert!(
+            matches!(s.tasks["task:p/2"].phase, TaskPhase::Orphaned { .. }),
+            "a record still waits on its close"
+        );
+    }
+
+    #[test]
+    fn an_owner_ended_bare_task_reopens_naming_the_assignment() {
+        // No closing `task.state` exists to name: the reclaim names the ended assignment.
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assigned = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&assigned);
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: a.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        let claim = |re: Option<&str>| {
+            let mut e = assign_ev(b, b).task("task:p/fix");
+            if let Some(re) = re {
+                e = e.re(re);
+            }
+            e.into_event()
+        };
+        assert_eq!(
+            s.refuses_task_event(&claim(None)).as_deref(),
+            Some("the reclaim must name the terminal state it reopens")
+        );
+        assert_eq!(s.refuses_task_event(&claim(Some(&assigned.id))), None);
+    }
+
+    #[test]
+    fn a_retire_ends_the_retiring_agents_bare_tasks() {
+        let b = "agent:h/s/b";
+        let mut s = State::default();
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        s.apply(&assign("task:p/3"));
+        s.apply(&assign("task:p/fix"));
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: b.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: b.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.tasks["task:p/3"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Finished {
+                outcome: TaskOutcome::Canceled,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -20263,6 +21088,49 @@ mod tests {
         assert_eq!(h.machine.as_ref().map(|m| m.cores), Some(8));
         assert_eq!(h.disk_breakdown(1), vec!["/u/big 0.0 GB".to_string()]);
         assert_eq!(h.repos, vec!["o/r".to_string()]);
+    }
+
+    /// #803: a report rerouted to a lead and unread there after its rings goes to the root,
+    /// not a day later; a plain tell rung as often does not.
+    #[test]
+    fn a_rerouted_report_unread_by_the_lead_goes_to_the_root_after_its_rings() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/lead".into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "h", "state": "idle", "since": now
+            }))
+            .unwrap(),
+        );
+        let msg = |text: String| Msg {
+            from: "agent:h/s/a".into(),
+            to: "agent:h/s/lead".into(),
+            kind: "DONE".into(),
+            reference: "o/r#1".into(),
+            text,
+            since: now - chrono::Duration::minutes(30),
+        };
+        let rerouted = msg(format!("merged {REROUTED}"));
+        let rung = |m: &Msg, ago: i64, rings: u32| {
+            crate::tell::Mail::delivered(m.clone(), now - chrono::Duration::minutes(ago), rings)
+        };
+        s.mail.insert("r1".into(), rung(&rerouted, 11, 1));
+        assert!(s.dead_letters("h", now).is_empty(), "one ring");
+        s.mail.insert("r1".into(), rung(&rerouted, 9, 2));
+        assert!(s.dead_letters("h", now).is_empty(), "inside its wait");
+        s.mail.insert("r1".into(), rung(&rerouted, 11, 2));
+        let got = s.dead_letters("h", now);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1.to, COORDINATOR);
+        assert!(
+            got[0].1.text.starts_with("[unread by the lead"),
+            "{}",
+            got[0].1.text
+        );
+        s.mail
+            .insert("r1".into(), rung(&msg("merged".into()), 11, 2));
+        assert!(s.dead_letters("h", now).is_empty(), "not rerouted");
     }
 
     #[test]

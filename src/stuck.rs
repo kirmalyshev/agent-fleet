@@ -741,9 +741,14 @@ pub(crate) fn codex_screen(
 /// 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice with no time is re-checked,
 /// never held for good).
 pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
-    stop.cause.until().unwrap_or_else(|| {
-        stop.since
-            + if matches!(stop.cause, crate::state::EpisodeCause::RateLimit { .. }) {
+    reset_of(stop.cause, stop.since)
+}
+
+/// When a limit `cause` stopped at `since` lifts, as `recorded_reset`.
+fn reset_of(cause: crate::state::EpisodeCause, since: DateTime<Utc>) -> DateTime<Utc> {
+    cause.until().unwrap_or_else(|| {
+        since
+            + if matches!(cause, crate::state::EpisodeCause::RateLimit { .. }) {
                 RL_DEFAULT
             } else {
                 QUOTA_WAIT
@@ -2070,6 +2075,44 @@ pub(crate) fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
         a.kind
             .as_deref()
             .is_some_and(|k| crate::spawn::quota_block_reason(s, &a.host, k, now).is_some())
+    })
+}
+
+/// The longest a limit's reset mutes an agent's rings, whatever reset it names.
+pub const LIMIT_CAP: Duration = Duration::hours(24);
+
+/// Whether a rate limit or an exhausted quota that has not reset yet holds `id` (#808): what
+/// the idle, slow and stall rings skip, since nothing is to be done until it lifts. Its own
+/// stop (the record or the program's signal) until its reset, a reset it does not name being
+/// `RL_DEFAULT` or `QUOTA_WAIT` after it and none past `LIMIT_CAP`, so no stop holds for good;
+/// and, while it is not working, for devin its host's shared rate limit (the devin path of
+/// `quota_block_reason`), else its account's quota out on its host since before it idled
+/// (`stopped_by_outage`). Not the rest of the spawn gate, which also refuses agy for a stale
+/// report or a low bucket.
+pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    use crate::state::EpisodeCause as C;
+    // A reset misread days ahead (a weekly one) mutes for at most `LIMIT_CAP`.
+    let holds = |c: C, since: DateTime<Utc>| {
+        matches!(c, C::RateLimit { .. } | C::Quota { .. })
+            && reset_of(c, since).min(since + LIMIT_CAP) > now
+    };
+    let own = s.episodes.get(id).is_some_and(|e| {
+        holds(e.cause, e.since) || e.program.as_ref().is_some_and(|p| holds(p.cause, p.since))
+    });
+    // The host's account only for an agent not working, idle since the outage began: one still
+    // at work is not held by it, and its HUNG or STALLED must still page.
+    own || s.agents.get(id).is_some_and(|a| {
+        a.state != crate::event::AgentState::Working
+            && match a.kind.as_deref() {
+                Some("devin") => {
+                    crate::spawn::quota_block_reason(s, &a.host, "devin", now).is_some()
+                }
+                Some(k) => s
+                    .quotas
+                    .get(&format!("{}:{k}", a.host))
+                    .is_some_and(|q| q.stopped_by_outage(a.since, now)),
+                None => false,
+            }
     })
 }
 

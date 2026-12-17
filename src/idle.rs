@@ -173,6 +173,11 @@ pub fn due(
         if held.is_none() && s.stopped_on_account(id) {
             continue;
         }
+        // Parked on a rate limit or an exhausted quota that has not reset: nothing to do until
+        // it lifts, and retiring only loses the context (#808). The ladder resumes after.
+        if held.is_none() && crate::stuck::limited(s, id, now) {
+            continue;
+        }
         // A standing lead idles on purpose: asked once since it came up, and never "retire?".
         if is_lead && held.is_none() && s.idle.get(id).is_some_and(|e| e.asked_once) {
             continue;
@@ -180,8 +185,8 @@ pub fn due(
         // A wait that does not change is not news: the same HELD text backs off, 2x, 4x, 8x the
         // base gap, up to `HELD_CAP`. New text, or the agent working, starts over.
         let ring = s.idle.get(id).map(|e| e.ring());
-        // One IDLE per idle episode (#456): the ring stands until the agent works or changes
-        // state. A declared wait (HELD) keeps its backed-off reminder.
+        // The same agent idle in the same state is asked once (#803): the ring resets when it
+        // works or changes state, and then it may be asked again.
         if held.is_none() && matches!(ring, Some(Ring::Idle { .. })) {
             continue;
         }
@@ -312,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_idle_past_stale_min_rings_its_lead_once_per_episode() {
+    fn an_agent_idle_past_stale_min_rings_its_lead_then_every_twice_that() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         assert!(acts(&s, 19, Config::default()).is_empty());
@@ -322,16 +327,92 @@ mod tests {
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
         assert!(text.contains("retire?") && text.starts_with("a "), "{text}");
-        // Rung at +20: never again in this idle episode (#456), however long it lasts.
+        // #803: rung at +20, the same idle stretch is not rung again; after it works, it is.
         rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         assert!(acts(&s, 60, Config::default()).is_empty());
-        assert!(acts(&s, 12 * 60, Config::default()).is_empty());
-        // It works (or changes state): a new episode, rung once more.
+        assert!(acts(&s, 600, Config::default()).is_empty());
         s.idle
             .get_mut("agent:h/s/a")
             .unwrap()
             .apply(RingEvent::Reset, false);
-        assert_eq!(acts(&s, 12 * 60, Config::default()).len(), 1);
+        assert_eq!(acts(&s, 600, Config::default()).len(), 1);
+    }
+
+    /// #808: parked on a rate limit that has not lifted, an idle agent is not rung IDLE; once
+    /// `until` passes and it still idles, it is.
+    #[test]
+    fn an_agent_parked_on_a_rate_limit_is_rung_only_after_it_lifts() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        for cause in [
+            crate::state::EpisodeCause::RateLimit {
+                until: Some(t0() + Duration::hours(5)),
+            },
+            crate::state::EpisodeCause::Quota {
+                until: Some(t0() + Duration::hours(5)),
+            },
+        ] {
+            s.episodes.insert(
+                "agent:h/s/a".into(),
+                crate::state::Stop {
+                    cause,
+                    detail: String::new(),
+                    program: None,
+                    recorded: true,
+                    since: t0(),
+                    session: String::new(),
+                },
+            );
+            assert!(acts(&s, 30, Config::default()).is_empty(), "{cause:?}");
+            assert!(acts(&s, 299, Config::default()).is_empty(), "{cause:?}");
+            assert_eq!(acts(&s, 301, Config::default()).len(), 1, "{cause:?}");
+        }
+    }
+
+    /// #803: a reset misread days ahead mutes for at most `LIMIT_CAP`.
+    #[test]
+    fn a_limit_named_days_ahead_mutes_for_a_day_at_most() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Quota {
+                    until: Some(t0() + Duration::days(5)),
+                },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: t0(),
+                session: String::new(),
+            },
+        );
+        assert!(acts(&s, 24 * 60 - 1, Config::default()).is_empty());
+        assert_eq!(acts(&s, 24 * 60 + 1, Config::default()).len(), 1);
+    }
+
+    /// #808: a quota stop with no reset named holds for `QUOTA_WAIT`, never for good; and the
+    /// spawn gate's stricter agy rules (no fresh quota report) do not silence an agy agent.
+    #[test]
+    fn a_quota_stop_with_no_reset_lifts_after_quota_wait_and_agy_is_not_the_spawn_gate() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Quota { until: None },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: t0(),
+                session: String::new(),
+            },
+        );
+        assert!(acts(&s, 29, Config::default()).is_empty());
+        assert_eq!(acts(&s, 31, Config::default()).len(), 1);
+        s.episodes.clear();
+        s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
+        assert_eq!(acts(&s, 30, Config::default()).len(), 1, "no quota report");
     }
 
     /// #460: an agent stopped by a login or billing problem is not finished: no "retire?"
@@ -1120,7 +1201,9 @@ mod tests {
             ..Config::default()
         };
         assert!(acts(&s, 0, zero.clone()).is_empty());
-        assert_eq!(acts(&s, 1, zero).len(), 1);
+        assert_eq!(acts(&s, 1, zero.clone()).len(), 1);
+        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(1));
+        assert!(acts(&s, 7, zero).is_empty(), "rung once this stretch");
     }
 
     #[test]

@@ -894,7 +894,7 @@ fn missing_tasks(
     s: &State,
     host: &str,
     session: &str,
-) -> Vec<(String, String, TaskAssigned, String)> {
+) -> Vec<(String, String, Option<String>, TaskAssigned, String)> {
     use crate::pr_lifecycle::{PrLifecycle, ReviewState};
     let mut out = Vec::new();
     for (key, lifecycle) in &s.prs {
@@ -938,6 +938,7 @@ fn missing_tasks(
         out.push((
             task.clone(),
             title,
+            Some(format!("https://github.com/{slug}/pull/{pr}")),
             assigned,
             task_project(&spawn.request.repo).to_string(),
         ));
@@ -1127,7 +1128,8 @@ pub async fn serve(
             .publish(
                 ev(Known::TaskCreated(TaskCreated {
                     title: w.title.clone(),
-                    url: None,
+                    // The pull request is the task's record: its close ends the review (#785).
+                    url: Some(format!("https://github.com/{}/pull/{}", w.repo, w.pr)),
                 }))
                 .task(&w.task),
             )
@@ -1149,11 +1151,12 @@ pub async fn serve(
             );
         }
     }
-    for (task, title, assigned, project) in missing_tasks(state, &host.cfg.host, &host.cfg.session)
+    for (task, title, url, assigned, project) in
+        missing_tasks(state, &host.cfg.host, &host.cfg.session)
     {
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let ok = host
-            .publish(ev(Known::TaskCreated(TaskCreated { title, url: None })).task(&task))
+            .publish(ev(Known::TaskCreated(TaskCreated { title, url })).task(&task))
             .await
             && host
                 .publish(ev(Known::TaskAssigned(assigned)).task(&task))
@@ -1989,7 +1992,7 @@ mod tests {
         };
         s.apply(&host_ev(Known::TaskCreated(TaskCreated {
             title: w.title.clone(),
-            url: None,
+            url: Some(format!("https://github.com/{}/pull/{}", w.repo, w.pr)),
         })));
         assert!(
             missing_tasks(&s, "h", "s").is_empty(),

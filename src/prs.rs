@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::state::State;
 
-/// An open PR, as `gh pr list --json number,title,headRefName,headRefOid,isDraft,url,mergeable,
+/// An open PR, as `gh pr list --json number,title,headRefName,isDraft,url,mergeable,
 /// statusCheckRollup` gives it.
 #[derive(Debug, Deserialize)]
 pub struct OpenPr {
@@ -17,8 +17,6 @@ pub struct OpenPr {
     pub title: String,
     #[serde(rename = "headRefName")]
     pub branch: String,
-    #[serde(rename = "headRefOid")]
-    pub head: String,
     #[serde(rename = "isDraft")]
     pub draft: bool,
     pub url: String,
@@ -122,7 +120,7 @@ pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
     ])
     .args([
         "--json",
-        "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup",
+        "number,title,headRefName,isDraft,url,mergeable,statusCheckRollup",
     ]);
     if mine {
         c.args(["--author", "@me"]);

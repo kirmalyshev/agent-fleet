@@ -53,6 +53,7 @@ mod update;
 mod watch;
 mod worktree;
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -633,6 +634,15 @@ enum Cmd {
         #[arg(long)]
         apply: bool,
     },
+    /// One-shot #785 migration: end every open task the record already decided — one whose
+    /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
+    /// live host serves — and print the counts of each kind and of what stays. A dry run
+    /// until `--apply`; run it as the root coordinator.
+    Migrate {
+        /// Write the ends it lists instead of only counting them.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races.
     Bench {
         #[arg(long, default_value_t = 1000)]
@@ -819,7 +829,9 @@ enum RepoCmd {
     },
     /// The connected repositories and their checkouts.
     Ls,
-    /// Disconnect a repository; its checkout is left alone.
+    /// Disconnect a repository; its checkout is left alone. Its open tasks end canceled —
+    /// the record is out of this machine's sight — unless another live host still serves it,
+    /// and only what the caller's identity may end (run as the coordinator for all of it).
     Rm { repo: String },
 }
 
@@ -1504,6 +1516,356 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// `repo rm`: the checkout leaves this machine's config, then the repository's open tasks
+/// end — GitHub is the record and the record just left this machine's sight (#785). The
+/// disconnect always stands; the cancels need the hub and an agent identity the task writer
+/// rules accept, and are skipped when another live host still serves the repository.
+async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
+    setup::rm(dir, repo)?;
+    println!("disconnected {repo}");
+    let client = match ctx.client() {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("agent-fleet: no hub ({err:#}); the open tasks of {repo} stay open");
+            return Ok(());
+        }
+    };
+    let flushed = client.flush_spool().await?;
+    if flushed.left > 0 {
+        eprintln!(
+            "agent-fleet: {} earlier writes are still spooled; the open tasks of {repo} stay open",
+            flushed.left
+        );
+        return Ok(());
+    }
+    let state = client
+        .state()
+        .await
+        .context("read the hub's state for the repository's open tasks")?;
+    let ours = ctx.host_name();
+    let still = state.hosts.iter().find(|(name, h)| {
+        name.as_str() != ours
+            && Utc::now() - h.ts < chrono::Duration::minutes(5)
+            && h.repos.iter().any(|r| r == repo)
+    });
+    if let Some((other, _)) = still {
+        println!("{repo} is still served by host {other}; its tasks stay open");
+        return Ok(());
+    }
+    let tasks: Vec<String> = state
+        .tasks
+        .iter()
+        .filter(|(_, t)| {
+            !t.state().is_terminal() && spawn::names_repo(repo, &t.project, t.url.as_deref())
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let me = match ctx.me().await {
+        Ok(me) => me,
+        Err(_) => {
+            eprintln!(
+                "agent-fleet: {} open task(s) of {repo} stay open: rerun as an agent (--as) that may end them, or leave them to a sweep",
+                tasks.len()
+            );
+            return Ok(());
+        }
+    };
+    let mut resolved = 0usize;
+    let mut canceled = 0usize;
+    let mut refused: Vec<String> = Vec::new();
+    for task in &tasks {
+        let project = ctx.project_of(task);
+        let attempt = state.tasks.get(task).and_then(|t| t.attempt());
+        let mut cancel = Envelope::new(
+            me.clone(),
+            project.clone(),
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task(task.clone());
+        if let Some(attempt) = attempt {
+            cancel = cancel.re(attempt);
+        }
+        // Refuse first: nothing changes for a task whose end the fold would not take.
+        if let Some(why) = state.refuses_task_event(&cancel.clone().into_event()) {
+            refused.push(format!("{task}: {why}"));
+            continue;
+        }
+        let mut refusal = None;
+        if let Err(err) = client.write_unspooled(&cancel).await {
+            refusal = Some(format!("{task}: {err:#}"));
+        }
+        // Its open blockers resolve once the cancel stands.
+        if refusal.is_none() {
+            let blockers: Vec<String> = state
+                .blockers
+                .iter()
+                .filter(|(_, b)| b.task.as_deref() == Some(task))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for blocker in blockers {
+                let resolve = Envelope::new(
+                    me.clone(),
+                    project.clone(),
+                    Known::BlockerResolved(BlockerResolved {
+                        note: Some(format!("{repo} disconnected")),
+                    }),
+                )
+                .re(blocker);
+                if let Err(err) = client.write_unspooled(&resolve).await {
+                    refusal = Some(format!("{task}: {err:#}"));
+                    break;
+                }
+                resolved += 1;
+            }
+        }
+        match refusal {
+            Some(why) => refused.push(why),
+            None => canceled += 1,
+        }
+    }
+    println!("canceled {canceled} open tasks of {repo}, resolved {resolved} open blockers");
+    if !refused.is_empty() {
+        eprintln!(
+            "agent-fleet: {}: could not end {} task(s): {}",
+            me.id,
+            refused.len(),
+            refused.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// `migrate`: the one-shot #785 pass over every open task. GitHub is the record: a task
+/// whose record closed ends, a task that names no record ends when its repository is gone
+/// — and every end needs the owner gone for good, retired or remembered no more: live work
+/// and a merely-away owner's task stay, the latter for the host check and the owner to
+/// finish. A dry run lists the buckets;
+/// `--apply` writes the ends as the caller, who must be the root coordinator for the writes
+/// to land.
+async fn migrate_tasks(
+    ctx: &Ctx,
+    gh: &str,
+    apply: bool,
+    cfg_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    let client = ctx.client()?;
+    let flushed = client.flush_spool().await?;
+    if flushed.left > 0 {
+        bail!(
+            "{} earlier writes are still spooled ({}); not migrating from a state they have not reached",
+            flushed.left,
+            flushed
+                .stuck
+                .unwrap_or_else(|| "another process is replaying".into())
+        );
+    }
+    let state = client
+        .state()
+        .await
+        .context("read the hub's state for the migration")?;
+    // The repositories a host's latest report serves — silence is not disconnection — plus
+    // this machine's own fleet.toml. A repository is gone only when no config and no host
+    // ever named it (or it was `repo rm`'d), never because a host went quiet.
+    let mut connected: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for h in state.hosts.values() {
+        for repo in &h.repos {
+            connected.entry(repo.clone()).or_default();
+        }
+    }
+    if let Some(dir) = cfg_dir
+        && let Ok(mine) = setup::registered(dir)
+    {
+        connected.extend(mine);
+    }
+    let mut by_repo: BTreeMap<String, Vec<(String, chores::Record, bool)>> = BTreeMap::new();
+    let mut no_issue: Vec<String> = Vec::new();
+    let mut repo_gone: Vec<String> = Vec::new();
+    let mut stay = 0usize;
+    for (id, t) in &state.tasks {
+        if t.state().is_terminal() {
+            continue;
+        }
+        // Live work stays whatever the record says, and so does the task of an owner
+        // that is merely away — a listing gap is not gone. A task ends only when its
+        // owner is gone for good: presence no longer remembers it, or a `retire.result`
+        // removed it and it is not up again — a kept retire outlives a same-id respawn.
+        let owner_gone = match t.owner_or_last_owner() {
+            Some(owner) => {
+                !state.agents.remembers(owner)
+                    || (!state.agents.contains_key(owner)
+                        && state
+                            .retires
+                            .values()
+                            .any(|r| r.request.agent == owner && r.removed()))
+            }
+            None => t.state() != TaskState::Submitted,
+        };
+        match chores::record_of(id, t.url.as_deref(), &connected) {
+            Some(rec) if connected.contains_key(&rec.repo) => {
+                // The record decides a task nobody holds — a live or merely-away owner's
+                // stay is the host check's to end and to tell about; a bare line or a
+                // repository gone stays the queue's call below.
+                by_repo.entry(rec.repo.clone()).or_default().push((
+                    id.clone(),
+                    rec,
+                    owner_gone || t.owner_or_last_owner().is_none(),
+                ));
+            }
+            Some(_) => {
+                if owner_gone {
+                    repo_gone.push(id.clone());
+                } else {
+                    stay += 1;
+                }
+            }
+            None => {
+                if let Some((p, _)) = spawn::issue_of(id) {
+                    // A record no connected repository resolves: gone, or ambiguous between
+                    // two of the same name — which stays, as it does for the hosts' check.
+                    match connected
+                        .keys()
+                        .filter(|r| spawn::task_project(r) == p)
+                        .count()
+                    {
+                        0 if owner_gone => repo_gone.push(id.clone()),
+                        _ => stay += 1,
+                    }
+                } else if !owner_gone {
+                    stay += 1;
+                } else if !connected
+                    .keys()
+                    .any(|r| spawn::task_project(r) == t.project)
+                {
+                    repo_gone.push(id.clone());
+                } else {
+                    no_issue.push(id.clone());
+                }
+            }
+        }
+    }
+    let mut closed: Vec<(String, TaskState)> = Vec::new();
+    for (repo, want) in by_repo {
+        let recs: Vec<u64> = want.iter().map(|(_, r, _)| r.n).collect();
+        match chores::record_states(gh, &repo, &recs).await {
+            Ok(got) => {
+                for (id, rec, gone) in want {
+                    match got.get(&rec.n) {
+                        // A closed record ends an ownerless task here; one whose owner
+                        // still stands is the host check's to end — and to tell about.
+                        Some(&state) if gone => closed.push((id, state)),
+                        _ => stay += 1,
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("agent-fleet migrate: {repo}: {e:#}; its tasks stay");
+                stay += want.len();
+            }
+        }
+    }
+    let list = |what: &str, tasks: &[String]| {
+        for id in tasks {
+            println!("  {what} {id}");
+        }
+    };
+    for (id, state) in &closed {
+        println!("  closed {id} ({state:?})");
+    }
+    list("no-issue", &no_issue);
+    list("repo-gone", &repo_gone);
+    println!(
+        "closed {}, no-issue {}, repo gone {}, stay {}",
+        closed.len(),
+        no_issue.len(),
+        repo_gone.len(),
+        stay
+    );
+    if !apply {
+        println!("dry run; rerun with --apply to write these ends");
+        return Ok(());
+    }
+    let me = ctx.me().await?;
+    if !state
+        .roles
+        .get(&me.id)
+        .is_some_and(|r| r.level == Level::RootCoordinator)
+    {
+        bail!("run migrate --apply as the root coordinator");
+    }
+    let ends: Vec<(String, TaskState)> = closed
+        .into_iter()
+        .chain(no_issue.into_iter().map(|id| (id, TaskState::Canceled)))
+        .chain(repo_gone.into_iter().map(|id| (id, TaskState::Canceled)))
+        .collect();
+    let mut resolved = 0usize;
+    let mut wrote = 0usize;
+    let mut refused: Vec<String> = Vec::new();
+    for (task, outcome) in &ends {
+        let project = ctx.project_of(task);
+        let attempt = state.tasks.get(task).and_then(|t| t.attempt());
+        let mut end = Envelope::new(
+            me.clone(),
+            project.clone(),
+            Known::TaskState(TaskStateChanged { state: *outcome }),
+        )
+        .task(task.clone());
+        if let Some(attempt) = attempt {
+            end = end.re(attempt);
+        }
+        // Refuse first: nothing changes for a task whose end the fold would not take.
+        if let Some(why) = state.refuses_task_event(&end.clone().into_event()) {
+            refused.push(format!("{task}: {why}"));
+            continue;
+        }
+        let mut refusal = None;
+        if let Err(err) = client.write_unspooled(&end).await {
+            refusal = Some(format!("{task}: {err:#}"));
+        }
+        // Its open blockers resolve once the end stands.
+        if refusal.is_none() {
+            let blockers: Vec<String> = state
+                .blockers
+                .iter()
+                .filter(|(_, b)| b.task.as_deref() == Some(task))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for blocker in blockers {
+                let resolve = Envelope::new(
+                    me.clone(),
+                    project.clone(),
+                    Known::BlockerResolved(BlockerResolved {
+                        note: Some("migrate: task ended".into()),
+                    }),
+                )
+                .re(blocker);
+                if let Err(err) = client.write_unspooled(&resolve).await {
+                    refusal = Some(format!("{task}: {err:#}"));
+                    break;
+                }
+                resolved += 1;
+            }
+        }
+        match refusal {
+            Some(why) => refused.push(why),
+            None => wrote += 1,
+        }
+    }
+    println!("ended {wrote} tasks, resolved {resolved} open blockers");
+    if !refused.is_empty() {
+        bail!(
+            "migrate could not write {} task(s): {}",
+            refused.len(),
+            refused.join("; ")
+        );
+    }
+    Ok(())
+}
+
 /// `tui --all` refuses what pins one hub, token, data or config dir (`pinned`: the env vars for
 /// the last two): each instance uses its own, and a command the screen runs would inherit them and
 /// go to the wrong instance.
@@ -1621,12 +1983,6 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
                 let gone = if co.is_dir() { "" } else { "  (missing)" };
                 println!("{repo:<30} {}{gone}", co.display());
             }
-        }
-        Cmd::Repo {
-            cmd: RepoCmd::Rm { repo },
-        } => {
-            setup::rm(&dir, repo)?;
-            println!("disconnected {repo}");
         }
         _ => unreachable!(),
     }
@@ -2059,7 +2415,13 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } | Cmd::Repo { .. } = &cli.cmd {
+    if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
+        return machine_config(&cli.cmd, &cli.instance);
+    }
+    if let Cmd::Repo {
+        cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
+    } = &cli.cmd
+    {
         return machine_config(&cli.cmd, &cli.instance);
     }
     if let Cmd::Dev { cmd } = &cli.cmd
@@ -2087,8 +2449,18 @@ async fn main() -> Result<()> {
     };
     let now = Utc::now();
     match &ctx.cli.cmd {
-        Cmd::Api { .. } | Cmd::Init | Cmd::Coordinator { cmd: None, .. } | Cmd::Repo { .. } => {
-            unreachable!()
+        Cmd::Api { .. }
+        | Cmd::Init
+        | Cmd::Coordinator { cmd: None, .. }
+        | Cmd::Repo {
+            cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
+        } => unreachable!(),
+        Cmd::Repo {
+            cmd: RepoCmd::Rm { repo },
+        } => {
+            let dir = spawn::machine_dir(&ctx.cli.instance)
+                .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+            repo_rm(&ctx, &dir, repo).await?;
         }
         Cmd::Coordinator {
             cmd: Some(CoordinatorCmd::Rotate { finish }),
@@ -3095,6 +3467,16 @@ async fn main() -> Result<()> {
             } else {
                 print!("{}", ui::doctor(&f));
             }
+        }
+        Cmd::Migrate { apply } => {
+            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            migrate_tasks(
+                &ctx,
+                &gh,
+                *apply,
+                spawn::machine_dir(&ctx.cli.instance).as_deref(),
+            )
+            .await?;
         }
         Cmd::Bench {
             events,
@@ -4801,8 +5183,23 @@ async fn main() -> Result<()> {
             if let Some(note) = &replica {
                 eprintln!("agent-fleet: {note}");
             }
-            let to = tell_to(&state, agent)?;
+            let mut to = tell_to(&state, agent)?;
             let said = text.join(" ");
+            let mut rerouted = false;
+            {
+                // An agent under a domain lead reports to it, not to the root (#803).
+                let me = ctx.me().await?;
+                if let Some(lead) =
+                    state.lead_route(&me.id, &to, kind, reference, chrono::Utc::now())
+                {
+                    rerouted = true;
+                    eprintln!(
+                        "agent-fleet: {kind} goes to your lead {}, not the root (a reply to the root, BLOCKED, ASK, QUESTION and ANSWER still go to the root)",
+                        short(&lead)
+                    );
+                    to = lead;
+                }
+            }
             {
                 let me = ctx.me().await?;
                 if me.kind == event::ActorKind::Agent
@@ -4880,6 +5277,11 @@ async fn main() -> Result<()> {
             if text != said {
                 eprintln!("agent-fleet: sent past unread tells (--force)");
             }
+            let text = if rerouted {
+                format!("{text} {}", state::REROUTED)
+            } else {
+                text
+            };
             let body = MsgSent {
                 to: to.clone(),
                 kind: kind.clone(),
@@ -6492,6 +6894,584 @@ mod tests {
             "a submitted task that never had an owner is queued work: the sweep leaves it"
         );
         assert!(s.blockers.is_empty());
+        server.abort();
+    }
+
+    /// `repo rm`: the checkout leaves the machine's config and the repository's open tasks
+    /// end canceled — issue-named or not, another project's are untouched (#785).
+    #[tokio::test]
+    async fn repo_rm_disconnects_and_cancels_the_repos_open_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("fleet.toml"),
+            "[repos]\n\"o/p\" = \"/checkout/p\"\n",
+        )
+        .unwrap();
+        let seed = Client::new(&base, "tok".into(), data.join("spool"));
+        let actor = |id: &str, kind: ActorKind| Actor {
+            kind,
+            id: id.into(),
+        };
+        let coord = "agent:h/s/coord";
+        seed.write(&Envelope::new(
+            actor(coord, ActorKind::Agent),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: coord.into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        let assign = |task: &str, project: &str| {
+            Envelope::new(
+                actor("agent:h/s/a", ActorKind::Agent),
+                project,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: "agent:h/s/a".into(),
+                    lead: None,
+                }),
+            )
+            .task(task)
+        };
+        seed.write_exclusive(&assign("task:p/1", "p"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/fix", "p"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:q/9", "q"))
+            .await
+            .unwrap();
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            coord.into(),
+            "--project".into(),
+            "p".into(),
+            "repo".into(),
+            "rm".into(),
+            "o/p".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        repo_rm(&ctx, &cfg, "o/p").await.unwrap();
+        assert!(
+            !setup::registered(&cfg).unwrap().contains_key("o/p"),
+            "the checkout left the machine's config"
+        );
+        let s = seed.state().await.unwrap();
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Canceled);
+        assert_eq!(
+            s.tasks["task:q/9"].state(),
+            TaskState::Working,
+            "another repository's task is untouched"
+        );
+        server.abort();
+    }
+
+    /// Another live host still serving the repository keeps its records in sight: `repo rm`
+    /// disconnects this machine but ends none of its tasks.
+    #[tokio::test]
+    async fn repo_rm_leaves_the_tasks_of_a_still_served_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("fleet.toml"),
+            "[repos]\n\"o/p\" = \"/checkout/p\"\n",
+        )
+        .unwrap();
+        let seed = Client::new(&base, "tok".into(), data.join("spool"));
+        let actor = |id: &str, kind: ActorKind| Actor {
+            kind,
+            id: id.into(),
+        };
+        seed.write(&Envelope::new(
+            actor("host:h2", ActorKind::Host),
+            "p",
+            Known::HostHealth(Box::new(HostHealth {
+                host: "h2".into(),
+                disk_free: 0,
+                disk_total: 0,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: vec!["o/p".into()],
+                claude_untrusted: None,
+                stats: None,
+                commit: None,
+                behind_since: None,
+                renames: None,
+            })),
+        ))
+        .await
+        .unwrap();
+        seed.write_exclusive(
+            &Envelope::new(
+                actor("agent:h/s/a", ActorKind::Agent),
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: "agent:h/s/a".into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/1"),
+        )
+        .await
+        .unwrap();
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            "agent:h/s/coord".into(),
+            "--project".into(),
+            "p".into(),
+            "repo".into(),
+            "rm".into(),
+            "o/p".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        repo_rm(&ctx, &cfg, "o/p").await.unwrap();
+        assert!(!setup::registered(&cfg).unwrap().contains_key("o/p"));
+        assert_eq!(
+            seed.state().await.unwrap().tasks["task:p/1"].state(),
+            TaskState::Working,
+            "served elsewhere, the record stays in sight"
+        );
+        server.abort();
+    }
+
+    /// `migrate`: the dry run writes nothing; `--apply` ends what the record decided — a
+    /// closed issue and a merged pull request complete, a bare task whose owner is gone and
+    /// a task of a disconnected repository cancel, the rest stay (#785).
+    #[tokio::test]
+    async fn migrate_ends_what_the_record_decided_and_lists_what_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let gh = dir.path().join("gh");
+        crate::write_script(
+            &gh,
+            concat!(
+                "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
+                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r1\":{\"issueState\":\"OPEN\",\"stateReason\":null},",
+                "\"r2\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r3\":{\"issueState\":\"CLOSED\",\"stateReason\":\"NOT_PLANNED\"},",
+                "\"r4\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r5\":{\"prState\":\"MERGED\"}}}}'\n"
+            ),
+        );
+        let seed = Client::new(&base, "tok".into(), data.join("spool"));
+        let actor = |id: &str, kind: ActorKind| Actor {
+            kind,
+            id: id.into(),
+        };
+        // `o/q` is connected only by this machine's fleet.toml.
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("fleet.toml"), "[repos]\n\"o/q\" = \"/x\"\n").unwrap();
+        let coord = "agent:h/s/coord";
+        seed.write(&Envelope::new(
+            actor(coord, ActorKind::Agent),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: coord.into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        // `o/p` is connected only by `h`'s report — an old one, since a quiet host is not a
+        // repository gone.
+        let mut report = Envelope::new(
+            actor("host:h", ActorKind::Host),
+            "p",
+            Known::HostHealth(Box::new(HostHealth {
+                host: "h".into(),
+                disk_free: 0,
+                disk_total: 0,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: vec!["o/p".into()],
+                claude_untrusted: None,
+                stats: None,
+                commit: None,
+                behind_since: None,
+                renames: None,
+            })),
+        );
+        report.ts = Utc::now() - chrono::Duration::minutes(30);
+        seed.write(&report).await.unwrap();
+        for a in ["agent:h/s/live", "agent:h/s/away"] {
+            seed.write(&Envelope::new(
+                actor("host:h", ActorKind::Host),
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        }
+        // `away` is down but never retired: its tasks stay, whatever the record says.
+        seed.write(&Envelope::new(
+            actor("host:h", ActorKind::Host),
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: "agent:h/s/away".into(),
+                reason: Some("gone from herdr".into()),
+                session: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        // `dead` is gone for good.
+        let req = Envelope::new(
+            actor("agent:h/s/dead", ActorKind::Agent),
+            "p",
+            Known::RetireRequested(RetireRequested {
+                agent: "agent:h/s/dead".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let re = req.id.clone();
+        seed.write(&req).await.unwrap();
+        seed.write(
+            &Envelope::new(
+                actor("host:h", ActorKind::Host),
+                "p",
+                Known::RetireResult(RetireResult {
+                    agent: "agent:h/s/dead".into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re),
+        )
+        .await
+        .unwrap();
+        // `back` retired too, then came up again under the same id: its kept retire must
+        // not read as gone for the work it holds now.
+        let req = Envelope::new(
+            actor("agent:h/s/back", ActorKind::Agent),
+            "p",
+            Known::RetireRequested(RetireRequested {
+                agent: "agent:h/s/back".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let re = req.id.clone();
+        seed.write(&req).await.unwrap();
+        seed.write(
+            &Envelope::new(
+                actor("host:h", ActorKind::Host),
+                "p",
+                Known::RetireResult(RetireResult {
+                    agent: "agent:h/s/back".into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re),
+        )
+        .await
+        .unwrap();
+        seed.write(&Envelope::new(
+            actor("host:h", ActorKind::Host),
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/back".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        let assign = |task: &str, project: &str, owner: &str| {
+            Envelope::new(
+                actor(owner, ActorKind::Agent),
+                project,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: owner.into(),
+                    lead: None,
+                }),
+            )
+            .task(task)
+        };
+        seed.write_exclusive(&assign("task:p/1", "p", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/3", "p", "agent:h/s/live"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/6", "p", "agent:h/s/away"))
+            .await
+            .unwrap();
+        // `vanish` never came up and was never retired: presence remembers nothing of it,
+        // and the day an away record keeps is long past — it is gone for good.
+        seed.write_exclusive(&assign("task:p/8", "p", "agent:h/s/vanish"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/vanish", "p", "agent:h/s/vanish"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/fix", "p", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/live", "p", "agent:h/s/live"))
+            .await
+            .unwrap();
+        seed.write(
+            &Envelope::new(
+                actor("agent:h/s/dead", ActorKind::Agent),
+                "x",
+                Known::TaskCreated(TaskCreated {
+                    title: "review".into(),
+                    url: Some("https://github.com/o/p/pull/7".into()),
+                }),
+            )
+            .task("task:x/1"),
+        )
+        .await
+        .unwrap();
+        seed.write_exclusive(&assign("task:x/1", "x", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:q/2", "q", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:v/7", "v", "agent:h/s/live"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:w/5", "w", "agent:h/s/away"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:z/9", "z", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:y/adhoc", "y", "agent:h/s/live"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/back", "p", "agent:h/s/back"))
+            .await
+            .unwrap();
+        // Queued intent: `p/9` names a record (it decides the task), `p/queued` names
+        // none (the queue drops its own line).
+        for (id, url) in [("task:p/9", None), ("task:p/queued", None::<&str>)] {
+            seed.write(
+                &Envelope::new(
+                    actor(coord, ActorKind::Agent),
+                    "p",
+                    Known::TaskCreated(TaskCreated {
+                        title: "queued".into(),
+                        url: url.map(str::to_string),
+                    }),
+                )
+                .task(id),
+            )
+            .await
+            .unwrap();
+        }
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            coord.into(),
+            "--instance".into(),
+            "m785".into(),
+            "migrate".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        migrate_tasks(&ctx, gh.to_str().unwrap(), false, Some(&cfg))
+            .await
+            .unwrap();
+        let s = seed.state().await.unwrap();
+        for (id, t) in &s.tasks {
+            assert!(!t.state().is_terminal(), "{id}: a dry run ends nothing");
+        }
+        migrate_tasks(&ctx, gh.to_str().unwrap(), true, Some(&cfg))
+            .await
+            .unwrap();
+        let s = seed.state().await.unwrap();
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert_eq!(
+            s.tasks["task:x/1"].state(),
+            TaskState::Completed,
+            "the merged pull request completes its task"
+        );
+        assert_eq!(
+            s.tasks["task:p/8"].state(),
+            TaskState::Canceled,
+            "an owner presence no longer remembers is gone: its record's close ends the task"
+        );
+        assert_eq!(
+            s.tasks["task:p/vanish"].state(),
+            TaskState::Canceled,
+            "a vanished owner's bare task ends with it"
+        );
+        assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:z/9"].state(), TaskState::Canceled);
+        assert_eq!(
+            s.tasks["task:q/2"].state(),
+            TaskState::Completed,
+            "a repo in only the machine's fleet.toml is still connected"
+        );
+        assert_eq!(s.tasks["task:p/3"].state(), TaskState::Working);
+        assert_eq!(
+            s.tasks["task:v/7"].state(),
+            TaskState::Working,
+            "a live owner's task stays in a truly gone repository"
+        );
+        assert_eq!(
+            s.tasks["task:p/6"].state(),
+            TaskState::Working,
+            "a closed record does not end a merely-away owner's task"
+        );
+        assert_eq!(
+            s.tasks["task:w/5"].state(),
+            TaskState::Working,
+            "a gone repository does not end a merely-away owner's task"
+        );
+        assert_eq!(s.tasks["task:p/live"].state(), TaskState::Working);
+        assert_eq!(
+            s.tasks["task:y/adhoc"].state(),
+            TaskState::Working,
+            "live work stays even where the project names no connected repository"
+        );
+        assert_eq!(
+            s.tasks["task:p/9"].state(),
+            TaskState::Completed,
+            "queued intent names a record and the record decides it"
+        );
+        assert_eq!(
+            s.tasks["task:p/queued"].state(),
+            TaskState::Submitted,
+            "queued intent that names no record stays"
+        );
+        assert_eq!(
+            s.tasks["task:p/back"].state(),
+            TaskState::Working,
+            "an owner retired then up again under the same id holds live work"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn migrate_apply_is_the_root_coordinators_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            "agent:h/s/lead".into(),
+            "--instance".into(),
+            "m785".into(),
+            "migrate".into(),
+            "--apply".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        let err = migrate_tasks(&ctx, "true", true, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("root coordinator"),
+            "migrate --apply is the root coordinator's: {err:#}"
+        );
         server.abort();
     }
 

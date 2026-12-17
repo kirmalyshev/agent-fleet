@@ -1482,6 +1482,21 @@ pub fn title_task_id(repo: &str, name: &str) -> String {
     format!("task:{}/{name}", task_project(repo))
 }
 
+/// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the
+/// project names; a slug that is not all digits names work with no issue (#785).
+pub fn issue_of(task: &str) -> Option<(&str, u64)> {
+    let (p, n) = task.strip_prefix("task:")?.split_once('/')?;
+    n.bytes().all(|b| b.is_ascii_digit()).then_some(n)?;
+    n.parse().ok().map(|n| (p, n))
+}
+
+/// Whether the task names the repository: its project is the repository's name, or its url
+/// points into it. The match `repo rm`'s sweep uses (#785).
+pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
+    task_project(repo) == project
+        || url.is_some_and(|u| u.starts_with(&format!("https://github.com/{repo}/")))
+}
+
 /// The task an ok spawn assigns to its agent: the issue's, or a `--title` spawn's own. A handoff
 /// with no issue has none; the replaced agent's task stays where it is.
 pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
@@ -5902,6 +5917,8 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
         // An intentional hold and a resource wait are no stall, and an agent stopped on its
         // account waits on a login (#460): no push, no escalation. Its ACCOUNT notice says so.
         let suppressed = state.stopped_on_account(id)
+            // Parked on a rate limit or quota that has not lifted: nothing to page (#808).
+            || crate::stuck::limited(state, id, now)
             || cause
                 .as_ref()
                 .is_some_and(|(c, _)| matches!(c.kind, StuckCause::Held | StuckCause::Resource));
@@ -6114,6 +6131,22 @@ pub async fn spawn_loop(host: Arc<Host>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_task_names_its_repo_by_project_or_url_never_by_prefix() {
+        // #785: `repo rm`'s sweep — the project match is the repository's name exactly, the
+        // url match needs the path boundary so `o/app` does not take `o/app-x`'s tasks.
+        let n = super::names_repo;
+        assert!(n("o/app", "app", None));
+        assert!(n("o/app", "p", Some("https://github.com/o/app/issues/3")));
+        assert!(!n("o/app", "app-x", None), "a name is not a prefix");
+        assert!(
+            !n("o/app", "p", Some("https://github.com/o/app-x/issues/3")),
+            "a url match needs the /"
+        );
+        assert!(!n("o/app", "p", Some("https://gitlab.com/o/app/issues/3")));
+        assert!(!n("o/app", "p", None));
+    }
+
     #[test]
     fn a_name_herdr_would_refuse_is_refused_with_the_rule_and_an_example() {
         for ok in ["r-1154", "s-294", "a", "dv_303", &"x".repeat(32)] {
@@ -17061,6 +17094,35 @@ profile = "devin"
         }
         stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1);
+    }
+
+    /// #808: an agent whose account is out of quota on its host gets no STALLED; with the
+    /// quota back, it does.
+    #[tokio::test]
+    async fn a_stall_of_an_agent_out_of_quota_pages_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let now = Utc::now();
+        let quota = |exhausted: bool| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now - chrono::Duration::hours(1)),
+        };
+        s.quotas.insert("h:devin".into(), quota(true));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(
+            !msgs(&host).iter().any(|m| m.kind == "STALLED"),
+            "{:?}",
+            msgs(&host)
+        );
+        s.quotas.insert("h:devin".into(), quota(false));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(msgs(&host).iter().any(|m| m.kind == "STALLED"));
     }
 
     #[tokio::test]

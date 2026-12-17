@@ -202,7 +202,10 @@ finished task. The reclaim names the terminal `task.state` it reopens in `re`: a
 before that close but sequenced after it is refused, not silently made the new owner. A second
 claim of an `owned` task is refused except the handoff takeover. The owner, an agent on its lead
 chain or the root coordinator may write `working`/`input-required`, a terminal state, or a
-release for an owned task. Those `task.state` and `task.unassigned` writes name the current
+release for an owned task. A host may write only `completed` or `canceled` for an open task
+whose record a repository it serves holds — the task's project is the repository's name, or
+its url points into it: when GitHub says the issue closed or the pull request ended, the host
+ends the task itself (#785). Those `task.state` and `task.unassigned` writes name the current
 assignment id in `re`, and a handoff takeover names the assignment it takes over; a write naming
 an older attempt is refused. Events written before attempts existed carry no `re`; the fold
 skips the actor and one-PR checks for that history, but the table's other refusals apply to it
@@ -210,8 +213,34 @@ too, so a refold drops a terminal after a terminal, a bare reopen, progress on a
 released task, and a write about a task that was never created. The sequencer refuses a new
 write that omits the attempt once the assignment is a logged event. `submitted` on an owned task, a bare non-terminal state on a
 finished task, and terminal after terminal are refused. A terminal state by the last owner, its
-lead chain or the root coordinator closes an orphaned task; any other progress on one is refused.
+lead chain or the root coordinator closes an orphaned task — and one by the host serving its
+repository, on the same two outcomes; any other progress on one is refused.
 A terminal state closes a still queued task (there is no owner to protect).
+
+Each host asks GitHub once a minute about the records of the open tasks its repositories
+hold — `task:<repo name>/<n>` with `n` all digits is issue `n`, and a task url that is a
+GitHub issue or pull request link is that record. One batched `gh api graphql` read per
+repository — `issueOrPullRequest`, so an issue number that became a pull request still
+answers — with each record's own `errors` entry answering for itself alone. One `task.state`
+write per ended record, naming the current attempt in `re` so a task reassigned meanwhile is
+left alone: a completed issue or a merged pull request writes `completed`, any other close
+writes `canceled`; the task's open blockers resolve with it and its owner and lead are told
+once. A task whose close the fold would refuse is left untouched, blockers and tells with it.
+When more than one host reports serving the repository, the first live one by name writes; a
+skewed clock may pick a second, and the loser's write is refused on `re`. The pass runs off
+the host's loop so a hung `gh` holds nothing up. Its writes need the writer rule above, so a
+host running this build sees its closes refused — logged, retried — until the hub runs it too.
+
+`agent-fleet migrate` is the one-shot pass that folds the backlog accumulated before that
+check into the same rules: run as the root coordinator, it asks GitHub about every open
+task's record and ends the task when the record closed, when the task names no record, or
+when its repository is one no fleet.toml and no host's report names — a host gone quiet is
+not a repository gone — and only ever for a task whose owner is gone for good: a
+`retire.result` that removed it and no later `agent.up` under the same id — a kept retire
+outlives a respawn — or an owner presence no longer remembers: its away record outlived the
+day the log keeps. A merely-away owner's task stays, whatever its record says,
+for the host check and a coming-back owner to finish.
+A dry run counts `closed`, `no-issue`, `repo gone` and `stay` until `--apply` writes the ends.
 
 Attempts are a rolling-upgrade migration, not a second ordering system. Writers that read the
 hub's `/state` and send the current attempt or terminal id can run against an old hub, which
@@ -223,10 +252,15 @@ tasks those writers already own and is not a supported order.
 
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
 already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold and
-resolves the blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
+resolves the blockers open on the tasks that moved — a listing gap is not the work's end, and
+the agent may come back (#785). A domain-lead or root-coordinator task survives `agent.down`,
 because that role survives the restart and its holder comes back under the same id. An explicit
 retire is different: a `retire.result` of `retired`, `stashed` or `gone` releases the owner's open
-tasks and drops its process keeps whatever level it holds; `kept`, `refused` and `expired` release
+tasks and drops its process keeps whatever level it holds — and a released task that names no
+GitHub record (no `task:<project>/<n>` id, no url into an issue or pull request) ends `canceled`,
+because with the owner gone for good and no record to wait on, the owner's end is the work's end;
+that end is a consequence of the fold, so a refold shows `canceled` written by no `task.state`
+event. `kept`, `refused` and `expired` release
 nothing. A request is `requested` until its one answer closes it with that outcome. It pins the
 agent's life (the `agent.up` that began it; a re-up in the same pane keeps it) at the moment it was
 asked: a newer life, or for `idle.auto_retire` new work since, is refused by the host, and a late
@@ -576,6 +610,15 @@ gone, `coordinator` while no agent that is up holds the role) is refused with a 
 and nothing is written. `coordinator` stays in the event: the host resolves it at each delivery
 attempt to the up agent holding the `root-coordinator` role (of several, the latest declared),
 so a message already queued follows a coordinator that restarts in another pane or hands over.
+An agent whose lead (its role's, else its spawn's) is a declared domain or implementation lead
+below the root, up and able to read (not stopped on its account, not parked on a rate limit or
+quota), that sends a report or a calm kind (`READY`, `REPORT`, `DONE`, `INFO`, ... the digest's
+list below) to `coordinator` or the root's id is told so on stderr, and the tell goes to that lead
+instead, its text ending `[sent to the root; rerouted to you, its sender's lead]`. A reply stays
+the root's: the root told the sender something since the sender's last report, or under the same
+ref. So do `BLOCKED`, `ASK`, `QUESTION`, `ANSWER` and any other kind. A rerouted tell still unread
+by the lead after 2 rings and that ring's retransmit wait goes to the root as a `DEADLETTER`
+(`[unread by the lead, …]`), not a day later.
 The host agent of the recipient's machine types it into the agent as
 
 ```
@@ -656,7 +699,9 @@ retransmit, written as another `msg.delivered`) 5 min after its delivery, then 1
 retransmit follows the rules of a first ring, except that its old ring on the screen proves
 nothing: once typed it counts as rung, and it is typed at most once per backoff step, even when
 its `msg.delivered` has to be written again. A tell to a pane outside the fleet tree is rung
-once, never retransmitted.
+once, never retransmitted. A calm kind (the digest's list below: a report, an `IDLE`, an `INFO`)
+is retransmitted once, in case its first ring was dropped from a queue, then rests unread: more
+rings would only repeat what the recipient most likely saw.
 A tell still unread 10 min after it was sent and 10 min after it was delivered (one never
 delivered is rung first, not bounced, unless the recipient is blocked: then 10 min after the later of the send and the block, `blocked (ring not delivered)`), while its recipient is idle, blocked or done (the letter
 says `idle` for done), or has been `working` for over 60 min without a turn boundary (likely hung), goes
@@ -680,9 +725,10 @@ note) when the hub is unreachable. `--force` goes before the text.
 Relayed tells to the root coordinator are coalesced, so it wakes once per window rather than
 once per tell. Its host holds each relayed calm tell — `ACK`, `INFO`, `FYI`, `REPORT`, `OPEN`,
 `DONE`, `IDLE`, `HELD`, `UNMANAGED`, `MERGED`, `RETIRE`, `FIX`, `DIGEST` and `orphan-pr` —
-whether still pending or already delivered and unread, and even a lone one to an idle
-coordinator, rather than ringing it by itself. Once the oldest is `[tells] digest_sec` old (the
-machine's fleet.toml; default 120 seconds) the host writes one `msg.sent` to `coordinator` with
+while it is still pending, and even a lone one to an idle coordinator, rather than ringing it by
+itself. A tell already rung on its own joins a digest only once its retransmit is due (see Read
+and retransmit), which the digest then carries in place of a ring of its own. Once the
+oldest is `[tells] digest_sec` old (the machine's fleet.toml; default 300 seconds) the host writes one `msg.sent` to `coordinator` with
 kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:` and one line each, `- <sender>
 <TYPE> <ref>: <text> (event <id>)`, oldest first. An urgent kind — `BLOCKED`, `READY`,
 `DEADLETTER` or anything not in the calm list — joins the same digest and flushes it at the next
@@ -702,7 +748,12 @@ detail, not protocol state; the tell is the whole wake. The file is replaced onl
 is sent. While a tell carrying the `coordinator.tick` ref is still pending, or while nobody holds
 the coordinator role, a changed run sends nothing and leaves the snapshot alone, so the unreported
 diff cannot become the baseline silently. `TICK` is never folded into a coordinator digest: the
-pending wake must stay visible under its own kind.
+pending wake must stay visible under its own kind. The snapshot holds only what is the root's to
+act on: per host, whether it is under its disk floor (`pressure=disk`, else `-`; load, memory and
+swap are left out), each quota's exhaustion, probes, and each open PR while it is red: not a
+draft, and failing a check or conflicting (`branch=<b> health=failing|conflict title=<t>`),
+whoever's PR it is, since a lead has no tick of its own. A green PR's new heads, its opening and
+its merge are its agent's to report and are not in the snapshot.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
@@ -1177,11 +1228,15 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default false).
 An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
-`HELD <agent>: <reason>` when its open task is held. `IDLE` rings once per idle episode (#456):
-not again until the agent works or changes state. A `HELD` repeats while the wait stands, every
-`2 x stale_min`, and with unchanged text it backs off (2x, 4x, 8x, ... the base gap, capped at
-8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state,
-or an `IDLE` ring starts over.
+`HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
+comes again only after the agent works or changes state. While the agent is parked on a rate
+limit or an exhausted quota that has not reset, it gets no `IDLE`, its task no `SLOW` and it no
+`STALLED`; the ladder resumes once the reset passes. Parked means its own stop episode names the
+limit (a reset it does not name is 5 min for a rate limit, 30 min for a quota after the stop; none
+holds past 24 h), or, while it is not working, its account on its host is out (devin's shared
+rate limit, or any program's quota exhausted since before the agent went idle). A `HELD` repeats every `2 x stale_min` while the agent stays held, except that a
+`HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
+gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over.
 `ref` is the agent's full id and the host's ring is what the reducer
 remembers (one ring per agent: quiet, idle, or held with its repeat count; on the wire still
 `idle_rung`, `lead_idled`, `held_streak`), so a restart
@@ -2302,7 +2357,10 @@ git toplevel of `<dir>` (default: the current directory); it refuses a directory
 checkout and a checkout whose `origin` is not a GitHub remote of `<owner/repo>` (compared
 case-insensitively), because the host would create that other repository's worktrees and
 branches. It edits that one line and keeps every comment; adding the same checkout again changes
-nothing. `repo rm <owner/repo>` removes the line, `repo ls` lists the table. `repo add` lists the
+nothing. `repo rm <owner/repo>` removes the line, and — the record now out of that machine's
+sight — ends the repository's open tasks `canceled` (unless another live host still serves it;
+and only what the caller's identity may end: run it as the coordinator for all of them).
+`repo ls` lists the table. `repo add` lists the
 checkout's project-level skills that name a terminal multiplexer the same way, from
 `.claude/skills` and `.codex/skills`. `repo add` needs
 `init` first.
