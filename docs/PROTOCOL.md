@@ -101,9 +101,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
 | | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive** | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
-| blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
+| blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started). `agent-fleet tell <x> BLOCKED` writes one too, after its tell: what = the text, owner = the recipient (#456) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
-| question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work) | task (none on a host's escalation) | agent, host |
+| question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work). `agent-fleet tell <x> ASK` writes one too, after its tell: question = the text, context = the tell's recipient and ref (#456). Both take the open task the tell's ref names, else the sender's one open task, and write nothing when that is not exactly one task; the tell stays the doorbell | task (none on a host's escalation) | agent, host |
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
@@ -771,7 +771,10 @@ derived from the tell's id, so a retry or a second writer is the same event and 
 once. The coordinator redistributes it. A dead letter never expires itself and waits while no
 agent holds the role; the board counts them.
 
-Nothing is closed unrung either. Status reports (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) still
+Nothing is closed unrung either, with one exception (#456): a `MERGED` to the root coordinator
+whose `<owner/repo>#<n>` (ref first, then text) the log already ended with `merge.done` says
+nothing new. It is never held for a digest, and its host closes it unrung: `msg.delivered` with
+`attempts` 0 and no `ack`, so the fold drops it. Status reports (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) still
 undelivered 6 h after they were sent are not rung (they waited out a reconnect); each pass, the
 host that would hand them over writes them to the coordinator as **one** `DEADLETTER` digest, ref
 `digest`, text `<n> status reports unread over 6 h:` and one line each (`- <age> ago <from> → <to>

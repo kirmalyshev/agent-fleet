@@ -3046,6 +3046,38 @@ fn quiet_kind(kind: &str) -> bool {
     k.is_status() || k.is_informational()
 }
 
+impl State {
+    /// A `MERGED` tell to the root coordinator about a PR whose `merge.done` the log already
+    /// holds says nothing new (#456): its host closes it unrung.
+    pub fn merge_already_said(&self, m: &Msg) -> bool {
+        crate::event::TellKind::parse(&m.kind.trim().to_ascii_uppercase())
+            == crate::event::TellKind::Merged
+            && self
+                .recipient(&m.to)
+                .is_some_and(|to| Some(to) == self.coordinator())
+            && crate::review::pr_of(&m.reference, &m.text)
+                .is_some_and(|(repo, pr)| self.pr_ended(&Self::verdict_key(&repo, pr)))
+    }
+
+    /// The open task an `ASK` or `BLOCKED` tell from `me` is about (#456): `reference` when it
+    /// names an open task, else the one open task `me` owns. `None` when that is not one task.
+    pub fn tell_task(&self, me: &str, reference: &str) -> Option<String> {
+        let open = |t: &Task| !matches!(t.phase, TaskPhase::Finished { .. });
+        if self.tasks.get(reference).is_some_and(open) {
+            return Some(reference.to_string());
+        }
+        let mut mine = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| open(t) && t.owner() == Some(me))
+            .map(|(id, _)| id);
+        match (mine.next(), mine.next()) {
+            (Some(id), None) => Some(id.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// A tell whose recipient is not up this long after it was sent goes to the coordinator.
 pub const GONE_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 
@@ -3401,6 +3433,8 @@ impl State {
             .filter(|(_, m)| {
                 self.recipient(&m.to) == Some(root)
                     && self.tell_digestible(m)
+                    // Its host closes it unrung instead (#456).
+                    && !self.merge_already_said(m)
                     && !m.expired(now)
                     && m.stale(now).is_none()
             })
@@ -15505,6 +15539,83 @@ mod tests {
                 since,
             },
         )
+    }
+
+    /// #456: a MERGED to the root is news only until the log holds its `merge.done`.
+    #[test]
+    fn a_merged_tell_is_already_said_once_merge_done_ended_its_pr() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let (_, merged) = relay("m", "agent:h/s/worker", "merged", "done", now);
+        assert!(!s.merge_already_said(&merged), "no merge.done yet");
+        s.apply(
+            &from(
+                "host:h",
+                Known::MergeDone(MergeDone {
+                    repo: "Owner/Repo".into(),
+                    pr: 1,
+                    sha: "abc".into(),
+                    commit: None,
+                    skip_review: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.merge_already_said(&merged));
+        let (_, done) = relay("d", "agent:h/s/worker", "DONE", "done", now);
+        assert!(!s.merge_already_said(&done), "another kind");
+        let mut other_pr = merged.clone();
+        other_pr.reference = "owner/repo#2".into();
+        assert!(!s.merge_already_said(&other_pr), "another PR");
+        let mut to_worker = merged;
+        to_worker.to = "agent:h/s/worker".into();
+        assert!(!s.merge_already_said(&to_worker), "not to the root");
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(plan.held.is_empty());
+    }
+
+    /// #456: an ASK or BLOCKED tell's task: the open task its ref names, else the sender's one
+    /// open task; two, or none, is no task.
+    #[test]
+    fn a_tells_task_is_its_ref_or_the_senders_one_open_task() {
+        let mut s = State::default();
+        let me = "agent:h/s/a";
+        let task = |s: &mut State, t: &str, agent: &str| {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::TaskCreated(TaskCreated {
+                        title: t.into(),
+                        url: None,
+                    }),
+                )
+                .task(t)
+                .into_event(),
+            );
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: agent.into(),
+                        lead: None,
+                    }),
+                )
+                .task(t)
+                .into_event(),
+            );
+        };
+        assert_eq!(s.tell_task(me, "o/r#1"), None, "no task");
+        task(&mut s, "task:p/one", me);
+        task(&mut s, "task:p/theirs", "agent:h/s/b");
+        assert_eq!(s.tell_task(me, "o/r#1").as_deref(), Some("task:p/one"));
+        assert_eq!(
+            s.tell_task(me, "task:p/theirs").as_deref(),
+            Some("task:p/theirs"),
+            "the ref names an open task"
+        );
+        task(&mut s, "task:p/two", me);
+        assert_eq!(s.tell_task(me, "o/r#1"), None, "two open tasks");
     }
 
     #[test]

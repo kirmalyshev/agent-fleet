@@ -555,6 +555,8 @@ enum Cmd {
         skip_review: Option<String>,
     },
     /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
+    /// An `ASK` or `BLOCKED` also raises the ask or blocker on its task: the one REF names, else your
+    /// one open task.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
@@ -5290,8 +5292,46 @@ async fn main() -> Result<()> {
                 closes: Vec::new(),
                 group: None,
             };
+            let me_id = me.id.clone();
             ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(body)))
                 .await?;
+            // #456: an ASK or BLOCKED tell also raises the ask or blocker on its task; the tell
+            // stays the doorbell.
+            let tell_kind = TellKind::parse(&kind.trim().to_ascii_uppercase());
+            if matches!(tell_kind, TellKind::Ask | TellKind::Blocked) {
+                match state.tell_task(&me_id, &ctx.task_id(reference)) {
+                    Some(task) => {
+                        let context = Some(format!("{kind} tell to {} on {reference}", short(&to)));
+                        let event = if tell_kind == TellKind::Ask {
+                            Known::AskRaised(AskRaised {
+                                question: said.clone(),
+                                options: Vec::new(),
+                                recommendation: None,
+                                context,
+                                cause: None,
+                            })
+                        } else {
+                            Known::BlockerRaised(BlockerRaised {
+                                what: said.clone(),
+                                owner: Some(to.clone()),
+                                unblocks_when: None,
+                                pid: None,
+                                started: None,
+                            })
+                        };
+                        let raised = ctx.task_event(&task, event).await?;
+                        let close = if tell_kind == TellKind::Ask {
+                            format!("agent-fleet ask withdraw {raised} --reason <why>")
+                        } else {
+                            format!("agent-fleet unblock {raised}")
+                        };
+                        println!("raised on {task}; `{close}` once it clears");
+                    }
+                    None => eprintln!(
+                        "agent-fleet: {kind} raised nothing: you own no single open task and `{reference}` names none; `agent-fleet ask` or `block` raises it on one"
+                    ),
+                }
+            }
             if busy {
                 let how = if recipient_queues {
                     "queued, read at its next tool call (`hook unread`) or turn boundary"

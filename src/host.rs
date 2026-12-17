@@ -6248,6 +6248,24 @@ impl Host {
                         cycle,
                     },
                 );
+                // #456: a MERGED to the root that `merge.done` already said is closed unrung.
+                if !again && ring.state == Delivery::Pending && view.state.merge_already_said(msg) {
+                    let delivered = MsgDelivered {
+                        to: to.to_string(),
+                        observed: target.as_ref().map_or(AgentState::Idle, |t| t.1),
+                        rung: None,
+                        attempts: Some(0),
+                        ack: false,
+                        session: None,
+                    };
+                    let how = format!(
+                        "{} to {}, closed unrung: merge.done says it",
+                        how(cycle),
+                        msg.to
+                    );
+                    self.deliver(ring, id, key, cycle, delivered, &how).await;
+                    continue;
+                }
                 if let Delivery::Mailed { file, at, .. } = ring.state.clone() {
                     let waits = mailbox.as_ref() == Some(&file);
                     // Only NotFound is a take: any other error (an unreadable dir) proves nothing.
@@ -13116,6 +13134,53 @@ pub(crate) mod tests {
             prompts[0].contains("calm") && prompts[0].contains("ready for review"),
             "{prompts:?}"
         );
+    }
+
+    /// #456: a MERGED to the root for a PR whose `merge.done` is logged is closed unrung.
+    #[tokio::test]
+    async fn a_merged_relay_the_log_already_has_is_closed_unrung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let done = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MergeDone(MergeDone {
+                repo: "owner/repo".into(),
+                pr: 1,
+                sha: "abc".into(),
+                commit: None,
+                skip_review: None,
+            }),
+        )
+        .into_event();
+        let tell = relay_to_coordinator("MERGED", "merged", chrono::Utc::now());
+        let id = tell.id.clone();
+        for e in [coordinator_role("agent:h/s/a").into_event(), done, tell] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| delivered_count(&host) == 1).await);
+        let closed = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.body {
+                Body::Known(Known::MsgDelivered(d)) if e.re.as_deref() == Some(id.as_str()) => {
+                    Some(d)
+                }
+                _ => None,
+            });
+        assert_eq!(closed.map(|d| (d.attempts, d.ack)), Some((Some(0), false)));
+        assert!(fake.prompts.lock().unwrap().is_empty(), "never typed");
+        let view = host.view().unwrap();
+        assert!(view.state.unread().is_empty() && view.state.msgs().is_empty());
     }
 
     #[tokio::test]
