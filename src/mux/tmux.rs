@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::host::NotTaken;
+use crate::mux::NotTaken;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
 
 /// The pane option holding a pane's fleet name; the window option marking a fleet window and
@@ -368,7 +368,7 @@ impl Tmux {
             .await
         {
             Ok(out) => out.lines().filter_map(Row::parse).collect(),
-            Err(e) if crate::host::mux_gone(&e, &["session_not_found"]) => Vec::new(),
+            Err(e) if crate::mux::mux_gone(&e, &["session_not_found"]) => Vec::new(),
             Err(e) => return Err(e),
         };
         self.server
@@ -620,7 +620,7 @@ impl Tmux {
             .await
         {
             Ok(l) => l,
-            Err(e) if crate::host::mux_gone(&e, &["session_not_found"]) => String::new(),
+            Err(e) if crate::mux::mux_gone(&e, &["session_not_found"]) => String::new(),
             Err(e) => return Err(e),
         };
         let Some(w) = list
@@ -676,7 +676,7 @@ impl Tmux {
         match method {
             "ping" => {
                 self.run(&["-V"]).await?;
-                Ok(json!({ "protocol": crate::host::HERDR_PROTOCOL }))
+                Ok(json!({ "protocol": crate::mux::HERDR_PROTOCOL }))
             }
             "agent.list" => {
                 let agents: Vec<Value> = self
@@ -870,7 +870,7 @@ impl Tmux {
                 }
                 match self.run(&["kill-window", "-t", &win]).await {
                     // Gone meanwhile: the tree is what is left to remove.
-                    Err(e) if !crate::host::mux_gone(&e, &["workspace_not_found"]) => {
+                    Err(e) if !crate::mux::mux_gone(&e, &["workspace_not_found"]) => {
                         return Err(e);
                     }
                     _ => {}
@@ -911,7 +911,7 @@ impl Tmux {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::NotTaken;
+    use crate::mux::NotTaken;
     use serde_json::json;
     use std::time::Duration;
 
@@ -1031,7 +1031,7 @@ mod tests {
         }
         let e = refusal("send-keys", "%3", "lost server");
         assert!(e.downcast_ref::<NotTaken>().is_none(), "{e:#}");
-        assert!(!crate::host::mux_gone(&e, &["pane_not_found"]));
+        assert!(!crate::mux::mux_gone(&e, &["pane_not_found"]));
     }
 
     #[test]
@@ -1299,7 +1299,7 @@ mod tests {
         assert_eq!(got["agent"]["name"], "w-1");
         assert_eq!(got["agent"]["agent"], "claude");
         assert_eq!(got["agent"]["workspace_id"], win.as_str());
-        assert!(crate::host::running_agent(&got).is_some());
+        assert!(crate::mux::running_agent(&got).is_some());
         // A prompt is typed with Enter; a wait failing after it is no `NotTaken`, or the ring
         // would be typed again.
         let e = t
@@ -1371,7 +1371,7 @@ mod tests {
                 .call("agent.get", json!({ "target": "w-9" }))
                 .await
                 .unwrap();
-            if crate::host::running_agent(&got).is_none() {
+            if crate::mux::running_agent(&got).is_none() {
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "still {got}");
@@ -1428,12 +1428,12 @@ mod tests {
             .call("pane.close", json!({ "pane_id": pane }))
             .await
             .unwrap_err();
-        assert!(crate::host::mux_gone(&e, &["pane_not_found"]), "{e:#}");
+        assert!(crate::mux::mux_gone(&e, &["pane_not_found"]), "{e:#}");
         let e = t
             .call("workspace.close", json!({ "workspace_id": win }))
             .await
             .unwrap_err();
-        assert!(crate::host::mux_gone(&e, &["workspace_not_found"]), "{e:#}");
+        assert!(crate::mux::mux_gone(&e, &["workspace_not_found"]), "{e:#}");
         assert_eq!(
             srv.tmux(&["list-panes", "-s", "-t", "=fleet", "-F", "#{pane_id}"])
                 .trim(),

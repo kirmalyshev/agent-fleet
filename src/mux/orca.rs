@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted, feed, main_checkout};
-use crate::host::NotTaken;
+use crate::mux::NotTaken;
 
 /// The Orca CLI: `orca` on macOS, `orca-ide` on Linux (Orca's install docs).
 pub const ORCA_BIN: &str = if cfg!(target_os = "linux") {
@@ -344,7 +344,7 @@ impl Orca {
                 if state != "ready" {
                     return Err(NotTaken(format!("orca runtime is {state}, not ready")).into());
                 }
-                Ok(json!({ "protocol": crate::host::HERDR_PROTOCOL }))
+                Ok(json!({ "protocol": crate::mux::HERDR_PROTOCOL }))
             }
             "agent.list" => {
                 let panes = self.panes().await?;
@@ -688,12 +688,12 @@ pub(crate) mod tests {
             .call("agent.get", json!({ "target": "w-2" }))
             .await
             .unwrap();
-        assert!(crate::host::running_agent(&busy).is_some());
+        assert!(crate::mux::running_agent(&busy).is_some());
         let idle = o
             .call("agent.get", json!({ "target": "term_idle" }))
             .await
             .unwrap();
-        assert!(crate::host::running_agent(&idle).is_none());
+        assert!(crate::mux::running_agent(&idle).is_none());
         let e = o
             .call("agent.get", json!({ "target": "nobody" }))
             .await
@@ -994,7 +994,7 @@ pub(crate) mod tests {
             json!({ "runtime": { "state": "ready" } }),
         );
         let pong = o.call("ping", json!({})).await.unwrap();
-        assert_eq!(pong["protocol"], crate::host::HERDR_PROTOCOL);
+        assert_eq!(pong["protocol"], crate::mux::HERDR_PROTOCOL);
     }
 
     #[tokio::test]
@@ -1492,7 +1492,7 @@ pub(crate) mod tests {
         assert_eq!(got["agent"]["pane_id"], pane.as_str());
         assert_eq!(got["agent"]["cwd"], tree.as_str());
         assert!(
-            crate::host::running_agent(&got).is_none(),
+            crate::mux::running_agent(&got).is_none(),
             "a shell, no agent"
         );
         let mut closed = o
