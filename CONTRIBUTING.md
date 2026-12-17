@@ -80,9 +80,11 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
-| `src/scan.rs` | Processes on this machine: sampling, strays and orphans, the open-file probe, stopping a group. |
+| `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans, marks and attribution. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |
 | `src/scan/locks.rs` | Lock directories (`host --lock`): holder and waiter seats, their diff, a dead owner's orphans. |
+| `src/scan/open_files.rs` | What a process has open or stands in: the `lsof` or `/proc` probe, the wait for a tree to come free, each process's cwd. |
+| `src/scan/stop.rs` | Stopping a proved process attempt or a recorded group, refused for a protected pid. |
 | `src/broadcast.rs` | `broadcast`: audience resolution, the role gate, the forward to a lead, the same-text loop guard, lock-grant notices. |
 | `src/hog.rs` | Process-group CPU hogs: sampling, ownership, the three-sample watch. |
 | `src/watch.rs` | The watch tick: classifies agent-started processes as working, waiting, idle, hung or orphan. |
@@ -115,7 +117,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake. |
-| `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks. |
+| `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. |

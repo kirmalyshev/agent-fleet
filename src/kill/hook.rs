@@ -255,7 +255,7 @@ fn scan_cmds_full<T>(
 /// The first raw kill in a shell line: `kill`, `pkill` or `killall` run as a command, also behind
 /// `sudo`/`xargs`/`timeout`…, inside `sh -c`, `eval`, `find -exec` and `ssh <host> …`. `kill -0`
 /// and `kill -l` signal nothing and pass.
-pub fn raw_kill(line: &str) -> Option<String> {
+pub(super) fn raw_kill(line: &str) -> Option<String> {
     scan_cmds(line, 0, false, &|w: &[String], _| {
         let first = base(&w[0]);
         let harmless = first == "kill"
@@ -323,7 +323,7 @@ fn first_arg(w: &[String]) -> Option<&String> {
 /// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy` or `omp` run for a
 /// session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
 /// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
-pub fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
+pub(super) fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
     scan_cmds(line, 0, false, &|w: &[String], _| {
         let program = AGENTS.contains(&base(&w[0]))
             && !agent_admin(&w[1..])
@@ -332,12 +332,12 @@ pub fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
     })
 }
 
-pub const HOOK_REFUSAL: &str = "agent-fleet: raw kill, pkill and killall are blocked for fleet agents. \
+pub(super) const HOOK_REFUSAL: &str = "agent-fleet: raw kill, pkill and killall are blocked for fleet agents. \
 Use `agent-fleet kill <pid>...` (find pids with pgrep): it refuses agents, their panes and \
 everything above them, your own ancestors and other agents' processes, and kills your own \
 processes, the orphans `agent-fleet doctor` proved and the processes the watch reported hung, TERM then KILL. `kill -0` passes.";
 
-pub const UNMANAGED_REFUSAL: &str = "agent-fleet: every agent runs in herdr. Spawn one with \
+pub(super) const UNMANAGED_REFUSAL: &str = "agent-fleet: every agent runs in herdr. Spawn one with \
 `agent-fleet spawn <owner/repo>#<issue>`, or start it in a pane with \
 `herdr agent start <name> --kind <program> --pane <pane>`. The read-only and admin forms \
 (--version, --help, auth status, doctor, models, mcp list|get, update --check) pass, and so \
@@ -364,7 +364,7 @@ pub fn hook(stdin: &str) -> Option<String> {
 /// a `cd`/`pushd` or `git -C` aims it at (each relative to the one before it; empty means the
 /// pane's own cwd), the bare word the refusal hinges on when one does, and the argv as written.
 #[derive(Debug, PartialEq)]
-pub struct CheckoutMove {
+pub(super) struct CheckoutMove {
     pub dir: Vec<String>,
     /// A `checkout`'s or `reset`'s first bare word: a ref to move to — or a pathspec, when it
     /// names a path that exists under the target dir.
@@ -384,7 +384,7 @@ fn literal(d: &str) -> bool {
 /// no local checkout. A `cd`/`pushd` to a literal dir retargets what follows it; a move whose
 /// repository is redirected (`GIT_DIR`/`GIT_WORK_TREE` on the command) or whose target is not
 /// knowable (`cd`, `cd -`, a `~` or `$` form, `popd`) passes.
-pub fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
+pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
     let found = std::cell::RefCell::new(Vec::new());
     let led = std::cell::RefCell::new(Vec::<String>::new());
     let lost = std::cell::RefCell::new(false);
@@ -549,7 +549,7 @@ fn main_checkout(dir: &std::path::Path) -> bool {
         .is_some_and(|m| m.is_dir())
 }
 
-pub const CHECKOUT_REFUSAL: &str = "agent-fleet: a pane in the repository's own checkout never \
+pub(super) const CHECKOUT_REFUSAL: &str = "agent-fleet: a pane in the repository's own checkout never \
 moves its HEAD — the deployed binary and every in-place agent share it. Work in a worktree \
 (`git worktree add`, or `agent-fleet spawn` one) or read the change with `gh pr diff` — \
 `git checkout -- <path>` and the reads pass.";
@@ -634,7 +634,7 @@ async fn checkout_guard_env(stdin: &str, env: &impl Fn(&str) -> Option<String>) 
 /// A herdr command that types into a pane: `pane send-text|send-keys|run` or
 /// `agent prompt|send-keys`, with its `--session` and target as written, and its argv joined.
 #[derive(Debug, PartialEq)]
-pub struct HerdrWrite {
+pub(crate) struct HerdrWrite {
     pub session: Option<String>,
     pub target: String,
     pub cmd: String,
@@ -643,7 +643,7 @@ pub struct HerdrWrite {
 /// Every herdr write in a shell line, in order, wherever it hides (as `raw_kill` finds kills).
 /// A write to `--current` is the caller's own pane, and one sent to another machine
 /// (`--machine`, `--remote`, `ssh <host> herdr …`) is out of this hook's reach: both pass.
-pub fn herdr_writes(line: &str) -> Vec<HerdrWrite> {
+pub(super) fn herdr_writes(line: &str) -> Vec<HerdrWrite> {
     let found = std::cell::RefCell::new(Vec::new());
     scan_cmds(line, 0, false, &|w: &[String], remote| {
         if let Some(hit) = (!remote).then(|| herdr_argv(w)).flatten() {
@@ -737,7 +737,7 @@ fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
 
 /// The socket of herdr session `target`, from the caller's own: the default session's sits at
 /// `<root>/herdr.sock`, a named one's at `<root>/sessions/<name>/herdr.sock`.
-pub fn session_socket(
+pub(super) fn session_socket(
     own: &std::path::Path,
     own_session: &str,
     target: &str,
@@ -760,7 +760,7 @@ pub fn session_socket(
 
 /// The agent and pane `w` would type into, from herdr's `agent.get` answer for its target, when
 /// that pane is not the caller's own (`me`: its session and pane). A pane no agent holds passes.
-pub fn pane_holder(
+pub(super) fn pane_holder(
     me: Option<(&str, &str)>,
     w: &HerdrWrite,
     got: &serde_json::Value,
