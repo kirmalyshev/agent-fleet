@@ -360,9 +360,8 @@ impl Client {
             ),
             _ => {}
         }
-        let f = self.flush_spool().await?;
+        let f = self.flush_spool_or_append(Some(&raw)).await?;
         if f.left > 0 {
-            self.spool_append(&raw)?;
             let why = f
                 .stuck
                 .unwrap_or_else(|| "another process is replaying".into());
@@ -555,78 +554,116 @@ impl Client {
     /// Replays the spool in order. Stops at the first transient failure and keeps the rest.
     /// Replay is safe to repeat: the hub ignores ids it already has.
     pub async fn flush_spool(&self) -> Result<Flushed> {
-        let pending = self.locked(|| self.spool_lines())?.len();
+        self.flush_spool_or_append(None).await
+    }
+
+    /// An ordinary writer supplies its event so a busy flusher's spool decision and the append
+    /// happen under the same lock. Without that, replay can finish between the decision and the
+    /// append, allowing a later direct write to overtake it.
+    async fn flush_spool_or_append(&self, raw: Option<&Value>) -> Result<Flushed> {
+        let line = raw.map(serde_json::to_string).transpose()?;
+        let (pending, mut flusher) = self.locked(|| {
+            let pending = self.spool_lines()?.len();
+            if pending == 0 {
+                return Ok((0, None));
+            }
+            let flusher = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.spool.with_extension("flush"))?;
+            match flock(&flusher, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => Ok((pending, Some(Held(flusher)))),
+                Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+                    if let Some(line) = &line {
+                        append_line(&self.spool, line)?;
+                    }
+                    Ok((pending, None))
+                }
+                Err(e) => Err(e.into()),
+            }
+        })?;
         if pending == 0 {
             return Ok(Flushed::default());
         }
-        // One replay at a time. While another runs, report everything as left so that new
-        // writes queue behind it and keep their order.
-        let flusher = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.spool.with_extension("flush"))?;
-        match flock(&flusher, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                return Ok(Flushed {
-                    left: pending,
-                    ..Flushed::default()
-                });
-            }
-            Err(e) => return Err(e.into()),
+        if flusher.is_none() {
+            return Ok(Flushed {
+                left: pending,
+                ..Flushed::default()
+            });
         }
-        let _held = Held(flusher);
-        let lines = self.locked(|| self.spool_lines())?;
         let mut out = Flushed::default();
-        let mut done = 0;
-        // Recorded only as the lines leave the spool: a replay cut short judges them again.
-        let mut refused = Vec::new();
-        for line in &lines {
-            match serde_json::from_str::<Value>(line) {
-                Err(e) => {
-                    self.reject(line, &format!("unreadable line: {e}"))?;
-                    out.rejected += 1;
+        loop {
+            // Release the replay lock while still holding the spool lock when empty. A writer
+            // then either queued before this check, or sees no replay and can post directly.
+            let lines = self.locked(|| {
+                let lines = self.spool_lines()?;
+                if lines.is_empty() {
+                    flusher.take();
                 }
-                Ok(raw) => match self.post(&raw).await {
-                    Post::Ok { .. } => out.sent += 1,
-                    Post::Refused(r) => {
-                        if let Some(id) = raw["id"].as_str() {
-                            refused.push(serde_json::to_string(&Verdict {
-                                id: id.into(),
-                                status: r.status.as_u16(),
-                                why: r.message.clone(),
-                            })?);
-                        }
-                        self.reject(line, &format!("{} {r}", raw["id"]))?;
+                Ok(lines)
+            })?;
+            if lines.is_empty() {
+                return Ok(out);
+            }
+
+            let mut done = 0;
+            // Recorded only as the lines leave the spool: a replay cut short judges them again.
+            let mut refused = Vec::new();
+            for entry in &lines {
+                match serde_json::from_str::<Value>(entry) {
+                    Err(e) => {
+                        self.reject(entry, &format!("unreadable line: {e}"))?;
                         out.rejected += 1;
                     }
-                    Post::Transient(why) => {
-                        out.stuck = Some(why);
-                        break;
-                    }
-                },
+                    Ok(raw) => match self.post(&raw).await {
+                        Post::Ok { .. } => out.sent += 1,
+                        Post::Refused(r) => {
+                            if let Some(id) = raw["id"].as_str() {
+                                refused.push(serde_json::to_string(&Verdict {
+                                    id: id.into(),
+                                    status: r.status.as_u16(),
+                                    why: r.message.clone(),
+                                })?);
+                            }
+                            self.reject(entry, &format!("{} {r}", raw["id"]))?;
+                            out.rejected += 1;
+                        }
+                        Post::Transient(why) => {
+                            out.stuck = Some(why);
+                            break;
+                        }
+                    },
+                }
+                done += 1;
             }
-            done += 1;
+            // Drop the replayed head and keep whatever was appended meanwhile. Write, then
+            // rename: a crash leaves a whole spool, and replaying it again is harmless.
+            out.left = self.locked(|| {
+                let verdicts = self.spool.with_extension("verdicts.jsonl");
+                for v in &refused {
+                    append_line(&verdicts, v)
+                        .with_context(|| format!("write {}", verdicts.display()))?;
+                }
+                let now = self.spool_lines()?;
+                let tmp = self.spool.with_extension("tmp");
+                let mut f = File::create(&tmp)?;
+                for entry in &now[done..] {
+                    writeln!(f, "{entry}")?;
+                }
+                let left = now.len() - done;
+                if left > 0
+                    && let Some(line) = &line
+                {
+                    writeln!(f, "{line}")?;
+                }
+                f.sync_all()?;
+                std::fs::rename(&tmp, &self.spool)?;
+                Ok(left)
+            })?;
+            if out.stuck.is_some() {
+                return Ok(out);
+            }
         }
-        // Drop the replayed head and keep whatever was appended meanwhile. Write, then rename:
-        // a crash at any point leaves a whole spool, and replaying it again is harmless.
-        out.left = self.locked(|| {
-            let verdicts = self.spool.with_extension("verdicts.jsonl");
-            for v in &refused {
-                append_line(&verdicts, v)
-                    .with_context(|| format!("write {}", verdicts.display()))?;
-            }
-            let now = self.spool_lines()?;
-            let tmp = self.spool.with_extension("tmp");
-            let mut f = File::create(&tmp)?;
-            for l in &now[done..] {
-                writeln!(f, "{l}")?;
-            }
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.spool)?;
-            Ok(now.len() - done)
-        })?;
-        Ok(out)
     }
 
     async fn get(&self, path: &str) -> Result<reqwest::Response> {
@@ -1028,6 +1065,65 @@ mod tests {
             "each spooled event exactly once, in order"
         );
         assert_eq!(c.state().await.unwrap().blockers.len(), 2);
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_write_during_replay_is_sent_before_replay_returns() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let first = block(1);
+        let second = block(2);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post({
+                let received = received.clone();
+                let started = started.clone();
+                let release = release.clone();
+                let first_id = first.id.clone();
+                move |axum::Json(raw): axum::Json<Value>| {
+                    let received = received.clone();
+                    let started = started.clone();
+                    let release = release.clone();
+                    let first_id = first_id.clone();
+                    async move {
+                        let id = raw["id"].as_str().unwrap().to_string();
+                        received.lock().unwrap().push(id.clone());
+                        if id == first_id {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                        axum::Json(serde_json::json!({ "duplicate": false }))
+                    }
+                }
+            }),
+        );
+        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Client::new(&base, "tok".into(), spool.clone());
+        writer.queue(&first).unwrap();
+
+        let replayer = writer.clone();
+        let replay = tokio::spawn(async move { replayer.flush_spool().await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            writer.write(&second).await.unwrap(),
+            Sent::Spooled(_)
+        ));
+        release.notify_one();
+
+        let result = replay.await.unwrap();
+        assert_eq!((result.sent, result.rejected, result.left), (2, 0, 0));
+        assert!(writer.spool_lines().unwrap().is_empty());
+        assert_eq!(*received.lock().unwrap(), vec![first.id, second.id]);
         hub.abort();
     }
 
