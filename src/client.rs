@@ -83,9 +83,19 @@ impl Paths {
 
     /// Every registered instance's (name, data dir) with resolved paths — what
     /// `agent-fleet instances` lists plus where each keeps its files — `None` when the data
-    /// root is unknown. A caller that distinguishes test daemons fails closed on `None`.
+    /// root is unknown or the instances dir exists but cannot be listed. `AGENT_FLEET_HOME`
+    /// names the data root outright here as `from_env` reads it, so a deployment's own
+    /// daemons stay registered under it. A caller that distinguishes test daemons fails
+    /// closed on `None`.
     pub fn instance_dirs() -> Option<Vec<(String, String)>> {
-        let base = Self::base().ok()?;
+        let base = std::env::var_os("AGENT_FLEET_HOME")
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute())
+            .or_else(|| Self::base().ok())?;
+        let named = base.join("instances");
+        if named.is_dir() && std::fs::read_dir(&named).is_err() {
+            return None;
+        }
         Some(
             Self::instances_in(&base)
                 .into_iter()

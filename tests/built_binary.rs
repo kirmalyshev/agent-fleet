@@ -809,12 +809,13 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         } else {
             c.env("XDG_DATA_HOME", h.join("data"));
         }
-        let daemon = Kill(c.spawn().unwrap());
+        let mut daemon = Kill(c.spawn().unwrap());
         let until = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(&addr).is_err() {
+            assert!(Instant::now() < until, "the hub did not start");
             assert!(
-                Instant::now() < until && daemon.0.id() != 0,
-                "the hub did not start"
+                daemon.0.try_wait().unwrap().is_none(),
+                "the hub exited at startup"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -823,7 +824,7 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     // The caller's own hub: instance `default`, the data dir `agent-fleet instances` lists.
     let real = hub(None, &h.join("real.db"));
     // The stray test hub: `bench` is no registered instance and `data/bench` no registered dir.
-    let test = hub(Some("bench"), &h.join("bench.db"));
+    let mut test = hub(Some("bench"), &h.join("bench.db"));
 
     let pid = test.0.id();
     let out = run(h, &["kill", &pid.to_string()]);
@@ -834,6 +835,11 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     );
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains(&format!("killed {pid}")), "{said}");
+    let until = Instant::now() + Duration::from_secs(10);
+    while test.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "the test hub was not stopped");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     let pid = real.0.id();
     let out = run(h, &["kill", &pid.to_string()]);

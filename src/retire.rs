@@ -1390,18 +1390,55 @@ fn test_daemons_in(
     env: &dyn Fn(u32, &str) -> Option<String>,
 ) -> Vec<crate::scan::Leftover> {
     let dir = &crate::scan::real(dir);
-    let mut out: Vec<crate::scan::Leftover> = procs
-        .0
-        .iter()
-        .filter(|&(pid, p)| {
+    let test = |pid: u32| {
+        procs.0.get(&pid).is_some_and(|p| {
+            p.service.is_none()
+                && crate::kill::test_daemon(&p.name, p.args.as_deref(), registered, &|k| {
+                    env(pid, k)
+                })
+        })
+    };
+    let in_dir = |pid: u32| {
+        procs.0.get(&pid).is_some_and(|p| {
             !p.zombie
-                && !me.contains(pid)
                 && p.cwd
                     .as_deref()
                     .is_some_and(|c| crate::scan::inside(c, dir))
-                && crate::kill::test_daemon(&p.name, p.args.as_deref(), registered, &|k| {
-                    env(*pid, k)
-                })
+        })
+    };
+    // The floor `occupants` keeps — the fleet's real daemons, its agents, panes and muxes,
+    // and every service manager's own — minus only the daemons `test` proves: a still
+    // guarded process can never root a leak. And a test daemon counts only inside a leak
+    // `occupants` itself would own (reparented, or under a reparented root): one a live
+    // session, a live daemon or a service manager still parents is foreign, never stopped.
+    let mut guarded = crate::scan::fleet_pids(procs);
+    guarded.extend(
+        procs
+            .0
+            .iter()
+            .filter(|(_, p)| p.service.is_some())
+            .map(|(&pid, _)| pid),
+    );
+    guarded.retain(|&pid| !test(pid));
+    let roots: std::collections::HashSet<u32> = procs
+        .0
+        .keys()
+        .filter(|&&pid| {
+            in_dir(pid)
+                && !me.contains(&pid)
+                && !procs.under_any(pid, &guarded)
+                && crate::scan::reparented(procs, pid)
+        })
+        .copied()
+        .collect();
+    let mut out: Vec<crate::scan::Leftover> = procs
+        .0
+        .iter()
+        .filter(|&(pid, _)| {
+            in_dir(*pid)
+                && !me.contains(pid)
+                && test(*pid)
+                && (roots.contains(pid) || procs.under_any(*pid, &roots))
         })
         .map(|(&pid, p)| crate::scan::Leftover {
             pid,
@@ -3470,8 +3507,8 @@ mod tests {
     /// caller's own lineage are not.
     #[test]
     fn a_test_daemon_in_the_tree_is_the_retires_own_stop() {
-        let daemon = |pid: u32, cwd: &str, args: &str| crate::scan::Proc {
-            ppid: 1,
+        let daemon = |pid: u32, ppid: u32, cwd: &str, args: &str| crate::scan::Proc {
+            ppid,
             cpu_ms: 0,
             rss_kb: 0,
             name: "agent-fleet".into(),
@@ -3484,19 +3521,43 @@ mod tests {
             zombie: false,
             service: None,
         };
+        let bench = "agent-fleet --instance bench hub --listen 127.0.0.1:7715";
+        let proc = |pid: u32, ppid: u32, name: &str, cwd: &str| crate::scan::Proc {
+            name: name.into(),
+            args: Some(name.into()),
+            ..daemon(pid, ppid, cwd, name)
+        };
+        let mut managed = daemon(46, 1, "/wt", bench);
+        managed.service = Some("systemd".into());
+        let mut leaked = proc(60, 1, "bash", "/wt");
+        leaked.pgid = Some(60);
         let procs = crate::scan::Procs(
             [
                 (
                     40,
                     daemon(
                         40,
+                        1,
                         "/wt",
                         "agent-fleet --instance bench hub --listen 127.0.0.1:7715",
                     ),
                 ),
-                (41, daemon(41, "/wt", "agent-fleet hub")),
-                (42, daemon(42, "/else", "agent-fleet --instance bench hub")),
-                (50, daemon(50, "/wt", "agent-fleet --instance bench hub")),
+                (41, daemon(41, 1, "/wt", "agent-fleet hub")),
+                (
+                    42,
+                    daemon(42, 1, "/else", "agent-fleet --instance bench hub"),
+                ),
+                // A live agent's still-parented test hub (43), one a real daemon still
+                // parents (45) and a service manager's own (46) are foreign: a retire
+                // never signals them.
+                (43, daemon(43, 70, "/wt", bench)),
+                (45, daemon(45, 41, "/wt", bench)),
+                (46, managed),
+                (47, daemon(47, 60, "/wt", bench)),
+                (50, daemon(50, 1, "/wt", "agent-fleet --instance bench hub")),
+                (60, leaked),
+                (70, proc(70, 71, "bash", "/wt")),
+                (71, proc(71, 1, "claude", "/wt")),
             ]
             .into(),
         );
@@ -3508,15 +3569,16 @@ mod tests {
             ),
         ];
         let env = |pid: u32, k: &str| match (pid, k) {
-            (40 | 42 | 50, "XDG_DATA_HOME") => Some("/tmp/t1".into()),
+            (40 | 42 | 43 | 45 | 46 | 47 | 50, "XDG_DATA_HOME") => Some("/tmp/t1".into()),
             (_, "HOME") => Some("/u".into()),
             _ => None,
         };
-        // 50 is the retire command's own lineage: never a leftover to signal.
+        // 50 is the retire command's own lineage: never a leftover to signal. 47 is under a
+        // reparented shell that leaked into the tree: part of the same leak, stopped too.
         let me = std::collections::HashSet::from([50, 99]);
         let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &env);
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
-        assert_eq!(pids, [40]);
+        assert_eq!(pids, [40, 47]);
     }
 
     const FLEET_TOML: &str = r#"

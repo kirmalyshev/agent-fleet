@@ -84,22 +84,24 @@ fn flag_value<'a>(args: &'a str, flag: &str) -> Option<&'a str> {
 
 /// The data dir `Paths::from_env(instance)` would take under the environment `env` reads:
 /// `AGENT_FLEET_HOME` outright when set, else the platform data dir `XDG_DATA_HOME`/`HOME`
-/// spell, and `instances/<instance>` under it for a named instance. `None` when the
-/// environment spells no home, so the dir cannot be compared — provable nothing.
+/// spell, and `instances/<instance>` under it for a named instance. A relative path resolves
+/// against the daemon's own cwd, which `kill` cannot know, and `None` proves nothing: the
+/// dir cannot be compared, so the daemon stays refused.
 fn data_dir_of(env: &dyn Fn(&str) -> Option<String>, instance: &str) -> Option<PathBuf> {
-    if let Some(home) = env("AGENT_FLEET_HOME").filter(|h| !h.is_empty()) {
-        return Some(PathBuf::from(home));
+    let instance_dir = |base: PathBuf| Some(crate::client::instance_dir(&base, instance));
+    if let Some(home) = env("AGENT_FLEET_HOME") {
+        let home = PathBuf::from(home);
+        return home.is_absolute().then_some(home);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(x) = env("XDG_DATA_HOME").filter(|x| Path::new(x).is_absolute()) {
+        return instance_dir(Path::new(&x).join("agent-fleet"));
     }
     let home = env("HOME").filter(|h| !h.is_empty())?;
     #[cfg(target_os = "macos")]
-    let base = Path::new(&home).join("Library/Application Support/agent-fleet");
+    return instance_dir(Path::new(&home).join("Library/Application Support/agent-fleet"));
     #[cfg(not(target_os = "macos"))]
-    let base = env("XDG_DATA_HOME")
-        .filter(|x| Path::new(x).is_absolute())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(&home).join(".local/share"))
-        .join("agent-fleet");
-    Some(crate::client::instance_dir(&base, instance))
+    instance_dir(Path::new(&home).join(".local/share/agent-fleet"))
 }
 
 /// Whether an `agent-fleet` process proves a test daemon — a `hub` or `host` serving no
