@@ -1673,15 +1673,16 @@ async fn migrate_tasks(
         }
         // Live work stays whatever the record says, and so does the task of an owner
         // that is merely away — a listing gap is not gone. A task ends only when its
-        // owner is gone for good: a `retire.result` removed it, or presence no longer
-        // remembers it — an away record outlives the day the log keeps.
+        // owner is gone for good: presence no longer remembers it, or a `retire.result`
+        // removed it and it is not up again — a kept retire outlives a same-id respawn.
         let owner_gone = match t.owner_or_last_owner() {
             Some(owner) => {
                 !state.agents.remembers(owner)
-                    || state
-                        .retires
-                        .values()
-                        .any(|r| r.request.agent == owner && r.removed())
+                    || (!state.agents.contains_key(owner)
+                        && state
+                            .retires
+                            .values()
+                            .any(|r| r.request.agent == owner && r.removed()))
             }
             None => t.state() != TaskState::Submitted,
         };
@@ -7137,6 +7138,49 @@ mod tests {
         )
         .await
         .unwrap();
+        // `back` retired too, then came up again under the same id: its kept retire must
+        // not read as gone for the work it holds now.
+        let req = Envelope::new(
+            actor("agent:h/s/back", ActorKind::Agent),
+            "p",
+            Known::RetireRequested(RetireRequested {
+                agent: "agent:h/s/back".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let re = req.id.clone();
+        seed.write(&req).await.unwrap();
+        seed.write(
+            &Envelope::new(
+                actor("host:h", ActorKind::Host),
+                "p",
+                Known::RetireResult(RetireResult {
+                    agent: "agent:h/s/back".into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re),
+        )
+        .await
+        .unwrap();
+        seed.write(&Envelope::new(
+            actor("host:h", ActorKind::Host),
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/back".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        ))
+        .await
+        .unwrap();
         let assign = |task: &str, project: &str, owner: &str| {
             Envelope::new(
                 actor(owner, ActorKind::Agent),
@@ -7201,6 +7245,9 @@ mod tests {
             .await
             .unwrap();
         seed.write_exclusive(&assign("task:y/adhoc", "y", "agent:h/s/live"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/back", "p", "agent:h/s/back"))
             .await
             .unwrap();
         // Queued intent: `p/9` names a record (it decides the task), `p/queued` names
@@ -7302,6 +7349,11 @@ mod tests {
             s.tasks["task:p/queued"].state(),
             TaskState::Submitted,
             "queued intent that names no record stays"
+        );
+        assert_eq!(
+            s.tasks["task:p/back"].state(),
+            TaskState::Working,
+            "an owner retired then up again under the same id holds live work"
         );
         server.abort();
     }
