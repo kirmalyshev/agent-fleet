@@ -583,6 +583,10 @@ impl Client {
                 Ok(()) => Ok((pending, Some(Held(flusher)))),
                 Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
                     if let Some(line) = &line {
+                        #[cfg(test)]
+                        if let Some(hook) = &self.before_spool_append {
+                            hook();
+                        }
                         append_line(&self.spool, line)?;
                     }
                     Ok((pending, None))
@@ -1179,7 +1183,7 @@ mod tests {
         hub.abort();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_spooled_write_arrives_before_a_later_direct_write() {
         use std::sync::{Arc, Mutex};
 
@@ -1187,10 +1191,11 @@ mod tests {
         let spool = dir.path().join("spool.jsonl");
         let (first, go, hold) = (block(1), block(2), block(3));
         let go_id = go.id.clone();
+        let hold_id = hold.id.clone();
         let (base, received, started, release, hub) = paused_post(first.id.clone()).await;
         let replayer = Client::new(&base, "tok".into(), spool.clone());
         replayer.queue(&first).unwrap();
-        let replay = {
+        let mut replay = {
             let replayer = replayer.clone();
             tokio::spawn(async move { replayer.flush_spool().await.unwrap() })
         };
@@ -1198,8 +1203,8 @@ mod tests {
             .await
             .unwrap();
 
-        // On the old implementation this pauses GO between its busy-flusher decision and the
-        // append. The fixed path appends under the spool lock and completes without this hook.
+        // Pause GO at the append boundary. The spool lock is held here when replay is busy;
+        // on the old separate-append path it was not, so replay can finish before GO is queued.
         let entered = Arc::new(tokio::sync::Notify::new());
         let (resume, resumed) = std::sync::mpsc::channel();
         let mut go_writer = Client::new(&base, "tok".into(), spool.clone());
@@ -1215,33 +1220,44 @@ mod tests {
                     .unwrap();
             }
         }));
-        let mut writing_go = tokio::spawn(async move { go_writer.write(&go).await.unwrap() });
-        let paused = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                _ = entered.notified() => true,
-                result = &mut writing_go => {
-                    assert!(matches!(result.unwrap(), Sent::Spooled(_)));
-                    false
-                }
-            }
-        })
-        .await
-        .unwrap();
+        let writing_go = tokio::spawn(async move { go_writer.write(&go).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
 
         release.notify_one();
-        assert_eq!(replay.await.unwrap().left, 0);
+        let replay_finished_early =
+            match tokio::time::timeout(Duration::from_secs(2), &mut replay).await {
+                Ok(result) => {
+                    assert_eq!(result.unwrap().left, 0);
+                    true
+                }
+                Err(_) => false,
+            };
         let hold_writer = Client::new(&base, "tok".into(), spool.clone());
-        assert_eq!(
-            hold_writer.write(&hold).await.unwrap(),
-            Sent::Accepted { duplicate: false }
-        );
-        if paused {
-            resume.send(()).unwrap();
-            assert!(matches!(writing_go.await.unwrap(), Sent::Spooled(_)));
+        let mut writing_hold = Some(tokio::spawn(async move {
+            hold_writer.write(&hold).await.unwrap()
+        }));
+        if replay_finished_early {
+            assert_eq!(
+                writing_hold.take().unwrap().await.unwrap(),
+                Sent::Accepted { duplicate: false }
+            );
+        }
+        resume.send(()).unwrap();
+        assert!(matches!(writing_go.await.unwrap(), Sent::Spooled(_)));
+        if !replay_finished_early {
+            assert_eq!(replay.await.unwrap().left, 0);
+        }
+        if let Some(hold) = writing_hold {
+            assert!(matches!(
+                hold.await.unwrap(),
+                Sent::Spooled(_) | Sent::Accepted { .. }
+            ));
         }
         assert_eq!(replayer.flush_spool().await.unwrap().left, 0);
         assert!(replayer.spool_lines().unwrap().is_empty());
-        assert_eq!(*received.lock().unwrap(), vec![first.id, go_id, hold.id]);
+        assert_eq!(*received.lock().unwrap(), vec![first.id, go_id, hold_id]);
         hub.abort();
     }
 
