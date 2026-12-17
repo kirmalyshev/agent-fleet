@@ -102,8 +102,12 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |
 | `agents/coordinator.md` | The generic coordinator agent `init` installs. Public: no project, host or person names. |
 | `src/dev.rs` | `agent-fleet dev`: per-worktree slots and services from `.agent-fleet/dev.toml`. |
-| `src/kill.rs` | `agent-fleet kill`, `hook bash`, and `limited` — the process-group-timeout runner every timed hook and command goes through. |
+| `src/kill.rs` | `agent-fleet kill`: the process table and the kill policy. |
+| `src/kill/hook.rs` | `hook bash`: reading a shell line, and the refusals of raw kills, agents started outside herdr, herdr writes into another agent's pane and HEAD moves in a repository's own checkout. |
+| `src/kill/limited.rs` | `limited` — the process-group-timeout runner every timed hook and command goes through. |
 | `src/idle_state.rs` | One up agent's idle episode: the ring (quiet / idle / held n), asked-once, unmanaged; its transition table and old wire shape |
+| `src/retire.rs` | `agent-fleet retire`: the guarded retire of a worktree (uncommitted changes shown and decided, its two locks, the repo's `retire` hook), as a closed pane and a failed spawn take it too. |
+| `src/retire/serve.rs` | The host's side: each `retire.requested` run and answered once, with its durable journal, and `trees.requested` asked of and answered by the other hosts. |
 | `src/retire_state.rs` | One `retire.requested` and its one outcome: the states, the only move, which outcomes mean retired. |
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
