@@ -5949,19 +5949,26 @@ impl Host {
         let mut wait = Duration::from_secs(1);
         loop {
             let started = Instant::now();
-            if let Err(err) = self.sync_once().await {
-                eprintln!("agent-fleet host: sync: {err:#}; again in {wait:?}");
-            }
-            if started.elapsed() > Duration::from_secs(60) {
+            let capped = match self.sync_once().await {
+                Ok(capped) => capped,
+                Err(err) => {
+                    eprintln!("agent-fleet host: sync: {err:#}; again in {wait:?}");
+                    false
+                }
+            };
+            if capped || started.elapsed() > Duration::from_secs(60) {
                 wait = Duration::from_secs(1);
             }
             tokio::time::sleep(wait).await;
-            wait = backoff(wait);
+            if !capped {
+                wait = backoff(wait);
+            }
         }
     }
 
-    async fn sync_once(&self) -> Result<()> {
-        let f = self.client.flush_spool().await?;
+    async fn sync_once(&self) -> Result<bool> {
+        const SPOOL_DRAIN_PER_PASS: usize = 100;
+        let f = self.client.flush_spool_limited(SPOOL_DRAIN_PER_PASS).await?;
         if f.rejected > 0 {
             eprintln!(
                 "agent-fleet host: {} spooled events were refused by the hub; see spool.rejected.jsonl",
@@ -5998,6 +6005,9 @@ impl Host {
             self.ingest(&page, cursor.as_deref())?;
         }
         self.wake.notify_one();
+        if f.capped {
+            return Ok(true);
+        }
         self.client
             .follow(cursor.as_deref(), |e| {
                 let id = e.id.clone();
