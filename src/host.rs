@@ -3285,6 +3285,7 @@ impl Host {
             let (tell, kept_keys) = rep.untold(&job.told);
             fresh.extend(kept_keys);
             if !tell.empty()
+                && tell.info_worthy()
                 && self
                     .tell(crate::event::COORDINATOR.into(), "INFO", tell.text(why))
                     .await
@@ -3331,8 +3332,10 @@ impl Host {
         }
         let text = rep.text(why);
         // ponytail: a lost INFO is not retried; the report lands in sweep-last.json anyway.
-        self.tell(crate::event::COORDINATOR.into(), "INFO", text.clone())
-            .await;
+        if rep.info_worthy() {
+            self.tell(crate::event::COORDINATOR.into(), "INFO", text.clone())
+                .await;
+        }
         Some(text)
     }
 
@@ -6069,6 +6072,24 @@ impl Host {
                         "agent-fleet host: {id} handed to the coordinator: {}",
                         letter.text
                     );
+                }
+            }
+            // Informational mail to a gone agent is not worth the root's attention: close it
+            // unrung through the same `msg.delivered` shape a stale unrung report uses.
+            for (id, to) in view.state.gone_fyis(&self.cfg.host, now) {
+                let mut e = self
+                    .presence(Known::MsgDelivered(MsgDelivered {
+                        to: to.clone(),
+                        observed: AgentState::Done,
+                        rung: None,
+                        attempts: Some(0),
+                        ack: false,
+                        session: None,
+                    }))
+                    .re(&id);
+                e.id = dead_letter_id(&[id.clone(), "drop-fyi".into()]);
+                if self.publish(e).await {
+                    eprintln!("agent-fleet host: {id} to {to}: gone, FYI dropped");
                 }
             }
             // Status reports that waited out a reconnect: one digest per pass, never one each.
@@ -13092,14 +13113,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_ready_relay_flushes_the_coordinator_digest_inside_the_window() {
+    async fn a_ready_relay_joins_the_coordinator_digest_after_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
         let root = "agent:h/s/a";
         let role = coordinator_role(root).into_event();
         host.replica.lock().unwrap().append(&role).unwrap();
         let now = chrono::Utc::now();
-        for (kind, text, age) in [("INFO", "calm", 30), ("READY", "ready for review", 0)] {
+        for (kind, text, age) in [("INFO", "calm", 334), ("READY", "ready for review", 0)] {
             let tell = relay_to_coordinator(kind, text, now - chrono::Duration::seconds(age));
             host.replica.lock().unwrap().append(&tell).unwrap();
         }
@@ -13107,7 +13128,7 @@ pub(crate) mod tests {
         host.wake.notify_one();
         assert!(
             until(|| !fake.prompts.lock().unwrap().is_empty()).await,
-            "READY flushed the digest"
+            "the window flushed both tells"
         );
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
@@ -13119,7 +13140,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_forced_relay_to_a_busy_coordinator_is_rung_at_once_not_digested() {
+    async fn a_forced_relay_to_a_busy_coordinator_joins_the_digest() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
         let root = "agent:h/s/a";
@@ -13128,7 +13149,7 @@ pub(crate) mod tests {
         let tell = relay_to_coordinator(
             "DONE",
             "done [forced past 1 unread tell: ASK owner/repo#1 from agent:h/s/lead]",
-            chrono::Utc::now(),
+            chrono::Utc::now() - chrono::Duration::seconds(334),
         );
         let id = tell.id.clone();
         host.replica.lock().unwrap().append(&tell).unwrap();
@@ -13136,19 +13157,16 @@ pub(crate) mod tests {
         host.wake.notify_one();
         assert!(
             until(|| !fake.prompts.lock().unwrap().is_empty()).await,
-            "the forced tell was rung"
+            "the forced tell was digested"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(
-            prompts[0].contains("DONE owner/repo#1: done [forced past"),
-            "{prompts:?}"
-        );
+        assert!(prompts[0].contains("DONE owner/repo#1: done [forced past"), "{prompts:?}");
         assert!(prompts[0].contains(&id), "{prompts:?}");
-        assert!(!prompts[0].contains("TELL-DIGEST"), "{prompts:?}");
+        assert!(prompts[0].contains("TELL-DIGEST"), "{prompts:?}");
         assert!(
-            !host
+            host
                 .replica
                 .lock()
                 .unwrap()
@@ -13156,7 +13174,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .into_iter()
                 .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
-            "no digest written"
+            "digest written"
         );
     }
 

@@ -2953,8 +2953,8 @@ pub const REROUTED_RINGS: u32 = 2;
 /// The kind of the host-written tell that represents a batch of relayed tells to the coordinator.
 pub const TELL_DIGEST: &str = "TELL-DIGEST";
 
-/// Relayed kinds that may wait for the digest window. Anything else is treated as urgent and
-/// flushes the batch at the next delivery pass: a kind not listed here must never wait unnoticed.
+/// Calm kinds get one unread retransmit. Other kinds keep the full backoff, even though
+/// both now wait for the root's five-minute digest.
 const DIGEST_CALM_KINDS: [&str; 14] = [
     "ACK",
     "INFO",
@@ -3116,6 +3116,24 @@ impl State {
             .collect()
     }
 
+    /// `FYI` tells to recipients of `host` gone for `GONE_AFTER`, as `(tell id, recipient)`:
+    /// informational mail is dropped instead of dead-lettered.
+    pub fn gone_fyis(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
+        self.queued()
+            .filter(|(_, m)| m.msg.kind == "FYI")
+            .filter_map(|(id, m)| {
+                let to = self.recipient(&m.msg.to)?;
+                (agent_host(to) == Some(host)
+                    && !self.agents.contains_key(to)
+                    && self
+                        .agents
+                        .away_since(to)
+                        .is_some_and(|at| now - at >= GONE_AFTER))
+                .then(|| (id.clone(), to.to_string()))
+            })
+            .collect()
+    }
+
     /// Tells `host` must hand to the coordinator now, as `(id, dead letter)`: unread (delivered or
     /// not) `MSG_EXPIRE` after the send, or to an agent down (`agent.down`) for `GONE_AFTER`. The
     /// recipient's host hands them over; an expired one also the coordinator's host, for a
@@ -3131,15 +3149,17 @@ impl State {
                 }
                 let to = self.recipient(&m.to)?;
                 let mine = agent_host(to) == Some(host);
-                let why = if m.expired(now) && (mine || self.coordinator_on(host)) {
-                    "expired"
-                } else if mine
-                    && !self.agents.contains_key(to)
+                let gone = !self.agents.contains_key(to)
                     && self
                         .agents
                         .away_since(to)
-                        .is_some_and(|at| now - at >= GONE_AFTER)
-                {
+                        .is_some_and(|at| now - at >= GONE_AFTER);
+                if gone && m.kind == "FYI" {
+                    return None;
+                }
+                let why = if m.expired(now) && (mine || self.coordinator_on(host)) {
+                    "expired"
+                } else if mine && gone {
                     "recipient gone"
                 } else if mine
                     && m.text.ends_with(REROUTED)
@@ -3344,30 +3364,14 @@ impl State {
             .is_some_and(|c| c.host == host)
     }
 
-    /// Whether a tell is a relay the coordinator digest may hold. A human's answer, a forced
-    /// report, a standing lead's ASK/BUG, the host's ROTATE nudge (acked by kind when the
-    /// coordinator rotates, #414) and the scheduler's TICK wake (its pending kind is the
-    /// dedupe) always go direct; the digest itself never nests.
+    /// Only BLOCKED and ASK bypass the root's five-minute digest. The digest never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
-        if m.kind == TELL_DIGEST
-            || m.kind == crate::rotate::NUDGE_KIND
-            || m.kind == crate::tick::TICK_KIND
-            || m.from.starts_with("human:")
-            || m.text.contains("[forced past ")
-        {
-            return false;
-        }
-        let standing_lead = self
-            .roles
-            .get(&m.from)
-            .is_some_and(|r| matches!(r.level, Level::DomainLead | Level::RootCoordinator));
-        !(standing_lead && ["ASK", "BUG"].contains(&m.kind.as_str()))
+        ![TELL_DIGEST, "BLOCKED", "ASK"].contains(&m.kind.as_str())
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
-    /// per window, not once per tell. Calm kinds wait out `window`, even a lone one to an idle
-    /// coordinator; anything else flushes the batch now, and a lone urgent tell to an idle
-    /// coordinator goes direct. The digest lists sender, kind,
+    /// per window, not once per tell. The first batch waits from its oldest tell; later batches
+    /// wait until the previous digest's window ends. The digest lists sender, kind,
     /// ref, text and event id, oldest first, and `closes` every tell it represents.
     pub fn tell_digest(
         &self,
@@ -3405,20 +3409,17 @@ impl State {
                     && m.stale(now).is_none()
             })
             .collect();
-        let busy = self
-            .agents
-            .get(root)
-            .is_some_and(|a| a.state == AgentState::Working);
-        let urgent = batch
-            .iter()
-            .any(|(_, m)| !DIGEST_CALM_KINDS.contains(&m.kind.as_str()));
-        if batch.is_empty() || (batch.len() == 1 && urgent && !busy) {
+        if batch.is_empty() {
             return plan;
         }
         plan.held = batch.iter().map(|(id, _)| (*id).clone()).collect();
         batch.sort_by_key(|(id, m)| (m.since, *id));
-        let oldest = batch.first().map(|(_, m)| m.since);
-        if !urgent && oldest.is_none_or(|since| now - since < window) {
+        let last_digest = self.mail.values()
+            .filter(|m| m.msg.kind == TELL_DIGEST && self.recipient(&m.msg.to) == Some(root))
+            .map(|m| m.msg.since)
+            .max();
+        let window_start = last_digest.or_else(|| batch.first().map(|(_, m)| m.since));
+        if window_start.is_some_and(|since| now - since < window) {
             return plan;
         }
         // A digest of one tell is that tell in another envelope (#456): it goes direct.
@@ -4739,7 +4740,7 @@ impl State {
     }
 
     /// Where a report `from` an agent to the root goes instead (#803): to its `reporting_lead`.
-    /// Only reports and calm kinds move; a `BLOCKED`, an `ASK`, a `QUESTION` or an `ANSWER`
+    /// Reports and lead-owned READY, HANDOFF and SPAWN-FAILED move; a `BLOCKED`, an `ASK`, a `QUESTION` or an `ANSWER`
     /// stays the root's. So does a reply: the root told `from` something since `from`'s last
     /// report, or told it something under the same `reference` (a tell is kept a day after it
     /// is read).
@@ -4751,7 +4752,8 @@ impl State {
         reference: &str,
         now: DateTime<Utc>,
     ) -> Option<String> {
-        let report = DIGEST_CALM_KINDS.contains(&kind) || kind == "READY";
+        let report = DIGEST_CALM_KINDS.contains(&kind)
+            || ["READY", "HANDOFF", "SPAWN-FAILED"].contains(&kind);
         if !report || !self.is_root(to) || self.is_root(from) {
             return None;
         }
@@ -4798,6 +4800,15 @@ impl State {
             by.to_string()
         } else {
             COORDINATOR.into()
+        }
+    }
+
+    pub fn outcome_recipient_for_work(&self, by: &str, worker: &str, now: DateTime<Utc>) -> String {
+        let original = self.outcome_recipient(by);
+        if self.is_root(&original) {
+            self.reporting_lead(worker, now).unwrap_or(original)
+        } else {
+            original
         }
     }
 
@@ -7216,17 +7227,25 @@ impl State {
                     });
                     // Only a ring that asked for an ack leaves the tell unread: one older than the ack
                     // (an upgrade folding its log) never comes back. `attempts: 0` closes a stale
-                    // report unrung: nothing was shown, nothing to read.
-                    let shown = d.ack && d.attempts != Some(0);
-                    self.move_mail(
-                        re,
-                        MailEvent::Ring {
-                            at: ts,
-                            shown,
-                            from_host,
-                            to: &d.to,
-                        },
-                    );
+                    // report unrung: nothing was shown, nothing to read. For an `FYI` it is the
+                    // recipient host's drop of informational mail to a gone agent, delivered or not.
+                    let drop_fyi = from_host
+                        && d.attempts == Some(0)
+                        && self.mail.get(re).is_some_and(|m| m.msg.kind == "FYI");
+                    if drop_fyi {
+                        self.move_mail(re, MailEvent::Drop { at: ts });
+                    } else {
+                        let shown = d.ack && d.attempts != Some(0);
+                        self.move_mail(
+                            re,
+                            MailEvent::Ring {
+                                at: ts,
+                                shown,
+                                from_host,
+                                to: &d.to,
+                            },
+                        );
+                    }
                     if from_host {
                         for a in self.asks.values_mut() {
                             if let Some(next) = a.next(&AskMove::Delivered { msg: re, at: ts }) {
@@ -14945,6 +14964,38 @@ mod tests {
     }
 
     #[test]
+    fn phase_two_fyi_to_a_gone_agent_drops_without_dead_letter_but_action_tells_fall_back() {
+        let now = Utc::now();
+        let gone = "agent:h/s/gone";
+        let mut s = State::default();
+        s.agents.insert_away(gone.into(), now - chrono::Duration::minutes(11));
+        for kind in ["FYI", "READY", "HANDOFF", "SPAWN-FAILED", "BLOCKED", "ASK"] {
+            s.mail.insert(kind.into(), crate::tell::Mail::sent(Msg {
+                from: "host:h".into(),
+                to: gone.into(),
+                kind: kind.into(),
+                reference: "r".into(),
+                text: "task ended".into(),
+                since: now - chrono::Duration::minutes(12),
+            }));
+        }
+        assert_eq!(s.gone_fyis("h", now), vec![("FYI".into(), gone.into())]);
+        let dead: BTreeSet<_> = s.dead_letters("h", now).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(dead, BTreeSet::from(["READY".into(), "HANDOFF".into(), "SPAWN-FAILED".into(), "BLOCKED".into(), "ASK".into()]));
+        let mut drop = ev(ActorKind::Host, Known::MsgDelivered(MsgDelivered {
+            to: gone.into(),
+            observed: AgentState::Done,
+            rung: None,
+            attempts: Some(0),
+            ack: false,
+            session: None,
+        })).re("FYI").into_event();
+        drop.ts = now;
+        s.apply(&drop);
+        assert_eq!(s.mail_status("FYI"), Some(MailStatus::Dropped));
+    }
+
+    #[test]
     fn informational_tells_never_go_back_unread_while_a_task_does() {
         let now = Utc::now();
         let (worker, lead) = ("agent:h/s/worker", "agent:h/s/lead");
@@ -15557,7 +15608,7 @@ mod tests {
     }
 
     #[test]
-    fn an_urgent_relay_flushes_the_digest_inside_the_window() {
+    fn an_urgent_relay_waits_for_the_same_five_minute_digest() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         for (id, kind, secs) in [("i1", "INFO", 30), ("r1", "READY", 10)] {
@@ -15571,7 +15622,9 @@ mod tests {
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        let (ids, _) = plan.digest.expect("READY flushes now");
+        assert!(plan.digest.is_none(), "READY waits for the window");
+        let plan = s.tell_digest("h", now + chrono::Duration::seconds(91), chrono::Duration::seconds(120));
+        let (ids, _) = plan.digest.expect("one digest after the window");
         assert_eq!(ids, vec!["i1", "r1"]);
     }
 
@@ -15666,6 +15719,11 @@ mod tests {
         };
         assert_eq!(route(&s, a, COORDINATOR, "DONE"), Some(lead.into()));
         assert_eq!(route(&s, a, root, "READY"), Some(lead.into()));
+        assert_eq!(s.outcome_recipient_for_work(root, a, now), lead);
+        assert_eq!(s.outcome_recipient_for_work(root, b, now), root);
+        for kind in ["HANDOFF", "SPAWN-FAILED"] {
+            assert_eq!(route(&s, a, COORDINATOR, kind), Some(lead.into()), "{kind}");
+        }
         for kind in ["BLOCKED", "ASK", "QUESTION", "ANSWER"] {
             assert_eq!(
                 route(&s, a, COORDINATOR, kind),
@@ -15749,7 +15807,7 @@ mod tests {
     }
 
     #[test]
-    fn digesting_never_holds_a_human_a_forced_report_or_a_standing_leads_ask_or_bug() {
+    fn digesting_holds_everything_except_blocked_and_ask() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         let lead = "agent:h/s/lead";
@@ -15778,14 +15836,14 @@ mod tests {
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        assert!(plan.held.is_empty(), "{plan:?}");
-        assert!(plan.digest.is_none());
+        assert_eq!(plan.held, BTreeSet::from(["human".into(), "forced".into(), "bug".into()]));
+        assert!(!plan.held.contains("ask"));
+        assert!(plan.digest.is_some());
     }
 
-    /// #414: the host's own ROTATE nudge is no relay. Digested, it lived under the digest's
-    /// id, and the rotating session's ack of the nudge missed it.
+    /// A rotation nudge joins the root's digest; `rotate_acks` reads its original id.
     #[test]
-    fn the_hosts_rotate_nudge_never_joins_a_digest() {
+    fn the_hosts_rotate_nudge_joins_a_digest() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         let root = s.coordinator().unwrap().to_string();
@@ -15799,14 +15857,13 @@ mod tests {
         m.to = root;
         s.mail.insert(id, crate::tell::Mail::sent(m));
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        assert!(plan.held.is_empty(), "{plan:?}");
-        assert!(plan.digest.is_none());
+        assert!(plan.held.contains("rot"), "{plan:?}");
+        assert!(plan.digest.is_some());
     }
 
-    /// The scheduler's wake is itself the wake: folded into a digest it lived under the
-    /// digest's id, and the next tick no longer saw it as pending.
+    /// The scheduler's TICK folds into the same five-minute root digest.
     #[test]
-    fn a_tick_wake_never_joins_a_digest() {
+    fn a_tick_wake_joins_the_same_digest() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         for (id, kind, secs) in [
@@ -15829,9 +15886,9 @@ mod tests {
             s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        assert!(!plan.held.contains("tick"), "{plan:?}");
-        let (ids, _) = plan.digest.expect("READY flushes the digest now");
-        assert_eq!(ids, vec!["done", "ready"]);
+        assert!(plan.held.contains("tick"), "{plan:?}");
+        let (ids, _) = plan.digest.expect("one digest after five minutes");
+        assert_eq!(ids, vec!["done", "tick", "ready"]);
     }
 
     #[test]
@@ -15856,10 +15913,35 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_urgent_relay_to_an_idle_coordinator_goes_direct() {
+    fn two_batches_cannot_wake_the_root_inside_one_window() {
         let now = Utc::now();
         let mut s = digesting_state(now, "idle");
-        for kind in ["BLOCKED", "URGENT"] {
+        let (id, m) = relay("new", "agent:h/s/worker", "READY", "ready", now);
+        s.mail.insert(id, crate::tell::Mail::sent(m));
+        s.mail.insert(
+            "previous-digest".into(),
+            crate::tell::Mail::sent(Msg {
+                from: "host:h".into(),
+                to: COORDINATOR.into(),
+                kind: TELL_DIGEST.into(),
+                reference: "digest".into(),
+                text: "earlier batch".into(),
+                since: now - chrono::Duration::minutes(2),
+            }),
+        );
+        let window = chrono::Duration::minutes(5);
+        let plan = s.tell_digest("h", now + chrono::Duration::minutes(2) + chrono::Duration::seconds(59), window);
+        assert!(plan.held.contains("new"));
+        assert!(plan.digest.is_none(), "five minutes since the last digest");
+        let plan = s.tell_digest("h", now + chrono::Duration::minutes(3), window);
+        assert!(plan.digest.is_some(), "the next window can deliver it");
+    }
+
+    #[test]
+    fn only_blocked_and_ask_go_direct_to_an_idle_coordinator() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        for kind in ["BLOCKED", "ASK"] {
             s.mail.clear();
             let (id, m) = relay(
                 "one",

@@ -221,6 +221,9 @@ pub fn due(
             continue;
         }
         let age_s = (now - assigned_at).num_seconds().max(0) as f64;
+        if age_s < 30.0 * 60.0 {
+            continue;
+        }
         let over = age_s / expect.seconds as f64;
         let Ladder::Rung(reached) = Ladder::at(over, &c.k) else {
             continue;
@@ -228,11 +231,15 @@ pub fn due(
         let rung = reached as usize;
         // A role lead goes through `escalate`, which passes a dead one up its chain.
         let lead = lead_of(s, owner, t);
+        // A lead that owns this work takes the last rung too. When it cannot read, the
+        // root remains the fallback for a notice needing action.
+        let last = s.reporting_lead(owner, now);
         // An owner — and an escalation — outside the fleet tree is never rung.
         // An owner that waits on someone else is not the one who is slow (#456): its lead and
-        // the root still hear on their rungs.
+        // the root (or the reporting lead) still hear on their rungs.
         let owner_rung = waiting_on(s, owner, task_id, t).is_none().then_some(owner);
-        let recipients = [owner_rung, lead, s.coordinator()].map(|o| o.filter(|t| s.in_tree(t)));
+        let recipients = [owner_rung, lead, last.as_deref().or_else(|| s.coordinator())]
+            .map(|o| o.filter(|t| s.in_tree(t)));
         let text = text(s, owner, assigned_at, expect, now);
         let mut seen = std::collections::BTreeSet::new();
         for to in recipients
@@ -1128,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn escalation_reaches_the_lead_then_the_root_and_never_repeats_a_recipient() {
+    fn escalation_reaches_the_lead_and_never_repeats_a_recipient() {
         let mut events = fixture();
         let s = fold(&events);
         assert_eq!(due_at(&s, &events, 61)[0].to, WORKER);
@@ -1145,11 +1152,7 @@ mod tests {
         events.push(slow_msg("slow-lead", 91, LEAD));
         let s = fold(&events);
         let got = due_at(&s, &events, 121);
-        assert_eq!(
-            got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
-            vec![ROOT],
-            "past 2x only the root rung is left"
-        );
+        assert!(got.is_empty(), "the lead owns the last rung too");
 
         events.push(slow_msg("slow-root", 121, ROOT));
         let s = fold(&events);
@@ -1233,7 +1236,7 @@ mod tests {
         let got = due_at(&s, &events, 140 + 121);
         assert_eq!(
             got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
-            vec![WORKER, LEAD, ROOT],
+            vec![WORKER, LEAD],
             "the second assignment rings the whole ladder again"
         );
         let mut sent = events.clone();
@@ -1244,7 +1247,7 @@ mod tests {
                 .iter()
                 .map(|n| n.to.as_str())
                 .collect::<Vec<_>>(),
-            vec![WORKER, ROOT],
+            vec![WORKER],
             "a ring of this assignment still dedupes"
         );
     }
@@ -1278,13 +1281,13 @@ mod tests {
         };
         assert_eq!(
             all(&events),
-            vec![WORKER, LEAD, ROOT],
+            vec![WORKER, LEAD],
             "a partial earlier ring and one in the gap before the reassignment do not count"
         );
         events.push(slow_msg("at-assign", 140, WORKER));
         assert_eq!(
             all(&events),
-            vec![LEAD, ROOT],
+            vec![LEAD],
             "a ring stamped at the assignment instant counts for it"
         );
     }
@@ -1508,7 +1511,7 @@ mod tests {
         assert!(
             due(&s, &events, "h", at(91), &cfg)
                 .iter()
-                .any(|n| n.to == ROOT)
+                .all(|n| n.to != ROOT)
         );
     }
 
@@ -1574,6 +1577,22 @@ mod tests {
             "{}",
             got[0].text
         );
+    }
+
+    #[test]
+    fn a_fast_expected_task_has_no_slow_notice_before_thirty_minutes() {
+        let events = fixture_with_spawn(60);
+        let s = fold(&events);
+        assert!(due_at(&s, &events, 29).is_empty());
+        assert!(!due_at(&s, &events, 30).is_empty());
+    }
+
+    #[test]
+    fn a_lead_owned_slow_task_never_pages_the_root() {
+        let events = fixture();
+        let s = fold(&events);
+        let recipients: Vec<_> = due_at(&s, &events, 121).into_iter().map(|n| n.to).collect();
+        assert_eq!(recipients, vec![WORKER, LEAD]);
     }
 
     #[test]

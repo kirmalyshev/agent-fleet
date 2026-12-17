@@ -255,7 +255,7 @@ pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TellsConfig {
-    /// Seconds a calm relayed tell to the coordinator may wait for its digest batch.
+    /// Seconds between coordinator digest wakes; only BLOCKED and ASK go direct.
     #[serde(default = "default_tell_digest_sec")]
     pub digest_sec: u64,
 }
