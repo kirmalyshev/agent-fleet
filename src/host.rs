@@ -6195,6 +6195,8 @@ impl Host {
                         // 0: its present recipient has had none.
                         && (u.rings == 0 || now - u.delivered >= retransmit_after(u.rings))
                         && !u.msg.expired(now)
+                        // A MERGED rung before its merge.done says nothing new since (#456).
+                        && !view.state.merge_already_said(u.msg)
                         // Stopped on its account, it cannot read: typing again only fails
                         // again (#460). Its tells ring once it works.
                         && view
@@ -13204,6 +13206,72 @@ pub(crate) mod tests {
         assert!(fake.prompts.lock().unwrap().is_empty(), "never typed");
         let view = host.view().unwrap();
         assert!(view.state.unread().is_empty() && view.state.msgs().is_empty());
+    }
+
+    /// #456 (review of 39532c0): a MERGED rung before its merge.done is not rung again after it.
+    #[tokio::test]
+    async fn a_merged_rung_before_its_merge_done_is_not_rung_again_after_it() {
+        for with_done in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+            let now = chrono::Utc::now();
+            let tell = relay_to_coordinator("MERGED", "merged", now - chrono::Duration::hours(1));
+            let mut rung = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/a".into(),
+                    observed: AgentState::Idle,
+                    rung: None,
+                    attempts: Some(1),
+                    ack: true,
+                    session: None,
+                }),
+            )
+            .re(&tell.id)
+            .into_event();
+            rung.ts = now - chrono::Duration::minutes(6);
+            let mut log = vec![coordinator_role("agent:h/s/a").into_event(), tell, rung];
+            if with_done {
+                log.push(
+                    Envelope::new(
+                        Actor {
+                            kind: ActorKind::Host,
+                            id: "host:h".into(),
+                        },
+                        "p",
+                        Known::MergeDone(MergeDone {
+                            repo: "owner/repo".into(),
+                            pr: 1,
+                            sha: "abc".into(),
+                            commit: None,
+                            skip_review: None,
+                        }),
+                    )
+                    .into_event(),
+                );
+            }
+            for e in &log {
+                host.replica.lock().unwrap().append(e).unwrap();
+            }
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            if with_done {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(
+                    fake.prompts.lock().unwrap().is_empty(),
+                    "merge.done said it"
+                );
+            } else {
+                assert!(
+                    until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+                    "unread and unsaid: rung again"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -3048,22 +3048,63 @@ fn quiet_kind(kind: &str) -> bool {
 
 impl State {
     /// A `MERGED` tell to the root coordinator about a PR whose `merge.done` the log already
-    /// holds says nothing new (#456): its host closes it unrung.
+    /// holds, and that carries nothing beyond the PR, a sha and "merged", says nothing new
+    /// (#456): its host closes it unrung. Any other word (another `#n`, a follow-up) rings it.
     pub fn merge_already_said(&self, m: &Msg) -> bool {
         crate::event::TellKind::parse(&m.kind.trim().to_ascii_uppercase())
             == crate::event::TellKind::Merged
             && self
                 .recipient(&m.to)
                 .is_some_and(|to| Some(to) == self.coordinator())
-            && crate::review::pr_of(&m.reference, &m.text)
-                .is_some_and(|(repo, pr)| self.pr_ended(&Self::verdict_key(&repo, pr)))
+            && crate::review::pr_of(&m.reference, &m.text).is_some_and(|(repo, pr)| {
+                let key = Self::verdict_key(&repo, pr);
+                let only = |w: &str| {
+                    let w = w.trim_matches(crate::review::PUNCT);
+                    w.is_empty()
+                        || ["merged", "at", "pr"].contains(&w.to_ascii_lowercase().as_str())
+                        || (w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit()))
+                        || w.strip_prefix('#') == Some(&pr.to_string())
+                        || w.to_ascii_lowercase() == key
+                };
+                self.pr_ended(&key)
+                    && [&m.reference, &m.text]
+                        .iter()
+                        .flat_map(|s| s.split_whitespace())
+                        .all(only)
+            })
+    }
+
+    /// Whether an `ASK` or `BLOCKED` tell to `to` also raises its ask or blocker (#456): only
+    /// to the root coordinator or a lead. A plain worker's question stays a tell.
+    pub fn tell_raises(&self, to: &str) -> bool {
+        self.recipient(to).is_some_and(|r| self.lead_or_root(r))
+    }
+
+    /// `by`'s open ask (`ask`) or blocker on `task`: a re-sent tell, or one after `agent-fleet
+    /// ask`/`block`, raises no second one (#456).
+    pub fn open_raise(&self, task: &str, by: &str, ask: bool) -> Option<&str> {
+        let on = |t: &Option<String>| t.as_deref() == Some(task);
+        if ask {
+            self.asks
+                .iter()
+                .find(|(_, a)| matches!(a, AskState::Open(a) if a.by == by && on(&a.task)))
+                .map(|(id, _)| id.as_str())
+        } else {
+            self.blockers
+                .iter()
+                .find(|(_, b)| b.by == by && on(&b.task))
+                .map(|(id, _)| id.as_str())
+        }
     }
 
     /// The open task an `ASK` or `BLOCKED` tell from `me` is about (#456): `reference` when it
-    /// names an open task, else the one open task `me` owns. `None` when that is not one task.
+    /// names an open task `me` owns or leads the owner of, else the one open task `me` owns.
+    /// `None` when that is not one task.
     pub fn tell_task(&self, me: &str, reference: &str) -> Option<String> {
         let open = |t: &Task| !matches!(t.phase, TaskPhase::Finished { .. });
-        if self.tasks.get(reference).is_some_and(open) {
+        if let Some(t) = self.tasks.get(reference).filter(|t| open(t))
+            && t.owner().is_some_and(|o| o == me || self.is_lead_of(me, o))
+        {
             return Some(reference.to_string());
         }
         let mut mine = self
@@ -3076,6 +3117,12 @@ impl State {
             _ => None,
         }
     }
+}
+
+/// What an `ASK` tell carries of the ask it raised (#456): whoever answers it closes the card,
+/// so the root gets no `DECISION` for an ask answered by tell.
+pub fn ask_note(id: &str) -> String {
+    format!("[ask {id}: answer, then `agent-fleet ask withdraw {id} --reason answered`]")
 }
 
 /// A tell whose recipient is not up this long after it was sent goes to the coordinator.
@@ -15657,7 +15704,7 @@ mod tests {
     fn a_merged_tell_is_already_said_once_merge_done_ended_its_pr() {
         let now = Utc::now();
         let mut s = digesting_state(now, "idle");
-        let (_, merged) = relay("m", "agent:h/s/worker", "merged", "done", now);
+        let (_, merged) = relay("m", "agent:h/s/worker", "merged", "merged at abc1234", now);
         assert!(!s.merge_already_said(&merged), "no merge.done yet");
         s.apply(
             &from(
@@ -15678,11 +15725,28 @@ mod tests {
         let mut other_pr = merged.clone();
         other_pr.reference = "owner/repo#2".into();
         assert!(!s.merge_already_said(&other_pr), "another PR");
-        let mut to_worker = merged;
+        let mut to_worker = merged.clone();
         to_worker.to = "agent:h/s/worker".into();
         assert!(!s.merge_already_said(&to_worker), "not to the root");
+        // Anything beyond the PR, a sha and "merged" is news: it rings.
+        for text in [
+            "merged; filed #813 for partials",
+            "owner/repo#1 merged, owner/repo#2 still red, needs you",
+            "merged, next: rebase the others",
+        ] {
+            let mut more = merged.clone();
+            more.text = text.into();
+            assert!(!s.merge_already_said(&more), "{text}");
+        }
+        let mut bare = merged.clone();
+        bare.text = "Owner/Repo#1 merged at abc1234def (#1).".into();
+        assert!(s.merge_already_said(&bare), "only the PR, a sha and merged");
+        // Held out of the digest only while it says nothing new.
+        s.mail.insert("m".into(), crate::tell::Mail::sent(merged));
+        let (id, more) = relay("n", "agent:h/s/worker", "MERGED", "merged; #2 next", now);
+        s.mail.insert(id, crate::tell::Mail::sent(more));
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        assert!(plan.held.is_empty());
+        assert_eq!(plan.held, ["n".to_string()].into_iter().collect());
     }
 
     /// #456: an ASK or BLOCKED tell's task: the open task its ref names, else the sender's one
@@ -15719,14 +15783,129 @@ mod tests {
         assert_eq!(s.tell_task(me, "o/r#1"), None, "no task");
         task(&mut s, "task:p/one", me);
         task(&mut s, "task:p/theirs", "agent:h/s/b");
+        task(&mut s, "task:p/led", "agent:h/s/c");
+        task(&mut s, "task:p/closed", me);
+        s.apply(
+            &from(
+                me,
+                Known::TaskState(TaskStateChanged {
+                    state: crate::event::TaskState::Completed,
+                }),
+            )
+            .task("task:p/closed")
+            .into_event(),
+        );
+        for (agent, lead) in [("agent:h/s/c", Some(me)), ("agent:h/s/b", None)] {
+            s.roles.insert(
+                agent.into(),
+                Role {
+                    level: Level::Implementer,
+                    lead: lead.map(Into::into),
+                    domain: None,
+                    by: agent.into(),
+                    since: Utc::now(),
+                },
+            );
+        }
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            Role {
+                level: Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/root".into(),
+                since: Utc::now(),
+            },
+        );
         assert_eq!(s.tell_task(me, "o/r#1").as_deref(), Some("task:p/one"));
         assert_eq!(
             s.tell_task(me, "task:p/theirs").as_deref(),
-            Some("task:p/theirs"),
-            "the ref names an open task"
+            Some("task:p/one"),
+            "another agent's task, not led by me: my own one"
+        );
+        assert_eq!(
+            s.tell_task(me, "task:p/led").as_deref(),
+            Some("task:p/led"),
+            "a task whose owner I lead"
+        );
+        assert_eq!(
+            s.tell_task(me, "task:p/closed").as_deref(),
+            Some("task:p/one"),
+            "a closed task: my one open task"
         );
         task(&mut s, "task:p/two", me);
         assert_eq!(s.tell_task(me, "o/r#1"), None, "two open tasks");
+    }
+
+    /// #456 (operator on I2): an ASK or BLOCKED tell raises only to the root or a lead, and
+    /// never a second time while the sender's own one is open on that task.
+    #[test]
+    fn a_tell_raises_to_the_root_or_a_lead_once_and_never_to_a_worker() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let me = "agent:h/s/worker";
+        for (agent, level) in [
+            ("agent:h/s/lead", Level::DomainLead),
+            ("agent:h/s/impl", Level::ImplementationLead),
+            ("agent:h/s/peer", Level::Implementer),
+        ] {
+            s.roles.insert(
+                agent.into(),
+                Role {
+                    level,
+                    lead: None,
+                    domain: None,
+                    by: agent.into(),
+                    since: now,
+                },
+            );
+        }
+        assert!(s.tell_raises(COORDINATOR) && s.tell_raises("agent:h/s/root"));
+        assert!(s.tell_raises("agent:h/s/lead") && s.tell_raises("agent:h/s/impl"));
+        assert!(!s.tell_raises("agent:h/s/peer"), "a plain worker");
+        assert!(!s.tell_raises("agent:h/s/nobody"), "no role");
+
+        assert_eq!(s.open_raise("task:p/t", me, true), None);
+        let raise = |kind| from(me, kind).task("task:p/t").into_event();
+        let ask = raise(Known::AskRaised(AskRaised {
+            question: "q".into(),
+            options: Vec::new(),
+            recommendation: None,
+            context: None,
+            cause: None,
+        }));
+        let blocker = raise(Known::BlockerRaised(BlockerRaised {
+            what: "w".into(),
+            owner: None,
+            unblocks_when: None,
+            pid: None,
+            started: None,
+        }));
+        s.apply(&ask);
+        assert_eq!(s.open_raise("task:p/t", me, true), Some(ask.id.as_str()));
+        assert_eq!(
+            s.open_raise("task:p/t", me, false),
+            None,
+            "an ask is no blocker"
+        );
+        assert_eq!(s.open_raise("task:p/other", me, true), None, "another task");
+        assert_eq!(
+            s.open_raise("task:p/t", "agent:h/s/peer", true),
+            None,
+            "another asker"
+        );
+        s.apply(&blocker);
+        assert_eq!(
+            s.open_raise("task:p/t", me, false),
+            Some(blocker.id.as_str())
+        );
+        s.apply(
+            &from(me, Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }))
+                .re(&ask.id)
+                .into_event(),
+        );
+        assert_eq!(s.open_raise("task:p/t", me, true), None, "withdrawn");
+        assert!(ask_note(&ask.id).contains(&format!("agent-fleet ask withdraw {}", ask.id)));
     }
 
     #[test]

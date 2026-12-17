@@ -248,7 +248,7 @@ pub struct Repo {
 }
 
 /// What a word in a tell may be wrapped in.
-const PUNCT: &[char] = &[',', '.', ';', ':', '(', ')', '[', ']', '`', '"', '\'', '*'];
+pub(crate) const PUNCT: &[char] = &[',', '.', ';', ':', '(', ')', '[', ']', '`', '"', '\'', '*'];
 
 /// The first `<owner>/<repo>#<n>` word in `ref`, then in `text`: any repository's, since a
 /// worker may open its PR in another one (a submodule's, say).
