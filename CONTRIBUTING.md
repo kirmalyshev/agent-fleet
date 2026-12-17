@@ -104,6 +104,8 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/quota.rs` | Each agent program's usage quota and `hook statusline`. |
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
+| `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
+| `src/handoff/request.rs` | A handoff's request and tree: what the replacement takes over, the `spawn.requested` the CLI or a host writes for it, and which worktree it may take. |
 | `src/spawn.rs` | `fleet.toml`, briefs, the host's spawn executor. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |

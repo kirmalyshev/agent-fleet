@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use axum::body::Bytes;
 use axum::extract::{
     DefaultBodyLimit, Extension, FromRequest, Path as AxPath, Query, Request, State as AxState,
 };
@@ -56,7 +57,7 @@ pub struct Hub {
     /// This hub process's unique start, part of `/board`'s ETag across restarts.
     board_start: String,
     /// Uncompressed `/board` bodies by their ETag; the tag names state, mode, time bucket and images.
-    board_cache: BTreeMap<String, Arc<Vec<u8>>>,
+    board_cache: BTreeMap<String, Bytes>,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
     /// Whole-log folds this hub has run: the dedup tests count them.
@@ -1364,10 +1365,10 @@ async fn get_board(
             body.pop(); // the closing brace makes room for `"images":…`
             body.extend_from_slice(b",\"images\":");
             body.extend_from_slice(&spliced);
-            if hub.board_cache.len() >= 8 {
+            if hub.board_cache.len() >= 2 {
                 hub.board_cache.clear();
             }
-            let body = Arc::new(body);
+            let body = Bytes::from(body);
             hub.board_cache.insert(etag.clone(), body.clone());
             body
         };
@@ -1377,11 +1378,11 @@ async fn get_board(
     let gzip = accepts_gzip(&headers);
     let body = if gzip {
         match gzip_body(&body) {
-            Ok(body) => body,
+            Ok(body) => Bytes::from(body),
             Err(r) => return reject(r),
         }
     } else {
-        body.as_ref().clone()
+        body
     };
     let mut response = (StatusCode::OK, body).into_response();
     let h = response.headers_mut();
@@ -1423,16 +1424,22 @@ fn board_etag(
     };
     for (ask, names) in images {
         mix(ask.as_bytes());
+        mix(&[0]);
         for name in names {
             mix(name.as_bytes());
+            mix(&[0]);
         }
     }
     let build = option_env!("AGENT_FLEET_COMMIT").unwrap_or("dev");
     let build = build.get(..12).unwrap_or(build);
     format!(
-        "\"{events:x}-{}-{build}-{start}-{minute:x}-{images_version:x}-{hash:x}\"",
+        "W/\"{events:x}-{}-{build}-{start}-{minute:x}-{images_version:x}-{hash:x}\"",
         if all { "all" } else { "window" }
     )
+}
+
+fn weak_etag(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag)
 }
 
 fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
@@ -1442,11 +1449,7 @@ fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
         .is_some_and(|v| {
             v.split(',').any(|candidate| {
                 let candidate = candidate.trim();
-                candidate == "*"
-                    || candidate == etag
-                    || candidate
-                        .strip_prefix("W/")
-                        .is_some_and(|weak| weak == etag)
+                candidate == "*" || weak_etag(candidate) == weak_etag(etag)
             })
         })
 }
@@ -3733,6 +3736,42 @@ mod tests {
         );
     }
 
+    /// #849: gzip and plain share one validator, so it is weak; `If-None-Match` still uses
+    /// the weak comparison a conditional GET spells.
+    #[test]
+    fn board_etags_are_weak_and_compare_weakly() {
+        let images = BTreeMap::new();
+        let etag = board_etag(7, false, "start", 8, 9, &images);
+        assert!(etag.starts_with("W/\""), "{etag}");
+        let strong = etag.strip_prefix("W/").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        assert!(if_none_match(&headers, &etag));
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(strong).unwrap(),
+        );
+        assert!(if_none_match(&headers, &etag));
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match(&headers, &etag));
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"other\""),
+        );
+        assert!(!if_none_match(&headers, &etag));
+    }
+
+    /// #849: without separators, `ab` + `c` and `a` + `bc` hash to one picture listing.
+    #[test]
+    fn board_picture_hashes_separate_the_ask_from_its_names() {
+        let one = BTreeMap::from([("ab".to_string(), vec!["c.png".to_string()])]);
+        let other = BTreeMap::from([("a".to_string(), vec!["bc.png".to_string()])]);
+        assert_ne!(
+            board_etag(7, false, "start", 8, 9, &one),
+            board_etag(7, false, "start", 8, 9, &other)
+        );
+    }
+
     #[test]
     fn the_board_page_polls_conditionally_and_fetches_all_tasks_on_demand() {
         for needle in [
@@ -3745,16 +3784,117 @@ mod tests {
         }
     }
 
-    /// #842: window data must not answer a conditional Show-all poll, nor the reverse.
+    /// One `const name = …;` declaration from the board page. The page is plain JavaScript,
+    /// so the behaviour tests execute the exact function they ship rather than a Rust copy.
+    fn board_js_const(name: &str) -> String {
+        let needle = format!("const {name} = ");
+        let start = super::BOARD
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &super::BOARD[start..];
+        let end = rest
+            .find(";\n")
+            .unwrap_or_else(|| panic!("{name} is not a one-statement const"));
+        rest[..end + 1].to_string()
+    }
+
+    /// Run JavaScript in Node. GitHub's runners carry Node; a contributor's machine may not,
+    /// so only CI treats its absence as a failure.
+    fn run_board_js(script: &str) -> Option<String> {
+        let out = match std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "the board behaviour test needs node on CI"
+                );
+                eprintln!("skipping the board behaviour test: node is not installed");
+                return None;
+            }
+            Err(e) => panic!("run node: {e}"),
+        };
+        assert!(
+            out.status.success(),
+            "node failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// #849: the conditional-request guard and the reply application are pure functions with
+    /// executable behaviour: a reply carries its body, path and ETag into the page's state in
+    /// one indivisible update, and only data from the same path may revalidate conditionally.
     #[test]
-    fn the_board_sends_an_etag_only_for_the_path_its_data_came_from() {
+    fn the_board_applies_a_reply_and_its_etag_together() {
         for needle in [
-            "dataPath",
-            "data && etags[path] && dataPath === path",
-            "dataPath = path",
-            "path !== boardPath()",
+            "boardIfNoneMatch(data, dataPath, path, etags[path])",
+            "boardReplyState({ data, dataPath, etags }, path, fresh)",
         ] {
-            assert!(BOARD.contains(needle), "missing {needle}");
+            assert!(super::BOARD.contains(needle), "missing call site {needle}");
+        }
+        let harness = r#"
+const path = "/board";
+const all = "/board?all=1";
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+assert(boardIfNoneMatch({ v: 1 }, path, path, "etag") === "etag", "matching data revalidates");
+assert(boardIfNoneMatch({ v: 1 }, all, path, "etag") === null, "data of another mode never revalidates");
+assert(boardIfNoneMatch(null, path, path, "etag") === null, "no data never revalidates");
+assert(boardIfNoneMatch({ v: 1 }, path, path, null) === null, "an old hub gets no conditional header");
+
+const current = { data: { v: "new" }, dataPath: path, etags: { [path]: "new-etag" } };
+const next = boardReplyState(current, path, { body: { v: "old" }, etag: "old-etag" });
+assert(next.data.v === "old", "the reply body lands");
+assert(next.dataPath === path, "the reply path lands");
+assert(next.etags[path] === "old-etag", "the reply etag lands");
+assert(boardIfNoneMatch(next.data, next.dataPath, path, next.etags[path]) === "old-etag", "an older body keeps its own etag, so the next poll cannot 304 against newer state");
+assert(current.data.v === "new" && current.etags[path] === "new-etag", "the update copies instead of mutating");
+
+const untagged = boardReplyState(current, path, { body: { v: "plain" }, etag: null });
+assert(!(path in untagged.etags), "a hub without ETags clears the stored one");
+console.log("ok");
+"#;
+        let script = format!(
+            "{}
+{}
+{}",
+            board_js_const("boardIfNoneMatch"),
+            board_js_const("boardReplyState"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
+    /// #849: the click commits to the mode the label offers. While a slow or failing fetch
+    /// leaves `dataPath` unchanged, a second click chooses that same target again rather than
+    /// flipping back.
+    #[test]
+    fn the_show_all_click_targets_the_mode_its_label_offers() {
+        assert!(
+            super::BOARD.contains(
+                "openState[\"all:\" + b.dataset.all] = boardAllTasksClickTarget(dataPath);"
+            ),
+            "missing the click target call site"
+        );
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+assert(boardAllTasksClickTarget("/board") === true, "the show-all label opens all tasks");
+assert(boardAllTasksClickTarget("/board?all=1") === false, "the last-7-days label closes show-all");
+console.log("ok");
+"#;
+        let script = format!(
+            "{}
+{}",
+            board_js_const("boardAllTasksClickTarget"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
         }
     }
 
