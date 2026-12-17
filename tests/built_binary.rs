@@ -835,6 +835,41 @@ fn run_heavy_queues_on_the_machine_dir() {
     assert_eq!(waiting, 0);
 }
 
+/// A `run --heavy` inside an admitted heavy job (a gate script running `cargo test` through
+/// it) runs at once. With the default ceiling no second job is ever admitted, so a nested
+/// one that queued would wait for its own parent for good.
+#[test]
+fn a_nested_run_heavy_runs_inside_its_parents_admission() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c"])
+        .arg(r#""$BIN" run --heavy -- sh -c 'exit 7'"#)
+        .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", &cfg)
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .env_remove("AGENT_FLEET_HEAVY")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the nested run --heavy queued behind its own parent");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(7));
+}
+
 /// The queue dir is machine-wide, so the `[heavy]` switch is too: a named instance whose own
 /// config dir holds no fleet.toml still queues when the machine's root config sets it.
 #[test]

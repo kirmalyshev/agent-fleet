@@ -4217,9 +4217,23 @@ async fn main() -> Result<()> {
             };
             // `admit`/`release` take the data root; they reach `<root>/heavy` themselves.
             let queue = || crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance);
+            // A `--heavy` inside an admitted job (a gate script's `cargo test`) runs at once:
+            // queued, it would wait for the job it is part of, which waits for it.
+            let heavy_rule = match heavy_rule {
+                Some(_)
+                    if std::env::var(crate::heavy::ENV)
+                        .is_ok_and(|t| crate::heavy::inside(&queue(), &t).unwrap_or(false)) =>
+                {
+                    None
+                }
+                r => r,
+            };
+            // The admitted job's processes carry the token its running mark records.
+            let token = ulid::Ulid::new().to_string();
             if !*detach {
                 // Foreground: `exec` the command after admission — inherited stdio, the
                 // command's own exit code. The job's mark is this process's pid.
+                let mut c = std::process::Command::new(prog);
                 if let Some(rule) = &heavy_rule {
                     let scope = crate::heavy::scope(cmd);
                     let cwd = std::env::current_dir()?;
@@ -4229,11 +4243,13 @@ async fn main() -> Result<()> {
                         rule,
                         &scope,
                         cwd.to_string_lossy().as_ref(),
+                        &token,
                         &crate::heavy::measure,
                         &mut register,
                     )?;
+                    c.env(crate::heavy::ENV, &token);
                 }
-                let e = std::process::Command::new(prog).args(args).exec();
+                let e = c.args(args).exec();
                 return Err(anyhow::Error::from(e).context(format!("run {prog}")));
             }
             let actor = ctx.me().await?;
@@ -4274,6 +4290,9 @@ async fn main() -> Result<()> {
             };
             // --heavy: the spawn itself runs inside the admission, so the grant and the seat
             // are one locked step and no second job can slip between them.
+            if heavy_rule.is_some() {
+                c.env(crate::heavy::ENV, &token);
+            }
             let mut spawn_it = || {
                 c.spawn()
                     .map(|child| child.id())
@@ -4288,6 +4307,7 @@ async fn main() -> Result<()> {
                         rule,
                         &scope,
                         cwd.to_string_lossy().as_ref(),
+                        &token,
                         &crate::heavy::measure,
                         &mut spawn_it,
                     )?

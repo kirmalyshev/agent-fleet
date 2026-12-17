@@ -1119,9 +1119,12 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
-  the head of the queue until doctor's `waiting` finding names it; a `run --heavy` issued
-  inside a heavy job waits behind it like any other command — a wrapper putting every child
-  through `--heavy` serializes them; and an `AGENT_FLEET_HOME` layout roots a queue of its own.
+  the head of the queue until doctor's `waiting` finding names it; and an `AGENT_FLEET_HOME`
+  layout roots a queue of its own. An admitted job's processes carry `AGENT_FLEET_HEAVY`, a
+  token its running mark records (line 6): a `run --heavy` whose token names a live mark is
+  inside an admitted job and runs at once, with no ticket or mark of its own — queued, it would
+  wait for the job it is part of, which waits for it. A gate script putting each step through
+  `--heavy` therefore holds one seat, its own.
 
 A capacity rule (`agent-fleet resource limit <name> <resources>… --max N --until HH:MM`) says
 how many worktrees may hold any of a set of resources at once.
@@ -2123,8 +2126,11 @@ runs the command in the foreground — inherited stdio, the command's own exit c
 running mark naming the process's own pid, which `exec` keeps when it becomes the command.
 `--heavy --detach` runs the same queue's admission around the detached spawn: the grant and
 the seat are one locked step, and a spawn whose record cannot be written is stopped and its
-seat released. Any actor may run it — the job needs no agent to own it. With no `[heavy]`
-section the queue is off and `--heavy` runs at once.
+seat released. Any actor may run the foreground mode — the job needs no agent to own it;
+`--detach`, with or without `--heavy`, records a `proc.detached` and so takes an agent. With
+no `[heavy]` section the queue is off and `--heavy` runs at once. A binary from before
+`[heavy]` refuses a fleet.toml that has the section (`FleetConfig` refuses unknown fields):
+remove `[heavy]` from the machine's fleet.toml before rolling a host back.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
 group between the scan's two samples; a group at or over 50% of one core in three scans whose
