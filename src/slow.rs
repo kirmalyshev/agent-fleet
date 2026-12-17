@@ -238,8 +238,12 @@ pub fn due(
         // An owner that waits on someone else is not the one who is slow (#456): its lead and
         // the root (or the reporting lead) still hear on their rungs.
         let owner_rung = waiting_on(s, owner, task_id, t).is_none().then_some(owner);
-        let recipients = [owner_rung, lead, last.as_deref().or_else(|| s.coordinator())]
-            .map(|o| o.filter(|t| s.in_tree(t)));
+        let recipients = [
+            owner_rung,
+            lead,
+            last.as_deref().or_else(|| s.coordinator()),
+        ]
+        .map(|o| o.filter(|t| s.in_tree(t)));
         let text = text(s, owner, assigned_at, expect, now);
         let mut seen = std::collections::BTreeSet::new();
         for to in recipients

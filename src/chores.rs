@@ -1200,7 +1200,7 @@ fn fyi_recipients(s: &State, owner: Option<&str>, lead: Option<&str>) -> BTreeSe
     owner
         .into_iter()
         .chain(lead)
-        .filter(|id| s.agents.contains_key(*id) && !s.is_root(id))
+        .filter(|id| s.agents.contains_key(id) && !s.is_root(id))
         .map(str::to_string)
         .collect()
 }
@@ -1234,13 +1234,9 @@ async fn close_ended(
                 .push((id, t, rec));
         }
     }
-    let mut ended: Vec<(
-        String,
-        String,
-        TaskState,
-        Option<String>,
-        Option<String>,
-    )> = Vec::new();
+    // (task id, project, end state, owner, lead) of every task this pass ended.
+    type Ended = (String, String, TaskState, Option<String>, Option<String>);
+    let mut ended: Vec<Ended> = Vec::new();
     for (repo, want) in by_repo {
         let recs: Vec<u64> = want.iter().map(|(_, _, r)| r.n).collect();
         let got = match record_states(gh, &repo, &recs).await {
@@ -2271,14 +2267,14 @@ mod tests {
         for n in 1..=3 {
             seed.write_exclusive(
                 &Envelope::new(
-                actor(agent, crate::event::ActorKind::Agent),
-                "p",
-                Known::TaskAssigned(TaskAssigned {
-                    expect: None,
-                    agent: agent.into(),
-                    lead: Some(lead.into()),
-                }),
-            )
+                    actor(agent, crate::event::ActorKind::Agent),
+                    "p",
+                    Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: agent.into(),
+                        lead: Some(lead.into()),
+                    }),
+                )
                 .task(format!("task:p/{n}")),
             )
             .await
@@ -2334,7 +2330,10 @@ mod tests {
         close_ended(&host, &s, &checkouts, gh.to_str().unwrap(), Utc::now()).await;
         let s = seed.state().await.unwrap();
         for n in 1..=3 {
-            assert_eq!(s.tasks[&format!("task:p/{n}")].state(), TaskState::Completed);
+            assert_eq!(
+                s.tasks[&format!("task:p/{n}")].state(),
+                TaskState::Completed
+            );
         }
         assert!(s.blockers.is_empty(), "its open blocker resolved");
         let told: BTreeSet<&str> = s.msgs().values().map(|m| m.to.as_str()).collect();
@@ -2357,22 +2356,38 @@ mod tests {
         let now = t(0);
         let mut s = State::default();
         for id in ["agent:h/s/owner", "agent:h/s/lead", "agent:h/s/root"] {
-            s.agents.insert(id.into(), serde_json::from_value(serde_json::json!({
-                "host": "h", "state": "idle", "since": now
-            })).unwrap());
+            s.agents.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "host": "h", "state": "idle", "since": now
+                }))
+                .unwrap(),
+            );
         }
-        s.roles.insert("agent:h/s/root".into(), crate::state::Role {
-            level: crate::event::Level::RootCoordinator,
-            lead: None,
-            domain: None,
-            by: "host:h".into(),
-            since: now,
-        });
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "host:h".into(),
+                since: now,
+            },
+        );
         let lead = "agent:h/s/lead";
         let root = "agent:h/s/root";
         let owner = "agent:h/s/owner";
-        assert_eq!(fyi_recipients(&s, Some("agent:h/s/gone"), Some(lead)), BTreeSet::from([lead.into()]));
-        assert_eq!(fyi_recipients(&s, Some(owner), Some(root)), BTreeSet::from([owner.into()]));
-        assert_eq!(fyi_recipients(&s, Some(root), Some(lead)), BTreeSet::from([lead.into()]));
+        assert_eq!(
+            fyi_recipients(&s, Some("agent:h/s/gone"), Some(lead)),
+            BTreeSet::from([lead.into()])
+        );
+        assert_eq!(
+            fyi_recipients(&s, Some(owner), Some(root)),
+            BTreeSet::from([owner.into()])
+        );
+        assert_eq!(
+            fyi_recipients(&s, Some(root), Some(lead)),
+            BTreeSet::from([lead.into()])
+        );
     }
 }

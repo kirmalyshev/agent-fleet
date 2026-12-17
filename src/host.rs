@@ -9125,7 +9125,8 @@ pub(crate) mod tests {
         let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
         let other = json!({ "name": "b", "agent": "claude", "agent_status": "blocked" });
         host.agent_up("w:2", &other).await;
-        let mut told = tell("OK");
+        // BLOCKED goes direct; any other kind would wait out the root digest (#812).
+        let mut told = tell("BLOCKED");
         let Known::MsgSent(m) = &mut told.body else {
             unreachable!()
         };
@@ -9205,7 +9206,8 @@ pub(crate) mod tests {
         let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
         let other = json!({ "name": "b", "agent": "claude", "agent_status": "blocked" });
         host.agent_up("w:2", &other).await;
-        let mut told = tell("OK");
+        // BLOCKED goes direct; any other kind would wait out the root digest (#812).
+        let mut told = tell("BLOCKED");
         let Known::MsgSent(m) = &mut told.body else {
             unreachable!()
         };
@@ -13140,7 +13142,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_forced_relay_to_a_busy_coordinator_joins_the_digest() {
+    async fn a_lone_forced_relay_waits_out_the_window_and_rings_as_itself() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
         let root = "agent:h/s/a";
@@ -13157,16 +13159,22 @@ pub(crate) mod tests {
         host.wake.notify_one();
         assert!(
             until(|| !fake.prompts.lock().unwrap().is_empty()).await,
-            "the forced tell was digested"
+            "the forced tell was rung after the window"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(prompts[0].contains("DONE owner/repo#1: done [forced past"), "{prompts:?}");
-        assert!(prompts[0].contains(&id), "{prompts:?}");
-        assert!(prompts[0].contains("TELL-DIGEST"), "{prompts:?}");
         assert!(
-            host
+            prompts[0].contains("DONE owner/repo#1: done [forced past"),
+            "{prompts:?}"
+        );
+        assert!(prompts[0].contains(&id), "{prompts:?}");
+        assert!(
+            !prompts[0].contains("TELL-DIGEST"),
+            "a lone tell is never wrapped: {prompts:?}"
+        );
+        assert!(
+            !host
                 .replica
                 .lock()
                 .unwrap()
@@ -13174,7 +13182,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .into_iter()
                 .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
-            "digest written"
+            "no digest written"
         );
     }
 

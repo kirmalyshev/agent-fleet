@@ -225,8 +225,7 @@ pub fn has_pending_tick(s: &crate::state::State) -> bool {
     s.mail.values().any(|m| {
         m.msg.reference == TICK_REF
             && s.recipient(&m.msg.to) == Some(root)
-            && (m.queued()
-                || matches!(m.state(), crate::tell::MailState::Digested { .. }))
+            && (m.queued() || matches!(m.state(), crate::tell::MailState::Digested { .. }))
     })
 }
 
@@ -606,7 +605,10 @@ mod tests {
         });
         assert!(tick.apply(crate::tell::MailEvent::Digest { digest: "batch" }));
         s.mail.insert("folded".into(), tick);
-        assert!(has_pending_tick(&s), "a folded tick still covers later changes");
+        assert!(
+            has_pending_tick(&s),
+            "a folded tick still covers later changes"
+        );
     }
 
     fn pr(head: &str, draft: bool, mergeable: &str) -> crate::prs::OpenPr {

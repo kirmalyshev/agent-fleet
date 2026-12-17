@@ -65,7 +65,9 @@ pub enum MailEvent<'a> {
         at: DateTime<Utc>,
     },
     /// Closed without a ring or a read, at the recipient host's word.
-    Drop { at: DateTime<Utc> },
+    Drop {
+        at: DateTime<Utc>,
+    },
 }
 
 /// The transition table of the fold: a pair it does not list is refused.

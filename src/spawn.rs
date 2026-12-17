@@ -4270,7 +4270,10 @@ async fn write_reject(
             .map(|a| {
                 let original = s.outcome_recipient(&a);
                 let to = s.outcome_recipient_for_work(&a, &r.agent, Utc::now());
-                (to.clone(), (to != original).then_some(crate::state::REROUTED))
+                (
+                    to.clone(),
+                    (to != original).then_some(crate::state::REROUTED),
+                )
             })
             .collect();
         let mut seen = std::collections::BTreeSet::new();
@@ -4282,7 +4285,10 @@ async fn write_reject(
                 to,
                 kind: "SPAWN-FAILED".into(),
                 reference: r.name.clone(),
-                text: format!("{error}{}", marker.map_or(String::new(), |m| format!(" {m}"))),
+                text: format!(
+                    "{error}{}",
+                    marker.map_or(String::new(), |m| format!(" {m}"))
+                ),
                 closes: Vec::new(),
                 group: None,
             })))
@@ -5148,9 +5154,8 @@ async fn handoffs(host: &Arc<Host>, state: &State, events: &[Event], warned: &mu
         // The requester may be watching nothing (`--no-wait`): a spawn that never worked is its
         // failure, whether or not the agent has a lead. It gets SPAWN-FAILED instead of the lead's kind.
         // A requester outside the fleet tree is never rung: the coordinator hears instead.
-        let requester = (cause != StuckCause::Quota).then(|| {
-            state.outcome_recipient_for_work(&sp.by, id, Utc::now())
-        });
+        let requester = (cause != StuckCause::Quota)
+            .then(|| state.outcome_recipient_for_work(&sp.by, id, Utc::now()));
         let requester_rerouted = requester
             .as_ref()
             .is_some_and(|to| *to != state.outcome_recipient(&sp.by));
