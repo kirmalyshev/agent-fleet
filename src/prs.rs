@@ -42,6 +42,37 @@ pub struct Check {
     conclusion: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    /// A check run's name; a commit status has a `context` instead.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    context: Option<String>,
+}
+
+impl Check {
+    fn failed(&self) -> bool {
+        matches!(
+            self.conclusion.as_deref(),
+            Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
+        ) || matches!(self.state.as_deref(), Some("FAILURE" | "ERROR"))
+    }
+}
+
+/// The first failed check, for a tell that says which one: its name, and `cancelled` or
+/// `failed`.
+pub fn failing(pr: &OpenPr) -> Option<(&str, &'static str)> {
+    let c = pr.checks.iter().flatten().find(|c| c.failed())?;
+    let name = c
+        .name
+        .as_deref()
+        .or(c.context.as_deref())
+        .unwrap_or("a check");
+    let word = if c.conclusion.as_deref() == Some("CANCELLED") {
+        "cancelled"
+    } else {
+        "failed"
+    };
+    Some((name, word))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,19 +127,13 @@ pub fn health(pr: &OpenPr) -> Health {
 pub fn checks(pr: &OpenPr) -> Option<crate::event::PrChecks> {
     use crate::event::PrChecks;
     let checks: Vec<&Check> = pr.checks.iter().flatten().collect();
-    let failed = |c: &&Check| {
-        matches!(
-            c.conclusion.as_deref(),
-            Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
-        ) || matches!(c.state.as_deref(), Some("FAILURE" | "ERROR"))
-    };
     let running = |c: &&Check| {
         c.status.as_deref().is_some_and(|s| s != "COMPLETED")
             || matches!(c.state.as_deref(), Some("PENDING" | "EXPECTED"))
     };
     if checks.is_empty() {
         None
-    } else if checks.iter().any(failed) {
+    } else if checks.iter().any(|c| c.failed()) {
         Some(PrChecks::Fail)
     } else if checks.iter().any(running) {
         Some(PrChecks::Pending)
