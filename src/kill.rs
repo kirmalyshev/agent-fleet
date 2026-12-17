@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 mod hook;
 mod limited;
 
-pub use hook::{checkout_guard, herdr_hook, hook, pane_refusal};
-pub use limited::{limited, limited_cap, limited_in_group};
+pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal};
+pub(crate) use limited::{limited, limited_cap, limited_in_group};
 
 #[derive(Debug, Clone)]
 pub struct Proc {
