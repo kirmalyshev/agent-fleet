@@ -1,6 +1,10 @@
 //! The command line: the clap definitions of every command and subcommand, and the parsers of
 //! their argument values.
 
+pub(crate) mod ctx;
+pub(crate) mod kill;
+pub(crate) mod teardown;
+
 use crate::*;
 
 /// One event log for a fleet of coding agents: presence, tasks, blockers, asks and doorbells.

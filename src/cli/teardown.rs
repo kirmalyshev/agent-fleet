@@ -1,0 +1,237 @@
+//! Taking agents and their leftovers down: `sweep` asks the hosts to sweep, `keep` exempts a
+//! process, `retire` retires an agent or a tree.
+
+use crate::*;
+
+pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
+    let Cmd::Sweep { host } = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    let s = ctx.client()?.state().await?;
+    // Up = a `host.health` in the last 3 minutes, as for `self-update`.
+    let up: Vec<String> = s
+        .hosts
+        .iter()
+        .filter(|(_, h)| now - h.ts < chrono::Duration::minutes(3))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let hosts = match &host {
+        Some(h) if up.contains(h) => vec![h.clone()],
+        Some(h) => bail!("host {h} has not reported in the last 3 minutes"),
+        None if up.is_empty() => bail!("no host has reported in the last 3 minutes"),
+        None => up,
+    };
+    // Any agent may ask; a shell outside a pane asks as this machine's host.
+    let by = match ctx.me().await {
+        Ok(a) => a,
+        Err(_) => Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{}", ctx.host_name()),
+        },
+    };
+    let body = Known::SweepRequested(crate::event::SweepRequested { host: host.clone() });
+    let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+    eprintln!("asked {}; waiting for the sweep", hosts.join(", "));
+    let client = ctx.client()?;
+    crate::sweep::wait_asked(
+        || client.state(),
+        &id,
+        &hosts,
+        std::time::Duration::from_secs(2),
+        crate::sweep::ASK_WAIT,
+        |h, r| println!("== {h}\n{r}\n"),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn keep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
+    let Cmd::Keep {
+        pid,
+        why,
+        until,
+        for_agent,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    if why.trim().is_empty() {
+        bail!("--why says what the process is for");
+    }
+    if until.is_some_and(|u| u <= now) {
+        bail!("--until is already past");
+    }
+    let host = ctx.host_name();
+    let procs = scan::Procs::read();
+    let Some(p) = procs.0.get(pid) else {
+        bail!("pid {pid}: {}", kill::GONE);
+    };
+    let Some(started) = p.started else {
+        bail!("pid {pid}: no start time; a keep cannot pin it against pid reuse");
+    };
+    let Some(cwd) = p
+        .cwd
+        .clone()
+        .or_else(|| scan::cwd_of(*pid))
+        .map(|c| scan::real(&c))
+    else {
+        bail!("pid {pid}: where it runs is unreadable — whose process is this?");
+    };
+    let state = ctx.state().await?;
+    let trees: Vec<String> = state
+        .worktrees
+        .values()
+        .filter(|w| w.state.host == host)
+        .map(|w| scan::real(&w.state.path))
+        .collect();
+    let assigned: Vec<(String, Option<String>)> = state
+        .assigned_worktrees(&host)
+        .into_iter()
+        .map(|(a, t)| (a, t.map(|t| scan::real(&t))))
+        .collect();
+    let me = ctx.me().await?;
+    let known = |id: &str| state.agents.contains_key(id);
+    kill::keep_parties(&me.id, &me.id, &known).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let tree_owner = kill::tree_owner(&assigned, &trees, &cwd);
+    // --for resolves like tell's agent names, and only where it applies: a short name
+    // names an up agent, a full id needs no lookup, an unknown name is refused.
+    let for_agent = match (tree_owner.is_none(), for_agent) {
+        (true, Some(name)) => Some(ctx.resolve_agent(name).await?),
+        _ => for_agent.clone(),
+    };
+    let owner = kill::keep_owner(
+        *pid,
+        tree_owner,
+        for_agent.as_deref(),
+        &me.id,
+        state.roles.get(&me.id).map(|r| r.level),
+        |o| state.chain(o).contains(&me.id.as_str()),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    kill::keep_parties(&me.id, &owner, &known).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ctx.write(Envelope::new(
+        me,
+        &ctx.cli.project,
+        Known::ProcessKept(ProcessKept {
+            host,
+            pid: *pid,
+            agent: owner,
+            why: why.clone(),
+            until: *until,
+            started,
+            cwd: Some(cwd),
+        }),
+    ))
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
+    let Cmd::Retire {
+        agent,
+        worktree,
+        decide,
+        replace_lead,
+        pane_only,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    if let Some(wt) = worktree {
+        let state = ctx.state().await?;
+        let done = retire::run_path(&retire::PathArgs {
+            state: &state,
+            wt,
+            host: &ctx.host_name(),
+            decide: *decide,
+            machine: spawn::machine_dir(&ctx.cli.instance),
+            data_dir: &ctx.paths.dir,
+        })
+        .await;
+        if done.ok {
+            println!("{}", done.text);
+        } else {
+            eprintln!("{}", done.text);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let agent = agent.as_ref().expect("clap requires one of them");
+    let state = ctx.state().await?;
+    let host = ctx.host_name();
+    // Every retire by agent name goes through the hub, also of an agent on this host:
+    // the request's fold pins the life it is about, and only the agent's host may write
+    // the result that releases its tasks and keeps.
+    let sweeps_before: std::collections::HashSet<String> = state.sweeps.keys().cloned().collect();
+    let (project, req) = retire::request(
+        &state,
+        agent,
+        &host,
+        *decide,
+        replace_lead.as_deref(),
+        *pane_only,
+        &ctx.cli.project,
+    )?;
+    let target_agent = req.agent.clone();
+    let target_host = req.host.clone();
+    // A handoff-replaced incarnation is not the standing lead — the role moved with
+    // the work; its pane close needs no --replace-lead (#699).
+    let standing = retire::standing_lead(&state, &target_agent);
+    let body = Known::RetireRequested(req);
+    if standing && replace_lead.is_none() {
+        // The answer is the standing-lead refusal, and the host's `retire.result`
+        // is the logged refusal: don't hold the operator on a host that may be
+        // down. Best-effort — the refusal stands whether the write lands or not.
+        if let Err(e) = ctx
+            .write(Envelope::new(ctx.me().await?, &project, body))
+            .await
+        {
+            eprintln!("the refusal was not logged: {e:#}");
+        }
+        eprintln!("standing lead; leads are not retired");
+        std::process::exit(1);
+    }
+    if let Some(why) = retire::unheard(&state, &target_agent, &target_host, chrono::Utc::now()) {
+        bail!("{agent}: {why}");
+    }
+    let e = Envelope::new(ctx.me().await?, &project, body);
+    let (ty, id) = (e.body.type_name(), e.id.clone());
+    // The hub's append order is the life-pinning order: a spooled request the host has
+    // not seen is not a retire this command can wait on, so it is sent or refused here.
+    ctx.client()?.write_unspooled(&e).await.with_context(|| {
+        format!("{ty} {id}: if the hub did take it, {target_host} still runs it")
+    })?;
+    println!("{ty} {id}");
+    eprintln!("{agent}: asked host {target_host} to retire it");
+    let done = retire::wait_result(&ctx.client()?, &id).await?;
+    if done.ok {
+        println!("{}", done.text);
+        // The host asks the other hosts before it answers. The requests new since this
+        // command's first state read are its own; no clock comparison across hosts is
+        // needed.
+        let asked = ctx
+            .client()?
+            .state()
+            .await
+            .inspect_err(|e| {
+                eprintln!("the other hosts' answers about their trees are unknown: {e:#}")
+            })
+            .map(|s| {
+                s.sweeps
+                    .iter()
+                    .filter(|(id, w)| {
+                        !sweeps_before.contains(*id) && w.request.agent == target_agent
+                    })
+                    .map(|(id, w)| (w.request.host.clone(), id.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for line in retire::wait_sweeps(&ctx.client()?, &asked).await {
+            println!("{line}");
+        }
+    } else {
+        eprintln!("{}", done.text);
+        std::process::exit(1);
+    }
+    Ok(())
+}
