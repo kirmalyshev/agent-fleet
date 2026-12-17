@@ -1,16 +1,20 @@
 //! Idle agents are rung, not just listed: `[idle]` in fleet.toml. The decisions are pure
-//! (`due`); `spawn::idle` runs them against the log.
+//! (`due`); the host's `idle` pass runs them against the log from `spawn_loop`, and its
+//! `still_waiting` pass re-rings an ask left unanswered.
 
 /// `retire.requested.rule` of a retire the idle policy asks for.
 pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
+
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 
 use crate::doctor::{escalate, held, worktree_of};
-use crate::event::{AgentState, Level};
+use crate::event::{AgentState, Envelope, Known, Level, MsgSent};
+use crate::host::Host;
 use crate::idle_state::Ring;
-use crate::spawn::short;
+use crate::spawn::{agent_prefix, find_spawn, load_in, short};
 use crate::state::State;
 use crate::ui::ago;
 
@@ -242,11 +246,145 @@ pub fn due(
     out
 }
 
+/// An agent that asked (`BLOCKED`/`QUESTION`) and sits idle with no word from its lead is
+/// re-rung to that lead once, as `STILL-WAITING <agent>: <the ask>`. The reducer marks it rung
+/// (`re` = the ask), so a restart does not ring twice.
+pub(crate) async fn still_waiting(host: &Host, state: &State) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    let min = chrono::Duration::minutes(host.cfg.waiting_min as i64);
+    for (agent, w) in state.unanswered(&host.cfg.host, Utc::now(), min) {
+        if !agent.starts_with(&prefix) {
+            continue;
+        }
+        // A pane outside the fleet tree is never rung on the fleet's own initiative.
+        if state
+            .recipient(&w.to)
+            .is_some_and(|to| state.outside_tree(to))
+        {
+            continue;
+        }
+        host.publish(
+            host.presence(Known::MsgSent(MsgSent {
+                to: w.to.clone(),
+                kind: crate::state::STILL_WAITING.into(),
+                reference: short(agent).into(),
+                text: w.text.clone(),
+                closes: Vec::new(),
+                group: None,
+            }))
+            .re(&w.id),
+        )
+        .await;
+    }
+}
+
+/// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); a finished one is retired
+/// when its project's `[idle] auto_retire` says so. The reducer marks each ring, so a restart
+/// does not ring twice.
+pub(crate) async fn idle(host: &Host, state: &State) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    let cfgs: BTreeMap<String, crate::idle::Config> = host
+        .cfg
+        .checkouts_now()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(repo, dir)| {
+            let (fc, _) = load_in(&dir, host.cfg.config_dir.as_deref()).ok()?;
+            Some((repo, fc.idle))
+        })
+        .collect();
+    // An exempt name is fleet-wide (#295): every project's `exempt` list applies to every
+    // agent, spawned or not. `stale_min` and `auto_retire` stay the spawn repo's.
+    let any_exempt: Vec<String> = cfgs.values().flat_map(|c| c.exempt.clone()).collect();
+    let cfg = |id: &str| crate::idle::Config {
+        exempt: any_exempt.clone(),
+        ..find_spawn(state, id)
+            .and_then(|sp| cfgs.get(&sp.request.repo))
+            .cloned()
+            .unwrap_or_default()
+    };
+    for (agent, act) in crate::idle::due(state, &host.cfg.host, Utc::now(), &cfg) {
+        if !agent.starts_with(&prefix) {
+            continue;
+        }
+        // An agent waiting on its own background shell is working: no IDLE/HELD ring, no
+        // retire. Read only for an act that would fire; an unreadable screen changes nothing.
+        // ponytail: a shell that never ends mutes only HELD_CAP; then the ring goes through.
+        let waiting = !matches!(
+            &act,
+            crate::idle::Act::Ring {
+                kind: "UNMANAGED",
+                ..
+            }
+        ) && state
+            .agents
+            .get(&agent)
+            .is_some_and(|a| Utc::now() - a.since < crate::idle::HELD_CAP)
+            && crate::stuck::screen(host, state, &agent)
+                .await
+                .is_some_and(|sc| crate::stuck::background_shell(&sc));
+        if waiting {
+            continue;
+        }
+        // What the decision saw: the reducer drops it if the agent worked since.
+        let Some(stretch) = state.agents.get(&agent).map(|a| a.stretch().to_rfc3339()) else {
+            continue;
+        };
+        // Decided on a snapshot, written after the screen read: an agent this host has seen go
+        // down since (a handoff closing its pane) is no one's to ring or retire (#723). This
+        // narrows the gap, not closes it: the write below is an await, and a down another
+        // process writes reaches the replica only at its next sync. The hub's gate is #742.
+        if host
+            .view()
+            .is_ok_and(|v| v.state.agents.away_since(&agent).is_some())
+        {
+            continue;
+        }
+        match act {
+            crate::idle::Act::Ring { to, kind, text } => {
+                let ring = host.presence(Known::MsgSent(MsgSent {
+                    to,
+                    kind: kind.into(),
+                    reference: agent.clone(),
+                    text,
+                    closes: Vec::new(),
+                    group: None,
+                }));
+                host.publish(ring.re(stretch)).await;
+            }
+            crate::idle::Act::Retire => {
+                let Some(sp) = find_spawn(state, &agent) else {
+                    continue;
+                };
+                let ask = Envelope::new(
+                    host.actor(),
+                    &sp.project,
+                    Known::RetireRequested(crate::event::RetireRequested {
+                        agent: agent.clone(),
+                        host: host.cfg.host.clone(),
+                        decide: None,
+                        rule: Some(crate::idle::AUTO_RETIRE_RULE.into()),
+                        replace_lead: None,
+                    }),
+                );
+                host.publish(ask.re(stretch)).await;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{Actor, ActorKind, AgentUp, Body};
     use crate::idle_state::RingEvent;
+    use crate::spawn::tests::{
+        Stub, checkout, fleet_toml, host_cfg, host_of, kinds, live_agent, msgs, pane_read, req, run,
+    };
     use crate::state::{Agent, Report};
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tokio::net::UnixListener;
 
     fn rung(s: &mut State, id: &str, at: DateTime<Utc>) {
         let e = s.idle.entry(id.into()).or_default();
@@ -1328,5 +1466,532 @@ mod tests {
         assert!(text.contains("/w/x"), "{text}");
         s.idle.entry("agent:h/s/a".into()).or_default().unmanaged = Some(t0());
         assert!(acts(&s, 12, on).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_ask_from_an_idle_agent_re_rings_its_lead_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        let a = "agent:h/s/a";
+        s.agents.insert(a.into(), live_agent());
+        s.agents.get_mut(a).unwrap().state = AgentState::Idle;
+        s.waiting.insert(
+            a.into(),
+            crate::state::Waiting {
+                id: "m1".into(),
+                to: "agent:h/s/lead".into(),
+                kind: "BLOCKED".into(),
+                text: "which way?".into(),
+                since: Utc::now() - chrono::Duration::minutes(30),
+                rung: false,
+            },
+        );
+        still_waiting(&host, &s).await;
+        let got: Vec<_> = msgs(&host)
+            .into_iter()
+            .filter(|m| m.kind == "STILL-WAITING")
+            .collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].to, "agent:h/s/lead");
+        assert_eq!(got[0].reference, "a");
+        assert_eq!(got[0].text, "which way?");
+    }
+
+    #[tokio::test]
+    async fn an_ask_waiting_on_an_unmanaged_pane_is_never_re_rung() {
+        // The asked pane is `agent.up` only — no spawn record, no role: STILL-WAITING never
+        // rings it on the fleet's own initiative.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        let (a, stray) = ("agent:h/s/a", "agent:h/s/stray");
+        s.agents.insert(a.into(), live_agent());
+        s.agents.get_mut(a).unwrap().state = AgentState::Idle;
+        s.agents.insert(stray.into(), live_agent());
+        s.waiting.insert(
+            a.into(),
+            crate::state::Waiting {
+                id: "m1".into(),
+                to: stray.into(),
+                kind: "BLOCKED".into(),
+                text: "which way?".into(),
+                since: Utc::now() - chrono::Duration::minutes(30),
+                rung: false,
+            },
+        );
+        still_waiting(&host, &s).await;
+        assert!(
+            msgs(&host).iter().all(|m| m.kind != "STILL-WAITING"),
+            "no ring: {:?}",
+            msgs(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_agent_and_an_unmanaged_one_ring_their_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+        let (a, lead) = (format!("{prefix}a"), format!("{prefix}lead"));
+        let mut s = State::default();
+        for id in [&a, &lead] {
+            s.agents.insert(id.clone(), live_agent());
+            s.agents.get_mut(id).unwrap().state = AgentState::Idle;
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(30);
+            s.agents.get_mut(id).unwrap().host = host.cfg.host.clone();
+        }
+        s.roles.insert(
+            a.clone(),
+            crate::state::Role {
+                level: crate::event::Level::Implementer,
+                lead: Some(lead.clone()),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.first_cwd.insert(a.clone(), "/w/a".into());
+        idle(&host, &s).await;
+        let got: Vec<_> = msgs(&host).into_iter().map(|m| m.kind).collect();
+        assert!(got.contains(&"IDLE".to_string()), "{got:?}");
+        assert!(got.contains(&"UNMANAGED".to_string()), "{got:?}");
+    }
+
+    /// The host's replica sees `agent` go up (`true`) or down (`false`), in order: what the
+    /// host wrote after the idle decision's snapshot.
+    fn replica_moves(host: &Host, agent: &str, moves: &[bool]) {
+        for (i, &up) in moves.iter().enumerate() {
+            let e = if up {
+                host.presence(Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: host.cfg.host.clone(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some(format!("w:{i}")),
+                }))
+            } else {
+                host.presence(Known::AgentDown(crate::event::AgentDown {
+                    session: None,
+                    agent: agent.into(),
+                    reason: Some("pane closed".into()),
+                }))
+            };
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+    }
+
+    /// #723: the rings are decided on a snapshot and written after a screen read. An agent
+    /// this host saw go down meanwhile (a handoff closing its pane) gets no `IDLE … retire?`.
+    #[tokio::test]
+    async fn an_agent_down_since_the_decision_is_not_rung_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (s, a) = idle_for(&host, 30);
+        replica_moves(&host, &a, &[true, false]);
+        idle(&host, &s).await;
+        let got = kinds(&host);
+        assert!(!got.contains(&"IDLE".to_string()), "{got:?}");
+    }
+
+    /// The re-check is on presence, not on a down ever seen: an agent back up is rung.
+    #[tokio::test]
+    async fn an_agent_down_and_up_again_since_the_decision_is_still_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (s, a) = idle_for(&host, 30);
+        replica_moves(&host, &a, &[true, false, true]);
+        idle(&host, &s).await;
+        let got = kinds(&host);
+        assert!(got.contains(&"IDLE".to_string()), "{got:?}");
+    }
+
+    /// #723, the rule's side: a finished agent seen down since the decision gets no
+    /// `retire.requested`.
+    #[tokio::test]
+    async fn an_agent_down_since_the_decision_is_not_auto_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nstale_min = 5\nauto_retire = true\n"),
+        )
+        .unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let mut s = State::default();
+        let mut r = req(None);
+        r.agent = a.into();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        for id in [a, lead] {
+            s.agents.insert(id.into(), live_agent());
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(11);
+        }
+        s.reports.insert(
+            a.into(),
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(12),
+            },
+        );
+        replica_moves(&host, a, &[true, false]);
+        idle(&host, &s).await;
+        let retires = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(retires, 0);
+    }
+
+    const SHELL_FOOTER: &str =
+        "⏵⏵ bypass permissions on (shift+tab to cycle) · 1 shell still running";
+
+    /// A claude screen whose footer line is `footer`.
+    fn claude_screen(footer: &str) -> Value {
+        let rule = "─".repeat(40);
+        let text = format!("⏺ Eval started.\n\n{rule}\n❯ \n{rule}\n  {footer}\n");
+        pane_read(&text)
+    }
+
+    /// Agent `a`, led by `lead`, idle for `mins`.
+    fn idle_for(host: &Host, mins: i64) -> (State, String) {
+        let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+        let (a, lead) = (format!("{prefix}a"), format!("{prefix}lead"));
+        let mut s = State::default();
+        for id in [&a, &lead] {
+            s.agents.insert(id.clone(), live_agent());
+            s.agents.get_mut(id).unwrap().state = AgentState::Idle;
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(mins);
+            s.agents.get_mut(id).unwrap().host = host.cfg.host.clone();
+        }
+        s.agents.get_mut(&a).unwrap().pane = Some("w:1".into());
+        s.roles.insert(
+            a.clone(),
+            crate::state::Role {
+                level: crate::event::Level::Implementer,
+                lead: Some(lead),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.first_cwd.insert(a.clone(), "/w/a".into());
+        (s, a)
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_a_background_shell_running_is_not_rung_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![claude_screen(SHELL_FOOTER); 4])],
+        )
+        .await;
+        let (s, _) = idle_for(&host, 30);
+        idle(&host, &s).await;
+        let got = kinds(&host);
+        assert!(!got.contains(&"IDLE".to_string()), "{got:?}");
+        assert!(got.contains(&"UNMANAGED".to_string()), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn the_ring_goes_through_once_the_footer_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[(
+                "agent.read",
+                vec![
+                    claude_screen(SHELL_FOOTER),
+                    claude_screen("⏵⏵ bypass permissions on (shift+tab to cycle)"),
+                ],
+            )],
+        )
+        .await;
+        let (s, _) = idle_for(&host, 30);
+        idle(&host, &s).await;
+        assert!(!kinds(&host).contains(&"IDLE".to_string()));
+        idle(&host, &s).await;
+        assert!(
+            kinds(&host).contains(&"IDLE".to_string()),
+            "{:?}",
+            kinds(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_never_ends_mutes_the_ring_only_for_held_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![claude_screen(SHELL_FOOTER); 4])],
+        )
+        .await;
+        let (s, _) = idle_for(&host, crate::idle::HELD_CAP.num_minutes() + 1);
+        idle(&host, &s).await;
+        assert!(
+            kinds(&host).contains(&"IDLE".to_string()),
+            "{:?}",
+            kinds(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_agent_with_a_background_shell_running_is_not_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![claude_screen(SHELL_FOOTER); 4])],
+        )
+        .await;
+        let (mut s, a) = idle_for(&host, 30);
+        let mut r = req(None);
+        r.agent = a.clone();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        s.reports.insert(
+            a,
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(40),
+            },
+        );
+        idle(&host, &s).await;
+        let retires = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(retires, 0);
+    }
+
+    #[tokio::test]
+    async fn fleet_toml_idle_drives_a_retire_asked_once_and_the_rings_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nstale_min = 5\nauto_retire = true\n"),
+        )
+        .unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let mut s = State::default();
+        let mut r = req(None);
+        r.agent = a.into();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        for id in [a, lead] {
+            s.agents.insert(id.into(), live_agent());
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(11);
+        }
+        s.roles.insert(
+            a.into(),
+            crate::state::Role {
+                level: Level::Implementer,
+                lead: Some(lead.into()),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.reports.insert(
+            a.into(),
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(12),
+            },
+        );
+        let fold = |s: &mut State| {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            for e in all {
+                s.apply(&e);
+            }
+        };
+        let count = |kind: &str| msgs(&host).iter().filter(|m| m.kind == kind).count();
+        let retires = || {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+                .count()
+        };
+        // finished + 11 min idle: retired (not rung); the agent has no spawn-less ring
+        idle(&host, &s).await;
+        fold(&mut s);
+        idle(&host, &s).await;
+        assert_eq!(retires(), 1);
+        assert_eq!(count("IDLE"), 0);
+        // an agent that asked to be retired is rung once past stale_min when auto_retire finds nothing
+        s.reports.clear();
+        s.retires.clear();
+        idle(&host, &s).await;
+        fold(&mut s);
+        idle(&host, &s).await;
+        assert_eq!(count("IDLE"), 1);
+        assert_eq!(retires(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_hand_started_agent_named_in_exempt_is_never_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nexempt = [\"asa-ads\"]\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+        let (a, lead) = (format!("{prefix}a"), format!("{prefix}lead"));
+        let mut s = State::default();
+        for id in [&a, &lead] {
+            s.agents.insert(id.clone(), live_agent());
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(60);
+            s.agents.get_mut(id).unwrap().host = host.cfg.host.clone();
+        }
+        s.roles.insert(
+            a.clone(),
+            crate::state::Role {
+                level: Level::Implementer,
+                lead: Some(lead.clone()),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.first_cwd.insert(a.clone(), "/w/asa-ads".into());
+        idle(&host, &s).await;
+        assert!(msgs(&host).is_empty(), "{:?}", msgs(&host));
+    }
+
+    /// #295: an exempt name is a fleet-wide fact. An agent spawned on repo A, named in repo B's
+    /// `[idle] exempt` only, is never rung nor auto-retired by A's `[idle]`.
+    #[tokio::test]
+    async fn a_spawned_agent_exempt_in_another_repo_is_never_rung_or_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let other = dir.path().join("other");
+        fleet_toml(&other);
+        let toml = other.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nexempt = [\"a\"]\n")).unwrap();
+        let stub = Arc::new(Stub::default());
+        let sock = dir.path().join("herdr.sock");
+        tokio::spawn(stub.clone().serve(UnixListener::bind(&sock).unwrap()));
+        let mut cfg = host_cfg(dir.path(), sock, false);
+        cfg.checkouts.insert("o/b".into(), other);
+        let host = host_of(dir.path(), cfg);
+        let (mut s, a) = idle_for(&host, 60);
+        let mut r = req(None);
+        r.agent = a.clone();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        idle(&host, &s).await;
+        assert!(msgs(&host).is_empty(), "{:?}", msgs(&host));
+        s.reports.insert(
+            a,
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(40),
+            },
+        );
+        idle(&host, &s).await;
+        let retires = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(retires, 0);
     }
 }
