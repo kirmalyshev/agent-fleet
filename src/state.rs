@@ -3101,6 +3101,76 @@ impl State {
         self.mail.iter().filter(|(_, m)| m.queued())
     }
 
+    /// The state's board view: everything the browser renders, none of the log's proof and
+    /// lifecycle history it never reads. `all_tasks` is the tasks tab's Show-all fold.
+    pub fn board_projection(&self, now: DateTime<Utc>, all_tasks: bool) -> State {
+        let mut p = self.clone();
+        if !all_tasks {
+            let window = chrono::Duration::days(7);
+            p.tasks
+                .retain(|_, t| !t.state().is_terminal() || now - t.since < window);
+        }
+        p.agents.retain_up();
+        p.asks
+            .retain(|_, a| matches!(a, AskState::Open(_)));
+        p.mail.retain(|_, m| m.queued());
+        p.queued.retain(|_, q| q.phase.open());
+
+        let up: BTreeSet<String> = p.agents.keys().cloned().collect();
+        let mut visible_roles = up.clone();
+        for t in p.tasks.values() {
+            if let Some(owner) = t.owner_or_finisher() {
+                visible_roles.insert(owner.into());
+            }
+            if let Some(lead) = &t.lead {
+                visible_roles.insert(lead.clone());
+            }
+        }
+        p.roles.retain(|id, _| visible_roles.contains(id));
+        p.episodes.retain(|id, _| up.contains(id));
+        p.stuck.retain(|id, _| up.contains(id));
+        p.signals.retain(|id, _| up.contains(id));
+
+        p.first_cwd.clear();
+        p.waiting.clear();
+        p.reports.clear();
+        p.told.clear();
+        p.delivered.clear();
+        p.idle.clear();
+        p.escalated.clear();
+        p.recent_tells.clear();
+        p.retiring.clear();
+        p.gone_trees.clear();
+        p.refused_kills.clear();
+        p.refused_panes.clear();
+        p.spawns.clear();
+        p.early_spawn_results.clear();
+        p.spawn_started.clear();
+        p.early_queue_events.clear();
+        p.spawned.clear();
+        p.retires.clear();
+        p.merges.clear();
+        p.prs.clear();
+        p.sweeps.clear();
+        p.updates.clear();
+        p.disk_sweeps.clear();
+        p.unmanaged.clear();
+        p.proofs.clear();
+        p.detached.clear();
+        p.job_sessions.clear();
+        p.hogs.clear();
+        p.hung.clear();
+        p.stalls.clear();
+        p.never_started.clear();
+        p.turns.clear();
+        p.compactions.clear();
+        p.rotations.clear();
+        p.context.clear();
+        p.pr_states.clear();
+        p.renamed.clear();
+        p
+    }
+
     /// The one writer of a tell's state: `false` when there is no such tell or the table
     /// refuses the move.
     fn move_mail(&mut self, id: &str, event: MailEvent) -> bool {

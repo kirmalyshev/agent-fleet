@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use axum::extract::{
     DefaultBodyLimit, Extension, FromRequest, Path as AxPath, Query, Request, State as AxState,
 };
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -49,9 +49,8 @@ pub struct Hub {
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
     /// whole-log fold never sits inside this lock (#774).
     db: Option<PathBuf>,
-    /// `state` as `/board` serves it, dropped the moment an event lands: a poll can never be
-    /// served a fold older than the state at its own arrival.
-    board_state: Option<Arc<Vec<u8>>>,
+    /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
+    images_version: u64,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
     /// Whole-log folds this hub has run: the dedup tests count them.
@@ -117,6 +116,26 @@ fn list_images(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Every ask's picture names under the root, scanned outside the hub lock.
+fn scan_images(root: &Path) -> BTreeMap<String, Vec<String>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(e) => {
+            eprintln!("agent-fleet hub: read {}: {e}", root.display());
+            return BTreeMap::new();
+        }
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let names = list_images(&entry.path());
+            (canonical(&name) && !names.is_empty()).then_some((name, names))
+        })
+        .collect()
 }
 
 fn read_image(dir: &Path, ask: &str, name: &str) -> Result<(Vec<u8>, &'static str), Reject> {
@@ -270,8 +289,8 @@ impl Hub {
             post_us: VecDeque::with_capacity(TIMINGS),
             outcomes: BTreeMap::new(),
             images: None,
+            images_version: 0,
             db,
-            board_state: None,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
         })
@@ -399,16 +418,6 @@ impl Hub {
         Ok(vitals)
     }
 
-    /// `state` as `/board` serves it; rebuilt lazily after an append cleared it.
-    fn state_json(&mut self) -> Result<Arc<Vec<u8>>, Reject> {
-        if self.board_state.is_none() {
-            self.board_state = Some(Arc::new(
-                serde_json::to_vec(&self.state).map_err(|e| Reject::Internal(e.to_string()))?,
-            ));
-        }
-        Ok(self.board_state.clone().unwrap())
-    }
-
     /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
     /// so the 409 check and the append are one step: this is the sequencer.
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
@@ -510,7 +519,6 @@ impl Hub {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         self.store.append(&e).map_err(internal)?;
         self.state.apply(&e);
-        self.board_state = None;
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
         let _ = self.tx.send((e.id.clone(), json));
         Ok(Accepted {
@@ -1267,41 +1275,166 @@ async fn board_page() -> Response {
 /// framed by another page.
 const BOARD_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// What the board shows: the state, `doctor`'s findings, and which worktree each agent is in.
-async fn get_board(AxState(hub): AxState<Shared>) -> Response {
-    let r = board_json(&mut hub.lock().unwrap());
-    // The picture directories are read after the lock is let go.
-    let (mut body, dirs) = match r {
-        Ok(x) => x,
-        Err(r) => return reject(r),
+/// What the board shows: the state its views render, `doctor`'s findings, and which worktree
+/// each agent is in. An unchanged answer is a 304 before any JSON is built.
+async fn get_board(
+    AxState(hub): AxState<Shared>,
+    Query(q): Query<BoardQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let all = q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true");
+    let root = hub.lock().unwrap().images.clone();
+    let scanned = root.as_deref().map(scan_images).unwrap_or_default();
+    let (mut body, etag) = {
+        let hub = hub.lock().unwrap();
+        let open: BTreeSet<String> = hub
+            .state
+            .inbox()
+            .into_iter()
+            .filter(|i| i.answer.is_none())
+            .map(|i| i.id)
+            .collect();
+        let images: BTreeMap<String, Vec<String>> = scanned
+            .into_iter()
+            .filter(|(id, _)| open.contains(id))
+            .collect();
+        let events = match hub.store.len() {
+            Ok(events) => events,
+            Err(e) => return reject(Reject::Internal(e.to_string())),
+        };
+        let etag = board_etag(events, all, hub.images_version, &images);
+        if if_none_match(&headers, &etag) {
+            return not_modified(&etag);
+        }
+        let mut body = match board_json(&hub, all) {
+            Ok(body) => body,
+            Err(r) => return reject(r),
+        };
+        let mut spliced = match serde_json::to_vec(&images) {
+            Ok(spliced) => spliced,
+            Err(e) => return reject(Reject::Internal(e.to_string())),
+        };
+        spliced.extend_from_slice(b"}");
+        body.pop(); // the closing brace makes room for `"images":…`
+        body.extend_from_slice(b",\"images\":");
+        body.extend_from_slice(&spliced);
+        (body, etag)
     };
-    let images: BTreeMap<String, Vec<String>> = dirs
-        .into_iter()
-        .map(|(id, dir)| (id, list_images(&dir)))
-        .filter(|(_, names)| !names.is_empty())
-        .collect();
-    let mut spliced = match serde_json::to_vec(&images) {
-        Ok(spliced) => spliced,
-        Err(e) => return reject(Reject::Internal(e.to_string())),
-    };
-    spliced.extend_from_slice(b"}");
-    body.pop(); // the closing brace makes room for `"images":…`
-    body.extend_from_slice(b",\"images\":");
-    body.extend_from_slice(&spliced);
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        body,
-    )
-        .into_response()
+
+    let gzip = accepts_gzip(&headers);
+    if gzip {
+        body = match gzip_body(&body) {
+            Ok(body) => body,
+            Err(r) => return reject(r),
+        };
+    }
+    let mut response = (StatusCode::OK, body).into_response();
+    let h = response.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    h.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).expect("the hub builds ASCII etags"),
+    );
+    if gzip {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    response
 }
 
-/// An open ask's id and the directory its pictures live in.
-type AskPics = Vec<(String, PathBuf)>;
+#[derive(Deserialize)]
+struct BoardQuery {
+    all: Option<String>,
+}
 
-/// `/board` without its pictures — `state` spliced in from the hub's cached bytes — and the
-/// picture directory of each open Inbox ask.
-fn board_json(hub: &mut Hub) -> Result<(Vec<u8>, AskPics), Reject> {
+fn board_etag(
+    events: u64,
+    all: bool,
+    images_version: u64,
+    images: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for (ask, names) in images {
+        mix(ask.as_bytes());
+        for name in names {
+            mix(name.as_bytes());
+        }
+    }
+    format!(
+        "\"{events:x}-{}-{images_version:x}-{hash:x}\"",
+        if all { "all" } else { "window" }
+    )
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                candidate == "*"
+                    || candidate == etag
+                    || candidate
+                        .strip_prefix("W/")
+                        .is_some_and(|weak| weak == etag)
+            })
+        })
+}
+
+fn not_modified(etag: &str) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    let h = response.headers_mut();
+    h.insert(
+        header::ETAG,
+        HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|encoding| {
+                let mut parts = encoding.trim().split(';');
+                if !parts
+                    .next()
+                    .is_some_and(|e| e.trim().eq_ignore_ascii_case("gzip"))
+                {
+                    return false;
+                }
+                !parts.any(|p| {
+                    let p = p.trim();
+                    p == "q=0" || p == "q=0.0" || p == "q=0.00" || p == "q=0.000"
+                })
+            })
+        })
+}
+
+fn gzip_body(body: &[u8]) -> Result<Vec<u8>, Reject> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(body)
+        .and_then(|()| encoder.finish())
+        .map_err(|e| Reject::Internal(e.to_string()))
+}
+
+/// `/board` without its pictures. `findings`, `worktree_of` and the Inbox are computed from
+/// the full state; `state` itself is only what the browser's views read.
+fn board_json(hub: &Hub, all_tasks: bool) -> Result<Vec<u8>, Reject> {
     let (s, now) = (&hub.state, chrono::Utc::now());
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
@@ -1309,13 +1442,8 @@ fn board_json(hub: &mut Hub) -> Result<(Vec<u8>, AskPics), Reject> {
         .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
         .collect();
     let inbox = s.inbox();
-    let dirs = inbox
-        .iter()
-        .filter(|i| i.answer.is_none())
-        .filter_map(|i| Some((hub.ask_dir(&i.id)?, i.id.clone())))
-        .map(|(dir, id)| (id, dir))
-        .collect();
-    let mut body = Vec::with_capacity(4096);
+    let projected = s.board_projection(now, all_tasks);
+    let mut body = Vec::with_capacity(64 * 1024);
     put(&mut body, b"{\"now\":", &now)?;
     put(
         &mut body,
@@ -1324,10 +1452,18 @@ fn board_json(hub: &mut Hub) -> Result<(Vec<u8>, AskPics), Reject> {
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"inbox\":", &inbox)?;
-    body.extend_from_slice(b",\"state\":");
-    body.extend_from_slice(&hub.state_json()?);
+    put(
+        &mut body,
+        b",\"task_window\":",
+        &json!({
+            "total": s.tasks.len(),
+            "shipped": projected.tasks.len(),
+            "all": all_tasks,
+        }),
+    )?;
+    put(&mut body, b",\"state\":", &projected)?;
     body.extend_from_slice(b"}");
-    Ok((body, dirs))
+    Ok(body)
 }
 
 /// `"key":<json of v>` onto `body`.
@@ -1355,7 +1491,10 @@ async fn post_image(
     // Decided under the lock, written outside it: the disk does not hold up every other write.
     let slot = hub.lock().unwrap().image_slot(&ask, &body, &scope);
     match slot.and_then(|dir| store_image(&dir, &ask, &body)) {
-        Ok(name) => Json(json!({ "name": name })).into_response(),
+        Ok(name) => {
+            hub.lock().unwrap().images_version += 1;
+            Json(json!({ "name": name })).into_response()
+        }
         Err(r) => reject(r),
     }
 }
@@ -3151,8 +3290,7 @@ mod tests {
         );
     }
 
-    /// #774: `/board` keeps the state's bytes between polls; a write must still show on the
-    /// very next read — the cache is dropped on every append, never served stale.
+    /// #774: `/board` carries the first paint; a write must still show on the very next read.
     #[tokio::test]
     async fn a_write_is_on_the_board_one_poll_later() {
         let dir = tempfile::tempdir().unwrap();
@@ -3249,6 +3387,292 @@ mod tests {
                 "round {round}: {:?}",
                 t.elapsed()
             );
+        }
+    }
+
+    fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
+        let now = chrono::Utc::now();
+        let mut created = Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: task.into(),
+                url: None,
+            }),
+        )
+        .task(task);
+        created.ts = now - terminal_age.unwrap_or_else(chrono::Duration::zero)
+            - chrono::Duration::hours(1);
+        h.submit(&serde_json::to_value(created).unwrap()).unwrap();
+        if let Some(age) = terminal_age {
+            let mut done = Envelope::new(
+                agent("agent:h/s/a"),
+                "p",
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task(task);
+            done.ts = now - age;
+            h.submit(&serde_json::to_value(done).unwrap()).unwrap();
+        }
+    }
+
+    fn spawn_request() -> SpawnRequested {
+        SpawnRequested {
+            name: "a".into(),
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            session: "s".into(),
+            repo: "o/r".into(),
+            issue: None,
+            branch: "b".into(),
+            profile: "p".into(),
+            brief: "brief".into(),
+            level: None,
+            lead: None,
+            worktree: None,
+            in_place: false,
+            replaces: None,
+            handoff: None,
+            expect: None,
+            why: "why".into(),
+        }
+    }
+
+    fn mail(h: &mut Hub, id: &str, read: bool) {
+        let now = chrono::Utc::now();
+        let mut m = crate::tell::Mail::sent(crate::state::Msg {
+            from: "agent:h/s/a".into(),
+            to: "agent:h/s/b".into(),
+            kind: "INFO".into(),
+            reference: "r".into(),
+            text: "hello".into(),
+            since: now,
+        });
+        if read {
+            assert!(m.apply(crate::tell::MailEvent::Read {
+                by: "agent:h/s/b",
+                at: now,
+            }));
+        }
+        h.state.mail.insert(id.into(), m);
+    }
+
+    async fn board_server(h: Hub) -> (String, reqwest::Client) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(h, "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, reqwest::Client::new())
+    }
+
+    #[tokio::test]
+    async fn the_board_ships_only_the_views_state_and_all_tasks_on_demand() {
+        let mut h = hub();
+        write_task(&mut h, "task:p/open", None);
+        write_task(
+            &mut h,
+            "task:p/recent",
+            Some(chrono::Duration::days(2)),
+        );
+        write_task(&mut h, "task:p/old", Some(chrono::Duration::days(8)));
+        mail(&mut h, "sent", false);
+        mail(&mut h, "read", true);
+        h.state.spawns.insert(
+            "spawn".into(),
+            crate::state::Spawn::requested(
+                spawn_request(),
+                "agent:h/s/a".into(),
+                "p".into(),
+                chrono::Utc::now(),
+            ),
+        );
+        h.state.rotations.insert(
+            "agent:h/s/a".into(),
+            crate::state::Rotation::Fresh {
+                session: "session".into(),
+                last_attempt: 0,
+            },
+        );
+        for (who, level) in [
+            ("agent:h/s/up", Level::Implementer),
+            ("agent:h/s/gone", Level::Implementer),
+        ] {
+            let role = Envelope::new(
+                agent(who),
+                "p",
+                Known::AgentRole(AgentRole {
+                    agent: who.into(),
+                    level: Some(level),
+                    lead: None,
+                    domain: None,
+                }),
+            );
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/up".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Working,
+                pane: None,
+            }),
+        );
+        h.submit(&serde_json::to_value(up).unwrap()).unwrap();
+
+        let (base, http) = board_server(h).await;
+        let board: Value = http
+            .get(format!("{base}/board"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let state = &board["state"];
+        let tasks = state["tasks"].as_object().unwrap();
+        assert!(tasks.contains_key("task:p/open"), "{tasks:?}");
+        assert!(tasks.contains_key("task:p/recent"), "{tasks:?}");
+        assert!(!tasks.contains_key("task:p/old"), "{tasks:?}");
+        assert_eq!(board["task_window"]["total"], 3);
+        assert_eq!(board["task_window"]["shipped"], 2);
+        assert_eq!(board["task_window"]["all"], false);
+        assert!(state["mail"].get("sent").is_some(), "{}", state["mail"]);
+        assert!(state["mail"].get("read").is_none(), "{}", state["mail"]);
+        assert_eq!(state["spawns"], json!({}));
+        assert_eq!(state["rotations"], json!({}));
+        assert!(state["roles"].get("agent:h/s/up").is_some());
+        assert!(state["roles"].get("agent:h/s/gone").is_none());
+
+        let all: Value = http
+            .get(format!("{base}/board?all=1"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tasks = all["state"]["tasks"].as_object().unwrap();
+        assert_eq!(tasks.len(), 3, "{tasks:?}");
+        assert!(tasks.contains_key("task:p/old"));
+        assert_eq!(all["task_window"]["shipped"], 3);
+        assert_eq!(all["task_window"]["all"], true);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_board_is_304_until_an_event_or_picture_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = hub().with_images(dir.path().join("ask-images"));
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::RootCoordinator);
+        let (base, http) = board_server(h).await;
+        let get = |etag: Option<&str>| {
+            let (http, base, etag) = (http.clone(), base.clone(), etag.map(str::to_string));
+            async move {
+                let mut r = http.get(format!("{base}/board")).bearer_auth("tok");
+                if let Some(etag) = etag {
+                    r = r.header(header::IF_NONE_MATCH, etag);
+                }
+                r.send().await.unwrap()
+            }
+        };
+        let first = get(None).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert!(!first.bytes().await.unwrap().is_empty());
+
+        let unchanged = get(Some(&etag)).await;
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            unchanged.headers()[header::ETAG].to_str().unwrap(),
+            etag
+        );
+        assert!(unchanged.bytes().await.unwrap().is_empty());
+
+        let client = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
+        client.attach_image(&ask, PNG.to_vec()).await.unwrap();
+        let pictured = get(Some(&etag)).await;
+        assert_eq!(pictured.status(), StatusCode::OK);
+        let pictured_etag = pictured.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert_ne!(pictured_etag, etag);
+
+        let e = Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: "t".into(),
+                url: None,
+            }),
+        )
+        .task("task:p/etag");
+        let posted = http
+            .post(format!("{base}/events"))
+            .bearer_auth("tok")
+            .json(&serde_json::to_value(e).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert!(posted.status().is_success());
+        let changed = get(Some(&pictured_etag)).await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_ne!(
+            changed.headers()[header::ETAG].to_str().unwrap(),
+            pictured_etag
+        );
+    }
+
+    #[tokio::test]
+    async fn the_board_compresses_only_when_the_client_accepts_gzip() {
+        let mut h = hub();
+        for n in 0..120 {
+            write_task(&mut h, &format!("task:p/{n}"), None);
+        }
+        let (base, http) = board_server(h).await;
+        let plain = http
+            .get(format!("{base}/board"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain_len = plain.bytes().await.unwrap().len();
+
+        let zipped = http
+            .get(format!("{base}/board"))
+            .bearer_auth("tok")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zipped.status(), StatusCode::OK);
+        assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+        let zipped = zipped.bytes().await.unwrap();
+        assert_eq!(&zipped[..2], &[0x1f, 0x8b]);
+        assert!(
+            zipped.len() * 3 < plain_len,
+            "gzip {} versus plain {plain_len}",
+            zipped.len()
+        );
+    }
+
+    #[test]
+    fn the_board_page_polls_conditionally_and_fetches_all_tasks_on_demand() {
+        for needle in [
+            "If-None-Match",
+            "r.status === 304",
+            "/board?all=1",
+            "task_window",
+        ] {
+            assert!(BOARD.contains(needle), "missing {needle}");
         }
     }
 
