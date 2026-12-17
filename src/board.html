@@ -138,6 +138,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .kcol > summary .n { color: var(--text-3); font-size: var(--fs-meta); font-weight: 500; font-variant-numeric: tabular-nums; }
 .kcol > summary .chev { margin-left: auto; }
 .col-you > summary { color: var(--warn); } .col-blocked > summary { color: var(--bad); } .col-working > summary { color: var(--ok); }
+.col-owner { margin-top: 12px; } .col-owner > summary { color: var(--warn); }
 .kcards { display: grid; gap: 8px; padding: 0 8px 8px; }
 .kcard { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 8px 10px; display: grid; gap: 3px; min-width: 0; }
 .kc-top { display: flex; gap: 6px; align-items: center; min-width: 0; }
@@ -285,6 +286,7 @@ const taskState = t => {
   return p.sub;
 };
 const taskOwner = t => !t?.phase ? t?.owner : t.phase.kind === "owned" ? t.phase.owner : null;
+const taskPrevOwner = t => t?.phase?.kind === "orphaned" ? t.phase.last_owner : null;
 const taskOwnerOrFinisher = t => !t?.phase ? t?.owner : t.phase.kind === "owned" ? t.phase.owner : t.phase.kind === "finished" ? t.phase.last_owner : null;
 const det = (key, dflt) => `data-k="${esc(key)}"${(key in openState ? openState[key] : dflt) ? " open" : ""}`;
 const n0 = (v, cls) => v ? `<span class="${cls}">${v}</span>` : `<span class="zero">0</span>`;
@@ -415,12 +417,10 @@ function treeTab(s) {
   const looseNode = loose.length ? `<details class="repo" ${det("loose", true)}><summary><div class="row">${ICON.chev}<span class="name">Outside a known worktree</span>
     <span class="meta">${plural(loose.length, "agent")} · their host has not placed them yet</span><span></span></div></summary><div class="kids">${loose.map(agentLeaf).join("")}</div></details>` : "";
   const unowned = Object.entries(s.tasks).filter(([id, t]) => !TERMINAL.includes(taskState(t)) && !(taskOwner(t) && s.agents[taskOwner(t)]) && match(id, t.title));
-  const byProject = {};
-  for (const e of unowned) (byProject[e[1].project] = byProject[e[1].project] || []).push(e);
-  const taskNode = unowned.length ? `<details class="repo" ${det("tasks", true)}><summary><div class="row">${ICON.chev}<span class="name">Open tasks with no agent up</span>
-    <span class="meta">${plural(unowned.length, "task")}</span><span></span></div></summary><div class="kids">
-    ${Object.entries(byProject).map(([p, ts]) => `<details ${det("p:" + p, true)}><summary><div class="row">${ICON.chev}<span class="branch">${esc(p)}</span>
-      <span class="meta">${plural(ts.length, "task")}</span><span></span></div></summary><div class="kids">${ts.map(taskLeaf).join("")}</div></details>`).join("")}</div></details>` : "";
+  // One line, not a node per task: the count is what the tree owes; the cards build on open.
+  const taskNode = unowned.length ? `<details class="repo" ${det("tasks", false)} data-lazy><summary><div class="row">${ICON.chev}<span class="name">${plural(unowned.length, "open task")} need${unowned.length === 1 ? "s" : ""} an owner</span>
+    <span class="meta">never claimed, or their agent is retired or gone</span><span></span></div></summary><div class="kids">
+    ${openState["tasks"] ? unowned.map(taskLeaf).join("") : ""}</div></details>` : "";
   const all = repoNodes.join("") + looseNode + taskNode;
   return all ? `<div class="panel tree">${all}</div>`
     : empty(filter ? "Nothing matches the filter" : "No worktrees reported yet", filter ? "Clear the filter to see the whole fleet." : "Each host agent scans its repositories every 5 minutes; the tree fills in after the first scan.");
@@ -429,8 +429,10 @@ function treeTab(s) {
 /* ---------- kanban ---------- */
 const COLS = [["you", "Waiting on you"], ["blocked", "Blocked"], ["review", "In review"], ["working", "Working"], ["queued", "Queued"], ["done", "Done, 24 h"]];
 const FOR_YOU = ["question", "permission", "waiting"];
-// One card per open task, one per agent without a task, and the tasks finished in the last day.
-// The first rule that matches picks the column: [column, why, in it since].
+// One card per open task, one per agent without a task, one per queued spawn, and the tasks
+// finished in the last day. The first rule that matches picks the column: [column, why, in it
+// since]. "owner" is not a column: every open task with no live owner collapses into the
+// "Needs an owner" group (#785).
 function kanbanCards(s) {
   const ix = indexes(s), asks = {}, cards = [], tasked = new Set();
   for (const a of Object.values(s.asks || {})) asks[a.task || a.by] ??= a;
@@ -441,6 +443,8 @@ function kanbanCards(s) {
     if (stuck?.program?.cause === "question") return ["you", stuck.program.detail || "asks a question", stuck.program.since];
     if (taskState(t) === "input-required") return ["you", "input required", t.since];
     if (stuck && FOR_YOU.includes(stuck.cause)) return ["you", stuck.cause + (stuck.detail ? ": " + stuck.detail : ""), stuck.since];
+    // Older snapshots default released_at to the epoch; that is "missing", not an age.
+    if (task && !id) return ["owner", "", Date.parse(t.phase?.released_at) > 0 ? t.phase.released_at : t.since];
     const bs = task ? ix.blockers[task[0]] || [] : [];
     if (bs.length) return ["blocked", bs[0].what, bs[0].since];
     const deps = t ? t.blocked_by.filter(d => s.tasks[d] && !TERMINAL.includes(taskState(s.tasks[d]))) : [];
@@ -449,7 +453,9 @@ function kanbanCards(s) {
     if (a?.state === "blocked") return ["blocked", "blocked", a.since];
     if (/\/pull\/\d+/.test(t?.url || "")) return ["review", "", t.since];
     if (a?.state === "working") return ["working", "", a.since];
-    return [task ? "queued" : "idle", "", t ? t.since : a.since];
+    // Queued is the spawn queue's column only: a task a live agent holds counts as its
+    // work even before the pane shows it (#785).
+    return [task ? "working" : "idle", "", t ? t.since : a.since];
   };
   for (const [id, t] of Object.entries(s.tasks)) {
     if (TERMINAL.includes(taskState(t))) {
@@ -459,7 +465,11 @@ function kanbanCards(s) {
     const owner = s.agents[taskOwner(t)] ? taskOwner(t) : null;
     if (owner) tasked.add(owner);
     const [col, reason, since] = why(owner, [id, t]);
-    cards.push({ col, id, t, who: taskOwner(t), reason, since });
+    cards.push({ col, id, t, who: taskOwner(t) || taskPrevOwner(t), reason, since });
+  }
+  for (const [id, q] of Object.entries(s.queued || {})) {
+    if (q.phase?.phase === "left") continue;
+    cards.push({ col: "queued", id, q, who: q.by, reason: q.request.reason, since: q.since });
   }
   for (const id of Object.keys(s.agents)) if (!tasked.has(id)) {
     const [col, reason, since] = why(id, null);
@@ -469,7 +479,14 @@ function kanbanCards(s) {
 }
 
 function kanbanCard(c) {
-  const s = data.state, a = s.agents[c.who], lead = c.t?.lead || s.roles?.[c.who]?.lead;
+  const s = data.state;
+  if (c.q) {
+    const r = c.q.request, tries = c.q.phase?.tries || c.q.phase?.attempt;
+    return `<article class="kcard"><div class="kc-top"><span class="mono">${esc(r.target)}</span><span class="meta num" title="queued">${ago(c.since)}</span></div>
+      <div class="kc-meta">${esc(r.host)} · ${esc(short(c.who))}${tries > 1 ? ` · try ${esc(tries)}` : ""}</div>
+      ${r.reason ? `<div class="kwhy" title="${esc(r.reason)}">${esc(r.reason)}</div>` : ""}</article>`;
+  }
+  const a = s.agents[c.who], lead = c.t?.lead || s.roles?.[c.who]?.lead;
   const name = c.t ? c.id.replace(/^task:/, "") : short(c.agent);
   const head = c.t?.url ? `<a class="mono" href="${esc(c.t.url)}" target="_blank" rel="noopener">${esc(name)}</a>` : `<span class="mono">${esc(name)}</span>`;
   const title = !c.t ? `<span class="dim">no task</span>` : c.t.title !== c.id ? esc(c.t.title) : "";
@@ -606,17 +623,24 @@ function bindInbox(app) {
 }
 
 function kanbanTab(s) {
-  const all = kanbanCards(s).filter(c => match(c.id, c.t?.title, c.who, c.reason, s.agents[c.who]?.host));
+  const all = kanbanCards(s).filter(c => match(c.id, c.t?.title, c.who, c.reason, c.q?.request.target, c.q?.request.host, s.agents[c.who]?.host));
   const by = col => all.filter(c => c.col === col).sort((x, y) => Date.parse(x.since) - Date.parse(y.since));
   const cols = COLS.map(([col, label]) => {
     const cs = col === "done" ? by(col).reverse() : by(col);
-    return `<details class="kcol col-${col}" ${det("k:" + col, col !== "done")}><summary><span>${esc(label)}</span><span class="n">${cs.length}</span>${ICON.chev}</summary>
-      <div class="kcards">${cs.map(kanbanCard).join("") || `<div class="kempty">–</div>`}</div></details>`;
+    // Done is closed and lazy like the owner group: the migrate ends hundreds of tasks at
+    // once, and a closed column should not put their cards in the DOM.
+    const lazy = col === "done";
+    return `<details class="kcol col-${col}" ${det("k:" + col, col !== "done")}${lazy ? " data-lazy" : ""}><summary><span>${esc(label)}</span><span class="n">${cs.length}</span>${ICON.chev}</summary>
+      <div class="kcards">${lazy && !openState["k:" + col] ? "" : cs.map(kanbanCard).join("") || `<div class="kempty">–</div>`}</div></details>`;
   });
+  const owner = by("owner");
+  // The group's cards build on open: a retired fleet leaves hundreds, and a closed group pays none.
+  const ownerGroup = owner.length ? `<details class="kcol col-owner" ${det("k:owner", false)} data-lazy><summary><span>Needs an owner</span><span class="n">${owner.length}</span>${ICON.chev}</summary>
+    <div class="kcards">${openState["k:owner"] ? owner.map(kanbanCard).join("") : ""}</div></details>` : "";
   const idle = by("idle");
   const foot = idle.length ? `<div class="kfoot">Idle, no task: ${idle.map(c => `<span class="mono" title="${esc(s.agents[c.who].host)} · ${esc(s.agents[c.who].state)} for ${ago(c.since)}">${esc(short(c.who))}</span>`).join(", ")}</div>` : "";
   if (!all.length) return empty(filter ? "Nothing matches the filter" : "No tasks and no agents", filter ? "Clear the filter to see the whole fleet." : "Tasks appear when agents run agent-fleet task add; agents as soon as a host agent sees them.");
-  return `<div class="kanban">${cols.join("")}</div>${foot}`;
+  return `<div class="kanban">${cols.join("")}</div>${ownerGroup}${foot}`;
 }
 
 /* ---------- tables ---------- */
@@ -639,9 +663,17 @@ function agentsTab(s) {
 
 function worktreesTab(s) {
   const ix = indexes(s);
-  const keys = Object.keys(s.worktrees).concat(Object.keys(s.worktree_procs).filter(k => s.worktree_procs[k].procs.orphaned));
-  const rows = keys.filter(k => match(k, s.worktrees[k]?.state.branch, (ix.inWt[k] || []).join(" ")));
-  return table([["Branch"], ["Agent"], ["Unpushed", "r"], ["Dirty", "r"], ["Runs", "r"], ["Last commit", "r"], ["Findings"], ["Host", "hide-sm"], ["Path", "hide-sm"]], rows.map(k => {
+  const allKeys = Object.keys(s.worktrees).concat(Object.keys(s.worktree_procs).filter(k => s.worktree_procs[k].procs.orphaned));
+  // A worktree whose branch is merged and clean, with nobody in it, nothing running and
+  // nothing to see, folds.
+  const quiet = k => {
+    const t = s.worktrees[k]?.state, p = s.worktree_procs[k]?.procs;
+    return t && t.in_main && !t.unpushed && !t.dirty && !(ix.inWt[k] || []).length && !(ix.flags[k] || []).length && !(p && (p.procs || p.orphaned));
+  };
+  const seen = allKeys.filter(k => match(k, s.worktrees[k]?.state.branch, (ix.inWt[k] || []).join(" ")));
+  const rows = seen.filter(k => !quiet(k));
+  const folded = seen.filter(quiet);
+  const row = k => {
     const w = s.worktrees[k], p = s.worktree_procs[k]?.procs;
     const runs = p ? `<span title="${esc(p.names.join(", "))}">${p.procs} · ${mb(p.rss_kb)}</span>` : `<span class="zero">–</span>`;
     if (!w) return `<tr><td>${badge("b-bad", "worktree deleted")}</td><td></td><td></td><td></td><td class="r num">${runs}</td><td></td>
@@ -650,19 +682,36 @@ function worktreesTab(s) {
     return `<tr><td class="mono">${esc(t.branch || "detached HEAD")}</td><td class="mono">${esc((ix.inWt[k] || []).map(short).join(", "))}</td>
       <td class="r num">${n0(t.unpushed, "count-warn")}</td><td class="r num">${n0(t.dirty, "count-warn")}</td><td class="r num">${runs}</td>
       <td class="r num">${ago(t.last_commit)}</td><td>${findingBadges(ix, k)}</td><td class="dim hide-sm">${esc(t.host)}</td><td class="mono path hide-sm" title="${esc(t.path)}">${esc(home(t.path))}</td></tr>`;
-  }), ["No worktrees reported yet", "Host agents report every git worktree of the repositories their agents work in."]);
+  };
+  const head = [["Branch"], ["Agent"], ["Unpushed", "r"], ["Dirty", "r"], ["Runs", "r"], ["Last commit", "r"], ["Findings"], ["Host", "hide-sm"], ["Path", "hide-sm"]];
+  const fold = folded.length ? `<details class="kcol" ${det("w:quiet", false)} data-lazy><summary><span>${plural(folded.length, "quiet worktree")}</span><span class="n">merged, clean, no agent, nothing running</span>${ICON.chev}</summary>
+    ${openState["w:quiet"] ? table(head, folded.map(row), ["", ""]) : ""}</details>` : "";
+  // An all-folded board says so; "no worktrees" above a fold of them is wrong.
+  const shown = rows.length ? table(head, rows.map(row), ["", ""])
+    : folded.length ? empty(filter ? "Every match is a quiet worktree" : "Every worktree is quiet", "Merged, clean, agentless, nothing running — they sit folded below.")
+    : table(head, [], ["No worktrees reported yet", "Host agents report every git worktree of the repositories their agents work in."]);
+  return shown + fold;
 }
 
 function tasksTab(s) {
   const ix = indexes(s);
-  const rows = Object.entries(s.tasks).filter(([id, t]) => match(id, t.title, taskOwnerOrFinisher(t), taskState(t)))
+  const all = Object.entries(s.tasks).filter(([id, t]) => match(id, t.title, taskOwnerOrFinisher(t), taskState(t)))
     .sort(([, a], [, b]) => (TERMINAL.includes(taskState(a)) - TERMINAL.includes(taskState(b))) || Date.parse(b.since) - Date.parse(a.since));
-  return table([["Task"], ["State"], ["Owner"], ["Blockers", "r"], ["For", "r"], ["Title"]], rows.map(([id, t]) => {
+  const recent = all.filter(([, t]) => !TERMINAL.includes(taskState(t)) || Date.now() - Date.parse(t.since) < 7 * 864e5);
+  const rows = openState["all:tasks"] ? all : recent;
+  const foot = all.length > recent.length
+    ? `<div class="kfoot">${openState["all:tasks"] ? `Showing all ${all.length} tasks.` : "Open, plus ended in the last 7 days."} <button class="linkbtn" data-all="tasks">${openState["all:tasks"] ? "show the last 7 days" : `show all ${all.length}`}</button></div>`
+    : "";
+  const shown = rows.length ? table([["Task"], ["State"], ["Owner"], ["Blockers", "r"], ["For", "r"], ["Title"]], rows.map(([id, t]) => {
     const bs = ix.blockers[id] || [];
     const title = t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.title)}</a>` : esc(t.title);
     return `<tr><td class="mono">${esc(id.replace(/^task:/, ""))}</td><td>${st(taskState(t))}</td><td class="mono">${esc(short(taskOwnerOrFinisher(t) || "")) || `<span class="zero">–</span>`}</td>
       <td class="r num" title="${esc(bs.map(b => b.what).join("\n"))}">${n0(bs.length, "count-bad")}</td><td class="r num">${ago(t.since)}</td><td class="wrap">${title}</td></tr>`;
-  }), ["No tasks yet", "Agents record theirs with agent-fleet task add when they start an issue."]);
+  }), ["", ""])
+    // An empty window over nonempty history names the fold instead of "no tasks".
+    : all.length ? empty(filter ? "Nothing open or recent matches" : "Nothing open or ended in the last 7 days", "Older tasks sit behind the show-all button below.")
+    : table([], [], ["No tasks yet", "Agents record theirs with agent-fleet task add when they start an issue."]);
+  return shown + foot;
 }
 
 function resourcesTab(s) {
@@ -774,7 +823,7 @@ function render() {
   const undelivered = mailIn(s, "sent").length;
   const deadLetters = [...mailIn(s, "sent"), ...mailIn(s, "delivered")].filter(m => m.kind === "DEADLETTER").length;
   const n = {
-    inbox: inboxItems().live.length, kanban: kanbanCards(s).filter(c => c.col !== "done").length, tree: new Set(Object.values(s.worktrees).map(w => w.state.host + ":" + w.state.repo)).size, agents: a.length,
+    inbox: inboxItems().live.length, kanban: kanbanCards(s).filter(c => !["done", "owner"].includes(c.col)).length, tree: new Set(Object.values(s.worktrees).map(w => w.state.host + ":" + w.state.repo)).size, agents: a.length,
     worktrees: Object.keys(s.worktrees).length, tasks: open, resources: Object.values(s.resources).filter(r => r.holder).length, findings: data.findings.length, doorbells: undelivered, hosts: Object.keys(s.hosts).length,
   };
   const statsBar = [
@@ -825,7 +874,15 @@ function shell(n, statsBar, body, alerts) {
 function bind(focused, caret) {
   const app = document.getElementById("app");
   app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; try { localStorage.setItem(KEY + "-tab", tab); } catch (_) {} render(); });
-  app.querySelectorAll("details[data-k]").forEach(d => d.ontoggle = () => { openState[d.dataset.k] = d.open; });
+  app.querySelectorAll("details[data-k]").forEach(d => d.ontoggle = () => {
+    openState[d.dataset.k] = d.open;
+    // A lazy node's children are not in the DOM until it opens and leave it when it
+    // closes. An open lazy node can also fire toggle when it lands, already filled:
+    // re-rendering then would rebuild it and loop.
+    const filled = [...d.children].some(c => c.tagName !== "SUMMARY" && (c.childElementCount || c.textContent.trim()));
+    if (d.dataset.lazy != null && filled !== d.open) render();
+  });
+  app.querySelectorAll("[data-all]").forEach(b => b.onclick = () => { openState["all:" + b.dataset.all] = !openState["all:" + b.dataset.all]; render(); });
   const q = document.getElementById("q");
   bindInbox(app);
   q.oninput = () => { filter = q.value.trim().toLowerCase(); render(); };

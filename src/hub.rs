@@ -4057,4 +4057,45 @@ mod tests {
             assert!(!super::BOARD.contains(raw), "unescaped agent text: {raw}");
         }
     }
+
+    /// #785 part 3: the Queued column is the spawn queue only, every open task with no
+    /// live owner collapses into one lazy "Needs an owner" group (and the tree owes one
+    /// line for them), Tasks keeps open plus ended-in-7-days behind a show-all, and a
+    /// merged-clean-agentless worktree folds into a quiet group — all rendered lazily so
+    /// a closed group puts no cards in the DOM (#774).
+    #[test]
+    fn the_board_folds_ownerless_tasks_and_quiet_worktrees() {
+        for needle in [
+            "s.queued",  // spawn-queue entries become Queued cards
+            "col-owner", // the pseudo-column group outside the grid
+            "Needs an owner",
+            "\"open task\")} need",
+            "their agent is retired or gone",
+            "data-lazy", // children join the DOM only when the group opens
+            "all:tasks", // the show-all flag
+            "864e5",     // the seven-day window
+            "quiet worktree",
+            "in_main",
+            "taskPrevOwner",         // an orphaned card names the owner it lost
+            "filled !== d.open",     // a lazy node's landed toggle re-renders only on a mismatch
+            "released_at) > 0",      // an epoch released_at is missing, not an age
+            "p.procs || p.orphaned", // a tree with processes never folds
+            "lazy && !openState",    // the done column is lazy too
+        ] {
+            assert!(super::BOARD.contains(needle), "{needle}");
+        }
+        // A task card never lands in the Queued column — that column is the spawn queue's.
+        assert!(
+            !super::BOARD.contains("task ? \"queued\""),
+            "a held task is its owner's work, not the queue's"
+        );
+        // The owner group and the tree's line start closed and lazy.
+        for lazy in [
+            "det(\"k:owner\", false)",
+            "det(\"tasks\", false)",
+            "det(\"w:quiet\", false)",
+        ] {
+            assert!(super::BOARD.contains(lazy), "{lazy}");
+        }
+    }
 }
