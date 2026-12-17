@@ -6163,7 +6163,7 @@ mod tests {
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
-        let e = review_post_outcome(Some(&open), "agent:h/s/rv-7", &head_sha, 2, || {
+        let e = review_post_outcome(Some(&open), "agent:h/s/rv-7", head_sha, 2, || {
             Some(cfg.clone())
         })
         .unwrap_err();
