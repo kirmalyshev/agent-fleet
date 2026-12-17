@@ -2062,7 +2062,27 @@ fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
                 matches!(p.cause, crate::state::EpisodeCause::RateLimit { .. })
                     && recorded_reset(p) > now
             })
-    }) || s.agents.get(id).is_some_and(|a| {
+    }) || out_of_quota(s, id, now)
+}
+
+/// Whether a rate limit or an exhausted quota that has not reset yet holds `id` (#808): what
+/// the idle, slow and stall rings skip, since nothing is to be done until it lifts.
+pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    rate_limited(s, id, now)
+        || s.episodes.get(id).is_some_and(|e| {
+            // A quota notice with no reset is re-checked after `QUOTA_WAIT`, never held for good.
+            matches!(e.cause, crate::state::EpisodeCause::Quota { until }
+                if until.unwrap_or(e.since + QUOTA_WAIT) > now)
+                || e.program.as_ref().is_some_and(|p| {
+                    matches!(p.cause, crate::state::EpisodeCause::Quota { .. })
+                        && recorded_reset(p) > now
+                })
+        })
+}
+
+/// Its program's account on its host is out of quota (`quota_block_reason`).
+fn out_of_quota(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    s.agents.get(id).is_some_and(|a| {
         a.kind
             .as_deref()
             .is_some_and(|k| crate::spawn::quota_block_reason(s, &a.host, k, now).is_some())

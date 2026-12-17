@@ -2494,7 +2494,10 @@ async fn main() -> Result<()> {
                 for (slug, result) in results {
                     match result {
                         Ok(prs) => {
-                            for pr in &prs {
+                            for pr in prs
+                                .iter()
+                                .filter(|pr| !tick::lead_owned(&state, &pr.branch))
+                            {
                                 snap.add_pr(&slug, pr, Some(&before));
                             }
                         }
@@ -4793,8 +4796,21 @@ async fn main() -> Result<()> {
             if let Some(note) = &replica {
                 eprintln!("agent-fleet: {note}");
             }
-            let to = tell_to(&state, agent)?;
+            let mut to = tell_to(&state, agent)?;
             let said = text.join(" ");
+            {
+                // An agent under a domain lead reports to it, not to the root (#803).
+                let me = ctx.me().await?;
+                if me.kind == event::ActorKind::Agent
+                    && let Some(lead) = state.lead_route(&me.id, &to, kind)
+                {
+                    eprintln!(
+                        "agent-fleet: {kind} goes to your lead {}, not the root (BLOCKED on a root decision still goes to the root)",
+                        short(&lead)
+                    );
+                    to = lead;
+                }
+            }
             {
                 let me = ctx.me().await?;
                 if me.kind == event::ActorKind::Agent

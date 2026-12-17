@@ -2894,6 +2894,12 @@ impl Msg {
 }
 
 impl Msg {
+    /// A calm kind (a report, an `IDLE`, an `INFO`) is rung once per recipient: ringing it again
+    /// because it went unread only repeats what the recipient already saw (#803).
+    pub fn rings_once(&self) -> bool {
+        DIGEST_CALM_KINDS.contains(&self.kind.as_str())
+    }
+
     /// Unread `MSG_EXPIRE` after it was sent: no longer rung, it goes to the coordinator. A dead
     /// letter itself never expires.
     pub fn expired(&self, now: DateTime<Utc>) -> bool {
@@ -3329,8 +3335,12 @@ impl State {
         if agent_host(root) != Some(host) {
             return plan;
         }
+        // Not yet rung only: a tell its ring already showed is not shown again in a digest
+        // (#803).
         let mut batch: Vec<(&String, &Msg)> = self
-            .queued()
+            .mail
+            .iter()
+            .filter(|(_, m)| *m.state() == MailState::Sent)
             .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| {
                 self.recipient(&m.to) == Some(root)
@@ -4576,6 +4586,25 @@ impl State {
             .map(|(id, _)| id.as_str())
     }
 
+    /// Whether `id` names the root: `coordinator`, or an agent holding the root role.
+    pub fn is_root(&self, id: &str) -> bool {
+        id == COORDINATOR
+            || self
+                .roles
+                .get(id)
+                .is_some_and(|r| r.level == Level::RootCoordinator)
+    }
+
+    /// Where a tell `from` an agent to the root goes instead (#803): to its lead when that lead
+    /// is up and is not the root, unless it is a `BLOCKED` the root must decide.
+    pub fn lead_route(&self, from: &str, to: &str, kind: &str) -> Option<String> {
+        if kind.eq_ignore_ascii_case("BLOCKED") || !self.is_root(to) || self.is_root(from) {
+            return None;
+        }
+        self.tree_lead(from)
+            .filter(|l| !self.is_root(l) && l != from && self.agents.contains_key(l))
+    }
+
     /// The agent a `msg.sent` to `to` goes to now: `coordinator` is the role's current holder.
     pub fn recipient<'a>(&'a self, to: &'a str) -> Option<&'a str> {
         match to {
@@ -4588,7 +4617,7 @@ impl State {
     /// (`spawn::lead_of`, which falls back to `coordinator`). A requester pane that is
     /// itself outside the fleet — an agent id with no role and no spawn — acts for the
     /// coordinator: the spawn joins the tree under it.
-    fn tree_lead(&self, id: &str) -> Option<String> {
+    pub(crate) fn tree_lead(&self, id: &str) -> Option<String> {
         if let Some(l) = self.roles.get(id).and_then(|r| r.lead.as_deref()) {
             return Some(l.to_string());
         }
@@ -15205,8 +15234,9 @@ mod tests {
         assert_eq!(ids, vec!["i1", "r1"]);
     }
 
+    /// #803: a tell its own ring already showed is not shown a second time in a digest.
     #[test]
-    fn a_relayed_tell_already_unread_joins_the_digest_instead_of_ringing_again() {
+    fn a_relayed_tell_already_rung_stays_out_of_the_digest() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         let (id, m) = relay(
@@ -15220,9 +15250,67 @@ mod tests {
             id,
             crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(2), 1),
         );
+        let (id, m) = relay(
+            "n1",
+            "agent:h/s/worker",
+            "INFO",
+            "not rung yet",
+            now - chrono::Duration::minutes(3),
+        );
+        s.mail.insert(id, crate::tell::Mail::sent(m));
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        let (ids, _) = plan.digest.expect("the unread relay batches");
-        assert_eq!(ids, vec!["u1"]);
+        let (ids, digest) = plan.digest.expect("the unrung relay batches");
+        assert_eq!(ids, vec!["n1"]);
+        assert!(!digest.text.contains("u1"), "{}", digest.text);
+        assert!(!plan.held.contains("u1"));
+    }
+
+    /// #803: an agent under a domain lead reports to it; the root keeps a BLOCKED, and an
+    /// agent the root leads, or a lead that is down, changes nothing.
+    #[test]
+    fn a_tell_to_the_root_from_a_domain_leads_agent_goes_to_that_lead() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let (root, lead, a, b) = (
+            "agent:h/s/root",
+            "agent:h/s/lead",
+            "agent:h/s/a",
+            "agent:h/s/b",
+        );
+        for id in [lead, a, b] {
+            s.agents.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "host": "h", "state": "idle", "since": now
+                }))
+                .unwrap(),
+            );
+        }
+        let role = |level, lead: Option<&str>| Role {
+            level,
+            lead: lead.map(str::to_string),
+            domain: None,
+            by: "x".into(),
+            since: now,
+        };
+        s.roles
+            .insert(lead.into(), role(Level::DomainLead, Some(root)));
+        s.roles
+            .insert(a.into(), role(Level::Implementer, Some(lead)));
+        s.roles
+            .insert(b.into(), role(Level::Implementer, Some(root)));
+        assert_eq!(s.lead_route(a, COORDINATOR, "DONE"), Some(lead.into()));
+        assert_eq!(s.lead_route(a, root, "READY"), Some(lead.into()));
+        assert_eq!(s.lead_route(a, COORDINATOR, "BLOCKED"), None);
+        assert_eq!(s.lead_route(a, lead, "DONE"), None, "not to the root");
+        assert_eq!(
+            s.lead_route(b, COORDINATOR, "DONE"),
+            None,
+            "the root leads it"
+        );
+        assert_eq!(s.lead_route(lead, COORDINATOR, "DONE"), None);
+        s.agents.remove(lead);
+        assert_eq!(s.lead_route(a, COORDINATOR, "DONE"), None, "lead down");
     }
 
     #[test]

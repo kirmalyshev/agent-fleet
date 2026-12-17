@@ -5768,6 +5768,8 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
         // An intentional hold and a resource wait are no stall, and an agent stopped on its
         // account waits on a login (#460): no push, no escalation. Its ACCOUNT notice says so.
         let suppressed = state.stopped_on_account(id)
+            // Parked on a rate limit or quota that has not lifted: nothing to page (#808).
+            || crate::stuck::limited(state, id, now)
             || cause
                 .as_ref()
                 .is_some_and(|(c, _)| matches!(c.kind, StuckCause::Held | StuckCause::Resource));

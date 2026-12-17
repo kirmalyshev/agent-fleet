@@ -76,21 +76,15 @@ impl Snapshot {
     pub fn fleet_with_limits(s: &crate::state::State, limits: &crate::state::Limits) -> Self {
         let mut entries = BTreeMap::new();
         for (host, h) in &s.hosts {
-            let pressure = h.pressure(limits);
+            // Only the disk floor is the root's to act on (#803): load, memory and swap flap
+            // with every build and are the host's own throttle, not a decision.
+            let disk = h
+                .pressure(limits)
+                .iter()
+                .any(|p| p.split_whitespace().next() == Some("disk"));
             entries.insert(
                 format!("host.{host}"),
-                format!(
-                    "pressure={}",
-                    if pressure.is_empty() {
-                        "-".into()
-                    } else {
-                        pressure
-                            .iter()
-                            .map(|p| p.split_whitespace().next().unwrap_or("pressure"))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    },
-                ),
+                format!("pressure={}", if disk { "disk" } else { "-" }),
             );
         }
         for (program, q) in &s.quotas {
@@ -102,10 +96,11 @@ impl Snapshot {
         Self { entries }
     }
 
-    /// Add one open PR. PR health is outside hub state because GitHub is authoritative, but it is
-    /// exactly the sort of externally changing fact the idle prompt used to poll. GitHub answers
-    /// mergeability UNKNOWN while it recomputes; that transitional read keeps the previous value,
-    /// so one recomputation is not two wakes.
+    /// Add one open PR the root owns, while it is red (#803). A green PR's heads, opening and
+    /// merge are its agent's to report (`READY`, `DONE`) and wake nobody here; a draft is work in
+    /// progress. So the entry is there only while the PR fails a check or conflicts. GitHub
+    /// answers mergeability UNKNOWN while it recomputes; that transitional read keeps the
+    /// previous value, so one recomputation is not two wakes.
     pub fn add_pr(&mut self, slug: &str, pr: &crate::prs::OpenPr, before: Option<&Snapshot>) {
         let key = format!("pr.{slug}#{}", pr.number);
         if pr.mergeable == "UNKNOWN"
@@ -114,18 +109,20 @@ impl Snapshot {
             self.entries.insert(key, old.clone());
             return;
         }
-        let health = format!("{:?}", crate::prs::health(pr)).to_lowercase();
-        let mergeable = pr.mergeable.to_lowercase();
+        let health = match crate::prs::health(pr) {
+            crate::prs::Health::Failing => "failing",
+            crate::prs::Health::Conflict => "conflict",
+            _ => return,
+        };
+        if pr.draft {
+            return;
+        }
         self.entries.insert(
             key,
             format!(
-                "branch={} head={} draft={} mergeable={} health={} title={}",
+                "branch={} health={health} title={}",
                 pr.branch,
-                pr.head,
-                pr.draft,
-                mergeable,
-                health,
-                one_line(&pr.title),
+                one_line(&pr.title)
             ),
         );
     }
@@ -188,6 +185,16 @@ impl Snapshot {
         out.sort_by(|a, b| a.key().cmp(b.key()));
         out
     }
+}
+
+/// Whether the open PR on `branch` belongs to an up agent whose lead is not the root: its heads,
+/// health and merge are that lead's to watch, so the root's tick leaves it out (#803).
+pub fn lead_owned(s: &crate::state::State, branch: &str) -> bool {
+    s.agents.iter().any(|(id, a)| {
+        crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
+            == Some(branch)
+            && s.tree_lead(id).is_some_and(|l| !s.is_root(&l))
+    })
 }
 
 /// What one scheduler run does with a nonempty diff. The snapshot is written only after a wake
@@ -358,7 +365,7 @@ pub async fn open_prs(gh: &str, slug: &str) -> Result<Vec<crate::prs::OpenPr>> {
         "--limit",
         "200",
         "--json",
-        "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup",
+        "number,title,headRefName,isDraft,url,mergeable,statusCheckRollup",
     ]);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     if !out.status.success() {
@@ -489,6 +496,115 @@ mod tests {
         );
     }
 
+    /// #803: load flapping over its limit is the host's throttle, not the root's decision.
+    #[test]
+    fn a_load_flap_does_not_wake_only_the_disk_floor_does() {
+        let mut s = base_state();
+        let limits = crate::state::Limits::default();
+        let before = Snapshot::fleet_with_limits(&s, &limits);
+        s.hosts.get_mut("h").unwrap().machine = Some(
+            serde_json::from_value(serde_json::json!({
+                "cores": 1, "load1": 1000.0, "load5": 1000.0, "load15": 1000.0, "memory_total": 0, "memory_used": 0,
+                "swap_used": 0
+            }))
+            .unwrap(),
+        );
+        assert!(
+            !s.hosts["h"].pressure(&limits).is_empty(),
+            "the load is over its limit"
+        );
+        assert!(
+            Snapshot::fleet_with_limits(&s, &limits)
+                .diff(&before)
+                .is_empty()
+        );
+    }
+
+    /// #803: a check going pending -> ok wakes nobody; going red does.
+    #[test]
+    fn a_pr_check_finishing_green_is_no_change_but_failing_is() {
+        let with = |checks: &str| -> crate::prs::OpenPr {
+            serde_json::from_str(&format!(
+                r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"abc","isDraft":false,"url":"u","mergeable":"MERGEABLE","statusCheckRollup":{checks}}}"#
+            ))
+            .unwrap()
+        };
+        let pending = with(r#"[{"status":"IN_PROGRESS","conclusion":""}]"#);
+        let ok = with(r#"[{"status":"COMPLETED","conclusion":"SUCCESS"}]"#);
+        let red = with(r#"[{"status":"COMPLETED","conclusion":"FAILURE"}]"#);
+        assert_eq!(crate::prs::health(&pending), crate::prs::Health::Pending);
+        let snap_of = |pr: &crate::prs::OpenPr| {
+            let mut s = Snapshot::default();
+            s.add_pr("o/r", pr, None);
+            s
+        };
+        assert!(snap_of(&ok).diff(&snap_of(&pending)).is_empty());
+        assert!(snap_of(&ok).entries.is_empty());
+        let text = render_changes(&snap_of(&red).diff(&snap_of(&ok)));
+        assert!(text.contains("health=failing"), "{text}");
+    }
+
+    /// #803: a PR an agent under a domain lead works on is that lead's; one the root leads,
+    /// or no agent's, stays the root's.
+    #[test]
+    fn a_pr_of_a_domain_leads_agent_is_lead_owned() {
+        let mut s = base_state();
+        let agent = |cwd: &str| Agent {
+            life: String::new(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            pane: None,
+            state: AgentState::Idle,
+            since: at(),
+            worked: None,
+            finished: None,
+            session: String::new(),
+            usage: Some(crate::state::Usage {
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some(cwd.into()),
+                ts: at(),
+            }),
+        };
+        let role = |level, lead: &str| crate::state::Role {
+            level,
+            lead: Some(lead.into()),
+            domain: None,
+            by: "x".into(),
+            since: at(),
+        };
+        s.agents.insert("agent:h/s/lead".into(), agent("/w/lead"));
+        s.roles.insert(
+            "agent:h/s/lead".into(),
+            role(Level::DomainLead, "agent:h/s/root"),
+        );
+        for (name, lead, branch) in [
+            ("a", "agent:h/s/lead", "dv-a"),
+            ("b", "agent:h/s/root", "dv-b"),
+        ] {
+            let id = format!("agent:h/s/{name}");
+            let path = format!("/w/{name}");
+            s.agents.insert(id.clone(), agent(&path));
+            s.roles.insert(id, role(Level::Implementer, lead));
+            s.worktrees.insert(
+                format!("h:{path}"),
+                serde_json::from_value(serde_json::json!({
+                    "state": {
+                        "host": "h", "path": path, "repo": "o/r", "branch": branch,
+                        "head": "abc", "unpushed": 0, "dirty": 0, "files": [],
+                        "last_commit": at()
+                    },
+                    "since": at()
+                }))
+                .unwrap(),
+            );
+        }
+        assert!(lead_owned(&s, "dv-a"));
+        assert!(!lead_owned(&s, "dv-b"));
+        assert!(!lead_owned(&s, "no-agent"));
+    }
+
     #[test]
     fn quota_noise_does_not_wake_but_exhaustion_does() {
         let mut s = base_state();
@@ -560,36 +676,28 @@ mod tests {
     }
 
     #[test]
-    fn a_pr_head_or_draft_change_is_a_change() {
-        let mut before = Snapshot::default();
-        before.add_pr(
-            "owner/repo",
-            &pr(
-                "1111111111111111111111111111111111111111",
-                true,
-                "MERGEABLE",
-            ),
-            None,
+    fn only_a_red_ready_pr_is_in_the_snapshot_and_its_head_is_no_change() {
+        let mut green = Snapshot::default();
+        green.add_pr("owner/repo", &pr("abc", false, "MERGEABLE"), None);
+        assert!(green.entries.is_empty(), "{green:?}");
+        let mut red = Snapshot::default();
+        red.add_pr("owner/repo", &pr("abc", false, "CONFLICTING"), None);
+        assert!(
+            red.entries["pr.owner/repo#2"].contains("health=conflict"),
+            "{red:?}"
         );
-        let mut after = Snapshot::default();
-        after.add_pr(
-            "owner/repo",
-            &pr(
-                "2222222222222222222222222222222222222222",
-                false,
-                "MERGEABLE",
-            ),
-            None,
-        );
-        let text = render_changes(&after.diff(&before));
-        assert!(text.contains("head=222222"), "{text}");
-        assert!(text.contains("draft=false"), "{text}");
+        let mut pushed = Snapshot::default();
+        pushed.add_pr("owner/repo", &pr("def", false, "CONFLICTING"), None);
+        assert!(pushed.diff(&red).is_empty(), "a new head is no news");
+        let mut draft = Snapshot::default();
+        draft.add_pr("owner/repo", &pr("abc", true, "CONFLICTING"), None);
+        assert!(draft.entries.is_empty(), "a red draft is work in progress");
     }
 
     #[test]
     fn a_pr_whose_mergeability_is_unknown_keeps_its_previous_value() {
         let mut before = Snapshot::default();
-        before.add_pr("owner/repo", &pr("abc", false, "MERGEABLE"), None);
+        before.add_pr("owner/repo", &pr("abc", false, "CONFLICTING"), None);
         let mut after = Snapshot::default();
         after.add_pr("owner/repo", &pr("abc", false, "UNKNOWN"), Some(&before));
         assert!(
@@ -599,13 +707,13 @@ mod tests {
         );
         let mut first = Snapshot::default();
         first.add_pr("owner/repo", &pr("abc", false, "UNKNOWN"), None);
-        assert!(first.entries["pr.owner/repo#2"].contains("mergeable=unknown"));
+        assert!(first.entries.is_empty(), "{first:?}");
     }
 
     #[test]
     fn a_pr_collection_failure_keeps_prs_and_marks_the_repo_unavailable() {
         let mut before = Snapshot::default();
-        before.add_pr("owner/repo", &pr("abc", false, "MERGEABLE"), None);
+        before.add_pr("owner/repo", &pr("abc", false, "CONFLICTING"), None);
         let mut after = Snapshot::default();
         after.prs_unavailable("owner/repo", &before);
         assert_eq!(

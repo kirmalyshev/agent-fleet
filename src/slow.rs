@@ -205,6 +205,10 @@ pub fn due(
         ) {
             continue;
         }
+        // Parked on a limit that has not lifted: its task waits on the limit, not on it (#808).
+        if crate::stuck::limited(s, owner, now) {
+            continue;
+        }
         let Some(assigned_at) = t.assigned_at() else {
             continue;
         };
@@ -1116,6 +1120,29 @@ mod tests {
         events.push(slow_msg("slow-root", 121, ROOT));
         let s = fold(&events);
         assert!(due_at(&s, &events, 240).is_empty(), "once per assignment");
+    }
+
+    /// #808: a task whose owner is parked on a rate limit that has not lifted is not SLOW;
+    /// after the reset it is.
+    #[test]
+    fn a_rate_limited_owners_task_is_not_slow_until_the_limit_lifts() {
+        let events = fixture();
+        let mut s = fold(&events);
+        s.episodes.insert(
+            WORKER.into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::RateLimit {
+                    until: Some(at(300)),
+                },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: at(0),
+                session: String::new(),
+            },
+        );
+        assert!(due_at(&s, &events, 121).is_empty());
+        assert!(!due_at(&s, &events, 301).is_empty());
     }
 
     #[test]
