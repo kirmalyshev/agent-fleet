@@ -780,7 +780,10 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
             let _ = self.0.wait();
         }
     }
-    let home = tempfile::tempdir().unwrap();
+    let home = tempfile::Builder::new()
+        .prefix("af-kill-")
+        .tempdir_in("/tmp")
+        .unwrap();
     let h = home.path();
     let wt = h.join("wt");
     std::fs::create_dir(&wt).unwrap();

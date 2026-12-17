@@ -82,12 +82,12 @@ impl Paths {
     }
 
     /// Every registered instance's (name, data dir) with resolved paths — what
-    /// `agent-fleet instances` lists under the machine's platform base plus where each keeps
-    /// its files — `None` when the data root is unknown or the instances dir cannot be listed
-    /// whole. A caller that distinguishes test daemons fails closed on `None`: absence from
-    /// this list is never evidence, only presence protects. It ignores `AGENT_FLEET_HOME`, but
-    /// on Linux `base()` still follows the caller's `XDG_DATA_HOME`: the positive location
-    /// evidence `kill::test_daemon` requires is what keeps a caller-relative list safe.
+    /// `agent-fleet instances` lists under the caller's platform data dir plus where each
+    /// keeps its files — `None` when the data root is unknown or the instances dir cannot
+    /// be listed whole. `AGENT_FLEET_HOME` never re-roots this list; a caller-relative
+    /// `XDG_DATA_HOME` still can (as `base()` reads it), which is why absence from the
+    /// list is never evidence — presence protects, the disposable-dir grounds prove.
+    /// A caller that distinguishes test daemons fails closed on `None`.
     pub fn instance_dirs() -> Option<Vec<(String, String)>> {
         Self::instance_dirs_in(&Self::base().ok()?)
     }

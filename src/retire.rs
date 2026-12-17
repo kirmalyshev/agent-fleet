@@ -3585,6 +3585,8 @@ mod tests {
                 (46, managed),
                 (47, daemon(47, 60, "/wt", bench)),
                 (48, daemon(48, 1, "/wt", "agent-fleet --instance bogus hub")),
+                // A throwaway `AGENT_FLEET_HOME` data root is a test too: stopped.
+                (49, daemon(49, 1, "/wt", "agent-fleet --instance zzz hub")),
                 (50, daemon(50, 1, "/wt", "agent-fleet --instance bench hub")),
                 // A child of the leaked test hub: part of its tree, stopped with it.
                 (62, proc(62, 40, "worker", "/wt")),
@@ -3602,8 +3604,12 @@ mod tests {
             ),
         ];
         let env = |pid: u32, k: &str| match (pid, k) {
+            // `HOME`, not `XDG_DATA_HOME`, puts the data root under /tmp on every
+            // platform: the XDG spell is Linux-only.
+            (40 | 42 | 43 | 45 | 46 | 47 | 50, "XDG_DATA_HOME") => Some("/tmp/t1".into()),
             (40 | 42 | 43 | 45 | 46 | 47 | 50, "HOME") => Some("/tmp/t1".into()),
             (48, "AGENT_FLEET_HOME") => Some("/srv/fleet".into()),
+            (49, "AGENT_FLEET_HOME") => Some("/tmp/f9".into()),
             (_, "HOME") => Some("/u".into()),
             _ => None,
         };
@@ -3613,7 +3619,7 @@ mod tests {
         let grounds = vec!["/tmp".to_string(), "/wt".to_string()];
         let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &env);
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
-        assert_eq!(pids, [40, 47, 62]);
+        assert_eq!(pids, [40, 47, 49, 62]);
     }
 
     const FLEET_TOML: &str = r#"

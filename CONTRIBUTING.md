@@ -48,9 +48,8 @@ daemon, and an agent must not use a raw `kill`; `./dev down` is how an agent sto
 it started, and `kill` also takes a provable test hub or host (an instance no
 `agent-fleet instances` lists, a data dir no registered instance owns, and the data dir
 under a temp root or inside the agent's own tree) under the same ownership rules as
-anything else in the agent's tree. Isolate a hand-started test daemon with a temp `HOME`
-(and, on Linux, `XDG_DATA_HOME`): macOS ignores `XDG_DATA_HOME`, and a temp
-`AGENT_FLEET_HOME` alone is that root's `default` instance, so both stay refused. A hub started by hand
+anything else in the agent's tree — on macOS, where `XDG_DATA_HOME` is ignored, a test
+worker isolates with a temporary `AGENT_FLEET_HOME` or `HOME`. A hub started by hand
 still wants a time limit (`timeout 30m agent-fleet hub …`) — a stray one outside the
 caller's own worktree stays refused.
 
