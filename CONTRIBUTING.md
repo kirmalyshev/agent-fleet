@@ -71,8 +71,11 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 
 | File | What |
 |---|---|
-| `src/main.rs` | The CLI. |
+| `src/main.rs` | The binary's entry: the module list, and `main()`, which picks the instance, runs the commands that need no context (`api schema`, the hooks, `tui --all`), builds `Ctx` and dispatches every command. The handlers not yet in `src/cli/` and their helpers are still here. |
 | `src/cli.rs` | The command line's clap definitions (`Cli`, `Cmd` and every subcommand enum) and the parsers of argument values (`--expect`, `--until`, `--repo`, …). |
+| `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
+| `src/cli/kill.rs` | `agent-fleet kill`: a pid is stopped only when a proof allows it. |
+| `src/cli/teardown.rs` | `agent-fleet sweep`, `keep` and `retire`. |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table, its wire maps, `may_withdraw`, and the lead-level inbox. |
