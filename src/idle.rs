@@ -369,6 +369,28 @@ mod tests {
         }
     }
 
+    /// #803: a reset misread days ahead mutes for at most `LIMIT_CAP`.
+    #[test]
+    fn a_limit_named_days_ahead_mutes_for_a_day_at_most() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Quota {
+                    until: Some(t0() + Duration::days(5)),
+                },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: t0(),
+                session: String::new(),
+            },
+        );
+        assert!(acts(&s, 24 * 60 - 1, Config::default()).is_empty());
+        assert_eq!(acts(&s, 24 * 60 + 1, Config::default()).len(), 1);
+    }
+
     /// #808: a quota stop with no reset named holds for `QUOTA_WAIT`, never for good; and the
     /// spawn gate's stricter agy rules (no fresh quota report) do not silence an agy agent.
     #[test]

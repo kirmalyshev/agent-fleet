@@ -96,9 +96,10 @@ impl Snapshot {
         Self { entries }
     }
 
-    /// Add one open PR the root owns, while it is red (#803). A green PR's heads, opening and
-    /// merge are its agent's to report (`READY`, `DONE`) and wake nobody here; a draft is work in
-    /// progress. So the entry is there only while the PR fails a check or conflicts. GitHub
+    /// Add one open PR while it is red (#803). A green PR's heads, opening and merge are its
+    /// agent's to report (`READY`, `DONE`) and wake nobody here; a draft is work in progress. So
+    /// the entry is there only while the PR fails a check or conflicts, whoever's PR it is: a
+    /// lead has no tick of its own to see it. GitHub
     /// answers mergeability UNKNOWN while it recomputes; that transitional read keeps the
     /// previous value, so one recomputation is not two wakes.
     pub fn add_pr(&mut self, slug: &str, pr: &crate::prs::OpenPr, before: Option<&Snapshot>) {
@@ -184,45 +185,6 @@ impl Snapshot {
         }
         out.sort_by(|a, b| a.key().cmp(b.key()));
         out
-    }
-}
-
-/// Whether the open PR on `branch` of `slug` belongs to an up agent with a `reporting_lead` (a
-/// declared lead below the root, up and able to read): its heads, health and merge are that
-/// lead's to watch, so the root's tick leaves it out (#803). The agent's spawn names its
-/// repository; one with no spawn matches by branch alone.
-pub fn lead_owned(
-    s: &crate::state::State,
-    slug: &str,
-    branch: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    s.agents.iter().any(|(id, a)| {
-        crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
-            == Some(branch)
-            && s.spawn_of(id)
-                .is_none_or(|sp| sp.request.repo.eq_ignore_ascii_case(slug))
-            && s.reporting_lead(id, now).is_some()
-    })
-}
-
-impl Snapshot {
-    /// Add `slug`'s open PRs (`add_pr`) but those a domain lead's agent works on
-    /// (`lead_owned`).
-    pub fn add_prs(
-        &mut self,
-        s: &crate::state::State,
-        slug: &str,
-        prs: &[crate::prs::OpenPr],
-        before: Option<&Snapshot>,
-    ) {
-        let now = chrono::Utc::now();
-        for pr in prs
-            .iter()
-            .filter(|pr| !lead_owned(s, slug, &pr.branch, now))
-        {
-            self.add_pr(slug, pr, before);
-        }
     }
 }
 
@@ -571,92 +533,6 @@ mod tests {
         assert!(snap_of(&ok).entries.is_empty());
         let text = render_changes(&snap_of(&red).diff(&snap_of(&ok)));
         assert!(text.contains("health=failing"), "{text}");
-    }
-
-    /// #803: a PR an agent under a domain lead works on is that lead's; one the root leads,
-    /// or no agent's, stays the root's.
-    #[test]
-    fn a_pr_of_a_domain_leads_agent_is_lead_owned() {
-        let mut s = base_state();
-        let agent = |cwd: &str| Agent {
-            life: String::new(),
-            host: "h".into(),
-            kind: Some("claude".into()),
-            pane: None,
-            state: AgentState::Idle,
-            since: at(),
-            worked: None,
-            finished: None,
-            session: String::new(),
-            usage: Some(crate::state::Usage {
-                rss_kb: None,
-                cpu_pct: None,
-                procs: None,
-                cwd: Some(cwd.into()),
-                ts: at(),
-            }),
-        };
-        let role = |level, lead: &str| crate::state::Role {
-            level,
-            lead: Some(lead.into()),
-            domain: None,
-            by: "x".into(),
-            since: at(),
-        };
-        s.agents.insert("agent:h/s/lead".into(), agent("/w/lead"));
-        s.roles.insert(
-            "agent:h/s/lead".into(),
-            role(Level::DomainLead, "agent:h/s/root"),
-        );
-        for (name, lead, branch) in [
-            ("a", "agent:h/s/lead", "dv-a"),
-            ("b", "agent:h/s/root", "dv-b"),
-        ] {
-            let id = format!("agent:h/s/{name}");
-            let path = format!("/w/{name}");
-            s.agents.insert(id.clone(), agent(&path));
-            s.roles.insert(id, role(Level::Implementer, lead));
-            s.worktrees.insert(
-                format!("h:{path}"),
-                serde_json::from_value(serde_json::json!({
-                    "state": {
-                        "host": "h", "path": path, "repo": "o/r", "branch": branch,
-                        "head": "abc", "unpushed": 0, "dirty": 0, "files": [],
-                        "last_commit": at()
-                    },
-                    "since": at()
-                }))
-                .unwrap(),
-            );
-        }
-        assert!(lead_owned(&s, "o/r", "dv-a", at()));
-        assert!(!lead_owned(&s, "o/r", "dv-b", at()));
-        assert!(!lead_owned(&s, "o/r", "no-agent", at()));
-        let red = |n: u64, branch: &str| -> crate::prs::OpenPr {
-            serde_json::from_str(&format!(
-                r#"{{"number":{n},"title":"t","headRefName":"{branch}","isDraft":false,"url":"u","mergeable":"CONFLICTING"}}"#
-            ))
-            .unwrap()
-        };
-        let mut snap = Snapshot::default();
-        snap.add_prs(&s, "o/r", &[red(1, "dv-a"), red(2, "dv-b")], None);
-        assert_eq!(
-            snap.entries.keys().collect::<Vec<_>>(),
-            vec!["pr.o/r#2"],
-            "only the root's PR"
-        );
-        // A spawn names the agent's repository: the same branch in another one is not its.
-        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
-            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
-            "branch": "dv-a", "profile": "p", "brief": "", "why": "t"
-        }))
-        .unwrap();
-        s.spawns.insert(
-            "sp".into(),
-            crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), at()),
-        );
-        assert!(lead_owned(&s, "o/r", "dv-a", at()));
-        assert!(!lead_owned(&s, "o/other", "dv-a", at()));
     }
 
     #[test]

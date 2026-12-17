@@ -16768,7 +16768,7 @@ profile = "devin"
             exhausted,
             read_at: now,
             ts: now,
-            exhausted_since: exhausted.then_some(now),
+            exhausted_since: exhausted.then_some(now - chrono::Duration::hours(1)),
         };
         s.quotas.insert("h:devin".into(), quota(true));
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;

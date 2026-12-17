@@ -574,7 +574,11 @@ An agent whose lead (its role's, else its spawn's) is a declared domain or imple
 below the root, up and able to read (not stopped on its account, not parked on a rate limit or
 quota), that sends a report or a calm kind (`READY`, `REPORT`, `DONE`, `INFO`, ... the digest's
 list below) to `coordinator` or the root's id is told so on stderr, and the tell goes to that lead
-instead. `BLOCKED`, `ASK`, `QUESTION`, `ANSWER` and any other kind still go to the root.
+instead, its text ending `[sent to the root; rerouted to you, its sender's lead]`. A reply stays
+the root's: the root told the sender something since the sender's last report, or under the same
+ref. So do `BLOCKED`, `ASK`, `QUESTION`, `ANSWER` and any other kind. A rerouted tell still unread
+by the lead after 2 rings and that ring's retransmit wait goes to the root as a `DEADLETTER`
+(`[unread by the lead, …]`), not a day later.
 The host agent of the recipient's machine types it into the agent as
 
 ```
@@ -682,7 +686,8 @@ Relayed tells to the root coordinator are coalesced, so it wakes once per window
 once per tell. Its host holds each relayed calm tell — `ACK`, `INFO`, `FYI`, `REPORT`, `OPEN`,
 `DONE`, `IDLE`, `HELD`, `UNMANAGED`, `MERGED`, `RETIRE`, `FIX`, `DIGEST` and `orphan-pr` —
 while it is still pending, and even a lone one to an idle coordinator, rather than ringing it by
-itself. A tell already rung on its own is never put in a digest too: one ring per tell. Once the
+itself. A tell already rung on its own joins a digest only once its retransmit is due (see Read
+and retransmit), which the digest then carries in place of a ring of its own. Once the
 oldest is `[tells] digest_sec` old (the machine's fleet.toml; default 300 seconds) the host writes one `msg.sent` to `coordinator` with
 kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:` and one line each, `- <sender>
 <TYPE> <ref>: <text> (event <id>)`, oldest first. An urgent kind — `BLOCKED`, `READY`,
@@ -703,12 +708,10 @@ the coordinator role, a changed run sends nothing and leaves the snapshot alone,
 diff cannot become the baseline silently. `TICK` is never folded into a coordinator digest: the
 pending wake must stay visible under its own kind. The snapshot holds only what is the root's to
 act on: per host, whether it is under its disk floor (`pressure=disk`, else `-`; load, memory and
-swap are left out), each quota's exhaustion, probes, and each open PR the root owns while it is
-red: not a draft, and failing a check or conflicting (`branch=<b> health=failing|conflict
-title=<t>`). A green PR's new heads, its opening and its merge are its agent's to report and are
-not in the snapshot. A PR on the branch of an up agent whose lead takes its reports (as `tell`
-above; the agent's spawn names the repository) is that lead's to watch and is not in it at
-all.
+swap are left out), each quota's exhaustion, probes, and each open PR while it is red: not a
+draft, and failing a check or conflicting (`branch=<b> health=failing|conflict title=<t>`),
+whoever's PR it is, since a lead has no tick of its own. A green PR's new heads, its opening and
+its merge are its agent's to report and are not in the snapshot.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
@@ -1183,9 +1186,9 @@ An agent not `working` for `stale_min` gets its lead one
 comes again only after the agent works or changes state. While the agent is parked on a rate
 limit or an exhausted quota that has not reset, it gets no `IDLE`, its task no `SLOW` and it no
 `STALLED`; the ladder resumes once the reset passes. Parked means its own stop episode names the
-limit (a reset it does not name is 5 min for a rate limit, 30 min for a quota after the stop), or,
-while it is not working, its account on its host is out (devin's shared rate limit, any
-program's exhausted quota). A `HELD` repeats every `2 x stale_min` while the agent stays held, except that a
+limit (a reset it does not name is 5 min for a rate limit, 30 min for a quota after the stop; none
+holds past 24 h), or, while it is not working, its account on its host is out (devin's shared
+rate limit, or any program's quota exhausted since before the agent went idle). A `HELD` repeats every `2 x stale_min` while the agent stays held, except that a
 `HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
 gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over.
 `ref` is the agent's full id and the host's ring is what the reducer

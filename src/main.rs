@@ -2494,7 +2494,9 @@ async fn main() -> Result<()> {
                 for (slug, result) in results {
                     match result {
                         Ok(prs) => {
-                            snap.add_prs(&state, &slug, &prs, Some(&before));
+                            for pr in &prs {
+                                snap.add_pr(&slug, pr, Some(&before));
+                            }
                         }
                         Err(e) => {
                             // A network or gh blip is not fleet state. Keep the previous entries
@@ -4793,12 +4795,16 @@ async fn main() -> Result<()> {
             }
             let mut to = tell_to(&state, agent)?;
             let said = text.join(" ");
+            let mut rerouted = false;
             {
                 // An agent under a domain lead reports to it, not to the root (#803).
                 let me = ctx.me().await?;
-                if let Some(lead) = state.lead_route(&me.id, &to, kind, chrono::Utc::now()) {
+                if let Some(lead) =
+                    state.lead_route(&me.id, &to, kind, reference, chrono::Utc::now())
+                {
+                    rerouted = true;
                     eprintln!(
-                        "agent-fleet: {kind} goes to your lead {}, not the root (BLOCKED on a root decision still goes to the root)",
+                        "agent-fleet: {kind} goes to your lead {}, not the root (a reply to the root, BLOCKED, ASK, QUESTION and ANSWER still go to the root)",
                         short(&lead)
                     );
                     to = lead;
@@ -4881,6 +4887,11 @@ async fn main() -> Result<()> {
             if text != said {
                 eprintln!("agent-fleet: sent past unread tells (--force)");
             }
+            let text = if rerouted {
+                format!("{text} {}", state::REROUTED)
+            } else {
+                text
+            };
             let body = MsgSent {
                 to: to.clone(),
                 kind: kind.clone(),
