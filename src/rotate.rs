@@ -1624,7 +1624,11 @@ pub fn context_sizes(
         if a.host != host || sizes.contains_key(id) {
             continue;
         }
-        if let Some(c) = fresh_context(data_dir, id, now) {
+        let dropped = state
+            .context_dropped
+            .get(id)
+            .and_then(|c| c.session.as_ref());
+        if let Some(c) = fresh_context(data_dir, id, now).filter(|c| dropped != Some(&c.session)) {
             sizes.insert(
                 id.clone(),
                 crate::state::ContextSize {
@@ -3670,7 +3674,8 @@ mod tests {
     }
 
     /// #458: `ps` and `doctor` take a fresh local snapshot of this host's agent when the wire
-    /// has no size; a stale one, another host's agent, and a wire size are left alone.
+    /// has no size; a stale one, another host's agent, a dropped session's and a wire size are
+    /// left alone.
     #[test]
     fn a_fresh_local_snapshot_fills_a_missing_context_size() {
         let d = tempfile::tempdir().unwrap();
@@ -3690,6 +3695,12 @@ mod tests {
         let got = context_sizes(&s, "h", d.path(), now);
         assert_eq!(got[c].tokens, 160_000);
         assert_eq!(got[c].session.as_deref(), Some("cs1"));
+        let mut dropped = s.clone();
+        dropped.context_dropped.insert(c.into(), got[c].clone());
+        assert!(
+            context_sizes(&dropped, "h", d.path(), now).is_empty(),
+            "the predecessor's snapshot, whose size the fold dropped"
+        );
         s.context = got;
         s.context.get_mut(c).unwrap().tokens = 5;
         assert_eq!(

@@ -9326,6 +9326,14 @@
           "title": "458: each up agent's latest context size, from `agent.usage` (`context_tokens`).",
           "type": "object"
         },
+        "context_dropped": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ContextSize"
+          },
+          "description": "`at` the drop. A usage carrying its program session again is the host re-sending the\npredecessor's snapshot (keyed by agent id) and is not taken.",
+          "title": "458: each agent's size dropped in the last hour (a new incarnation, a `/clear`, a down),",
+          "type": "object"
+        },
         "delivered": {
           "additionalProperties": {
             "$ref": "#/$defs/Delivered"

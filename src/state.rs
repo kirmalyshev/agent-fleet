@@ -206,6 +206,11 @@ pub struct State {
     /// #458: each up agent's latest context size, from `agent.usage` (`context_tokens`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub context: BTreeMap<String, ContextSize>,
+    /// #458: each agent's size dropped in the last hour (a new incarnation, a `/clear`, a down),
+    /// `at` the drop. A usage carrying its program session again is the host re-sending the
+    /// predecessor's snapshot (keyed by agent id) and is not taken.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_dropped: BTreeMap<String, ContextSize>,
     /// #456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is
     /// refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2170,6 +2175,10 @@ pub struct Unmanaged {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<DateTime<Utc>>,
 }
+
+/// How long a dropped size's program session is refused: past the host's 10 min snapshot
+/// freshness, so no re-send of the predecessor's snapshot can outlive it.
+const CONTEXT_DROPPED_KEPT: chrono::Duration = chrono::Duration::hours(1);
 
 /// An agent's context size: tokens, the program session they are of, and when it was read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -5255,6 +5264,16 @@ impl State {
 
     /// The `<repo>#<pr>` key `verdicts` keeps a verdict under: repo slugs are
     /// case-insensitive, so one written as `O/R#7` is the one `o/r#7` reads.
+    /// #458: forget `agent`'s size, remembering its program session against a late re-send.
+    fn drop_context(&mut self, agent: &str, at: DateTime<Utc>) {
+        if let Some(c) = self.context.remove(agent)
+            && c.session.is_some()
+        {
+            self.context_dropped
+                .insert(agent.to_string(), ContextSize { at, ..c });
+        }
+    }
+
     pub fn verdict_key(repo: &str, pr: u64) -> String {
         format!("{}#{pr}", repo.to_ascii_lowercase())
     }
@@ -6514,9 +6533,6 @@ impl State {
                 if !self.agents.apply(&d.agent, up) {
                     break 'up;
                 }
-                // A size is one incarnation's: a rotated lead's old size must not hand off its
-                // fresh session before that session's own first sample.
-                self.context.remove(&d.agent);
                 // A handoff's replacement continues its predecessor's PR only once the
                 // current incarnation's handoff proof names it (#477, #553).
                 if old.is_none() {
@@ -6549,6 +6565,9 @@ impl State {
                 let life = self.agents.get(&d.agent).map(|a| &a.life);
                 let new_incarnation = old.as_ref().is_none_or(|a| Some(&a.life) != life);
                 if new_incarnation {
+                    // A size is one incarnation's: a rotated lead's old size must not hand off
+                    // its fresh session. A same-life re-up (a host restart) keeps it.
+                    self.drop_context(&d.agent, ts);
                     self.idle.remove(&d.agent);
                     self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                     self.never_started_move(
@@ -6625,7 +6644,11 @@ impl State {
                     },
                 };
                 let took = self.agents.apply(&d.agent, usage);
-                if took && let Some(tokens) = d.context_tokens {
+                let dropped = self.context_dropped.get(&d.agent).map(|c| &c.session);
+                if took
+                    && let Some(tokens) = d.context_tokens
+                    && (d.context_session.is_none() || dropped != Some(&d.context_session))
+                {
                     self.context.insert(
                         d.agent.clone(),
                         ContextSize {
@@ -6842,7 +6865,11 @@ impl State {
                     }
                 }
             }
-            Known::AgentCleared(d) => self.forget_rings(&d.agent),
+            Known::AgentCleared(d) => {
+                // A `/clear` keeps the life but starts a new program session.
+                self.drop_context(&d.agent, ts);
+                self.forget_rings(&d.agent);
+            }
             // A down of an older session, or of an agent that is not up, changes nothing: it
             // must not release what was given to the id since (#455, #502).
             Known::AgentDown(d) => 'down: {
@@ -8162,8 +8189,15 @@ impl State {
                     ))
         });
         self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
-        let up = &self.agents;
-        self.context.retain(|id, _| up.contains_key(id));
+        let gone: Vec<String> = (self.context.keys())
+            .filter(|id| !self.agents.contains_key(id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.drop_context(&id, e.ts);
+        }
+        self.context_dropped
+            .retain(|_, c| e.ts - c.at <= CONTEXT_DROPPED_KEPT);
         // A merged or closed PR's last observation is kept a day; an open one while it stands.
         self.pr_states.retain(|_, o| {
             matches!(
@@ -10000,8 +10034,9 @@ mod tests {
     }
 
     /// #458: `agent.usage` `context_tokens` folds into `State.context`, an old-shape usage still
-    /// reads and folds nothing there, a new incarnation and a down drop the size; `ps` and
-    /// `doctor` show it.
+    /// reads and folds nothing there; a same-life re-up keeps the size, a new incarnation, a
+    /// `/clear` and a down drop it, and the dropped program session re-sent is not taken; `ps`
+    /// and `doctor` show it.
     #[test]
     fn a_usage_context_size_folds_and_ps_and_doctor_show_it() {
         let a = "agent:h/s/lead";
@@ -10041,7 +10076,7 @@ mod tests {
         let f = crate::doctor::context_findings(&s, 150_000);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(crate::doctor::context_findings(&s, 200_000).is_empty());
-        let up = |s: &mut State| {
+        let up = |s: &mut State, pane: Option<&str>| {
             s.apply(
                 &ev(
                     ActorKind::Host,
@@ -10050,23 +10085,48 @@ mod tests {
                         host: "h".into(),
                         kind: Some("claude".into()),
                         state: AgentState::Idle,
-                        pane: None,
+                        pane: pane.map(Into::into),
                     }),
                 )
                 .into_event(),
             )
         };
-        up(&mut s);
-        assert!(
-            s.context.is_empty(),
+        let usage = |s: &mut State, tokens: u64, session: &str| {
+            let u: AgentUsage = serde_json::from_value(serde_json::json!({
+                "agent": a, "context_tokens": tokens, "context_session": session
+            }))
+            .unwrap();
+            s.apply(&ev(ActorKind::Host, Known::AgentUsage(u)).into_event());
+        };
+        let size = |s: &State| s.context.get(a).map(|c| c.tokens);
+        up(&mut s, None);
+        assert_eq!(
+            size(&s),
+            Some(160_000),
+            "a host restart's same-life re-up keeps it"
+        );
+        up(&mut s, Some("p2"));
+        assert_eq!(
+            size(&s),
+            None,
             "a new incarnation starts without the old size"
         );
-        let new: AgentUsage = serde_json::from_value(serde_json::json!({
-            "agent": a, "context_tokens": 20_000, "context_session": "cs2"
-        }))
-        .unwrap();
-        s.apply(&ev(ActorKind::Host, Known::AgentUsage(new)).into_event());
-        assert_eq!(s.context[a].tokens, 20_000);
+        usage(&mut s, 160_000, "cs1");
+        assert_eq!(
+            size(&s),
+            None,
+            "the predecessor's snapshot re-sent is not taken"
+        );
+        usage(&mut s, 20_000, "cs2");
+        assert_eq!(size(&s), Some(20_000));
+        let clear = Known::AgentCleared(crate::event::AgentCleared { agent: a.into() });
+        s.apply(&ev(ActorKind::Host, clear).into_event());
+        assert_eq!(size(&s), None, "a /clear starts a new program session");
+        up(&mut s, Some("p2"));
+        usage(&mut s, 20_000, "cs2");
+        assert_eq!(size(&s), None, "the pre-/clear snapshot is not taken");
+        usage(&mut s, 5_000, "cs3");
+        assert_eq!(size(&s), Some(5_000));
         s.apply(
             &ev(
                 ActorKind::Host,
@@ -10079,6 +10139,21 @@ mod tests {
             .into_event(),
         );
         assert!(s.context.is_empty(), "the size goes with the agent");
+        up(&mut s, Some("p2"));
+        usage(&mut s, 5_000, "cs3");
+        assert_eq!(size(&s), None, "nor after a down and up in the same pane");
+        let mut later = ev(
+            ActorKind::Host,
+            Known::AgentCleared(crate::event::AgentCleared {
+                agent: "agent:h/s/other".into(),
+            }),
+        );
+        later.ts += chrono::Duration::hours(2);
+        s.apply(&later.into_event());
+        assert!(
+            s.context_dropped.is_empty(),
+            "a dropped session is refused an hour, no longer"
+        );
     }
 
     #[test]
