@@ -1125,7 +1125,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   inside an admitted job and runs at once, with no ticket or mark of its own — queued, it would
   wait for the job it is part of, which waits for it. A gate script putting each step through
   `--heavy` therefore holds one seat, its own. A nested `run --heavy --detach` is refused: it
-  would outlive that seat, a second heavy job nothing shows.
+  would outlive that seat, a second heavy job nothing shows. A nested foreground run sent to
+  the background (`run --heavy -- x &`) is not refused, but it holds its parent's seat only
+  while the parent lives: once the parent exits, its mark is pruned and the child runs unseated.
 
 A capacity rule (`agent-fleet resource limit <name> <resources>… --max N --until HH:MM`) says
 how many worktrees may hold any of a set of resources at once.

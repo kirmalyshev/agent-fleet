@@ -895,7 +895,8 @@ fn a_nested_run_heavy_detach_is_refused() {
     let cfg = home.path().join("config");
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let errf = home.path().join("stderr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(["run", "--heavy", "--", "sh", "-c"])
         .arg(r#""$BIN" run --heavy --detach -- sleep 30"#)
         .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
@@ -904,10 +905,24 @@ fn a_nested_run_heavy_detach_is_refused() {
         .env("AGENT_FLEET_CONFIG_DIR", &cfg)
         .env_remove("AGENT_FLEET_INSTANCE")
         .env_remove("AGENT_FLEET_HEAVY")
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&errf).unwrap())
+        .spawn()
         .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_ne!(out.status.code(), Some(0), "{err}");
+    // A regression that queued the nested run would hang on its own parent: fail instead.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the nested run --heavy --detach did not return");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let err = std::fs::read_to_string(&errf).unwrap();
+    assert_ne!(status.code(), Some(0), "{err}");
     assert!(err.contains("inside a heavy job"), "{err}");
 }
 
