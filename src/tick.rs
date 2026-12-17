@@ -102,6 +102,7 @@ impl Snapshot {
     /// lead has no tick of its own to see it. GitHub
     /// answers mergeability UNKNOWN while it recomputes; that transitional read keeps the
     /// previous value, so one recomputation is not two wakes.
+    #[cfg(test)]
     pub fn add_pr(&mut self, slug: &str, pr: &crate::prs::OpenPr, before: Option<&Snapshot>) {
         self.add_pr_of(slug, pr, before, true);
     }
