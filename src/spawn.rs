@@ -3622,12 +3622,20 @@ async fn run_spawn(
     });
     // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused before any
     // tree or pane is made when the config Claude reads would ask to trust the tree; the screen
-    // read stays the second guard. A fresh tree's path is herdr's to pick: its worktree dir and
-    // the folders above it stand in for the folders above the tree.
+    // read stays the second guard. A fresh tree's path is herdr's to pick unless a handoff plans
+    // it: herdr puts this repo's trees in `<root>/<checkout name>`, so that folder and the ones
+    // above it stand in for the folders above the tree (#813).
+    let planned = || {
+        r.replaces
+            .as_deref()
+            .and_then(|x| state.replacement_target(x))
+            .and_then(|(_, t)| fresh_handoff_path(t, r))
+    };
     let tree = existing
         .clone()
+        .or_else(planned)
         .map(PathBuf::from)
-        .or_else(crate::scan::herdr_worktrees)
+        .or_else(|| Some(crate::scan::herdr_worktrees()?.join(checkout.file_name()?)))
         .unwrap_or_default();
     if prof.kind == "claude"
         && let Some(c) = config.as_deref()
@@ -11228,6 +11236,29 @@ profile = "devin"
         assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
         trust(&[&t.path().join("trees")]);
         assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+    }
+
+    /// #813: a trust entry on herdr's folder for this repo's trees lets a fresh claude spawn
+    /// through; the same spawn with none is refused before any herdr call.
+    #[tokio::test]
+    async fn a_trusted_herdr_repo_folder_lets_a_fresh_claude_spawn_through() {
+        let home = crate::tmpdir::base().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = home.join(".claude.json");
+        // `program_spawn`'s checkout is `<tmp>/co`: herdr's folder for its trees is `<root>/co`.
+        let folder = crate::scan::herdr_worktrees().unwrap().join("co");
+        let trusted = serde_json::json!({ "projects": {
+            folder.to_string_lossy(): { "hasTrustDialogAccepted": true }
+        }});
+        std::fs::write(&cfg, trusted.to_string()).unwrap();
+        let (calls, r) = program_spawn("claude", &[]).await;
+        let _ = std::fs::remove_file(&cfg);
+        let e = r.error.unwrap_or_default();
+        assert!(!e.contains("Claude Code would ask to trust"), "{e}");
+        assert!(
+            calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
     }
 
     /// #489: the executing host refuses a claude spawn before it makes any tree or pane when the
