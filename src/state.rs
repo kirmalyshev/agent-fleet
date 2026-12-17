@@ -3111,8 +3111,7 @@ impl State {
                 .retain(|_, t| !t.state().is_terminal() || now - t.since < window);
         }
         p.agents.retain_up();
-        p.asks
-            .retain(|_, a| matches!(a, AskState::Open(_)));
+        p.asks.retain(|_, a| matches!(a, AskState::Open(_)));
         p.mail.retain(|_, m| m.queued());
         p.queued.retain(|_, q| q.phase.open());
 

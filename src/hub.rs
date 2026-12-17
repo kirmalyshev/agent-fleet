@@ -3403,8 +3403,8 @@ mod tests {
             }),
         )
         .task(task);
-        created.ts = now - terminal_age.unwrap_or_else(chrono::Duration::zero)
-            - chrono::Duration::hours(1);
+        created.ts =
+            now - terminal_age.unwrap_or_else(chrono::Duration::zero) - chrono::Duration::hours(1);
         h.submit(&serde_json::to_value(created).unwrap()).unwrap();
         if let Some(age) = terminal_age {
             let mut done = Envelope::new(
@@ -3473,11 +3473,7 @@ mod tests {
     async fn the_board_ships_only_the_views_state_and_all_tasks_on_demand() {
         let mut h = hub();
         write_task(&mut h, "task:p/open", None);
-        write_task(
-            &mut h,
-            "task:p/recent",
-            Some(chrono::Duration::days(2)),
-        );
+        write_task(&mut h, "task:p/recent", Some(chrono::Duration::days(2)));
         write_task(&mut h, "task:p/old", Some(chrono::Duration::days(8)));
         mail(&mut h, "sent", false);
         mail(&mut h, "read", true);
@@ -3593,17 +3589,17 @@ mod tests {
 
         let unchanged = get(Some(&etag)).await;
         assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
-        assert_eq!(
-            unchanged.headers()[header::ETAG].to_str().unwrap(),
-            etag
-        );
+        assert_eq!(unchanged.headers()[header::ETAG].to_str().unwrap(), etag);
         assert!(unchanged.bytes().await.unwrap().is_empty());
 
         let client = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
         client.attach_image(&ask, PNG.to_vec()).await.unwrap();
         let pictured = get(Some(&etag)).await;
         assert_eq!(pictured.status(), StatusCode::OK);
-        let pictured_etag = pictured.headers()[header::ETAG].to_str().unwrap().to_string();
+        let pictured_etag = pictured.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
         assert_ne!(pictured_etag, etag);
 
         let e = Envelope::new(
