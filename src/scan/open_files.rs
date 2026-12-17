@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::{BLOCK_MAX, Procs, inside};
+#[cfg(target_os = "linux")]
+use super::inside;
+use super::{BLOCK_MAX, Procs};
 
 /// `lsof` by absolute path: a supervisor's PATH (launchd's default) lacks `/usr/sbin`, where
 /// macOS keeps it.
