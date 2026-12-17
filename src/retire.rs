@@ -1734,6 +1734,31 @@ pub async fn run_here(h: &Here<'_>) -> Done {
     }
 }
 
+/// Whether retiring `holder` would refuse by pointing back at `agent`. That loop means no
+/// retire can be the first step while both agents are up in one fleet-made tree.
+fn retire_points_back(
+    state: &crate::state::State,
+    agent: &str,
+    holder: &crate::state::TreeHolder,
+) -> bool {
+    if !matches!(holder, crate::state::TreeHolder::UpInTree(_)) {
+        return false;
+    }
+    let Some(sp) = crate::spawn::find_spawn(state, holder.agent()) else {
+        return false;
+    };
+    if sp.request.in_place
+        || crate::review::borrowed(state, sp)
+        || state.superseded(&sp.request.agent).is_some()
+    {
+        return false;
+    }
+    matches!(
+        state.retire_block(&sp.request.agent, &sp.request.host),
+        Some(crate::state::RetireBlock::Held(back)) if back.agent() == agent
+    )
+}
+
 async fn try_here(h: &Here<'_>) -> Result<Done> {
     let sp = h.sp;
     let agent = crate::spawn::short(&sp.request.agent);
@@ -1870,12 +1895,19 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             return Ok(d);
         }
         match h.state.retire_block(&sp.request.agent, h.host) {
-            Some(crate::state::RetireBlock::Held(holder)) => {
+            Some(crate::state::RetireBlock::Held(holder))
+                if retire_points_back(h.state, &sp.request.agent, &holder) =>
+            {
+                let holder = crate::spawn::short(holder.agent());
                 bail!(
-                    "{agent}: {} holds its worktree ({}); retire {} first, then {agent}",
-                    holder.agent(),
-                    holder.why(),
-                    holder.agent()
+                    "{agent}: {holder} is up in the same worktree, and its retire would point back at {agent}; both are up in the tree, so one pane must close first; nothing removed"
+                );
+            }
+            Some(crate::state::RetireBlock::Held(holder)) => {
+                let holder_agent = crate::spawn::short(holder.agent());
+                bail!(
+                    "{agent}: {holder_agent} holds its worktree ({}); retire {holder_agent} first, then {agent}",
+                    holder.why()
                 );
             }
             Some(crate::state::RetireBlock::NotFleetMade) => {
@@ -3516,14 +3548,15 @@ mod tests {
         let (sock, calls) = herdr(f.co.parent().unwrap());
         let d = run_here(&here_with(&f, &s, &end_sp, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-        assert!(d.text.contains(rv), "the holder is named: {}", d.text);
+        let rv_short = crate::spawn::short(rv);
+        assert!(d.text.contains(rv_short), "the holder is named: {}", d.text);
         assert!(
             d.text.contains("a borrowing reviewer"),
             "why it holds the tree: {}",
             d.text
         );
         assert!(
-            d.text.contains(&format!("retire {rv} first")),
+            d.text.contains(&format!("retire {rv_short} first")),
             "the order is the next step: {}",
             d.text
         );
@@ -3552,14 +3585,15 @@ mod tests {
         let (sock, calls) = herdr(f.co.parent().unwrap());
         let d = run_here(&here_with(&f, &s, &sp, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-        assert!(d.text.contains(x), "the holder is named: {}", d.text);
+        let x_short = crate::spawn::short(x);
+        assert!(d.text.contains(x_short), "the holder is named: {}", d.text);
         assert!(
             d.text.contains("a newer handoff"),
             "why it holds the tree: {}",
             d.text
         );
         assert!(
-            d.text.contains(&format!("retire {x} first")),
+            d.text.contains(&format!("retire {x_short} first")),
             "the order is the next step: {}",
             d.text
         );
@@ -3591,6 +3625,59 @@ mod tests {
             "the host cause is the one that applies: {}",
             d.text
         );
+    }
+
+    #[tokio::test]
+    async fn two_agents_up_in_one_fleet_made_tree_are_not_told_to_retire_each_other() {
+        let f = fx();
+        let a = "agent:h/s/a";
+        let x = "agent:h/s/x";
+        let (mut s, asp) = spawned_in(&f, a);
+        add_up(&mut s, x, f.wt());
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "x", "agent": x, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "p", "brief": "x", "worktree": f.wt(), "why": "t"
+        }))
+        .unwrap();
+        let xsp = crate::state::Spawn::requested(
+            request,
+            "agent:h/s/me".into(),
+            "p".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(1),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
+                agent: x.into(),
+                ok: true,
+                pane: Some("px".into()),
+                worktree: Some(f.wt().into()),
+                error: None,
+            }),
+            None,
+        );
+        s.spawns.insert("e2".into(), xsp.clone());
+
+        let (sock, _calls) = herdr(f.co.parent().unwrap());
+        for sp in [&asp, &xsp] {
+            let d = run_here(&here_with(&f, &s, sp, sock.clone(), &|| None)).await;
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+            assert!(
+                d.text.contains("both are up in the tree"),
+                "the deadlock is named: {}",
+                d.text
+            );
+            assert!(
+                d.text.contains("one pane must close first"),
+                "the possible next step is named: {}",
+                d.text
+            );
+            assert!(
+                !d.text.contains("first, then"),
+                "neither retire can go first: {}",
+                d.text
+            );
+        }
+        assert!(f.wt.exists());
     }
 
     pub(super) fn spawned_in(f: &Fx, id: &str) -> (crate::state::State, crate::state::Spawn) {

@@ -4555,11 +4555,11 @@ impl State {
         let Some(target) = self.retire_tree(agent, host) else {
             return Some(RetireBlock::NoWorktree);
         };
-        if let Some(holder) = target.holder {
-            return Some(RetireBlock::Held(holder));
-        }
         if !target.made {
             return Some(RetireBlock::NotFleetMade);
+        }
+        if let Some(holder) = target.holder {
+            return Some(RetireBlock::Held(holder));
         }
         None
     }
@@ -4639,7 +4639,7 @@ impl State {
     /// The newest agent holding a tree `agent` got by its spawn of `since`, if one does. See
     /// `held_by_another` for the claim rules; the value names the agent a refusal must point
     /// at (#708).
-    pub(crate) fn tree_holder(
+    fn tree_holder(
         &self,
         agent: &str,
         since: DateTime<Utc>,

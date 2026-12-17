@@ -3430,6 +3430,25 @@ profile = "devin"
         );
     }
 
+    #[test]
+    fn a_tree_the_fleet_did_not_make_is_the_cause_even_when_two_agents_are_up() {
+        use crate::state::RetireBlock;
+
+        let mut s = state_with(vec![
+            answered(req(Some("/main".into())), "agent:h/s/a", "/main", 0),
+            answered(req(Some("/main".into())), "agent:h/s/x", "/main", 10),
+        ]);
+        s.agents.insert("agent:h/s/a".into(), live_agent());
+        s.agents.insert("agent:h/s/x".into(), live_agent());
+        for agent in ["agent:h/s/a", "agent:h/s/x"] {
+            assert_eq!(
+                s.retire_block(agent, "h"),
+                Some(RetireBlock::NotFleetMade),
+                "retiring the other agent can never make this tree the fleet's"
+            );
+        }
+    }
+
     /// #617: a reviewer borrowing the submodule checkout inside the author's tree still holds
     /// that tree: retiring the author would remove the checkout from under the reviewer.
     #[test]
