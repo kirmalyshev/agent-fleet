@@ -11160,10 +11160,6 @@ profile = "devin"
     /// codex 0.172's first startup dialog for a new or changed hook (#368).
     const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
 
-    /// #487, #489: the repositories `host.health` reports Claude Code would ask to trust: a
-    /// checkout not trusted under its own key, in the config the repo's claude profile reads. A
-    /// trusted folder above the checkout does not count: Claude walks up from the worktree, and
-    /// takes the main checkout only by its exact key (checked against Claude Code 2.1.346).
     /// #489: the executing host's check before a claude starts: the checkout's own key, or the
     /// worktree or a folder above it; a trusted folder above the checkout only is not enough,
     /// and an unreadable config decides nothing.
@@ -11216,6 +11212,10 @@ profile = "devin"
         assert!(calls.is_empty(), "{calls:?}");
     }
 
+    /// #487, #489: the repositories `host.health` reports Claude Code would ask to trust: a
+    /// checkout not trusted under its own key, in the config the repo's claude profile reads. A
+    /// trusted folder above the checkout does not count: Claude walks up from the worktree, and
+    /// takes the main checkout only by its exact key (checked against Claude Code 2.1.346).
     #[test]
     fn claude_untrusted_lists_the_checkouts_claude_would_ask_about() {
         let t = tempfile::tempdir().unwrap();

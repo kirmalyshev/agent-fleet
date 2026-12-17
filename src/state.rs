@@ -4833,8 +4833,6 @@ impl State {
         self.open_pr(repo, pr)?.implementer.as_deref()
     }
 
-    /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
-    /// `merge.done` ends it.
     /// The sha an open PR's reviewer still owes a REVIEW at, when `task` is that reviewer's
     /// task: its attempt is requested or running, and no `review.posted` moved it on (#460). A
     /// post kept pending until the spawn result lands counts as posted.
@@ -4862,6 +4860,8 @@ impl State {
         })
     }
 
+    /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
+    /// `merge.done` ends it.
     pub fn open_pr(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::OpenPr> {
         match self.prs.get(&Self::verdict_key(repo, pr)) {
             Some(crate::pr_lifecycle::PrLifecycle::Open(open)) => Some(open),

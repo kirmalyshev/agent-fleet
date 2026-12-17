@@ -2709,9 +2709,8 @@ profile = "work"
         assert!(!State::fold(&log).compactions.contains_key(a));
     }
 
-    /// #460: after a login expiry, an agent stopped on its account gets one CONTINUE once a turn
-    /// of the same login (same host, same program) ends after its stop; a turn from before the
-    /// stop, another host's or another program's never resumes it.
+    /// #460: one ACCOUNT notice per host and outage goes to the coordinator, naming every agent
+    /// the outage stopped; a later outage is a new one.
     #[test]
     fn one_account_notice_per_host_and_outage_names_every_agent_it_stopped() {
         use crate::event::{Actor, ActorKind, AgentSignal, AgentUp, Envelope};
@@ -2838,6 +2837,9 @@ profile = "work"
         assert!(again[0].text.contains("1 agent: a"), "{}", again[0].text);
     }
 
+    /// #460: after a login expiry, an agent stopped on its account gets one CONTINUE once a turn
+    /// of the same login (same host, same program) ends after its stop; a turn from before the
+    /// stop, another host's or another program's never resumes it.
     #[test]
     fn a_turn_of_the_same_login_after_the_stop_resumes_an_agent_stopped_on_its_account() {
         use crate::event::{Actor, ActorKind, AgentSignal, AgentUp, Envelope};
