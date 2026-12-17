@@ -770,6 +770,15 @@ fleet works on its branch (an agent of another fleet, or one that retired): then
 report it, and a PR that is not red stays in as `health=unowned`. While some agent's branch cannot
 be named, no PR counts as unowned.
 
+The same tick wakes a PR's own agent when its checks end (#848). For each open PR whose checks at
+its head all passed or one failed, it writes `msg.sent` (as its host) with kind `CHECKS` and ref
+`<repo>#<pr>`, text `green at <sha>: send READY` or `red at <sha>: <check> failed`, to the one up
+agent whose worktree is on the PR's branch, when that agent is `idle` or `done`, no READY in the
+PR lifecycle names that head, and no `CHECKS` tell of that head is in its mail (a read one stays
+24 h). Two agents on one branch, or the root coordinator, get none. It writes them after its
+`pr.state` events, and none on `--dry-run` or when the hub is unreachable; an unwritten one is
+owed again by the next tick.
+
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
 last three stay in the state for 24 h.

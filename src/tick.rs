@@ -471,6 +471,82 @@ pub fn pr_writes(dry_run: bool, from_replica: bool, observed: Observed) -> Obser
     }
 }
 
+/// #848: the kind of the tell that wakes a PR's agent when the checks at its head end.
+pub const CHECKS_KIND: &str = "CHECKS";
+
+/// #848: the CHECKS tells one tick owes: one per open PR whose checks at its head ended (all
+/// green, or one red) while its agent, the one up agent whose worktree is on the PR's branch, is
+/// idle or done, no READY names that head, and no CHECKS of that head is in its mail (a read
+/// tell stays there a day). The root coordinator is never told: its own tick wakes it.
+pub fn checks_rings(
+    s: &crate::state::State,
+    results: &[(String, Result<Vec<crate::prs::OpenPr>>)],
+) -> Vec<crate::event::MsgSent> {
+    use crate::event::{AgentState, PrChecks};
+    use crate::pr_lifecycle::{PrLifecycle, same_sha};
+    let at_head = |sha: Option<&str>, head: &str| sha.is_some_and(|x| same_sha(x, head));
+    let mut out = Vec::new();
+    for (slug, prs) in results {
+        let Ok(prs) = prs else { continue };
+        for pr in prs.iter().filter(|pr| !pr.head.is_empty()) {
+            let head = &pr.head;
+            let text = match crate::prs::checks(pr) {
+                Some(PrChecks::Pass) => format!("green at {head}: send READY"),
+                Some(PrChecks::Fail) => format!(
+                    "red at {head}: {} failed",
+                    crate::prs::failing(pr).unwrap_or("a check")
+                ),
+                _ => continue,
+            };
+            let mut owners = s.agents.iter().filter(|(_, a)| {
+                crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
+                    == Some(pr.branch.as_str())
+            });
+            // Two agents on one branch: which one owns the PR is unknown, so neither is told.
+            let (Some((id, agent)), None) = (owners.next(), owners.next()) else {
+                continue;
+            };
+            let reference = format!("{slug}#{}", pr.number);
+            let ready = match s
+                .prs
+                .get(&crate::state::State::verdict_key(slug, pr.number))
+            {
+                Some(PrLifecycle::Open(o)) => {
+                    o.ready
+                        .as_ref()
+                        .is_some_and(|r| at_head(Some(&r.sha), head))
+                        || o.ready_evidence
+                            .iter()
+                            .any(|r| at_head(r.sha.as_deref(), head))
+                }
+                _ => false,
+            };
+            let told = s.mail.values().any(|m| {
+                m.msg.kind == CHECKS_KIND
+                    && m.msg.to == *id
+                    && m.msg.reference.eq_ignore_ascii_case(&reference)
+                    && m.msg.text.contains(head.as_str())
+            });
+            if Some(id.as_str()) == s.coordinator()
+                || !matches!(agent.state, AgentState::Idle | AgentState::Done)
+                || ready
+                || told
+            {
+                continue;
+            }
+            out.push(crate::event::MsgSent {
+                to: id.clone(),
+                kind: CHECKS_KIND.into(),
+                reference,
+                text,
+                closes: Vec::new(),
+                group: None,
+            });
+        }
+    }
+    out
+}
+
 /// How each PR that left the open list ended, asked all at once; a PR GitHub still lists open,
 /// or one it cannot answer for, writes nothing.
 pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<crate::event::PrState> {
@@ -786,6 +862,126 @@ mod tests {
         assert!(changed.is_empty());
         assert_eq!(gone, [2]);
         assert!(pr_state_changes(&s, "o/other", &[]).1.is_empty());
+    }
+
+    /// #848: a PR's checks ending while its agent waits rings that agent once per head, never
+    /// after its READY at that head, never while it works, and never the root coordinator.
+    #[test]
+    fn checks_that_end_ring_the_waiting_agent_once_per_head() {
+        use crate::event::{Actor, ActorKind, Envelope, Known, MsgSent, WorktreeState};
+        use crate::state::{Usage, Worktree, worktree_key};
+        const A: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        const B: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+        let mut s = base_state();
+        for (id, branch) in [("agent:h/s/c-1", "c-1"), ("agent:h/s/root", "root-b")] {
+            let path = format!("/w/{branch}");
+            let mut a = s.agents.get("agent:h/s/root").unwrap().clone();
+            a.state = AgentState::Done;
+            a.usage = Some(Usage {
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some(path.clone()),
+                ts: at(),
+            });
+            s.agents.insert(id.into(), a);
+            s.worktrees.insert(
+                worktree_key("h", &path),
+                Worktree {
+                    state: WorktreeState {
+                        host: "h".into(),
+                        path,
+                        repo: "/r".into(),
+                        branch: Some(branch.into()),
+                        head: A.into(),
+                        unpushed: 0,
+                        dirty: 0,
+                        dirty_submodules: 0,
+                        files: vec![],
+                        last_commit: at(),
+                        in_main: false,
+                        herdr: false,
+                    },
+                    since: at(),
+                    orphaned: None,
+                },
+            );
+        }
+        let pr = |n: u64, branch: &str, head: &str, checks: &str| -> crate::prs::OpenPr {
+            serde_json::from_str(&format!(
+                r#"{{"number":{n},"title":"t","headRefName":"{branch}","headRefOid":"{head}","isDraft":false,"url":"u","mergeable":"MERGEABLE","statusCheckRollup":{checks},"reviewDecision":""}}"#
+            ))
+            .unwrap()
+        };
+        let green = r#"[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]"#;
+        let red = r#"[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"},{"name":"build-macos","status":"COMPLETED","conclusion":"FAILURE"}]"#;
+        let running = r#"[{"name":"build","status":"IN_PROGRESS"}]"#;
+        let rings = |s: &crate::state::State, prs: Vec<crate::prs::OpenPr>| {
+            checks_rings(s, &[("o/r".to_string(), Ok(prs))])
+        };
+        let fold = |s: &mut crate::state::State, kind, id: &str, m: MsgSent| {
+            let by = Actor {
+                kind,
+                id: id.into(),
+            };
+            s.apply(&Envelope::new(by, "r", Known::MsgSent(m)).into_event());
+        };
+
+        assert!(
+            rings(&s, vec![pr(2, "c-1", A, running)]).is_empty(),
+            "still running"
+        );
+        assert!(
+            rings(&s, vec![pr(3, "root-b", A, green)]).is_empty(),
+            "the root is never rung"
+        );
+        let got = rings(&s, vec![pr(2, "c-1", A, green)]);
+        let [ring] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            (
+                ring.to.as_str(),
+                ring.kind.as_str(),
+                ring.reference.as_str()
+            ),
+            ("agent:h/s/c-1", CHECKS_KIND, "o/r#2")
+        );
+        assert_eq!(ring.text, format!("green at {A}: send READY"));
+        let red_ring = rings(&s, vec![pr(2, "c-1", A, red)]);
+        assert_eq!(red_ring[0].text, format!("red at {A}: build-macos failed"));
+
+        s.agents.get_mut("agent:h/s/c-1").unwrap().state = AgentState::Working;
+        assert!(
+            rings(&s, vec![pr(2, "c-1", A, green)]).is_empty(),
+            "it works"
+        );
+        s.agents.get_mut("agent:h/s/c-1").unwrap().state = AgentState::Idle;
+        assert_eq!(rings(&s, vec![pr(2, "c-1", A, green)]).len(), 1, "idle too");
+
+        fold(&mut s, ActorKind::Host, "host:h", ring.clone());
+        assert!(
+            rings(&s, vec![pr(2, "c-1", A, green)]).is_empty(),
+            "no second ring for the same head"
+        );
+        assert_eq!(
+            rings(&s, vec![pr(2, "c-1", B, green)]).len(),
+            1,
+            "a new head rings again"
+        );
+        let ready = MsgSent {
+            to: "agent:h/s/root".into(),
+            kind: "READY".into(),
+            reference: "o/r#2".into(),
+            text: format!("gates green at {B}"),
+            closes: Vec::new(),
+            group: None,
+        };
+        fold(&mut s, ActorKind::Agent, "agent:h/s/c-1", ready);
+        assert!(
+            rings(&s, vec![pr(2, "c-1", B, green)]).is_empty(),
+            "a READY at that head was sent"
+        );
     }
 
     #[test]

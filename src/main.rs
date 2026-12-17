@@ -2882,6 +2882,8 @@ async fn main() -> Result<()> {
             let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
             // #456: what each open PR looks like, for the log; only a changed one is written.
             let mut observed = (Vec::new(), Vec::new());
+            // #848: the agents whose PR's checks ended while they wait.
+            let mut rings = Vec::new();
             if cfg.prs {
                 let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
                 let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
@@ -2910,6 +2912,11 @@ async fn main() -> Result<()> {
                     }
                 }
                 observed = tick::pr_observations(&state, &results);
+                rings = tick::checks_rings(&state, &results);
+            }
+            // Same gate as the pr.state writes: on the replica each tick would ring again.
+            if *dry_run || replica.is_some() {
+                rings.clear();
             }
             // Only against the hub: the replica lacks this host's spool, so every tick of an
             // outage would write the same observations again.
@@ -3014,6 +3021,21 @@ async fn main() -> Result<()> {
                     .await
                 {
                     eprintln!("agent-fleet: tick: pr.state of {what} not written: {e:#}");
+                }
+            }
+            for ring in rings {
+                let what = format!("{} {} to {}", ring.kind, ring.reference, ring.to);
+                // An unwritten ring is owed again by the next tick.
+                match ctx
+                    .write(Envelope::new(
+                        host.clone(),
+                        &ctx.cli.project,
+                        Known::MsgSent(ring),
+                    ))
+                    .await
+                {
+                    Ok(_) => println!("coordinator tick: {what}"),
+                    Err(e) => eprintln!("agent-fleet: tick: {what} not written: {e:#}"),
                 }
             }
             woke?;
