@@ -665,30 +665,30 @@ impl Client {
                         self.reject(entry, &format!("unreadable line: {e}"))?;
                         out.rejected += 1;
                     }
-                    Ok(raw) => match {
+                    Ok(raw) => {
                         let post = self.post(&raw).await;
                         if own_id.is_some_and(|id| raw["id"] == id) {
                             own_post = Some(post.clone());
                         }
-                        post
-                    } {
-                        Post::Ok { .. } => out.sent += 1,
-                        Post::Refused(r) => {
-                            if let Some(id) = raw["id"].as_str() {
-                                refused.push(serde_json::to_string(&Verdict {
-                                    id: id.into(),
-                                    status: r.status.as_u16(),
-                                    why: r.message.clone(),
-                                })?);
+                        match post {
+                            Post::Ok { .. } => out.sent += 1,
+                            Post::Refused(r) => {
+                                if let Some(id) = raw["id"].as_str() {
+                                    refused.push(serde_json::to_string(&Verdict {
+                                        id: id.into(),
+                                        status: r.status.as_u16(),
+                                        why: r.message.clone(),
+                                    })?);
+                                }
+                                self.reject(entry, &format!("{} {r}", raw["id"]))?;
+                                out.rejected += 1;
                             }
-                            self.reject(entry, &format!("{} {r}", raw["id"]))?;
-                            out.rejected += 1;
+                            Post::Transient(why) => {
+                                out.stuck = Some(why);
+                                break;
+                            }
                         }
-                        Post::Transient(why) => {
-                            out.stuck = Some(why);
-                            break;
-                        }
-                    },
+                    }
                 }
                 done += 1;
             }
