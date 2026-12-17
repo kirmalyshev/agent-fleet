@@ -83,6 +83,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |
 | `src/scan/locks.rs` | Lock directories (`host --lock`): holder and waiter seats, their diff, a dead owner's orphans. |
+| `src/heavy.rs` | The machine-wide heavy-job queue (`run --heavy`): the `[heavy]` config, the ticket and running-mark lock-dir layout, and the flock-guarded admission rule. |
 | `src/scan/open_files.rs` | What a process has open or stands in: the `lsof` or `/proc` probe, the wait for a tree to come free, each process's cwd. |
 | `src/scan/stop.rs` | Stopping a proved process attempt or a recorded group, refused for a protected pid. |
 | `src/scan/attribution.rs` | Whose a process is: job and pane marks, the agents and panes they name, attribution of strays and of a retiring agent's leftovers. |

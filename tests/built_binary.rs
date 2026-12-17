@@ -765,3 +765,72 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
     }
     assert_eq!(spools(home.path()), Vec::<std::path::PathBuf>::new());
 }
+
+/// `run --heavy` with no `[heavy]` section in the machine's fleet.toml runs at once, in the
+/// foreground: the command's stdout and exit code pass straight through. `AGENT_FLEET_HOME`
+/// and `AGENT_FLEET_CONFIG_DIR` name the data and config dirs on every platform (XDG paths
+/// differ on macOS).
+#[test]
+fn run_heavy_without_a_section_runs_at_once() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(41),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
+    // No queue dir, no ticket: nothing was waited on.
+    assert!(!home.path().join("data/heavy").exists());
+    assert!(!home.path().join("data/heavy.waiting").exists());
+}
+
+/// `run --heavy` with `[heavy]` in the machine's fleet.toml queues on the machine-wide dir:
+/// the empty queue admits at once, the running mark names the job's pid, and its seat is
+/// taken in the lock the host reports.
+#[test]
+fn run_heavy_queues_on_the_machine_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", &cfg)
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(41),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
+    let heavy = home.path().join("data/heavy");
+    assert!(
+        heavy.join("last").is_file(),
+        "the admission stamp was written"
+    );
+    let owner = std::fs::read_to_string(heavy.join("owner")).unwrap();
+    assert!(owner.trim().parse::<u32>().is_ok(), "{owner}");
+    assert!(
+        heavy.join("running").join(owner.trim()).is_file(),
+        "the running mark names the job's pid"
+    );
+    // The admitted waiter's ticket went.
+    let waiting = std::fs::read_dir(home.path().join("data/heavy.waiting"))
+        .map(|r| r.count())
+        .unwrap_or(0);
+    assert_eq!(waiting, 0);
+}

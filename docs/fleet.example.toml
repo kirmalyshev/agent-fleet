@@ -59,6 +59,13 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # as committed on the default branch and run by the disk sweep
 #                                # under pressure — never run from this file)
 
+# [heavy]                        # the machine-wide heavy-job queue (`agent-fleet run --heavy`);
+#                                # only this machine file sets it — absent, --heavy runs at once
+# max_load_per_core = 2.0        # a job beyond the first is admitted only while the 1-minute
+#                                # load per core is under this, the last admission is 60 s old
+#                                # and memory is not under the machine report's floor
+#                                # (an older binary refuses this table: remove it before a rollback)
+
 # [hub]                          # the hub on this machine; only this machine file sets it
 # open_asks = false              # open the board's Inbox in this machine's browser when an ask lands there
 #                                # (an older binary refuses this table: remove it before a rollback)

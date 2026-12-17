@@ -32,6 +32,9 @@ pub const LEFTOVER: Duration = Duration::minutes(10);
 pub const REFUSED: Duration = Duration::hours(1);
 /// Queued this long for a resource: worth a look at who holds it.
 pub const QUEUED: Duration = Duration::minutes(10);
+/// A `heavy` queue's seat takes this long to outlive: its waits are meant to be long, so only
+/// a half-hour wait is a finding at all.
+pub const HEAVY_WAIT: Duration = Duration::minutes(30);
 /// A tell still undelivered this long: its recipient is busy, blocked, or has no host ringing.
 pub const UNDELIVERED: Duration = Duration::minutes(10);
 /// A quota window this full with its reset still ahead: slow down or it will run out.
@@ -1630,6 +1633,25 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
     }
     for (key, r) in &s.resources {
+        if r.resource == crate::heavy::HEAVY {
+            // The heavy queue's waits are meant to be long: a half-hour seat is a `waiting`
+            // finding naming its scope and its place, and `queued` skips the resource.
+            for (i, w) in r.waiting.iter().enumerate() {
+                if now - w.since >= HEAVY_WAIT {
+                    out.push(finding(
+                        "waiting",
+                        key,
+                        format!(
+                            "{}, place {} of {} in the heavy queue",
+                            hold(now, w),
+                            i + 1,
+                            r.waiting.len()
+                        ),
+                    ));
+                }
+            }
+            continue;
+        }
         for w in r.waiting.iter().filter(|w| now - w.since >= QUEUED) {
             let behind = r
                 .holder
@@ -4369,6 +4391,37 @@ mod tests {
         assert!(
             !f.iter()
                 .any(|x| x.kind == "stalled" && x.subject == "agent:h/s/q")
+        );
+    }
+
+    #[test]
+    fn a_half_hour_heavy_waiter_is_a_waiting_finding_naming_scope_and_place() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let w = |pid, scope: &str, mins| Hold {
+            pid,
+            started: None,
+            cwd: Some("/w/b".into()),
+            scope: Some(scope.into()),
+            since: now - Duration::minutes(mins),
+        };
+        s.resources.insert(
+            "h:heavy".into(),
+            crate::state::Resource {
+                host: "h".into(),
+                resource: "heavy".into(),
+                holder: Some(w(1, "e2e", 40)),
+                waiting: vec![w(2, "ui shots", 31), w(3, "perf", 20)],
+            },
+        );
+        let f = findings(&s, now);
+        let heavy: Vec<&Finding> = f.iter().filter(|x| x.subject == "h:heavy").collect();
+        assert_eq!(heavy.len(), 1, "{f:#?}");
+        assert_eq!(heavy[0].kind, "waiting");
+        assert!(
+            heavy[0].detail.contains("\"ui shots\"") && heavy[0].detail.contains("place 1 of 2"),
+            "{}",
+            heavy[0].detail
         );
     }
 

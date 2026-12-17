@@ -1091,6 +1091,19 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `resource.released`; a host starting to watch a lock first releases it in full, so nothing it
   missed while down survives. The host only reads: the scripts keep doing the locking.
 
+  `agent-fleet run --heavy` queues on one machine-wide lock of this shape: `<data root>/heavy`,
+  next to `instances/`, shared by every fleet instance on the machine, which its host reports as
+  `heavy` whenever the machine's fleet.toml sets `[heavy]`. A waiter files a ticket in
+  `heavy.waiting/`; an admitted job is a mark in `heavy/running/<pid>` under the held lock, whose
+  `owner` names the oldest running job and `last` the last admission's unix second. Admission is
+  local, never through the hub: every waiter re-runs the same rule under a flock on
+  `heavy.flock`, every 5 s. The oldest live ticket goes first, admitted when no heavy job runs,
+  or when the 1-minute load per core is under `[heavy] max_load_per_core`, the last admission is
+  60 s old (the load has had a minute to show that job) and the machine's memory is not under the
+  report's floor. A dead ticket or mark — its pid gone, or the recorded process start no longer
+  matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
+  last job.
+
 A capacity rule (`agent-fleet resource limit <name> <resources>… --max N --until HH:MM`) says
 how many worktrees may hold any of a set of resources at once.
 
@@ -1109,7 +1122,8 @@ how many worktrees may hold any of a set of resources at once.
 | `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan and no member is named by a `proc.kept` record — one lapsed only by its owner being down never licences a stop — it carries the kill command, and once the host stopped one it stays visible for an hour |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
 | `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |
-| `queued` | a process waiting 10 min for a resource, with who holds it |
+| `queued` | a process waiting 10 min for a resource (`heavy` aside), with who holds it |
+| `waiting` | a `heavy` ticket 30 min in the machine's queue, with its scope and its place |
 | `refused` | `agent-fleet kill` refused a pid in the last hour, with the reason; a pid already gone (`no such process`) is no finding. Also a herdr write into another agent's pane `hook bash` refused in the last hour (`pane.refused`), with the command |
 | `role` | an agent's declared lead is down, the lead's level is not above its own, or a second root coordinator is up |
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
@@ -2083,6 +2097,15 @@ lists it, the watch classifies it as the owner's, `kill` accepts it from the own
 whole group, by pgid), and the owner's retire stops the group — TERM then KILL by pgid —
 before the tree goes. For an in-place agent a retire stops only the marked processes,
 never an unmarked one in the shared checkout.
+
+`agent-fleet run --heavy <cmd>…` is the machine's long-job queue: with `[heavy]` in the
+machine's fleet.toml it waits for admission on the `<data root>/heavy` lock (above) and then
+runs the command in the foreground — inherited stdio, the command's own exit code — the
+running mark naming the process's own pid, which `exec` keeps when it becomes the command.
+`--heavy --detach` runs the same queue's admission around the detached spawn: the grant and
+the seat are one locked step, and a spawn whose record cannot be written is stopped and its
+seat released. Any actor may run it — the job needs no agent to own it. With no `[heavy]`
+section the queue is off and `--heavy` runs at once.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
 group between the scan's two samples; a group at or over 50% of one core in three scans whose
