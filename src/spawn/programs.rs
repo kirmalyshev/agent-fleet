@@ -184,10 +184,6 @@ pub(super) fn codex_start_args(worktree: &str) -> [String; 4] {
     ]
 }
 
-pub(crate) fn browser_on() -> bool {
-    true
-}
-
 /// An MCP server whose name, command, args or url holds one of these (any case) is a browser.
 const BROWSER_MCP: &[&str] = &[
     "chrome-devtools",
@@ -319,26 +315,6 @@ pub(crate) fn claude_untrusted(
         })
         .map(|(slug, _)| slug.clone())
         .collect()
-}
-
-/// Profile arguments that would undo `browser_off_args`: claude's MCP and Chrome switches, a
-/// codex `-c mcp_servers.…` override.
-pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
-    let flag = |a: &str, f: &str| a == f || a.starts_with(&format!("{f}="));
-    args.iter()
-        .find(|a| match kind {
-            "claude" => [
-                "--mcp-config",
-                "--strict-mcp-config",
-                "--chrome",
-                "--no-chrome",
-            ]
-            .iter()
-            .any(|f| flag(a, f)),
-            "codex" => a.contains("mcp_servers"),
-            _ => false,
-        })
-        .map(String::as_str)
 }
 
 /// A profile without `browser`: drop its program's browser tools for this run (`config` from

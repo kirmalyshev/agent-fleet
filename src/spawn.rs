@@ -2632,40 +2632,12 @@ pub(crate) mod tests {
         assert!(!reached_working(&[seen], "agent:h/s/b", since));
     }
     use crate::client::Client;
+    pub(crate) use crate::fleet_config::tests::{CFG, cfg};
     use crate::host::Config;
     use crate::store::Store;
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
-
-    pub(crate) const CFG: &str = r#"
-session = "s"
-brief = "b.md"
-[profiles.devin]
-kind = "devin"
-prefix = "dv-"
-cap = 2
-fallback = "sonnet"
-handoff_min = 5
-[profiles.sonnet]
-kind = "claude"
-args = ["--model", "sonnet"]
-unset_env = ["X"]
-prefix = "s-"
-[profiles.opus]
-kind = "claude"
-prefix = "o-"
-[[rules]]
-match = ["ios", "label:mobile"]
-profile = "devin"
-host = "mac.local"
-level = "implementation-lead"
-[[rules]]
-match = ["research"]
-profile = "opus"
-[[rules]]
-profile = "devin"
-"#;
 
     pub(crate) fn actor() -> Actor {
         Actor {
@@ -2690,10 +2662,6 @@ profile = "devin"
     ) -> bool {
         let (event, _) = rejects.writing_answer(id).expect("an answer is writing");
         rejects.finish(id, outcome(event))
-    }
-
-    pub(crate) fn cfg(src: &str) -> Result<FleetConfig> {
-        FleetConfig::parse(src)
     }
 
     pub(super) fn issue(title: &str, labels: &[&str]) -> Issue {
