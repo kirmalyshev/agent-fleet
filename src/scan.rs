@@ -1344,8 +1344,6 @@ pub fn live_strays(
     strays_in(procs, before, trees, exclude, now, min, LIVE_WHY)
 }
 
-// ---------- attribution: who a reparented process still belongs to (#449) ----------
-
 /// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
 /// `du` on a big tree blocks and can take a while: `dir_bytes_wait` runs it off the runtime
 /// under `BLOCK_MAX` — a retire reports the bytes only when `du` answered in time.
@@ -2710,8 +2708,6 @@ pub(crate) mod tests {
         let found = live_strays(&t, &before, &trees, &exclude, now, ORPHAN_MIN);
         assert_eq!(found, HashMap::from([(30, LIVE_WHY)]));
     }
-
-    // ---------- attribution (#449) ----------
 
     pub(super) fn reparented(pid: u32, now: DateTime<Utc>) -> Proc {
         let mut p = proc(1, 0, "/tmp/x", false);

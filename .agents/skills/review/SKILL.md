@@ -31,7 +31,7 @@ nested rules file). Classify the changed files and activate only the matching re
 
 | Reviewer | Files | Owns |
 |---|---|---|
-| Protocol & state | `src/event.rs`, `src/state.rs`, `docs/PROTOCOL.md`, `schema/**` | event shape, reducer purity, protocol table and generated schema agree |
+| Protocol & state | `src/event.rs`, `src/state.rs` + `src/state/**`, `docs/PROTOCOL.md`, `schema/**` | event shape, reducer purity, protocol table and generated schema agree |
 | Hub, host & lifecycle | `src/hub.rs`, `src/host.rs`, `src/client.rs`, `src/spawn.rs` + `src/spawn/**`, `src/merge.rs` + `src/merge/**` | sequencing, tokens, spawn and merge safety, approved-head handling |
 | Machine scanning | `src/scan.rs` + `src/scan/**`, `src/watch.rs`, `src/worktree.rs`, `src/doctor.rs` | ownership checks, no raw kills, stale worktree and process classification |
 | CLI, docs & UX | `src/main.rs`, `README.md`, `docs/**`, `.agents/**`, `.claude/**`, `AGENTS.md`, `CONTRIBUTING.md` | help, docs, skills and command behaviour agree |

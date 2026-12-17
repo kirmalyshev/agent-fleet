@@ -43,9 +43,15 @@ set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet talks to it
 ./dev down --release                  # stops them and deletes the throwaway data
 ```
 
-`agent-fleet kill` refuses every `agent-fleet` process, throwaway ones too, and an agent must not
-use a raw `kill`; `./dev down` is how an agent stops the daemons it started. A hub started by hand
-needs a time limit (`timeout 30m agent-fleet hub …`), or only a human can stop it.
+`agent-fleet kill` refuses every `agent-fleet` process that proves to be a real instance's
+daemon, and an agent must not use a raw `kill`; `./dev down` is how an agent stops the daemons
+it started, and `kill` also takes a provable test hub or host (an instance no
+`agent-fleet instances` lists, a data dir no registered instance owns, and the data dir
+under a temp root or inside the agent's own tree) under the same ownership rules as
+anything else in the agent's tree — on macOS, where `XDG_DATA_HOME` is ignored, a test
+worker isolates with a temporary `AGENT_FLEET_HOME` or `HOME`. A hub started by hand
+still wants a time limit (`timeout 30m agent-fleet hub …`) — a stray one outside the
+caller's own worktree stays refused.
 
 ## Worktrees
 
@@ -68,6 +74,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/main.rs` | The CLI. |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
+| `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised. |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
@@ -107,6 +114,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
 | `src/handoff/request.rs` | A handoff's request and tree: what the replacement takes over, the `spawn.requested` the CLI or a host writes for it, and which worktree it may take. |
 | `src/spawn.rs` | `fleet.toml`, briefs, the host's spawn executor. |
+| `src/spawn/pane.rs` | Driving a spawn's pane: shell input and ctrl-c, the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`), reading the screen. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |
 | `agents/coordinator.md` | The generic coordinator agent `init` installs. Public: no project, host or person names. |

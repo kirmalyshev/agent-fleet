@@ -2,7 +2,8 @@
 //! `agent-fleet spawn` renders the brief and writes `spawn.requested`, and the host agent on
 //! the named host executes it — worktree or workspace, env scrub, agent start, the brief —
 //! and answers `spawn.result`. Choosing the profile and host is in `spawn/routing.rs`;
-//! a handoff's request and tree are in `handoff/request.rs`.
+//! a handoff's request and tree are in `handoff/request.rs`; driving the pane is in
+//! `spawn/pane.rs`.
 
 use crate::mux::Mux;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -20,15 +21,17 @@ use crate::event::*;
 use crate::host::{Busy, Host, herdr_call};
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
 
+mod pane;
 mod routing;
 
+pub(crate) use pane::*;
 pub(crate) use routing::*;
 
 pub(crate) use crate::handoff::{
-    Tree, canonicalize_worktree_at_writer, fresh_handoff_path, hand_off, handed_tree_problem,
-    handoff_attempts, handoff_moves, handoff_request, handoff_tell_result, handoff_tree,
-    host_handoff_request, lead_name, scanned_tree,
+    Tree, canonicalize_worktree_at_writer, hand_off, handed_tree_problem, handoff_moves,
+    handoff_request, handoff_tree, host_handoff_request, lead_name,
 };
+use crate::handoff::{fresh_handoff_path, handoff_attempts, handoff_tell_result, scanned_tree};
 
 // ---------- the project's fleet.toml ----------
 
@@ -363,73 +366,6 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
                 .into_owned()
         })
         .unwrap_or_else(|| value.to_string())
-}
-
-/// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
-/// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
-/// instance.
-fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
-    match mux.told_instance() {
-        None => BTreeMap::new(),
-        Some(instance) => BTreeMap::from([
-            ("AGENT_FLEET_AGENT".to_string(), agent.to_string()),
-            ("AGENT_FLEET_INSTANCE".to_string(), instance.to_string()),
-        ]),
-    }
-}
-
-/// One POSIX-shell export line for a profile's `env`, values quoted after tilde expansion.
-pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> String {
-    env.iter()
-        .map(|(name, value)| {
-            format!(
-                "{name}={}",
-                crate::rotate::sh_quote(&expand_tilde(value, home))
-            )
-        })
-        .fold("export".to_string(), |line, assignment| {
-            format!("{line} {assignment}")
-        })
-}
-
-/// Arithmetic guards proving each exported variable is visible to a child process at its exact
-/// value. `printenv` is that child process: it sees only exported variables, without a shell
-/// rewriting shell-special names first. Its output is wrapped in `x:` and `y` sentinels (the final
-/// `y` keeps every newline of the value intact) and compared as `h` plus lowercase hex: some
-/// `expr` builds ignore whitespace in `=`, and the `h` keeps a numeric-looking hex string a
-/// string. `expr` prints `1` only when the output is exact and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
-/// reply can split the print off the export, but cannot make the print skip it.
-fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
-    #[cfg(target_os = "macos")]
-    let expr = "/bin/expr";
-    #[cfg(not(target_os = "macos"))]
-    let expr = "/usr/bin/expr";
-    env.iter()
-        .flat_map(|(name, value)| {
-            let bytes = format!("x:{}\ny", expand_tilde(value, home));
-            let expected = format!("h{}", bytes.bytes().map(|b| format!("{b:02x}")).collect::<String>());
-            let probe = format!(
-                "printf h; {{ printf x:; /usr/bin/printenv {name}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
-            );
-            let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
-            [g.clone(), g]
-        })
-        .collect()
-}
-
-/// The effective value `var` has in the pane: the profile's own `env` first, else the inherited
-/// environment unless the profile unsets it. Empty values name no directory or account override.
-pub(crate) fn profile_env_value(
-    profile_env: &BTreeMap<String, String>,
-    unset_env: &[String],
-    home: &Path,
-    var: &str,
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Option<std::ffi::OsString> {
-    if let Some(value) = profile_env.get(var) {
-        return (!value.is_empty()).then(|| expand_tilde(value, home).into());
-    }
-    env(var).filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
 }
 
 /// `raw` as a reversible-ish quota-account label: printable path characters stay readable,
@@ -1044,17 +980,6 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
 pub const REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(15);
 /// Default `host --stall-min`; doctor's `stalled` finding uses the same.
 pub const STALL_MIN: u64 = 15;
-/// `agent.start` retries on `agent_pane_busy`: a fresh pane's shell needs a moment first.
-const BUSY_TRIES: u32 = 10;
-const BUSY_WAIT: Duration = Duration::from_secs(2);
-const READY_PROBES: u32 = 30;
-const READY_WAIT: Duration = Duration::from_secs(60);
-const INPUT_SETTLE: Duration = Duration::from_millis(250);
-const INPUT_RETRY_WAIT: Duration = Duration::from_millis(100);
-const CONFIRM_TRIES: u32 = 5;
-/// The brief is sent only once an agent that never went `working` is re-sent to.
-const STARTED: [&str; 3] = ["working", "blocked", "done"];
-
 /// What a spawn took, so a failure hands back exactly that.
 #[derive(Default)]
 struct Made {
@@ -1345,218 +1270,6 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
         None => Ok(()),
     }
 }
-/// `line` typed into the pane's shell as one input submission. One submission keeps a terminal
-/// control reply from landing between the text and Enter. The caller retries: permanent herdr
-/// API errors must not hide inside a retry loop here.
-async fn pane_input(sock: &Mux, pane: &str, line: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.send_input",
-        json!({ "pane_id": pane, "text": line, "keys": ["enter"] }),
-    )
-    .await
-    .map(|_| ())
-}
-
-/// An error a retry cannot fix: the pane or method is gone, or herdr rejected the request shape.
-fn permanent_pane_error(e: &anyhow::Error) -> bool {
-    let s = e.to_string();
-    [
-        "pane_not_found",
-        "unknown_method",
-        "invalid_params",
-        "invalid_key",
-        "invalid_request",
-        // Orca's (`mux.rs`): its terminal is gone.
-        "terminal_not_found",
-    ]
-    .iter()
-    .any(|code| s.contains(code))
-}
-
-async fn pane_ctrl_c(sock: &Mux, pane: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.send_keys",
-        json!({ "pane_id": pane, "keys": ["ctrl+c"] }),
-    )
-    .await
-    .map(|_| ())
-}
-
-/// ctrl-c is load-bearing cleanup, so a transient submission failure is retried and a permanent
-/// one fails fast; its success is never silently ignored.
-async fn pane_ctrl_c_retried(sock: &Mux, pane: &str) -> Result<()> {
-    let mut err = anyhow!("pane.send_keys never ran");
-    for _ in 0..CONFIRM_TRIES {
-        match pane_ctrl_c(sock, pane).await {
-            Ok(()) => return Ok(()),
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("ctrl-c rejected permanently"));
-            }
-            Err(e) => {
-                err = e;
-                tokio::time::sleep(INPUT_RETRY_WAIT).await;
-            }
-        }
-    }
-    Err(err.context("ctrl-c never reached the pane"))
-}
-
-async fn pane_wait_marker(sock: &Mux, pane: &str, marker: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.wait_for_output",
-        json!({
-            "pane_id": pane,
-            "source": "recent_unwrapped",
-            "lines": 80,
-            "match": { "type": "substring", "value": marker },
-            "timeout_ms": 2_000,
-        }),
-    )
-    .await
-    .map(|_| ())
-}
-
-/// A confirmation whose output is arithmetic the shell performs, never text the typed command
-/// already contains. Split-string output can survive exactly the corruption it is meant to catch
-/// (two quoted halves losing their separating space still print the same concatenation); the sum
-/// cannot: the echoed command holds only the operands, and losing or corrupting the operator or an
-/// operand yields a different number or no output. A setup may add parameter expansions that make
-/// the arithmetic invalid unless the required shell state really holds, so a command separator
-/// smuggled in by a terminal reply cannot detach the confirmation from that state. Markers depend
-/// on the agent, use and attempt, so an old line is vanishingly unlikely to satisfy a new wait.
-fn arithmetic_confirmation(
-    agent: &str,
-    use_: &str,
-    attempt: u32,
-    arithmetic_guard: &str,
-) -> (String, String) {
-    let mut hash = 0xcbf29ce484222325u64;
-    for b in agent
-        .bytes()
-        .chain(use_.bytes())
-        .chain(attempt.to_be_bytes())
-    {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let target = 1_000_000_000_000_000 + hash % 7_000_000_000_000_000;
-    let left = target / 2 + 123_457;
-    let right = target - left;
-    (
-        target.to_string(),
-        format!("command printf '%s\\n' \"$(({left} + {right}{arithmetic_guard}))\""),
-    )
-}
-
-fn readiness_probe(agent: &str, attempt: u32) -> (String, String) {
-    arithmetic_confirmation(agent, "ready", attempt, "")
-}
-
-fn confirmed_line(
-    agent: &str,
-    use_: &str,
-    attempt: u32,
-    setup: &str,
-    arithmetic_guard: &str,
-) -> (String, String) {
-    let (marker, print) = arithmetic_confirmation(agent, use_, attempt, arithmetic_guard);
-    let line = if setup.is_empty() {
-        print
-    } else {
-        format!("{setup} && {print}")
-    };
-    (marker, line)
-}
-
-/// Wait until the pane's shell has executed one complete disposable probe, then let it consume
-/// whatever startup input was already queued and ctrl-c the resulting partial line. No ctrl-c is
-/// sent before that first success: a shell still running its startup files may be slow, and
-/// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c's
-/// result is checked, and the next real line is submitted immediately after it — a sleep here
-/// would only widen the race for a late terminal reply to land between cleanup and use.
-async fn pane_ready(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + READY_WAIT;
-    let mut err = anyhow!("pane readiness probe never ran");
-    for attempt in 0..READY_PROBES {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        let (marker, probe) = readiness_probe(agent, attempt);
-        match pane_input(sock, pane, &probe).await {
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("readiness probe rejected permanently"));
-            }
-            Err(e) => {
-                err = e;
-                tokio::time::sleep(INPUT_RETRY_WAIT).await;
-                continue;
-            }
-            Ok(()) => {}
-        }
-        match pane_wait_marker(sock, pane, &marker).await {
-            Ok(()) => {
-                tokio::time::sleep(INPUT_SETTLE).await;
-                pane_ctrl_c_retried(sock, pane)
-                    .await
-                    .context("ctrl-c after the readiness probe")?;
-                return Ok(());
-            }
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("readiness wait rejected permanently"));
-            }
-            Err(e) => err = e,
-        }
-    }
-    Err(err.context("the pane's shell never answered the readiness probe"))
-}
-
-/// Run one shell setup line and require its own arithmetic confirmation before believing it.
-/// `unset_env` is security-relevant: herdr accepting the bytes is not enough, because a late
-/// terminal-control reply can still corrupt or consume the line after readiness. On a timeout the
-/// whole line is cleared and retried. `env` is correctness-relevant the same way. The caller's
-/// operations are idempotent, so a partial or
-/// corrupted attempt is corrected by a later one; the confirmation defines what must be true.
-async fn pane_run_confirmed(
-    sock: &Mux,
-    pane: &str,
-    agent: &str,
-    use_: &str,
-    setup: &str,
-    arithmetic_guard: &str,
-) -> Result<()> {
-    let mut err = anyhow!("confirmed shell setup never ran");
-    for attempt in 0..CONFIRM_TRIES {
-        if attempt > 0 {
-            pane_ctrl_c_retried(sock, pane)
-                .await
-                .context("ctrl-c before shell setup retry")?;
-        }
-        let (marker, line) = confirmed_line(agent, use_, attempt, setup, arithmetic_guard);
-        match pane_input(sock, pane, &line).await {
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("shell setup rejected permanently"));
-            }
-            Err(e) => {
-                err = e;
-                tokio::time::sleep(INPUT_RETRY_WAIT).await;
-                continue;
-            }
-            Ok(()) => {}
-        }
-        match pane_wait_marker(sock, pane, &marker).await {
-            Ok(()) => return Ok(()),
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("shell setup confirmation rejected permanently"));
-            }
-            Err(e) => err = e,
-        }
-    }
-    Err(err.context(format!("the pane's shell never confirmed {use_}")))
-}
-
 /// agy writes the quota failure the host acts on only to its log. Give every agy a stable
 /// host-owned log path; the file is truncated so a previous run's line cannot be mistaken for
 /// this agent's.
@@ -1592,61 +1305,6 @@ fn coordinator_name_args(kind: &str, level: Option<Level>, args: &[String]) -> V
     }
 }
 
-async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Result<()> {
-    let mut err = anyhow!("agent.start never ran");
-    for _ in 0..BUSY_TRIES {
-        match herdr_call(
-            &host.cfg.mux,
-            "agent.start",
-            json!({
-                "name": name,
-                "kind": prof.kind,
-                "pane_id": pane,
-                "args": prof.args,
-                "timeout_ms": 120_000,
-            }),
-        )
-        .await
-        {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                err = e;
-                if !format!("{err:#}").contains("agent_pane_busy") {
-                    return Err(err.context("agent.start"));
-                }
-                tokio::time::sleep(BUSY_WAIT).await;
-            }
-        }
-    }
-    Err(err.context("agent.start"))
-}
-
-/// #649's `Brief`: the delivery state of the spawn brief, the one value that says where
-/// in the send it sits. Terminal states are `Taken`, `Blocked`, `NeverTook` — `Waiting`,
-/// `Prompted`, `Nudged` only pass through. The table:
-///   Waiting  → the agent rests at its prompt → Prompted{1}
-///   Prompted → prompt answered working|blocked|done → Taken ; stalled → Nudged ;
-///              a second stall → NeverTook
-///   Nudged   → Enter shipped a paste sitting in the box; working|blocked in 15 s → Taken ;
-///              else → Prompted{n+1}, but only while the composer still shows
-///   any      → a blocking startup screen → Blocked
-/// Refused: a third prompt; a prompt or a key while a blocking screen shows.
-#[derive(Debug, PartialEq)]
-enum Brief {
-    /// Sitting for the agent's prompt before the first send.
-    Waiting,
-    /// The brief was sent; `n` is the send attempt (1 or 2 — a third is refused).
-    Prompted { n: u8 },
-    /// One Enter is shipping a paste the prompt left in the box.
-    Nudged { n: u8 },
-    /// The agent went working|blocked|done after send `n`: the brief landed.
-    Taken { n: u8 },
-    /// A blocking startup screen holds the agent; the brief was never sent.
-    Blocked { cause: &'static str },
-    /// Two sends and a nudge, or the composer vanished: the brief never took.
-    NeverTook,
-}
-
 /// The composer line of `kind`'s input box on `screen`: the only place a brief can land.
 /// codex opens it with `›`, devin with `❭`, agy with `>` (claude is answered by
 /// `claude_ready`, never this) — it may hold our text, or none of it. A screen without
@@ -1674,163 +1332,6 @@ fn input_box_shows(kind: &str, screen: &str) -> bool {
         }
         _ => tail.iter().any(|l| l.trim_start().starts_with(['›', '❯'])),
     }
-}
-
-/// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
-/// `done`: herdr 0.9.5 reports codex 0.172's fresh home screen as `done`, never `idle`, #305),
-/// prompt with a wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting
-/// in the box — and only an agent still not working or blocked gets one re-send (`done` is where
-/// it rested before the brief, so it proves nothing). A brief never lands twice.
-async fn brief_send(
-    host: &Host,
-    r: &SpawnRequested,
-    brief: &str,
-    kind: &str,
-    pane: &str,
-) -> Result<Brief> {
-    let sock = &host.cfg.mux;
-    let wait = |until: &[&str], ms: u64| {
-        herdr_call(
-            sock,
-            "agent.wait",
-            json!({ "target": r.name, "until": until, "timeout_ms": ms }),
-        )
-    };
-    let prompt = |ms: u64| {
-        herdr_call(
-            sock,
-            "agent.prompt",
-            json!({
-                "target": r.name,
-                "text": brief,
-                "wait": { "until": STARTED, "timeout_ms": ms },
-            }),
-        )
-    };
-    // claude gets no key until its own input box shows (#487): not a known dialog's absence,
-    // which a new wording defeats, but the ready prompt's presence. Checked before every key.
-    let claude = kind == "claude";
-    let mut state = Brief::Waiting;
-    loop {
-        match state {
-            Brief::Waiting => {
-                wait(&["idle", "done"], 120_000)
-                    .await
-                    .context("the agent never went idle or done")?;
-                // A blocking startup screen takes keys as answers: the brief must never land
-                // on it, so a screen that cannot be read is no go either.
-                if kind == "codex" {
-                    let screen = screen_text(sock, pane)
-                        .await
-                        .context("cannot read the screen before the brief")?;
-                    if let Some(cause) = blocking_screen(Some(kind), &screen) {
-                        state = Brief::Blocked { cause };
-                        continue;
-                    }
-                }
-                state = Brief::Prompted { n: 1 };
-            }
-            Brief::Prompted { n } => {
-                if claude {
-                    claude_ready_wait(sock, pane).await?;
-                }
-                if prompt(30_000).await.is_ok() {
-                    state = Brief::Taken { n };
-                } else if n == 1 {
-                    state = Brief::Nudged { n };
-                } else {
-                    state = Brief::NeverTook;
-                }
-            }
-            Brief::Nudged { n } => {
-                // The Enter is a key like the brief: a dialog that came up after the stalled
-                // send would take it as an answer, so the screen is read before it too (#489).
-                if claude {
-                    claude_ready_wait(sock, pane).await?;
-                } else {
-                    let screen = screen_text(sock, pane)
-                        .await
-                        .context("cannot read the screen before the Enter")?;
-                    if let Some(cause) = blocking_screen(Some(kind), &screen) {
-                        state = Brief::Blocked { cause };
-                        continue;
-                    }
-                }
-                let _ = herdr_call(
-                    sock,
-                    "agent.send_keys",
-                    json!({ "target": r.name, "keys": ["enter"] }),
-                )
-                .await;
-                if wait(&["working", "blocked"], 15_000).await.is_ok() {
-                    state = Brief::Taken { n };
-                    continue;
-                }
-                // The re-send is refused unless the composer still shows — our text sitting
-                // in it or the box empty. A brief whose status only lags (the first send did
-                // land, working came late) must never be delivered a second time.
-                let screen = screen_text(sock, pane)
-                    .await
-                    .context("cannot read the screen before the re-send")?;
-                let takes_more = if claude {
-                    claude_ready(&screen)
-                } else {
-                    input_box_shows(kind, &screen)
-                };
-                if let Some(cause) = blocking_screen(Some(kind), &screen) {
-                    state = Brief::Blocked { cause };
-                } else if !takes_more {
-                    state = Brief::NeverTook;
-                } else {
-                    state = Brief::Prompted { n: n + 1 };
-                }
-            }
-            Brief::Taken { .. } | Brief::Blocked { .. } | Brief::NeverTook => {
-                return Ok(state);
-            }
-        }
-    }
-}
-
-/// The last non-blank lines of the pane's visible screen: a brief that never lands names its own
-/// cause (a dialog, a login, a crash) in `spawn.result`.
-/// At most `LINES` lines and `BYTES` bytes (its end kept), so the failure's 4 KiB `tail` still
-/// holds the cause in front of it: a 200-column rule of `─` is 600 bytes.
-async fn screen_tail(sock: &Mux, pane: &str) -> String {
-    const LINES: usize = 15;
-    const BYTES: usize = 2048;
-    match screen_text(sock, pane).await {
-        Ok(text) => {
-            let lines: Vec<&str> = text
-                .lines()
-                .map(str::trim_end)
-                .filter(|l| !l.is_empty())
-                .collect();
-            if lines.is_empty() {
-                return "(the screen is blank)".into();
-            }
-            let screen = lines[lines.len().saturating_sub(LINES)..].join("\n");
-            if screen.len() <= BYTES {
-                return screen;
-            }
-            format!("…{}", tail_bytes(&screen, BYTES))
-        }
-        Err(e) => format!("(unreadable: {e:#})"),
-    }
-}
-
-/// The pane's whole visible screen, plain text; an error when herdr cannot read it.
-async fn screen_text(sock: &Mux, pane: &str) -> Result<String> {
-    let v = herdr_call(
-        sock,
-        "pane.read",
-        json!({ "pane_id": pane, "source": "visible", "strip_ansi": true }),
-    )
-    .await?;
-    v["read"]["text"]
-        .as_str()
-        .map(str::to_string)
-        .context("no read.text in herdr's reply")
 }
 
 /// How long claude may take to show its input box once herdr calls it idle or done, and how
@@ -4957,34 +4458,6 @@ pub(crate) mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_gone_orca_terminal_is_a_permanent_pane_error() {
-        let e = anyhow::anyhow!("orca terminal send: terminal_not_found: no such terminal");
-        assert!(permanent_pane_error(&e));
-        assert!(!permanent_pane_error(&anyhow::anyhow!(
-            "orca terminal send: runtime_unavailable: x"
-        )));
-    }
-
-    #[test]
-    fn an_orca_pane_is_told_its_agent_and_instance_and_a_herdr_pane_nothing() {
-        assert!(pane_identity(&Mux::herdr("/s"), "agent:h/s/w-1").is_empty());
-        let orca = Mux::orca("orca", "inst");
-        assert_eq!(
-            pane_identity(&orca, "agent:h/s/w-1"),
-            BTreeMap::from([
-                ("AGENT_FLEET_AGENT".to_string(), "agent:h/s/w-1".to_string()),
-                ("AGENT_FLEET_INSTANCE".to_string(), "inst".to_string()),
-            ])
-        );
-        // A tmux pane has no HERDR_* env either.
-        let tmux = crate::mux::for_host(crate::setup::MuxKind::Tmux, None, "inst", "s").unwrap();
-        assert_eq!(
-            pane_identity(&tmux, "agent:h/s/w-1"),
-            pane_identity(&orca, "agent:h/s/w-1")
-        );
-    }
-
     /// A clone of a new bare origin whose default branch commits `REPO_READY` (`origin/HEAD`
     /// set, as a fleet checkout has it). Returns the clone.
     fn clone_with_ready(t: &Path) -> PathBuf {
@@ -7916,189 +7389,6 @@ profile = "devin"
     }
 
     #[test]
-    fn the_readiness_probe_never_echoes_its_own_marker() {
-        let (marker, line) = readiness_probe("dv-7", 0);
-        assert!(!line.contains(&marker), "{line}");
-        assert!(line.contains("printf"), "{line}");
-        assert_ne!(readiness_probe("dv-7", 1).0, marker);
-
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&line)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), marker);
-
-        // Losing the arithmetic operator fuses two much longer decimal operands; unlike adjacent
-        // quoted marker halves, that cannot expand back to the short confirmation number.
-        let fused = line.replace(" + ", "");
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&fused)
-            .output()
-            .unwrap();
-        assert_ne!(
-            String::from_utf8(out.stdout).unwrap().trim(),
-            marker,
-            "{fused}"
-        );
-    }
-
-    #[test]
-    fn the_env_confirmation_expands_only_while_the_scrubbed_variables_are_unset() {
-        let guard = " ${SCRUB_ME+/0} ${SCRUB_ME+/0}";
-        let (marker, print) = arithmetic_confirmation("s-7", "env scrub", 0, guard);
-        assert!(!print.contains(&marker), "{print}");
-        assert_eq!(print.matches("${SCRUB_ME+/0}").count(), 2, "{print}");
-
-        let run = |set: bool| {
-            let mut cmd = std::process::Command::new("sh");
-            cmd.arg("-c").arg(&print).env_remove("SCRUB_ME");
-            if set {
-                cmd.env("SCRUB_ME", "x");
-            }
-            cmd.output().unwrap()
-        };
-        let unset = run(false);
-        assert!(unset.status.success(), "{unset:?}");
-        assert_eq!(String::from_utf8(unset.stdout).unwrap().trim(), marker);
-        let set = run(true);
-        assert_ne!(String::from_utf8(set.stdout).unwrap().trim(), marker);
-    }
-
-    #[test]
-    fn the_env_guard_tells_values_apart_that_differ_only_in_whitespace() {
-        let vars: BTreeMap<String, String> =
-            [("NL", "line\n"), ("PAD", " lead trail "), ("DBL", "a  b")]
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-        let home = Path::new("/home/x");
-        let line = env_export_line(&vars, home);
-        let guard = env_arithmetic_guard(&vars, home);
-        let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
-        let run = |setup: &str| {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{setup}; {print}"))
-                .output()
-                .unwrap();
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
-        };
-        assert_eq!(run(&line), marker);
-        for (name, value, altered) in [
-            ("NL", "line\n", "line"),
-            ("PAD", " lead trail ", "lead trail"),
-            ("DBL", "a  b", "a b"),
-        ] {
-            let was = format!("{name}={}", crate::rotate::sh_quote(value));
-            let now = format!("{name}={}", crate::rotate::sh_quote(altered));
-            let wrong = line.replacen(&was, &now, 1);
-            assert_ne!(wrong, line, "{name} was not altered");
-            assert_ne!(run(&wrong), marker, "{name}: a whitespace change must fail");
-        }
-    }
-
-    #[test]
-    fn a_profile_env_line_quotes_values_expands_home_and_confirms_the_names_set() {
-        let vars = [
-            ("PLAIN".to_string(), "one".to_string()),
-            ("SPACED".to_string(), "two words' worth".to_string()),
-            ("CONFIG".to_string(), "~/cfg-root".to_string()),
-            ("GLOB".to_string(), "a*?[x]".to_string()),
-            ("INJECT".to_string(), "a;b$(x)`y`".to_string()),
-            ("EMPTY".to_string(), String::new()),
-        ]
-        .into_iter()
-        .collect();
-        let home = Path::new("/home/x");
-        let line = env_export_line(&vars, home);
-        assert!(line.starts_with("export "), "{line}");
-        assert!(line.contains("CONFIG=/home/x/cfg-root"), "{line}");
-        assert!(line.contains("PLAIN=one"), "{line}");
-        assert!(line.contains("SPACED='two words'\\'' worth'"), "{line}");
-        assert_eq!(
-            crate::rotate::sh_quote("=printf"),
-            "'=printf'",
-            "zsh expands an unquoted leading equals as a command path"
-        );
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "{line}; printf '%s|%s|%s|%s|%s|%s' \"$CONFIG\" \"$PLAIN\" \"$SPACED\" \"$GLOB\" \"$INJECT\" \"$EMPTY\""
-            ))
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            "/home/x/cfg-root|one|two words' worth|a*?[x]|a;b$(x)`y`|"
-        );
-
-        let guard = env_arithmetic_guard(&vars, home);
-        for var in ["CONFIG", "EMPTY", "GLOB", "INJECT", "PLAIN", "SPACED"] {
-            assert_eq!(
-                guard.matches(&format!("/usr/bin/printenv {var}")).count(),
-                2,
-                "{guard}"
-            );
-        }
-        assert!(guard.contains("h783a74776f"), "{guard}");
-        assert!(
-            guard.contains("| /usr/bin/od ") && guard.contains("| /usr/bin/tr "),
-            "{guard}"
-        );
-        let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
-        let run = |setup: &str| {
-            std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{setup}; {print}"))
-                .output()
-                .unwrap()
-        };
-        assert_eq!(String::from_utf8(run(&line).stdout).unwrap().trim(), marker);
-        let quoted = crate::rotate::sh_quote("two words' worth");
-        let wrong = line.replacen(&format!("SPACED={quoted}"), "SPACED=wrong", 1);
-        assert_ne!(wrong, line, "the export assignment alone was corrupted");
-        assert_ne!(
-            String::from_utf8(run(&wrong).stdout).unwrap().trim(),
-            marker,
-            "an inherited or corrupted value cannot satisfy the exact-value confirmation"
-        );
-        let missing_empty = line.replacen(" EMPTY=''", "", 1);
-        assert_ne!(missing_empty, line);
-        assert_ne!(
-            String::from_utf8(run(&missing_empty).stdout)
-                .unwrap()
-                .trim(),
-            marker,
-            "an unset variable is not an exported empty value"
-        );
-        let unexported = line.replacen("export ", "", 1);
-        assert_ne!(
-            unexported, line,
-            "the export command itself was not corrupted"
-        );
-        assert_ne!(
-            String::from_utf8(run(&unexported).stdout).unwrap().trim(),
-            marker,
-            "a shell variable without the export attribute cannot satisfy the confirmation"
-        );
-        let no_rhs = print.replace(" = ", " ");
-        assert_ne!(no_rhs, print, "the comparison itself was not corrupted");
-        let corrupted_print = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("{line}; {no_rhs}"))
-            .output()
-            .unwrap();
-        assert_ne!(
-            String::from_utf8(corrupted_print.stdout).unwrap().trim(),
-            marker,
-            "a corrupted comparison cannot confirm the export"
-        );
-    }
-
-    #[test]
     fn a_profile_env_value_expands_only_a_leading_tilde() {
         assert_eq!(expand_tilde("~", Path::new("/h")), "/h");
         assert_eq!(expand_tilde("~/x y", Path::new("/h")), "/h/x y");
@@ -9533,7 +8823,7 @@ profile = "devin"
         assert!(!close_replaced(&host, &s.spawns[&asked.id], None).await);
     }
 
-    /// A `Mux::Orca` host on `mux.rs`'s `orca` shell stub; `files` are its `<cmd>-<sub>.json`
+    /// A `Mux::Orca` host on `mux/orca.rs`'s `orca` shell stub; `files` are its `<cmd>-<sub>.json`
     /// (or `<cmd>.json`) replies in `dir`.
     fn orca_host(dir: &Path, files: &[(&str, &str)]) -> Arc<Host> {
         for (name, body) in files {
@@ -9546,7 +8836,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn a_noop_workspace_close_on_orca_cannot_count_the_pane_it_never_took() {
-        // #700: on Orca `workspace.close` is a no-op (`mux.rs`: its workspace is its tree's
+        // #700: on Orca `workspace.close` is a no-op (`mux/orca.rs`: its workspace is its tree's
         // terminals) — a refused `pane.close` stays refused, no matter what the workspace
         // close answers.
         let dir = tempfile::tempdir().unwrap();
