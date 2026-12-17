@@ -2327,7 +2327,9 @@ decides what holds it`. The label names the screen; the input box is the guard. 
 starts a claude, for any spawn (a rule, a manual spawn, a reroute, a review), the executing host
 reads the `.claude.json` the profile's pane reads: when it trusts neither the checkout under its
 own key nor the worktree or a folder above it, the spawn fails at once with `Claude Code would ask
-to trust <worktree> …`, before `agent.start` (#489). A config it cannot read decides nothing.
+to trust <worktree> …`, before any tree or pane is made (#489). For a fresh tree, whose path herdr
+picks, the worktree is the one a handoff plans, else herdr's folder for this repo's trees,
+`<herdr worktrees dir>/<checkout name>` (#813). A config it cannot read decides nothing.
 For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
