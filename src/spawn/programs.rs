@@ -1,7 +1,7 @@
 //! What spawn knows about each agent program: claude's readiness and folder trust, codex's
 //! start arguments, agy's log, the browser MCP filter, the startup screens that block an agent,
 //! and the quota account a profile uses. Which step runs for which kind is still chosen in
-//! `spawn.rs`, `spawn/pane.rs` and `spawn/routing.rs`.
+//! `spawn.rs`, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
