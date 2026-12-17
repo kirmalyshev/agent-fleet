@@ -18,7 +18,7 @@ use serde_json::Value;
 
 mod serve;
 
-pub use serve::serve;
+pub(crate) use serve::serve;
 
 /// fleet.toml's `[merge]`, read from the PR's base branch so a PR cannot change its own gate.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
