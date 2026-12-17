@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 mod locks;
 mod worktrees;
 
-pub use locks::*;
-pub use worktrees::*;
+pub(crate) use locks::*;
+pub(crate) use worktrees::*;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Proc {
