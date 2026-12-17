@@ -534,6 +534,8 @@ struct Machine {
     #[serde(default)]
     sweep: SweepConfig,
     #[serde(default)]
+    heavy: Option<crate::heavy::Config>,
+    #[serde(default)]
     locks: Vec<LockEntry>,
     /// `retire` as a raw value: the scalar hook path or the `[retire]` table. Kept loose so a
     /// shape `FleetConfig` would reject does not break the machine-only readers.
@@ -658,6 +660,28 @@ pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
     let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
     m.sweep.check()?;
     Ok(m.sweep)
+}
+
+/// The machine's `[heavy]` as the queue's admission rule — `run --heavy` and the host's lock
+/// report read it — or `None` when the section is absent: no switch, no queue, `--heavy` runs
+/// at once. The memory floor is the machine report's (`Limits::default`), not a setting here.
+pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.heavy
+        .map(|h| {
+            h.check()?;
+            Ok(crate::heavy::Rule {
+                max_load_per_core: h.max_load_per_core,
+                min_memory_free: crate::state::Limits::default().min_memory_free,
+            })
+        })
+        .transpose()
 }
 
 fn repos_of(src: &str) -> Result<BTreeMap<String, PathBuf>> {
@@ -1209,6 +1233,47 @@ mod tests {
         toml::from_str::<crate::spawn::FleetConfig>(src).unwrap();
         std::fs::write(dir.path().join("fleet.toml"), "[hub]\nopen = true\n").unwrap();
         assert!(hub_config(dir.path()).is_err(), "an unknown key is refused");
+    }
+
+    /// `[heavy]` in the machine's file is the queue's switch and its ceiling; the file stays a
+    /// valid fleet config for `spawn`, and a bad ceiling is an error.
+    #[test]
+    fn the_machine_heavy_rule_parses_and_must_not_be_negative() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(heavy_config(dir.path()).unwrap(), None);
+        let src = "brief = \"brief.md\"\n[heavy]\nmax_load_per_core = 4.0\n";
+        std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
+        let rule = heavy_config(dir.path()).unwrap().unwrap();
+        assert_eq!(rule.max_load_per_core, 4.0);
+        // The memory floor is the machine report's, not a `[heavy]` setting.
+        assert_eq!(
+            rule.min_memory_free,
+            crate::state::Limits::default().min_memory_free
+        );
+        toml::from_str::<crate::spawn::FleetConfig>(src).unwrap();
+        // A bare `[heavy]` table takes the default ceiling — the queue's own, not the
+        // spawn rule's.
+        std::fs::write(dir.path().join("fleet.toml"), "[heavy]\n").unwrap();
+        assert_eq!(
+            heavy_config(dir.path()).unwrap().unwrap().max_load_per_core,
+            crate::heavy::DEFAULT_MAX_LOAD_PER_CORE
+        );
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[heavy]\nmax_load_per_core = -1.0\n",
+        )
+        .unwrap();
+        assert!(
+            heavy_config(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("heavy.max_load_per_core")
+        );
+        std::fs::write(dir.path().join("fleet.toml"), "[heavy]\nbogus = 1\n").unwrap();
+        assert!(
+            heavy_config(dir.path()).is_err(),
+            "an unknown key is refused"
+        );
     }
 
     #[test]

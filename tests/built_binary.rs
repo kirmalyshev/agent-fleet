@@ -783,6 +783,189 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
     assert_eq!(spools(home.path()), Vec::<std::path::PathBuf>::new());
 }
 
+/// `run --heavy` with no `[heavy]` section in the machine's fleet.toml runs at once, in the
+/// foreground: the command's stdout and exit code pass straight through. `AGENT_FLEET_HOME`
+/// and `AGENT_FLEET_CONFIG_DIR` name the data and config dirs on every platform (XDG paths
+/// differ on macOS).
+#[test]
+fn run_heavy_without_a_section_runs_at_once() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(41),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
+    // No queue dir, no ticket: nothing was waited on.
+    assert!(!home.path().join("data/heavy").exists());
+    assert!(!home.path().join("data/heavy.waiting").exists());
+}
+
+/// `run --heavy` with `[heavy]` in the machine's fleet.toml queues on the machine-wide dir:
+/// the empty queue admits at once, the running mark names the job's pid, and its seat is
+/// taken in the lock the host reports.
+#[test]
+fn run_heavy_queues_on_the_machine_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", &cfg)
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(41),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
+    let heavy = home.path().join("data/heavy");
+    assert!(
+        heavy.join("last").is_file(),
+        "the admission stamp was written"
+    );
+    let owner = std::fs::read_to_string(heavy.join("owner")).unwrap();
+    assert!(owner.trim().parse::<u32>().is_ok(), "{owner}");
+    assert!(
+        heavy.join("running").join(owner.trim()).is_file(),
+        "the running mark names the job's pid"
+    );
+    // The admitted waiter's ticket went.
+    let waiting = std::fs::read_dir(home.path().join("data/heavy.waiting"))
+        .map(|r| r.count())
+        .unwrap_or(0);
+    assert_eq!(waiting, 0);
+}
+
+/// A `run --heavy` inside an admitted heavy job (a gate script running `cargo test` through
+/// it) runs at once. With the default ceiling no second job is ever admitted, so a nested
+/// one that queued would wait for its own parent for good.
+#[test]
+fn a_nested_run_heavy_runs_inside_its_parents_admission() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c"])
+        .arg(r#""$BIN" run --heavy -- sh -c 'exit 7'"#)
+        .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", &cfg)
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .env_remove("AGENT_FLEET_HEAVY")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the nested run --heavy queued behind its own parent");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(7));
+}
+
+/// A detached `run --heavy` inside an admitted job is refused: it would skip the queue and
+/// outlive its parent's seat, a second heavy job nothing shows.
+#[test]
+fn a_nested_run_heavy_detach_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
+    let errf = home.path().join("stderr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c"])
+        .arg(r#""$BIN" run --heavy --detach -- sleep 30"#)
+        .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", &cfg)
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .env_remove("AGENT_FLEET_HEAVY")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&errf).unwrap())
+        .spawn()
+        .unwrap();
+    // A regression that queued the nested run would hang on its own parent: fail instead.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the nested run --heavy --detach did not return");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let err = std::fs::read_to_string(&errf).unwrap();
+    assert_ne!(status.code(), Some(0), "{err}");
+    assert!(err.contains("inside a heavy job"), "{err}");
+}
+
+/// The queue dir is machine-wide, so the `[heavy]` switch is too: a named instance whose own
+/// config dir holds no fleet.toml still queues when the machine's root config sets it.
+#[test]
+fn run_heavy_reads_the_machines_root_config_for_a_named_instance() {
+    let home = tempfile::tempdir().unwrap();
+    // Write the root config to both places `directories` puts it — XDG on Linux,
+    // `~/Library/Application Support` on macOS; only the platform's own is read.
+    for cfgroot in [
+        home.path().join(".config/agent-fleet"),
+        home.path().join("Library/Application Support/agent-fleet"),
+    ] {
+        std::fs::create_dir_all(&cfgroot).unwrap();
+        std::fs::write(
+            cfgroot.join("fleet.toml"),
+            "brief = \"brief.md\"\n[heavy]\n",
+        )
+        .unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data/instances/inst"))
+        .env("AGENT_FLEET_INSTANCE", "inst")
+        .env_remove("AGENT_FLEET_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(41),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The queue sits at the machine data root — `data/` above `instances/inst`.
+    assert!(
+        home.path().join("data/heavy/last").is_file(),
+        "queued on the machine dir"
+    );
+}
+
 /// #840: an isolated test hub — an instance `agent-fleet instances` does not list and a data
 /// dir none of the listed owns, rooted somewhere provably disposable — takes
 /// `agent-fleet kill`; the caller's own real hub, a real named instance's and a squat on a

@@ -101,6 +101,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub coordinator_tick: crate::setup::TickConfig,
+    /// `[heavy]`: the machine's heavy-job queue ceiling (`setup::heavy_config`). Read only from
+    /// the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
+    /// the machine file stays a valid `FleetConfig`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub heavy: Option<crate::heavy::Config>,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
     /// `setup::registered`, which needs no valid rules.
