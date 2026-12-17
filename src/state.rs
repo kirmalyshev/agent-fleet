@@ -3080,20 +3080,51 @@ impl State {
         self.recipient(to).is_some_and(|r| self.lead_or_root(r))
     }
 
-    /// `by`'s open ask (`ask`) or blocker on `task`: a re-sent tell, or one after `agent-fleet
-    /// ask`/`block`, raises no second one (#456).
-    pub fn open_raise(&self, task: &str, by: &str, ask: bool) -> Option<&str> {
-        let on = |t: &Option<String>| t.as_deref() == Some(task);
-        if ask {
+    /// What an `ASK` (`ask`) or `BLOCKED` tell from `by` raises on its task (#456): nothing
+    /// unless [`State::tell_raises`] and [`State::tell_task`] find one; the open one an earlier
+    /// tell with the same text raised, so a re-sent tell raises no second one; else a new one.
+    /// An ask raised any other way (`agent-fleet ask`, another question) is never reused: the
+    /// tell's note would have its answerer withdraw it.
+    pub fn tell_raise(
+        &self,
+        by: &str,
+        to: &str,
+        ask: bool,
+        reference: &str,
+        said: &str,
+    ) -> TellRaise {
+        if !self.tell_raises(to) {
+            return TellRaise::NotRaised;
+        }
+        let Some(task) = self.tell_task(by, reference) else {
+            return TellRaise::NoTask;
+        };
+        let on = |t: &Option<String>| t.as_deref() == Some(task.as_str());
+        let from_tell = |c: &Option<String>| {
+            c.as_deref()
+                .and_then(|c| c.split_once(" tell to "))
+                .is_some_and(|(k, _)| k.eq_ignore_ascii_case("ASK"))
+        };
+        let found = if ask {
             self.asks
                 .iter()
-                .find(|(_, a)| matches!(a, AskState::Open(a) if a.by == by && on(&a.task)))
-                .map(|(id, _)| id.as_str())
+                .find(|(_, a)| {
+                    matches!(a, AskState::Open(a)
+                        if a.by == by && on(&a.task) && a.question == said && from_tell(&a.context))
+                })
+                .map(|(id, _)| id)
         } else {
             self.blockers
                 .iter()
-                .find(|(_, b)| b.by == by && on(&b.task))
-                .map(|(id, _)| id.as_str())
+                .find(|(_, b)| b.by == by && on(&b.task) && b.what == said)
+                .map(|(id, _)| id)
+        };
+        match found {
+            Some(id) => TellRaise::Reuse {
+                task,
+                id: id.clone(),
+            },
+            None => TellRaise::Raise { task },
         }
     }
 
@@ -3117,6 +3148,23 @@ impl State {
             _ => None,
         }
     }
+}
+
+/// [`State::tell_raise`]'s decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TellRaise {
+    /// To a plain worker: a question between agents stays a tell.
+    NotRaised,
+    /// No single task to raise it on.
+    NoTask,
+    /// This tell already raised it, open as `id`.
+    Reuse {
+        task: String,
+        id: String,
+    },
+    Raise {
+        task: String,
+    },
 }
 
 /// What an `ASK` tell carries of the ask it raised (#456): whoever answers it closes the card,
@@ -15837,8 +15885,8 @@ mod tests {
         assert_eq!(s.tell_task(me, "o/r#1"), None, "two open tasks");
     }
 
-    /// #456 (operator on I2): an ASK or BLOCKED tell raises only to the root or a lead, and
-    /// never a second time while the sender's own one is open on that task.
+    /// #456 (operator on I2, review N1/N2): an ASK or BLOCKED tell raises only to the root or a
+    /// lead, and reuses only the open one an earlier tell raised with the same text.
     #[test]
     fn a_tell_raises_to_the_root_or_a_lead_once_and_never_to_a_worker() {
         let now = Utc::now();
@@ -15865,47 +15913,124 @@ mod tests {
         assert!(!s.tell_raises("agent:h/s/peer"), "a plain worker");
         assert!(!s.tell_raises("agent:h/s/nobody"), "no role");
 
-        assert_eq!(s.open_raise("task:p/t", me, true), None);
-        let raise = |kind| from(me, kind).task("task:p/t").into_event();
-        let ask = raise(Known::AskRaised(AskRaised {
-            question: "q".into(),
-            options: Vec::new(),
-            recommendation: None,
-            context: None,
-            cause: None,
-        }));
-        let blocker = raise(Known::BlockerRaised(BlockerRaised {
-            what: "w".into(),
-            owner: None,
-            unblocks_when: None,
-            pid: None,
-            started: None,
-        }));
-        s.apply(&ask);
-        assert_eq!(s.open_raise("task:p/t", me, true), Some(ask.id.as_str()));
+        for t in ["task:p/t", "task:p/other"] {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::TaskCreated(TaskCreated {
+                        title: t.into(),
+                        url: None,
+                    }),
+                )
+                .task(t)
+                .into_event(),
+            );
+        }
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: me.into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/t")
+            .into_event(),
+        );
+        let t = "task:p/t";
+        let raise = TellRaise::Raise { task: t.into() };
+        let decide =
+            |s: &State, to: &str, ask: bool, said: &str| s.tell_raise(me, to, ask, t, said);
         assert_eq!(
-            s.open_raise("task:p/t", me, false),
-            None,
+            decide(&s, "agent:h/s/peer", true, "q"),
+            TellRaise::NotRaised,
+            "a worker"
+        );
+        assert_eq!(
+            s.tell_raise(me, COORDINATOR, true, "task:p/other", "q"),
+            raise,
+            "not my task: my one open task"
+        );
+        assert_eq!(
+            s.tell_raise("agent:h/s/idle", COORDINATOR, true, t, "q"),
+            TellRaise::NoTask
+        );
+        assert_eq!(decide(&s, COORDINATOR, true, "q"), raise);
+
+        let raised = |s: &mut State, by: &str, kind| {
+            let e = from(by, kind).task(t).into_event();
+            s.apply(&e);
+            e.id
+        };
+        let ask = |q: &str, context: Option<&str>| {
+            Known::AskRaised(AskRaised {
+                question: q.into(),
+                options: Vec::new(),
+                recommendation: None,
+                context: context.map(Into::into),
+                cause: None,
+            })
+        };
+        // An operator card from `agent-fleet ask`, same words or not, is never reused or named.
+        raised(&mut s, me, ask("q", None));
+        raised(&mut s, me, ask("q", Some("from the CLI")));
+        assert_eq!(
+            decide(&s, COORDINATOR, true, "q"),
+            raise,
+            "an operator card"
+        );
+        let by_tell = raised(&mut s, me, ask("q", Some("ASK tell to lead on o/r#1")));
+        raised(
+            &mut s,
+            "agent:h/s/peer",
+            ask("p", Some("ASK tell to lead on o/r#1")),
+        );
+        let reuse = |id: &str| TellRaise::Reuse {
+            task: t.into(),
+            id: id.into(),
+        };
+        assert_eq!(
+            decide(&s, "agent:h/s/lead", true, "q"),
+            reuse(&by_tell),
+            "re-sent"
+        );
+        assert_eq!(
+            decide(&s, "agent:h/s/impl", true, "q2"),
+            raise,
+            "another question"
+        );
+        assert_eq!(decide(&s, COORDINATOR, true, "p"), raise, "another asker's");
+        assert_eq!(
+            decide(&s, COORDINATOR, false, "q"),
+            raise,
             "an ask is no blocker"
-        );
-        assert_eq!(s.open_raise("task:p/other", me, true), None, "another task");
-        assert_eq!(
-            s.open_raise("task:p/t", "agent:h/s/peer", true),
-            None,
-            "another asker"
-        );
-        s.apply(&blocker);
-        assert_eq!(
-            s.open_raise("task:p/t", me, false),
-            Some(blocker.id.as_str())
         );
         s.apply(
             &from(me, Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }))
-                .re(&ask.id)
+                .re(&by_tell)
                 .into_event(),
         );
-        assert_eq!(s.open_raise("task:p/t", me, true), None, "withdrawn");
-        assert!(ask_note(&ask.id).contains(&format!("agent-fleet ask withdraw {}", ask.id)));
+        assert_eq!(decide(&s, COORDINATOR, true, "q"), raise, "withdrawn");
+
+        let blocker = raised(
+            &mut s,
+            me,
+            Known::BlockerRaised(BlockerRaised {
+                what: "w".into(),
+                owner: None,
+                unblocks_when: None,
+                pid: None,
+                started: None,
+            }),
+        );
+        assert_eq!(decide(&s, COORDINATOR, false, "w"), reuse(&blocker));
+        assert_eq!(
+            decide(&s, COORDINATOR, false, "w2"),
+            raise,
+            "another blocker"
+        );
+        assert!(ask_note(&blocker).contains(&format!("agent-fleet ask withdraw {blocker}")));
     }
 
     #[test]
