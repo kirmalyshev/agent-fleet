@@ -6373,34 +6373,37 @@ impl Host {
                     continue;
                 }
                 ring.tried = Some(Instant::now());
-                // A queued ring types into a pane that may have turned blocked since the snapshot,
-                // and herdr's state lags a dialog: read the screen, and never ring over one.
-                if queue {
-                    if self
+                // A queued ring types into a pane that may have turned blocked since the snapshot.
+                if queue
+                    && self
                         .panes
                         .read()
                         .running(&pane)
                         .is_none_or(|l| l.state != AgentState::Working)
-                    {
-                        continue;
+                {
+                    continue;
+                }
+                // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
+                // the screen before any ring, and never ring over one.
+                let shown = crate::stuck::screen_of(&self, &pane).await;
+                if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
+                    if ring.apply(id, Move::Block) {
+                        eprintln!(
+                            "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
+                            msg.to
+                        );
                     }
-                    let shown = crate::stuck::screen_of(&self, &pane).await;
-                    if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
-                        if ring.apply(id, Move::Block) {
-                            eprintln!(
-                                "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
-                                msg.to
-                            );
-                        }
-                        continue;
-                    }
-                    // Already on the screen (a retry after a missed check, or a lost
-                    // `msg.delivered`): acknowledge, never type it twice.
-                    if !again && shown.as_deref().is_some_and(|t| has_id(t, id)) && self.still(&key)
-                    {
-                        self.ack_seen(ring, id, key, cycle, &msg.to).await;
-                        continue;
-                    }
+                    continue;
+                }
+                // Already on the screen (a retry after a missed check, or a lost
+                // `msg.delivered`): acknowledge, never type it twice.
+                if queue
+                    && !again
+                    && shown.as_deref().is_some_and(|t| has_id(t, id))
+                    && self.still(&key)
+                {
+                    self.ack_seen(ring, id, key, cycle, &msg.to).await;
+                    continue;
                 }
                 let devin =
                     view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
@@ -9929,6 +9932,32 @@ pub(crate) mod tests {
             "typed over a dialog"
         );
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    /// #823: herdr reported `idle` with an `AskUserQuestion` dialog still up, and the ring was
+    /// typed as the human's answer.
+    #[tokio::test]
+    async fn an_idle_agent_on_a_dialog_is_not_rung_until_it_closes() {
+        const QUESTION: &str = "Which base?\n❯ 1. main\n  2. dev\n  3. Type something.\n\nEnter to select · ↑/↓ to navigate · Esc to cancel";
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "idle", "OK", 0, "claude", (QUESTION, true)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed into a dialog"
+        );
+        assert!(
+            fake.keys.lock().unwrap().is_empty(),
+            "keys sent to a dialog"
+        );
+        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        // The dialog closes: the ring is typed, once.
+        *fake.screen.lock().unwrap() = "> ".into();
+        tokio::time::sleep(RETRY_AFTER).await;
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
