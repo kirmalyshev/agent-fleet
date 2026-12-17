@@ -1244,9 +1244,9 @@ A project's fleet.toml `[slow]` sets `k` (positive and increasing; default `[1, 
 a domain-lead nor the root coordinator, the owner's host measures its age from the current `task.assigned`. Strictly past
 `k[0] x expect` it sends the owner one `SLOW` tell whose `ref` is the task id; past `k[1] x` the
 owner's lead hears, and past `k[2] x` the up root coordinator. An owner that waits on someone
-else gets no `SLOW` of its own (#456): its task is `input-required`, a blocker or ask it raised is
-open, or a PR it sent `READY` for is still open (review, verdict, merge); the lead and root rungs
-still go. Each recipient is rung at most once
+else gets no `SLOW` of its own (#456): its task is `input-required`, a blocker or ask it raised on
+this task is open, or a PR it sent `READY` for since this assignment is still open (review,
+verdict, merge) with no `changes` verdict at that sha; the lead and root rungs still go. Each recipient is rung at most once
 per assignment: only a `SLOW` tell logged since the current `task.assigned` counts, so a reassigned
 task climbs the ladder again, and a host restart does not ring twice. The
 text carries the age, the expected time and its source (`flag`, `profile p90` or `default`), the
