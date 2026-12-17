@@ -823,11 +823,11 @@ spool, so a tell spooled for days arrives expired and goes to the coordinator, n
 ## Presence (herdr)
 
 The host runs its agents in one multiplexer, the machine fleet.toml's `mux`: `herdr` (the
-default), `orca` or `tmux`. Everything below speaks herdr's vocabulary. On Orca (`src/mux.rs`) the host
+default), `orca` or `tmux`. Everything below speaks herdr's vocabulary. On Orca (`src/mux/orca.rs`) the host
 answers each method through the `orca` CLI instead, in herdr's reply shape: a pane is an Orca
 terminal (its handle), its name the `fleet:<name>` title the host gave it, and the subscribed
 events are the diffs of one poll of Orca's terminals and agents every 2 s, since Orca pushes
-none. On tmux (`src/tmux.rs`) the host answers through the `tmux` CLI on its own server
+none. On tmux (`src/mux/tmux.rs`) the host answers through the `tmux` CLI on its own server
 (`tmux -L agent-fleet-<instance> -f /dev/null`), in the session named after the fleet session: a
 workspace is a window (`@N`, marked `@fleet`; only a marked window or its panes is closed), a
 pane a pane (`%N`), its name the pane option `@fleet_name`, its agent the shallowest agent
