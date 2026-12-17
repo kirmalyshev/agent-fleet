@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use serde::Deserialize;
 
+use crate::event::{Event, Known, MsgSent};
+use crate::host::Host;
+use crate::spawn::{load_in, task_project};
 use crate::state::State;
 
 /// `[slow]` in fleet.toml.
@@ -954,6 +957,100 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
         }
     }
     out
+}
+
+/// Open tasks whose age passed their expected duration are rung `SLOW`, owner first and then
+/// up the escalation chain. The pure decision is `slow::due`; the log's `msg.sent` events are
+/// its once-per-recipient memory.
+pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
+    let cfgs: BTreeMap<String, crate::slow::Config> = host
+        .cfg
+        .checkouts_now()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(repo, dir)| {
+            let (fc, _) = load_in(&dir, host.cfg.config_dir.as_deref()).ok()?;
+            Some((task_project(&repo).to_string(), fc.slow))
+        })
+        .collect();
+    // The fleet-wide checks take the most sensitive value any repository sets.
+    let mut each = cfgs.values();
+    let first = each.next().cloned().unwrap_or_default();
+    let fleet = each.fold(first, |mut f, c| {
+        f.chain_min = f.chain_min.min(c.chain_min);
+        f.ask_min = f.ask_min.min(c.ask_min);
+        f.escalate_min = f.escalate_min.min(c.escalate_min);
+        if c.digest_time() < f.digest_time() {
+            f.digest_at = c.digest_at.clone();
+        }
+        f
+    });
+    let cfg = |project: &str| cfgs.get(project).cloned().unwrap_or_default();
+    let now = Utc::now();
+    let local = chrono::Local::now();
+    let mut due = crate::slow::due(state, events, &host.cfg.host, now, &cfg);
+    due.extend(crate::slow::chains(
+        state,
+        events,
+        &host.cfg.host,
+        now,
+        &fleet,
+    ));
+    due.extend(crate::slow::asks(
+        state,
+        events,
+        &host.cfg.host,
+        now,
+        &fleet,
+    ));
+    due.extend(crate::slow::digest_due(
+        state,
+        events,
+        &host.cfg.host,
+        now,
+        local.date_naive(),
+        local.time(),
+        &fleet,
+        &cfg,
+    ));
+    for n in due {
+        host.publish(host.presence(Known::MsgSent(MsgSent {
+            to: n.to,
+            kind: n.kind.into(),
+            reference: n.reference,
+            text: n.text,
+            closes: Vec::new(),
+            group: None,
+        })))
+        .await;
+    }
+    // #567: a stall only a person can clear raises one ask; `slow::asks` rings it next pass.
+    for step in crate::slow::escalations(state, &host.cfg.host, now, &fleet) {
+        match step {
+            crate::slow::Step::Raise {
+                cause,
+                question,
+                action,
+                ..
+            } => {
+                host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+                    question,
+                    options: Vec::new(),
+                    recommendation: Some(action),
+                    context: None,
+                    cause: Some(cause),
+                })))
+                .await;
+            }
+            crate::slow::Step::Withdraw { ask, reason } => {
+                host.publish(
+                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn { reason }))
+                        .re(ask),
+                )
+                .await;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

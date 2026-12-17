@@ -1,0 +1,1181 @@
+//! What spawn knows about each agent program: claude's readiness and folder trust, codex's
+//! start arguments, agy's log, the browser MCP filter, the startup screens that block an agent,
+//! and the quota account a profile uses. Which step runs for which kind is still chosen in
+//! `spawn.rs`, `spawn/pane.rs` and `spawn/routing.rs`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use super::{Profile, load_in, profile_env_value, screen_text};
+use crate::event::*;
+use crate::host::Host;
+use crate::mux::Mux;
+
+/// `raw` as a reversible-ish quota-account label: printable path characters stay readable,
+/// everything else percent-encodes so whitespace or separators cannot corrupt views.
+fn quota_account_label(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || "._-~/".contains(c) {
+            out.push(c);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The quota key a profile uses. Most profiles share their program's one account; a claude
+/// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
+/// configured value, so the key needs no knowledge of the target host's home directory.
+pub(crate) fn quota_kind(profile: &Profile) -> String {
+    if profile.kind == "claude"
+        && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
+        && !dir.is_empty()
+        // `Path` equality ignores a trailing slash. Only the tilde spelling: every machine
+        // must compute the same key, and an absolute home path means something on one of them.
+        && Path::new(dir) != Path::new("~/.claude")
+    {
+        return format!("claude@{}", quota_account_label(dir));
+    }
+    profile.kind.clone()
+}
+
+/// agy writes the quota failure the host acts on only to its log. Give every agy a stable
+/// host-owned log path; the file is truncated so a previous run's line cannot be mistaken for
+/// this agent's.
+pub(super) fn agy_log_arg(host: &Host, name: &str, prof: &mut Profile) -> Result<()> {
+    if prof
+        .args
+        .iter()
+        .any(|a| a == "--log-file" || a.starts_with("--log-file="))
+    {
+        bail!("agy profile already chooses --log-file");
+    }
+    let path = crate::host::agy_log_path(&host.cfg.data_dir, name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    std::fs::write(&path, "").with_context(|| format!("truncate {}", path.display()))?;
+    prof.args.push("--log-file".into());
+    prof.args.push(path.to_string_lossy().into_owned());
+    Ok(())
+}
+
+/// Kirill (#466): every coordinator session is named `coordinator`, a spawned root's too. A
+/// claude spawn at `root-coordinator` gets claude's `--name coordinator`, unless its profile
+/// already names the session.
+pub(super) fn coordinator_name_args(
+    kind: &str,
+    level: Option<Level>,
+    args: &[String],
+) -> Vec<String> {
+    let named = args
+        .iter()
+        .any(|a| a == "-n" || a == "--name" || a.starts_with("--name="));
+    if kind == "claude" && level == Some(Level::RootCoordinator) && !named {
+        vec!["--name".into(), "coordinator".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The composer line of `kind`'s input box on `screen`: the only place a brief can land.
+/// codex opens it with `›`, devin with `❭`, agy with `>` (claude is answered by
+/// `claude_ready`, never this) — it may hold our text, or none of it. A screen without
+/// one — a dialog, a spinner, the agent mid-work — is no place to re-send: agy's box is
+/// a bare `>` row — a `> text` line reads as its own submitted echo — that stays drawn
+/// while it works, so the `esc to cancel` footer refuses it; devin's `❭` stays drawn
+/// too, then holding "Guide Devin while it works" under an `(esc` spinner. An unknown
+/// kind answers to the usual `›`/`❯` pair.
+pub(super) fn input_box_shows(kind: &str, screen: &str) -> bool {
+    let tail: Vec<&str> = screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(5)
+        .collect();
+    match kind {
+        "agy" => !screen.contains("esc to cancel") && tail.iter().any(|l| l.trim() == ">"),
+        "devin" => {
+            !tail.iter().any(|l| l.contains("(esc"))
+                && tail.iter().any(|l| {
+                    l.trim_start()
+                        .strip_prefix('❭')
+                        .is_some_and(|r| !r.trim_start().starts_with("Guide Devin"))
+                })
+        }
+        _ => tail.iter().any(|l| l.trim_start().starts_with(['›', '❯'])),
+    }
+}
+
+/// How long claude may take to show its input box once herdr calls it idle or done, and how
+/// often the pane is read meanwhile.
+const CLAUDE_READY_WAIT: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 30_000 });
+const CLAUDE_READY_POLL: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
+
+/// Wait for claude's own input box (`claude_ready`). Anything else, a dialog or not, is not
+/// ready: it fails the spawn with a cause, the trust dialog's when it shows
+/// (`blocking_screen`, a label only), and the caller adds the screen.
+pub(super) async fn claude_ready_wait(sock: &Mux, pane: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + CLAUDE_READY_WAIT;
+    loop {
+        let screen = screen_text(sock, pane)
+            .await
+            .context("cannot read the screen before the brief")?;
+        if claude_ready(&screen) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "{}",
+                blocking_screen(Some("claude"), &screen).unwrap_or(
+                    "claude never showed its input prompt: the operator decides what holds it"
+                )
+            );
+        }
+        tokio::time::sleep(CLAUDE_READY_POLL).await;
+    }
+}
+
+/// Claude Code's own input box, ready for a brief: its top edge (a rule of `─`, which may carry
+/// the session's `--name` near its end, as `──── coordinator ─`), a line starting with the
+/// prompt glyph right below it, and a plain rule further down (the box's bottom edge).
+pub(crate) fn claude_ready(screen: &str) -> bool {
+    let rule = |l: &str| {
+        let t = l.trim();
+        t.chars().count() >= 10 && t.chars().all(|c| c == '─')
+    };
+    let top = |l: &str| {
+        let t = l.trim();
+        t.starts_with(&"─".repeat(10)) && t.ends_with('─')
+    };
+    let lines: Vec<&str> = screen.lines().collect();
+    (1..lines.len()).any(|i| {
+        top(lines[i - 1])
+            && lines[i].trim_start().starts_with(['❯', '>'])
+            && lines[i + 1..].iter().any(|l| rule(l))
+    })
+}
+
+/// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
+/// worktree never is: the brief would land on the dialog. Trust the worktree for this run only;
+/// an inline table keys the path whole, where a dotted `-c` key splits it at its dots. The table
+/// replaces codex's own `projects` for the run, so the path is keyed as given and as resolved:
+/// codex looks up its cwd, which is the real path when the given one runs through a symlink.
+/// An outdated codex also asks to update before its prompt, and the brief would wait on that
+/// dialog until the spawn times out: the check is off for the run.
+pub(super) fn codex_start_args(worktree: &str) -> [String; 4] {
+    let keys: BTreeSet<String> = [worktree.to_string(), crate::scan::real(worktree)].into();
+    let table: Vec<String> = keys
+        .into_iter()
+        .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
+        .collect();
+    [
+        "-c".into(),
+        format!("projects={{{}}}", table.join(",")),
+        "-c".into(),
+        "check_for_update_on_startup=false".into(),
+    ]
+}
+
+pub(super) fn browser_on() -> bool {
+    true
+}
+
+/// An MCP server whose name, command, args or url holds one of these (any case) is a browser.
+const BROWSER_MCP: &[&str] = &[
+    "chrome-devtools",
+    "claude-in-chrome",
+    "playwright",
+    "puppeteer",
+    "browser",
+    // Codex's computer-use REPL: its stated use is driving the operator's Chrome.
+    "node_repl",
+    "cua_node",
+];
+
+/// What the brief says when `browser_launch` turned the browser tools off.
+pub(super) const BROWSER_OFF_NOTE: &str = "browser tools: off (profile)";
+
+/// Whether the MCP server `name` with the config `spec` (claude's JSON or codex's TOML, as
+/// JSON) is a browser server: its name, or any string in its spec, names one.
+fn is_browser_server(name: &str, spec: &Value) -> bool {
+    fn strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.to_lowercase()),
+            Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+            _ => {}
+        }
+    }
+    let mut hay = vec![name.to_lowercase()];
+    for k in ["command", "args", "url"] {
+        strings(&spec[k], &mut hay);
+    }
+    hay.iter()
+        .any(|h| BROWSER_MCP.iter().any(|b| h.contains(b)))
+}
+
+/// The config file `kind` reads its MCP servers from, as the pane will see it: claude's
+/// `$CLAUDE_CONFIG_DIR/.claude.json` and codex's `$CODEX_HOME/config.toml`, each variable
+/// counted only when the profile does not unset it, else `~/.claude.json` and
+/// `~/.codex/config.toml`. `None` for a program the host cannot filter.
+pub(super) fn agent_config(
+    kind: &str,
+    unset_env: &[String],
+    profile_env: &BTreeMap<String, String>,
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let dir =
+        |var: &str| profile_env_value(profile_env, unset_env, home, var, &env).map(PathBuf::from);
+    match kind {
+        "claude" => Some(
+            dir("CLAUDE_CONFIG_DIR")
+                .unwrap_or_else(|| home.to_path_buf())
+                .join(".claude.json"),
+        ),
+        "codex" => Some(
+            dir("CODEX_HOME")
+                .unwrap_or_else(|| home.join(".codex"))
+                .join("config.toml"),
+        ),
+        _ => None,
+    }
+}
+
+/// Whether Claude Code reading `config` (its `.claude.json`) starts in a worktree of the checkout
+/// `dir` without asking "Is this a project you trust?": `dir` itself is trusted there
+/// (`hasTrustDialogAccepted`), under the path given or its real one. Claude takes the main
+/// checkout by its exact key only; a trusted folder above it counts for the checkout's own
+/// tree, never for a worktree elsewhere (Claude Code 2.1.346, #489). A worktree under a trusted
+/// folder of its own is trusted too, which this does not see: it may call such a repository
+/// untrusted, never the reverse. A missing or unreadable config trusts nothing.
+pub(crate) fn claude_trusts(config: &Path, dir: &Path) -> bool {
+    let Some(v) = std::fs::read_to_string(config)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    else {
+        return false;
+    };
+    let real = std::fs::canonicalize(dir).ok();
+    [Some(dir), real.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
+}
+
+/// Whether Claude Code reading `config` starts in the worktree `wt` of `checkout` without asking
+/// "Is this a project you trust?" (#489): the checkout's own key is trusted, or `wt` or a folder
+/// above it is (raw or real path; Claude Code 2.1.346 walks up from its working directory).
+/// `None` when the config cannot be read: nothing is known, and the screen stays the guard.
+pub(crate) fn claude_trusts_tree(config: &Path, checkout: &Path, wt: &Path) -> Option<bool> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    let trusted = |d: &Path| {
+        let real = std::fs::canonicalize(d).ok();
+        [Some(d), real.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
+    };
+    Some(trusted(checkout) || wt.ancestors().any(trusted))
+}
+
+/// The repositories of `checkouts` (slug → checkout) that Claude Code would ask to trust for one
+/// of the repository's claude review profiles (a profile some profile names as its `review`),
+/// each read with the config its pane sees (`agent_config`). `host.health` reports them so no
+/// claude reviewer is placed there (#487). Another claude profile's trust does not refuse a
+/// reviewer it would not concern, and a fleet.toml that does not load is listed: nothing proves
+/// Claude would not ask there (#489).
+pub(crate) fn claude_untrusted(
+    checkouts: &BTreeMap<String, PathBuf>,
+    machine: Option<&Path>,
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<String> {
+    checkouts
+        .iter()
+        .filter(|(_, dir)| {
+            let Ok((cfg, _)) = load_in(dir, machine) else {
+                return true;
+            };
+            let reviewers: BTreeSet<&str> = cfg
+                .profiles
+                .values()
+                .filter_map(|p| p.review.as_deref())
+                .collect();
+            cfg.profiles
+                .iter()
+                .filter(|(name, p)| p.kind == "claude" && reviewers.contains(name.as_str()))
+                .any(|(_, p)| {
+                    agent_config("claude", &p.unset_env, &p.env, home, &env)
+                        .is_some_and(|c| !claude_trusts(&c, dir))
+                })
+        })
+        .map(|(slug, _)| slug.clone())
+        .collect()
+}
+
+/// Profile arguments that would undo `browser_off_args`: claude's MCP and Chrome switches, a
+/// codex `-c mcp_servers.…` override.
+pub(super) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
+    let flag = |a: &str, f: &str| a == f || a.starts_with(&format!("{f}="));
+    args.iter()
+        .find(|a| match kind {
+            "claude" => [
+                "--mcp-config",
+                "--strict-mcp-config",
+                "--chrome",
+                "--no-chrome",
+            ]
+            .iter()
+            .any(|f| flag(a, f)),
+            "codex" => a.contains("mcp_servers"),
+            _ => false,
+        })
+        .map(String::as_str)
+}
+
+/// A profile without `browser`: drop its program's browser tools for this run (`config` from
+/// `agent_config`) and return the brief's note.
+pub(super) fn browser_launch(
+    prof: &mut Profile,
+    config: &Path,
+    wt: &str,
+    scratch: &Path,
+) -> Result<&'static str> {
+    let args = browser_off_args(&prof.kind, config, wt, scratch)?;
+    prof.args.extend(args);
+    Ok(BROWSER_OFF_NOTE)
+}
+
+/// The arguments that start `kind` (claude or codex) without its browser tools, given the
+/// `config` file it reads its servers from; a missing file has none.
+/// claude: the servers of its user scope and of `wt`'s local scope (local wins a name), browser
+/// ones dropped, written to `scratch/mcp.json` (mode 0600: env holds tokens) and loaded alone.
+/// A checkout's `.mcp.json` is not carried over: claude asks before running those, and
+/// `--mcp-config` would skip the ask. Plugin servers do not load under `--strict-mcp-config`
+/// either.
+/// codex: `enabled=false` for each browser server.
+/// The dropped servers are logged by name.
+fn browser_off_args(kind: &str, config: &Path, wt: &str, scratch: &Path) -> Result<Vec<String>> {
+    let text = match std::fs::read_to_string(config) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", config.display())),
+    };
+    let parse = || format!("parse {}", config.display());
+    let log = |dropped: &[String]| {
+        if !dropped.is_empty() {
+            eprintln!(
+                "agent-fleet host: {kind} starts without browser MCP servers: {}",
+                dropped.join(", ")
+            );
+        }
+    };
+    match kind {
+        "claude" => {
+            let cfg: Value = match text {
+                Some(s) => serde_json::from_str(&s).with_context(parse)?,
+                None => json!({}),
+            };
+            let mut all = serde_json::Map::new();
+            for scope in [&cfg["mcpServers"], &cfg["projects"][wt]["mcpServers"]] {
+                for (n, v) in scope.as_object().into_iter().flatten() {
+                    all.insert(n.clone(), v.clone());
+                }
+            }
+            let (dropped, kept): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|(n, v)| is_browser_server(n, v));
+            log(&dropped.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+            let kept: serde_json::Map<String, Value> = kept.into_iter().collect();
+            std::fs::create_dir_all(scratch)
+                .with_context(|| format!("create {}", scratch.display()))?;
+            let file = scratch.join("mcp.json");
+            // A file left by an earlier run keeps its mode on open: start from none.
+            let _ = std::fs::remove_file(&file);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            std::io::Write::write_all(
+                &mut opts
+                    .open(&file)
+                    .with_context(|| format!("create {}", file.display()))?,
+                json!({ "mcpServers": kept }).to_string().as_bytes(),
+            )
+            .with_context(|| format!("write {}", file.display()))?;
+            Ok(vec![
+                "--no-chrome".into(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                file.to_string_lossy().into_owned(),
+            ])
+        }
+        "codex" => {
+            let cfg: toml::Table = match text {
+                Some(s) => toml::from_str(&s).with_context(parse)?,
+                None => toml::Table::new(),
+            };
+            let mut dropped = Vec::new();
+            for (n, v) in cfg
+                .get("mcp_servers")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flatten()
+            {
+                if is_browser_server(n, &serde_json::to_value(v)?) {
+                    dropped.push(n.clone());
+                }
+            }
+            // codex splits a `-c` key at every dot and reads no quotes in it, so only a bare
+            // name can be switched off by key.
+            if let Some(n) = dropped.iter().find(|n| {
+                !n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }) {
+                bail!(
+                    "browser MCP server {n:?} in {}: codex's -c cannot name it; rename it to letters, digits, _ and -, or set browser = true",
+                    config.display()
+                );
+            }
+            log(&dropped);
+            Ok(dropped
+                .iter()
+                .flat_map(|n| ["-c".into(), format!("mcp_servers.{n}.enabled=false")])
+                .collect())
+        }
+        _ => bail!("no browser filter for {kind}"),
+    }
+}
+
+/// Why codex's unreviewed-hook startup screen blocks an agent (#368).
+pub(crate) const HOOK_REVIEW_CAUSE: &str = "codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or remove the hook)";
+
+/// Why Claude Code's folder-trust dialog holds an agent (#487): trusting a folder is the
+/// operator's decision, never the fleet's.
+pub(crate) const CLAUDE_TRUST_CAUSE: &str = "claude asks whether to trust this folder: the operator decides (start claude once in a worktree of the repository on this host and accept 'Yes, I trust this folder and its repository'), the fleet never answers";
+
+/// Why codex's "Approaching rate limits" model-switch picker holds an agent (#385).
+pub(crate) const SWITCH_PICKER_CAUSE: &str = "codex asks to switch models before its rate limit";
+
+/// Startup screens that hold an agent before its brief: for each entry, the program it shows
+/// in, and every phrase set must show together on one of the screen's last lines (case
+/// ignored); its cause names who must act. Answering one is a security decision for the
+/// operator: the fleet never types into it — no brief, no `t`, no Enter. Claude's trust dialog
+/// is matched by its layout instead (`claude_trust_dialog`).
+const BLOCKING_SCREENS: &[(&str, &[&[&str]], &str)] = &[
+    (
+        "codex",
+        &[
+            &["⚠", "hook", "review before"],
+            &["t trust all", "enter review"],
+        ],
+        HOOK_REVIEW_CAUSE,
+    ),
+    // codex 0.172's first startup dialog for a new or changed hook.
+    (
+        "codex",
+        &[
+            &["hooks need review"],
+            &["trust all and continue"],
+            &["continue without trusting"],
+        ],
+        HOOK_REVIEW_CAUSE,
+    ),
+];
+
+/// The cause of a known blocking startup screen on a `kind` agent's `screen`, if one shows.
+/// Each screen is one program's: another program's pane quoting the words is never one.
+pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'static str> {
+    let kind = kind?;
+    let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
+    // Claude draws its trust dialog from the top of a fresh pane: on a tall one it sits above
+    // a run of blank rows, so the whole pane is read, the dialog anchored to its layout.
+    if kind == "claude" {
+        return claude_trust_dialog(&lines).then_some(CLAUDE_TRUST_CAUSE);
+    }
+    let tail = &lines[lines.len().saturating_sub(15)..];
+    if kind == "codex" && switch_picker(tail) {
+        return Some(SWITCH_PICKER_CAUSE);
+    }
+    BLOCKING_SCREENS
+        .iter()
+        .find(|(k, sets, _)| {
+            *k == kind
+                && sets
+                    .iter()
+                    .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
+        })
+        .map(|(_, _, cause)| *cause)
+}
+
+/// Claude Code 2.1's folder-trust dialog (#487), in any of its forms: its labels change with
+/// the folder (a plain folder, a folder in a repository, a list of worktrees, settings that
+/// grant permissions or hooks), so it is matched by its shape. A "yes" and a "no" option, each a
+/// line of its own starting `yes, ` / `no, ` after the cursor and an optional `N. `; a line
+/// naming trust; and the dialog's own `Accessing workspace:` title or `enter to confirm` footer
+/// alone on a line. A brief or prose quoting the options lacks the title and footer.
+fn claude_trust_dialog(lines: &[String]) -> bool {
+    let options: Vec<&str> = lines
+        .iter()
+        .map(|l| {
+            let l = l.trim().trim_start_matches(['❯', '>']).trim_start();
+            match l.split_once(". ") {
+                Some((n, rest)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => rest,
+                _ => l,
+            }
+        })
+        .collect();
+    let option = |label: &str| options.iter().any(|o| o.starts_with(label));
+    let frame = lines.iter().any(|l| {
+        let l = l.trim();
+        l == "accessing workspace:" || l.starts_with("enter to confirm")
+    });
+    frame && lines.iter().any(|l| l.contains("trust")) && option("yes, ") && option("no, ")
+}
+
+/// codex 0.172's pre-limit model-switch picker (#385), a blocking screen too: its title alone on
+/// a line, then a numbered `Keep current model` option. It shows mid-run as well, on an agent
+/// that worked, so it is anchored to its layout: a worker's prose naming it, wrapped or not,
+/// is no picker. The watch reads it as quota (`stuck::check`), not a permission wait.
+fn switch_picker(tail: &[String]) -> bool {
+    let mut lines = tail.iter().map(|l| l.trim_start_matches(['›', '>']).trim());
+    lines.any(|l| l == "approaching rate limits")
+        && lines.any(|l| {
+            l.split_once(". ").is_some_and(|(n, rest)| {
+                !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && rest.starts_with("keep current model")
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spawn::tests::{
+        CFG, CLAUDE_TRUST, HOOK_REVIEW, HOOKS_DIALOG, READY_BOX, SWITCH_PICKER, cfg, codex_pane,
+        host_at,
+    };
+
+    #[test]
+    fn browser_servers_are_the_ones_named_or_run_as_a_browser() {
+        let servers = json!({
+            "chrome-devtools": { "command": "npx", "args": ["chrome-devtools-mcp@1"] },
+            "posthog": { "command": "npx", "args": ["-y", "mcp-remote"] },
+            "pdf": { "command": "pdf-mcp" },
+            "web": { "command": "npx", "args": ["@playwright/mcp"] },
+            "remote": { "type": "http", "url": "https://x.example/Puppeteer" },
+            "node_repl": { "command": "/opt/codex/cua_node/bin/node_repl" },
+            "repl": { "command": "/opt/codex/cua_node/bin/repl" },
+            "gooseworks": { "type": "http", "url": "https://mcp.x.example/mcp" },
+        });
+        let kept: Vec<&String> = servers
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(n, v)| !is_browser_server(n, v))
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(kept, ["gooseworks", "pdf", "posthog"]);
+    }
+
+    /// A home with a `~/.claude.json` and a `~/.codex/config.toml` that each name a browser
+    /// server among others.
+    fn browser_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            json!({
+                "mcpServers": {
+                    "chrome-devtools": { "command": "npx", "args": ["chrome-devtools-mcp"] },
+                    "posthog": { "command": "npx", "env": { "T": "secret" } },
+                },
+                "projects": {
+                    "/wt": { "mcpServers": {
+                        "pdf": { "command": "pdf-mcp" },
+                        "pw": { "command": "playwright-mcp" },
+                    } },
+                    "/other": { "mcpServers": { "elsewhere": { "command": "x" } } },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        std::fs::write(
+            home.path().join(".codex/config.toml"),
+            "model = \"m\"\n[mcp_servers.posthog]\ncommand = \"npx\"\n\
+             [mcp_servers.chrome-devtools]\ncommand = \"npx\"\nargs = [\"chrome-devtools-mcp\"]\n\
+             [mcp_servers.my-browser]\nurl = \"http://x\"\n",
+        )
+        .unwrap();
+        home
+    }
+
+    fn claude_cfg(home: &tempfile::TempDir) -> PathBuf {
+        agent_config("claude", &[], &BTreeMap::new(), home.path(), |_| None).unwrap()
+    }
+
+    fn codex_cfg(home: &tempfile::TempDir) -> PathBuf {
+        agent_config("codex", &[], &BTreeMap::new(), home.path(), |_| None).unwrap()
+    }
+
+    #[test]
+    fn claude_without_browser_gets_a_strict_mcp_config_without_browser_servers() {
+        let home = browser_home();
+        let scratch = home.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let file = scratch.join("mcp.json");
+        std::fs::write(&file, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
+        assert_eq!(
+            args,
+            [
+                "--no-chrome",
+                "--strict-mcp-config",
+                "--mcp-config",
+                file.to_str().unwrap()
+            ]
+        );
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let names: Vec<&String> = written["mcpServers"].as_object().unwrap().keys().collect();
+        assert_eq!(
+            names,
+            ["pdf", "posthog"],
+            "user and the tree's local scope, no browser"
+        );
+        assert_eq!(written["mcpServers"]["posthog"]["env"]["T"], "secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "the file holds the servers' secrets, even rewritten"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_server_overrides_the_user_one_of_its_name_before_the_filter() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            json!({
+                "mcpServers": {
+                    "web": { "command": "web-search" },
+                    "db": { "command": "db-user" },
+                },
+                "projects": { "/wt": { "mcpServers": {
+                    "web": { "command": "npx", "args": ["@playwright/mcp"] },
+                    "db": { "command": "db-local" },
+                } } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let scratch = home.path().join("s");
+        browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            written,
+            json!({ "mcpServers": { "db": { "command": "db-local" } } }),
+            "the local browser `web` replaces the user one and is dropped with it"
+        );
+    }
+
+    #[test]
+    fn claude_without_any_config_still_starts_strict_and_without_chrome() {
+        let home = tempfile::tempdir().unwrap();
+        let scratch = home.path().join("scratch");
+        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
+        assert_eq!(args[..2], ["--no-chrome", "--strict-mcp-config"]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(written, json!({ "mcpServers": {} }));
+    }
+
+    #[test]
+    fn a_broken_config_fails_the_spawn_rather_than_dropping_every_server() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".claude.json"), "{ not json").unwrap();
+        let e = browser_off_args("claude", &claude_cfg(&home), "/wt", &home.path().join("s"))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains(".claude.json"), "{e:#}");
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        std::fs::write(home.path().join(".codex/config.toml"), "[[").unwrap();
+        let e = browser_off_args("codex", &codex_cfg(&home), "/wt", &home.path().join("s"))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("config.toml"), "{e:#}");
+    }
+
+    #[test]
+    fn codex_without_browser_disables_each_browser_server() {
+        let home = browser_home();
+        let config = codex_cfg(&home);
+        let args = browser_off_args("codex", &config, "/wt", &home.path().join("s")).unwrap();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "mcp_servers.chrome-devtools.enabled=false",
+                "-c",
+                "mcp_servers.my-browser.enabled=false",
+            ]
+        );
+        let toml = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, toml.replace("my-browser", "\"my.browser\"")).unwrap();
+        let e = browser_off_args("codex", &config, "/wt", &home.path().join("s")).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("\"my.browser\"") && format!("{e:#}").contains("rename"),
+            "a dotted name would split codex's -c key: {e:#}"
+        );
+    }
+
+    #[test]
+    fn a_launch_without_browser_extends_the_args_and_returns_the_note() {
+        let home = browser_home();
+        let base = cfg(CFG).unwrap().profiles["devin"].clone();
+        for (kind, config) in [("claude", claude_cfg(&home)), ("codex", codex_cfg(&home))] {
+            let mut off = Profile {
+                kind: kind.into(),
+                ..base.clone()
+            };
+            let before = off.args.len();
+            let note = browser_launch(&mut off, &config, "/wt", &home.path().join("s")).unwrap();
+            assert_eq!(note, BROWSER_OFF_NOTE);
+            assert!(off.args.len() > before, "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_config_dirs_follow_the_env_the_pane_keeps() {
+        let home = Path::new("/h");
+        let env = |v: &str| match v {
+            "CLAUDE_CONFIG_DIR" => Some("/cc".into()),
+            "CODEX_HOME" => Some("/cx".into()),
+            _ => None,
+        };
+        assert_eq!(
+            agent_config("claude", &[], &BTreeMap::new(), home, env),
+            Some(PathBuf::from("/cc/.claude.json"))
+        );
+        assert_eq!(
+            agent_config("codex", &[], &BTreeMap::new(), home, env),
+            Some(PathBuf::from("/cx/config.toml"))
+        );
+        let unset = ["CLAUDE_CONFIG_DIR".to_string(), "CODEX_HOME".to_string()];
+        assert_eq!(
+            agent_config("claude", &unset, &BTreeMap::new(), home, env),
+            Some(PathBuf::from("/h/.claude.json")),
+            "a profile that unsets the variable starts from the stock config"
+        );
+        assert_eq!(
+            agent_config("codex", &unset, &BTreeMap::new(), home, env),
+            Some(PathBuf::from("/h/.codex/config.toml"))
+        );
+        assert_eq!(agent_config("agy", &[], &BTreeMap::new(), home, env), None);
+        let profile = [("CLAUDE_CONFIG_DIR".to_string(), "~/work-claude".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            agent_config("claude", &[], &profile, home, env),
+            Some(PathBuf::from("/h/work-claude/.claude.json")),
+            "the profile's exported config dir is the one the pane reads"
+        );
+    }
+
+    #[test]
+    fn agy_gets_a_host_owned_per_agent_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("sock"), false);
+        let mut prof = Profile {
+            kind: "agy".into(),
+            args: Vec::new(),
+            unset_env: Vec::new(),
+            env: BTreeMap::new(),
+            prefix: String::new(),
+            cap: None,
+            fallback: None,
+            on_quota: None,
+            handoff_min: None,
+            host: None,
+            browser: false,
+            review: None,
+        };
+        agy_log_arg(&host, "ag-7", &mut prof).unwrap();
+        assert_eq!(prof.args[0], "--log-file");
+        let path = PathBuf::from(&prof.args[1]);
+        assert!(path.starts_with(dir.path().join("agy")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        std::fs::write(&path, "old").unwrap();
+        let mut next = Profile {
+            kind: "agy".into(),
+            args: Vec::new(),
+            unset_env: Vec::new(),
+            env: BTreeMap::new(),
+            prefix: String::new(),
+            cap: None,
+            fallback: None,
+            on_quota: None,
+            handoff_min: None,
+            host: None,
+            browser: false,
+            review: None,
+        };
+        agy_log_arg(&host, "ag-7", &mut next).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "",
+            "each spawn truncates the run's log"
+        );
+        let mut custom = Profile {
+            args: vec!["--log-file".into(), "/chosen.log".into()],
+            ..prof
+        };
+        assert!(agy_log_arg(&host, "ag-8", &mut custom).is_err());
+        let src = CFG.replace(
+            "[profiles.devin]",
+            "[profiles.devin]\nargs = [\"--log-file\", \"x\"]",
+        );
+        assert!(
+            cfg(&src).is_ok(),
+            "another kind may use an unrelated args list"
+        );
+        let agy_src = r#"
+session = "s"
+brief = "b.md"
+[profiles.agy]
+kind = "agy"
+args = ["--log-file", "x"]
+prefix = "ag-"
+[[rules]]
+profile = "agy"
+"#;
+        let e = cfg(agy_src).unwrap_err().to_string();
+        assert!(e.contains("may not choose agy's --log-file"), "{e}");
+    }
+
+    #[test]
+    fn a_claude_profile_env_names_its_own_quota_account() {
+        let src = CFG.replacen(
+            "unset_env = [\"X\"]",
+            "env = { CLAUDE_CONFIG_DIR = \"~/.claude-work\" }",
+            1,
+        );
+        let c = cfg(&src).unwrap();
+        assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude@~/.claude-work");
+        assert_eq!(quota_kind(&c.profiles["devin"]), "devin");
+
+        for stock in ["~/.claude", "~/.claude/"] {
+            let c = cfg(&src.replacen("~/.claude-work", stock, 1)).unwrap();
+            assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude", "{stock}");
+        }
+    }
+
+    /// #489: the executing host's check before a claude starts: the checkout's own key, or the
+    /// worktree or a folder above it; a trusted folder above the checkout only is not enough,
+    /// and an unreadable config decides nothing.
+    #[test]
+    fn a_claude_spawn_is_trusted_by_its_checkout_key_or_a_folder_over_its_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let (co, wt) = (t.path().join("src/repo"), t.path().join("trees/repo-7"));
+        std::fs::create_dir_all(&co).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        let cfg = t.path().join(".claude.json");
+        let trust = |dirs: &[&Path]| {
+            let projects: serde_json::Map<String, Value> = dirs
+                .iter()
+                .map(|d| {
+                    (
+                        d.to_string_lossy().into_owned(),
+                        json!({ "hasTrustDialogAccepted": true }),
+                    )
+                })
+                .collect();
+            std::fs::write(&cfg, json!({ "projects": projects }).to_string()).unwrap();
+        };
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), None, "no config");
+        trust(&[]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(false));
+        trust(&[&t.path().join("src")]);
+        assert_eq!(
+            claude_trusts_tree(&cfg, &co, &wt),
+            Some(false),
+            "a folder above the checkout only"
+        );
+        trust(&[&co]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+        trust(&[&t.path().join("trees")]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+    }
+
+    /// #487, #489: the repositories `host.health` reports Claude Code would ask to trust: a
+    /// checkout not trusted under its own key, in the config the repo's claude profile reads. A
+    /// trusted folder above the checkout does not count: Claude walks up from the worktree, and
+    /// takes the main checkout only by its exact key (checked against Claude Code 2.1.346).
+    #[test]
+    fn claude_untrusted_lists_the_checkouts_claude_would_ask_about() {
+        let t = tempfile::tempdir().unwrap();
+        let (home, other) = (t.path().join("home"), t.path().join("cfgdir"));
+        let fleet = |dir: &Path, profile: &str| {
+            std::fs::create_dir_all(dir.join(".agent-fleet")).unwrap();
+            std::fs::write(
+                dir.join(".agent-fleet/fleet.toml"),
+                format!(
+                    "session = \"s\"\nbrief = \"b.md\"\n[profiles.w]\nkind = \"devin\"\nreview = \"p\"\n{profile}[[rules]]\nprofile = \"w\"\n"
+                ),
+            )
+            .unwrap();
+            dir.to_path_buf()
+        };
+        let stock = "[profiles.p]\nkind = \"claude\"\nunset_env = [\"CLAUDE_CONFIG_DIR\"]\n";
+        let co = |n: &str| t.path().join("projects").join(n);
+        // `o/real` is reached through a symlink.
+        std::fs::create_dir_all(t.path().join("disk/real")).unwrap();
+        std::fs::create_dir_all(co("")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("disk/real"), co("real")).unwrap();
+        let checkouts = BTreeMap::from([
+            ("o/parent".to_string(), fleet(&co("parent"), stock)),
+            ("o/exact".to_string(), fleet(&co("exact"), stock)),
+            ("o/real".to_string(), fleet(&co("real"), stock)),
+            (
+                "o/asks".to_string(),
+                fleet(&t.path().join("else/asks"), stock),
+            ),
+            (
+                "o/declined".to_string(),
+                fleet(&t.path().join("else/declined"), stock),
+            ),
+            (
+                "o/devin".to_string(),
+                fleet(
+                    &t.path().join("else/devin"),
+                    "[profiles.p]\nkind = \"devin\"\n",
+                ),
+            ),
+            (
+                "o/cfgdir".to_string(),
+                fleet(&co("cfgdir"), "[profiles.p]\nkind = \"claude\"\n"),
+            ),
+            // An untrusted claude profile no profile reviews with: no reviewer it concerns.
+            (
+                "o/notreview".to_string(),
+                fleet(
+                    &t.path().join("else/notreview"),
+                    "[profiles.p]\nkind = \"devin\"\n[profiles.c]\nkind = \"claude\"\n",
+                ),
+            ),
+            // A fleet.toml that does not load proves nothing: listed.
+            ("o/broken".to_string(), {
+                let d = t.path().join("else/broken/.agent-fleet");
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("fleet.toml"), "not = [toml").unwrap();
+                t.path().join("else/broken")
+            }),
+        ]);
+        let trust = |cfg: &Path, dirs: &[(PathBuf, bool)]| {
+            let projects: serde_json::Map<String, Value> = dirs
+                .iter()
+                .map(|(d, ok)| {
+                    (
+                        d.to_string_lossy().into_owned(),
+                        json!({ "hasTrustDialogAccepted": ok }),
+                    )
+                })
+                .collect();
+            std::fs::create_dir_all(cfg).unwrap();
+            std::fs::write(
+                cfg.join(".claude.json"),
+                json!({ "projects": projects }).to_string(),
+            )
+            .unwrap();
+        };
+        trust(
+            &home,
+            &[
+                (t.path().join("projects"), true),
+                (co("exact"), true),
+                // Claude keys a checkout reached through a symlink by its real path.
+                (std::fs::canonicalize(co("real")).unwrap(), true),
+                (t.path().join("else/declined"), false),
+            ],
+        );
+        trust(&other, &[]);
+        let env = |v: &str| (v == "CLAUDE_CONFIG_DIR").then(|| other.clone().into_os_string());
+        assert_eq!(
+            claude_untrusted(&checkouts, None, &home, env),
+            ["o/asks", "o/broken", "o/cfgdir", "o/declined", "o/parent"],
+            "exact, real: trusted under their own key; parent: only a folder above it is; devin: \
+             no claude profile; cfgdir: its pane reads $CLAUDE_CONFIG_DIR, which trusts nothing; \
+             notreview: its claude profile reviews nothing; broken: its fleet.toml does not load"
+        );
+        // A home with no config at all: claude asks wherever a claude reviewer would run.
+        let bare = t.path().join("bare");
+        assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 7);
+    }
+
+    #[test]
+    fn claudes_folder_trust_dialog_is_a_blocked_cause_for_the_operator() {
+        assert_eq!(
+            blocking_screen(Some("claude"), CLAUDE_TRUST),
+            Some(CLAUDE_TRUST_CAUSE)
+        );
+        // Another program's pane quoting it is prose; one phrase alone is no dialog.
+        assert_eq!(blocking_screen(Some("codex"), CLAUDE_TRUST), None);
+        assert_eq!(blocking_screen(None, CLAUDE_TRUST), None);
+        let half = "  the dialog says: Yes, I trust this folder\n❯ \n";
+        assert_eq!(blocking_screen(Some("claude"), half), None);
+        // A tall pane: Claude draws from the top, blank rows below. The whole pane is read.
+        let tall = format!("{CLAUDE_TRUST}{}", "\n".repeat(40));
+        assert_eq!(
+            blocking_screen(Some("claude"), &tall),
+            Some(CLAUDE_TRUST_CAUSE)
+        );
+        // Its other forms in Claude Code 2.1: a folder in a repository, numbered options, and
+        // the list of worktrees.
+        for (yes, no) in [
+            (
+                "❯ 1. Yes, I trust this folder and its repository",
+                "  2. No, exit",
+            ),
+            (
+                "  Yes, I trust this folder",
+                "❯ No, continue without trusting the repository",
+            ),
+            (
+                "❯ Yes, trust every listed worktree",
+                "  No, exit Claude Code",
+            ),
+            // Its "no" changes with what the folder's settings grant.
+            (
+                "  1. Yes, I trust this folder and its repository",
+                "❯ 2. No, continue without these permissions",
+            ),
+            (
+                "  Yes, I trust this folder",
+                "❯ No, continue without this folder's plugins and agent hooks",
+            ),
+        ] {
+            let screen = format!(" Accessing workspace:\n\n {yes}\n {no}\n\n enter to confirm\n");
+            assert_eq!(
+                blocking_screen(Some("claude"), &screen),
+                Some(CLAUDE_TRUST_CAUSE),
+                "{screen}"
+            );
+        }
+        // The title or the footer alone frames it; another yes/no select is no trust dialog.
+        let opts = " ❯ 1. Yes, I trust this folder\n   2. No, exit\n";
+        for frame in [
+            " Accessing workspace:\n",
+            " enter to confirm · esc to cancel\n",
+        ] {
+            let screen = format!("{frame}{opts}");
+            assert_eq!(
+                blocking_screen(Some("claude"), &screen),
+                Some(CLAUDE_TRUST_CAUSE),
+                "{screen}"
+            );
+        }
+        let select = " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n";
+        assert_eq!(blocking_screen(Some("claude"), select), None);
+        // A brief quoting the options as a numbered list, echoed with its lines: no title, no
+        // footer, so no dialog.
+        let listed =
+            "> Claude shows:\n  1. Yes, I trust this folder and its repository\n  2. No, exit\n";
+        assert_eq!(blocking_screen(Some("claude"), listed), None);
+        // A brief quoting both options is prose: neither stands alone on its line.
+        let quoted = "fix #487: the dialog shows ❯ No, exit / Yes, I trust this folder\nit offers \"Yes, I trust this folder\" and \"No, exit\"\n";
+        assert_eq!(blocking_screen(Some("claude"), quoted), None);
+    }
+
+    #[test]
+    fn only_a_known_startup_screen_blocks() {
+        let codex = Some("codex");
+        assert_eq!(blocking_screen(codex, HOOK_REVIEW), Some(HOOK_REVIEW_CAUSE));
+        assert_eq!(
+            blocking_screen(codex, HOOKS_DIALOG),
+            Some(HOOK_REVIEW_CAUSE)
+        );
+        assert_eq!(blocking_screen(Some("claude"), HOOKS_DIALOG), None);
+        // Only codex shows it: another program's pane quoting the words is prose.
+        assert_eq!(blocking_screen(Some("claude"), HOOK_REVIEW), None);
+        assert_eq!(blocking_screen(None, HOOK_REVIEW), None);
+        // The words scattered over prose lines are no screen.
+        let prose = "  A hook can wait for review before it runs;\n  do not trust all of them.\n";
+        assert_eq!(blocking_screen(codex, prose), None);
+        let prompt = "╭──────────────────────────────╮\n│ >_ OpenAI Codex (v0.172.0) │\n╰──────────────────────────────╯\n\n  Tip: trust all your tests\n\n› Explain this codebase\n\n  ? for shortcuts                100% context left\n";
+        assert_eq!(blocking_screen(codex, prompt), None);
+        assert_eq!(blocking_screen(codex, ""), None);
+    }
+
+    /// #487: claude is ready only when its own input box shows; a dialog, a blank or any other
+    /// screen is not, whatever its wording.
+    #[test]
+    fn claude_is_ready_only_at_its_own_input_box() {
+        assert!(claude_ready(READY_BOX));
+        // A session started with `--name` (the root coordinator's) shows it in the top edge,
+        // as Claude Code 2.1.346 draws it.
+        let named = "                     ◐ medium · /effort\n──────────────────────────────────── coordinator ─\n❯ Try \"edit <filepath> to…\"\n────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+        assert!(claude_ready(named));
+        // A brief sitting pasted in the box: still the box.
+        let pasted = "──────────────\n❯ line one of the brief\n  line two\n──────────────\n";
+        assert!(claude_ready(pasted));
+        assert!(!claude_ready(CLAUDE_TRUST));
+        assert!(!claude_ready(""));
+        // A text line that only contains a rule is no top edge.
+        assert!(!claude_ready(
+            "  Pick one ──────────────\n❯ 1. Yes\n──────────────\n"
+        ));
+        // Text framed by rules, but no prompt glyph under the top one: no box.
+        assert!(!claude_ready(
+            "──────────────\n  Choose a theme\n──────────────\n"
+        ));
+        // A select under a rule, its cursor right below, but no bottom edge: no box.
+        assert!(!claude_ready(
+            "──────────────\n❯ 1. Yes, go ahead\n  2. No\n\n enter to confirm\n"
+        ));
+        assert!(!claude_ready(
+            "  Welcome! Please log in.\n ❯ 1. Claude account\n"
+        ));
+    }
+
+    #[test]
+    fn the_switch_picker_is_a_blocking_screen() {
+        assert_eq!(
+            blocking_screen(Some("codex"), SWITCH_PICKER),
+            Some(SWITCH_PICKER_CAUSE)
+        );
+        assert_eq!(blocking_screen(Some("claude"), SWITCH_PICKER), None);
+        // The words in prose are no picker: on one line, wrapped over two, or out of order.
+        for above in [
+            "• Approaching rate limits? I will keep current model settings.",
+            "• Handled the \"Approaching rate limits\"\n  picker; the agent picked \"Keep current model\".",
+            "• Approaching rate limits\n  then picked: 2. keep current model",
+            "  2. Keep current model\n  Approaching rate limits",
+        ] {
+            assert_eq!(
+                blocking_screen(Some("codex"), &codex_pane(above)),
+                None,
+                "{above}"
+            );
+        }
+    }
+}

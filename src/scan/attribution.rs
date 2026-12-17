@@ -78,6 +78,16 @@ pub fn env_mark(pid: u32) -> Option<Marks> {
     env_blob(pid).map(|b| marks_of_env(&b))
 }
 
+/// `key`'s value in `pid`'s environment, `None` when it is unset or the environment cannot
+/// be read: unknown, never "empty".
+pub fn env_value(pid: u32, key: &str) -> Option<String> {
+    let want = format!("{key}=");
+    env_blob(pid)?
+        .split(|&b| b == 0)
+        .filter_map(|e| std::str::from_utf8(e).ok())
+        .find_map(|e| e.strip_prefix(want.as_str()).map(str::to_string))
+}
+
 #[cfg(target_os = "linux")]
 fn env_blob(pid: u32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/environ")).ok()

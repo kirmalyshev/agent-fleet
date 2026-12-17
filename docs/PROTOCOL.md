@@ -1747,7 +1747,24 @@ refuses, killing nothing, when any pid is:
   process tree, is no daemon but a stray (an agent's throwaway test host, e.g. under a `timeout`
   that outlived the agent's shell): this machine's host is the installed binary, started outside
   every agent. `kill` accepts a stray and says so in its `killed` line (#302). An `agent-fleet` whose argv `kill` cannot read stays
-  protected;
+  protected. An `agent-fleet hub` or `host` is also no daemon when it proves a test
+  one: its instance (argv `--instance`, else `AGENT_FLEET_INSTANCE` in its environment) is
+  none `agent-fleet instances` lists (the platform base: it ignores `AGENT_FLEET_HOME`, but on
+  Linux it follows the caller's `XDG_DATA_HOME`, so absence from it is never evidence), its data dir (`AGENT_FLEET_HOME`, else the platform data dir its
+  `XDG_DATA_HOME`/`HOME` spell) is none of the registered instances' directories and none
+  another instance under the daemon's own data root owns either, and — evidence, not
+  absence — the data dir sits under a temp root (`/tmp`, `/var/tmp`, `/var/folders`, or the
+  caller's `TMPDIR` when it lies strictly inside one of them or the fleet's per-agent scratch
+  root) or inside a worktree the caller holds. An
+  unprovable dir (a relative `AGENT_FLEET_HOME` or `HOME` included), a name `--instance`
+  would reject, an unreadable environment and an instance's real daemons all stay refused.
+  On macOS `XDG_DATA_HOME` is ignored, so a test hub isolated only by it writes into the
+  real platform base and stays refused: a test worker on macOS isolates with a temporary
+  `AGENT_FLEET_HOME` or `HOME` (and an unused instance name). A test daemon is then judged like
+  anything else, except neither a lead's anywhere-orphan rule nor a `doctor` orphan proof
+  applies to it: killable when
+  the ownership rules make it the caller's (rooted in a
+  worktree the caller owns or leads), and the `killed` line says so (#840);
 - the caller's own ancestor (its shell, its script's parent, its agent);
 - an ssh ControlMaster (`ssh: <ControlPath> [mux]`, or an `ssh` started with `-M` or a
   ControlMaster option other than `no`) or what runs under one (its ProxyCommand): they serve
@@ -2239,7 +2256,13 @@ remote, reflogs included; a refusal names up to three of the commits by sha and 
 commits only a reflog holds says to check them, put what is needed on a branch and push it, and
 drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing). Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
-retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says so in its result
+retiring agent's own leftovers itself — TERM, then KILL after 5 s — and the provable test
+daemons leaked into the tree with them (an `agent-fleet hub`/`host` on an instance and data
+dir no `agent-fleet instances` entry owns, the data dir under a temp root or the tree
+itself — the same proof `kill` uses — orphaned or under
+an orphaned leftover, with the daemon's own children, and never a live session's, a
+service manager's or the caller's own
+lineage), and says so in its result
 (`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Under the same
 locks it removes the retiring agent's legacy cache directories directly under `~/.cache` (the
 short name exact, or plus `-` or `.` and a suffix, attributed to it alone as in the disk
@@ -2382,7 +2405,7 @@ after it; a screen it cannot read before the brief fails the spawn too, since th
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
 remove the hook)`) and ends with the screen. The pane closes and the worktree retires as for
-any failed spawn. codex's known screens are one list in `src/spawn.rs`, Claude's dialog is matched by its shape (`claude_trust_dialog`); the picker is matched on its own layout (its
+any failed spawn. codex's known screens are one list in `src/spawn/programs.rs`, Claude's dialog is matched by its shape (`claude_trust_dialog`); the picker is matched on its own layout (its
 title alone on a line, then a numbered `Keep current model` option), so prose naming it is none.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
