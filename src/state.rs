@@ -1122,7 +1122,7 @@ impl TreeHolder {
 /// Why an agent with a recorded tree has no retire target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RetireBlock {
-    /// No answered-ok spawn on this host gave the agent a worktree.
+    /// No answered-ok spawn on this host gave the agent a worktree it owns.
     NoWorktree,
     /// The tree exists in the log, but nothing proves the fleet made it.
     NotFleetMade,

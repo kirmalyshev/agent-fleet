@@ -3570,7 +3570,7 @@ mod tests {
         let (mut s, mut sp) = spawned_in(&f, id);
         sp.request.worktree = Some(f.wt().into());
         s.spawns.insert("e1".into(), sp.clone());
-        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        let d = run_here(&here_with(&f, &s, &sp, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
         assert!(
             d.text.contains("no fleet-made worktree"),
@@ -3579,6 +3579,18 @@ mod tests {
         );
         assert!(!d.text.contains("handed to another"), "{}", d.text);
         assert!(f.wt.exists());
+
+        let f = fx();
+        let (mut s, mut sp) = spawned_in(&f, id);
+        sp.request.host = "other".into();
+        s.spawns.insert("e1".into(), sp.clone());
+        let d = run_here(&here_with(&f, &s, &sp, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(
+            d.text.contains("its spawn is on other"),
+            "the host cause is the one that applies: {}",
+            d.text
+        );
     }
 
     pub(super) fn spawned_in(f: &Fx, id: &str) -> (crate::state::State, crate::state::Spawn) {
