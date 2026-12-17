@@ -523,7 +523,8 @@ impl Client {
 
     fn spool_append(&self, raw: &Value) -> Result<()> {
         let line = serde_json::to_string(raw)?;
-        // The ordering test also runs against the old separate-append path to prove its red case.
+        // Keep the hook on the legacy separate-append path too:
+        // the ordering test proves that shape red.
         #[cfg(test)]
         if let Some(hook) = &self.before_spool_append {
             hook();
@@ -1211,7 +1212,11 @@ mod tests {
             .unwrap();
 
         let lines = client.spool_lines().unwrap();
-        assert_eq!(lines.len(), 2, "the writer's event is durable before replay waits");
+        assert_eq!(
+            lines.len(),
+            2,
+            "the writer's event is durable before replay waits"
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&lines[1]).unwrap()["id"],
             own.id
@@ -1269,7 +1274,7 @@ mod tests {
         let (base, received, started, release, hub) = paused_post(first.id.clone()).await;
         let replayer = Client::new(&base, "tok".into(), spool.clone());
         replayer.queue(&first).unwrap();
-        let replay = {
+        let mut replay = {
             let replayer = replayer.clone();
             tokio::spawn(async move { replayer.flush_spool().await.unwrap() })
         };
@@ -1318,7 +1323,7 @@ mod tests {
         drop(probe);
         release.notify_one();
         if replay_can_finish_before_go {
-            assert_eq!(replay.await.unwrap().left, 0);
+            assert_eq!((&mut replay).await.unwrap().left, 0);
         }
         let hold_writer = Client::new(&base, "tok".into(), spool.clone());
         let mut writing_hold = Some(tokio::spawn(async move {

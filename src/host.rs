@@ -5968,7 +5968,10 @@ impl Host {
 
     async fn sync_once(&self) -> Result<bool> {
         const SPOOL_DRAIN_PER_PASS: usize = 100;
-        let f = self.client.flush_spool_limited(SPOOL_DRAIN_PER_PASS).await?;
+        let f = self
+            .client
+            .flush_spool_limited(SPOOL_DRAIN_PER_PASS)
+            .await?;
         if f.rejected > 0 {
             eprintln!(
                 "agent-fleet host: {} spooled events were refused by the hub; see spool.rejected.jsonl",
@@ -13628,6 +13631,63 @@ profile = "work"
             tell_ids.last().map(String::as_str),
             "the fold still sees the newest event"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_caps_the_spool_drain_and_reports_more_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(
+            crate::hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "t".into(),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let spool = dir.path().join("spool.jsonl");
+        let client = Client::new(&base, "t".into(), spool.clone());
+        for n in 0..101 {
+            let e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/a".into(),
+                },
+                "p",
+                Known::BlockerRaised(BlockerRaised {
+                    what: format!("b{n}"),
+                    owner: None,
+                    unblocks_when: None,
+                    pid: None,
+                    started: None,
+                }),
+            )
+            .task("task:p/1");
+            client.queue(&e).unwrap();
+        }
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let replica = Store::open(&cfg.replica).unwrap();
+        let host = Host::new(cfg, client, replica);
+
+        let capped = tokio::time::timeout(Duration::from_secs(30), host.sync_once())
+            .await
+            .expect("a capped pass returns instead of entering the event stream")
+            .unwrap();
+
+        assert!(capped);
+        assert_eq!(host.replica.lock().unwrap().len().unwrap(), 100);
+        assert_eq!(std::fs::read_to_string(spool).unwrap().lines().count(), 1);
     }
 
     #[tokio::test]
