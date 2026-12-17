@@ -1099,7 +1099,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `owner` names the oldest running job and `last` the last admission's unix second. Admission is
   local, never through the hub: every waiter re-runs the same rule under a flock on
   `heavy.flock`, every 5 s. The oldest live ticket goes first, admitted when no heavy job runs,
-  or when the 1-minute load per core is under `[heavy] max_load_per_core`, the last admission is
+  or when the 1-minute load per core is under `[heavy] max_load_per_core` (default 0: one job at
+  a time), the last admission is
   60 s old (the load has had a minute to show that job) and the machine's memory is not under the
   report's floor. A dead ticket or mark — its pid gone, or the recorded process start no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the

@@ -1238,7 +1238,7 @@ mod tests {
     /// `[heavy]` in the machine's file is the queue's switch and its ceiling; the file stays a
     /// valid fleet config for `spawn`, and a bad ceiling is an error.
     #[test]
-    fn the_machine_heavy_rule_parses_and_must_be_positive() {
+    fn the_machine_heavy_rule_parses_and_must_not_be_negative() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(heavy_config(dir.path()).unwrap(), None);
         let src = "brief = \"brief.md\"\n[heavy]\nmax_load_per_core = 4.0\n";
@@ -1260,7 +1260,7 @@ mod tests {
         );
         std::fs::write(
             dir.path().join("fleet.toml"),
-            "[heavy]\nmax_load_per_core = 0.0\n",
+            "[heavy]\nmax_load_per_core = -1.0\n",
         )
         .unwrap();
         assert!(

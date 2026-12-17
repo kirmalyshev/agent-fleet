@@ -34,15 +34,16 @@ const SCOPE_MAX: usize = 200;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Admit a job beyond the first only while the 1-minute load per online core stays under
-    /// this. Default 1.0 — below what one real job contributes, so the default is one job at
-    /// a time; the spawn rule's 2.0 measures a machine's comfort, not a queue's.
+    /// this. Default 0.0: no load is under it, so a bare `[heavy]` runs one job at a time; a
+    /// machine that wants jobs to overlap names a positive ceiling.
     #[serde(default = "default_max_load_per_core")]
     pub max_load_per_core: f64,
 }
 
-/// The default ceiling: one runnable thread per core. A running heavy job keeps the machine
-/// over it — on the measured host one `cargo test` held the 1-minute load at ~5/core.
-pub const DEFAULT_MAX_LOAD_PER_CORE: f64 = 1.0;
+/// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host
+/// one `cargo test` read 0.69/core 60 s in and fell to ~0.4/core between its phases, so a
+/// ceiling of 1.0 admitted two more jobs a minute apart and the load peaked at 16.9 (#847).
+pub const DEFAULT_MAX_LOAD_PER_CORE: f64 = 0.0;
 
 fn default_max_load_per_core() -> f64 {
     DEFAULT_MAX_LOAD_PER_CORE
@@ -50,8 +51,8 @@ fn default_max_load_per_core() -> f64 {
 
 impl Config {
     pub fn check(&self) -> Result<()> {
-        if !self.max_load_per_core.is_finite() || self.max_load_per_core <= 0.0 {
-            bail!("heavy.max_load_per_core must be positive");
+        if !self.max_load_per_core.is_finite() || self.max_load_per_core < 0.0 {
+            bail!("heavy.max_load_per_core must be 0 or more");
         }
         Ok(())
     }
@@ -908,44 +909,62 @@ mod tests {
         assert!(!dir(root).exists(), "no job running: the lock dir goes");
     }
 
-    /// A flock that did nothing would let every concurrent pass admit itself: the spacing
-    /// stamp and the running mark, written under the lock, let exactly one through.
+    /// A flock that did nothing would let a second pass read the queue while the first is
+    /// inside `register`: its older ticket heads the queue and `running/` is still empty, so
+    /// both would go. The first pass waits in `register` for the second to finish; under the
+    /// lock the second cannot, so the first gives up waiting and the second finds a job running.
     #[test]
-    fn only_one_of_many_concurrent_waiters_takes_the_seat() {
+    fn a_pass_admitting_a_job_holds_off_every_other_pass() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        // The rule has room for every job — serialization must come from the lock alone.
-        let rule = Rule {
-            max_load_per_core: f64::MAX,
+        // No load is under this ceiling: a job beyond the first is never admitted.
+        let rule = &Rule {
+            max_load_per_core: 0.0,
             min_memory_free: 0,
         };
-        let n = 8;
-        let sleepers: Vec<Sleeper> = (0..n).map(|_| Sleeper::new()).collect();
-        let barrier = std::sync::Barrier::new(n);
-        let admitted = std::thread::scope(|s| {
-            let barrier = &barrier;
-            let handles: Vec<_> = sleepers
-                .iter()
-                .map(|sl| {
-                    let pid = sl.pid();
-                    s.spawn(move || {
-                        barrier.wait();
-                        take(root, &rule, &waiter(pid, "t", "/w"), &calm, &mut || Ok(pid))
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
+        let (a, b) = (Sleeper::new(), Sleeper::new());
+        let (pa, pb) = (a.pid(), b.pid());
+        let (in_register, entered) = std::sync::mpsc::channel();
+        let (b_done, b_finished) = std::sync::mpsc::channel();
+        let (ra, rb) = std::thread::scope(|s| {
+            let ha = s.spawn(move || {
+                let mut register = || {
+                    in_register.send(()).unwrap();
+                    let _ = b_finished.recv_timeout(std::time::Duration::from_millis(500));
+                    Ok(pa)
+                };
+                take_at(
+                    root,
+                    rule,
+                    &waiter(pa, "a", "/w"),
+                    &calm,
+                    &mut register,
+                    at(200),
+                )
+            });
+            entered.recv().unwrap();
+            let hb = s.spawn(move || {
+                // An older ticket than a's: heads the queue the moment it is written.
+                let r = take_at(
+                    root,
+                    rule,
+                    &waiter(pb, "b", "/w"),
+                    &calm,
+                    &mut || Ok(pb),
+                    at(100),
+                );
+                let _ = b_done.send(());
+                r
+            });
+            (ha.join().unwrap(), hb.join().unwrap())
         });
+        assert_eq!(ra.unwrap(), Some(pa));
         assert_eq!(
-            admitted.iter().filter(|r| matches!(r, Ok(Some(_)))).count(),
-            1,
-            "{admitted:?}"
+            rb.unwrap(),
+            None,
+            "b ran after a's pass and found a job running"
         );
         assert_eq!(running(root).len(), 1, "one job seated");
-        assert_eq!(tickets(root).len(), n - 1, "the rest keep their tickets");
     }
 
     #[test]

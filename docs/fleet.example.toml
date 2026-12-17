@@ -62,9 +62,10 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # [heavy]                        # the machine-wide heavy-job queue (`agent-fleet run --heavy`);
 #                                # read from this root fleet.toml — the default instance's config
 #                                # dir — shared by every instance; absent, --heavy runs at once
-# max_load_per_core = 1.0        # a job beyond the first is admitted only while the 1-minute
+# max_load_per_core = 0.0        # a job beyond the first is admitted only while the 1-minute
 #                                # load per core is under this, the last admission is 60 s old
-#                                # and memory is not under the machine report's floor
+#                                # and memory is not under the machine report's floor;
+#                                # 0.0, the default, runs one job at a time
 #                                # (an older binary refuses this table: remove it before a rollback)
 
 # [hub]                          # the hub on this machine; only this machine file sets it
