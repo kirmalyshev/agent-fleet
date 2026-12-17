@@ -75,6 +75,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table, its wire maps, `may_withdraw`, and the lead-level inbox. |
+| `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports. |
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised. |
 | `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns. |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, and the release of a gone owner's tasks. |
@@ -85,9 +86,10 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: herdr presence, replica, doorbells. |
-| `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, whose transport stays in `host.rs`, Orca or tmux), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
+| `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca or tmux), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
+| `src/mux/herdr.rs` | The herdr side of the port: the socket transport, `herdr_call` and the subscribe every multiplexer answers, `NotTaken` and `mux_gone`. |
 | `src/mux/orca.rs` | The Orca side of the port: herdr's RPC vocabulary answered through Orca's CLI. |
-| `src/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
+| `src/mux/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
@@ -116,9 +118,10 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
 | `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
 | `src/handoff/request.rs` | A handoff's request and tree: what the replacement takes over, the `spawn.requested` the CLI or a host writes for it, and which worktree it may take. |
-| `src/spawn.rs` | `fleet.toml`, briefs, the host's spawn executor. |
+| `src/fleet_config.rs` | `fleet.toml`: its shape (`FleetConfig`, `Profile`, `Rule`), its validation, and which file a CLI or a host reads (`load_in`, `find_for`). |
+| `src/spawn.rs` | Briefs, the host's spawn executor and `spawn_loop`. |
 | `src/spawn/pane.rs` | Driving a spawn's pane: shell input and ctrl-c, the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`), reading the screen. |
-| `src/spawn/programs.rs` | What spawn knows about each agent program: claude's readiness and folder trust, codex's start arguments, agy's log, the browser MCP filter, the blocking startup screens, a profile's quota account. The executor, `spawn/pane.rs` and `spawn/routing.rs` still choose per kind. |
+| `src/spawn/programs.rs` | What spawn knows about each agent program: claude's readiness and folder trust, codex's start arguments, agy's log, the browser MCP filter, the blocking startup screens, a profile's quota account. The executor, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs` still choose per kind. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |
 | `agents/coordinator.md` | The generic coordinator agent `init` installs. Public: no project, host or person names. |

@@ -114,6 +114,13 @@ fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
             "docs/GUIDE.md has no {heading:?}"
         );
     }
+    // #704: the task lifecycle tells a hand-spawned reviewer why its verdict cannot count and
+    // shows the configuration that makes a host spawn one instead.
+    let life = section(&guide, "## The life of a task");
+    let flat = life.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("host-spawned reviewer"), "{life}");
+    assert!(flat.contains("a lead or the root"), "{life}");
+    assert!(flat.contains("review = \"sonnet\""), "{life}");
     // Every link into the guide names a heading the guide has (a `#` line in a code block is
     // not one).
     let mut in_code = false;

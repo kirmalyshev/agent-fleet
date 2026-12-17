@@ -155,7 +155,7 @@ pub enum ReviewState {
 }
 
 impl ReviewState {
-    fn sha(&self) -> Option<&str> {
+    pub(crate) fn sha(&self) -> Option<&str> {
         match self {
             Self::NotRequired => None,
             Self::Due { sha, .. }
@@ -180,6 +180,30 @@ impl ReviewState {
     fn active_reviewer(&self) -> Option<&str> {
         match self {
             Self::Requested { reviewer, .. } | Self::Running { reviewer, .. } => Some(reviewer),
+            _ => None,
+        }
+    }
+
+    /// Whether this attempt has a reviewer at any sha. `Due` is only the obligation to spawn
+    /// one, and `Gone` keeps no name, so neither is evidence a reviewer exists.
+    pub(crate) fn has_reviewer(&self) -> bool {
+        matches!(
+            self,
+            Self::Requested { .. } | Self::Running { .. } | Self::Reviewed { .. }
+        )
+    }
+
+    /// The reviewer the lifecycle names at exactly this sha, while the review is owed or once
+    /// it has posted. `Gone` keeps no name: nobody can still post it.
+    pub(crate) fn reviewer_named_at(&self, sha: &str) -> Option<&str> {
+        match self {
+            Self::Requested {
+                sha: at, reviewer, ..
+            }
+            | Self::Running {
+                sha: at, reviewer, ..
+            } if same_sha(at, sha) => Some(reviewer),
+            Self::Reviewed { sha: at, by, .. } if same_sha(at, sha) => Some(by),
             _ => None,
         }
     }
@@ -379,6 +403,11 @@ pub enum PrEvent {
     },
 }
 
+/// The sha form the CLI prints: eight hex digits, or the whole string when it is shorter.
+pub(crate) fn short_sha(s: &str) -> &str {
+    s.char_indices().nth(8).map_or(s, |(end, _)| &s[..end])
+}
+
 /// Whether two sha strings name the same commit, allowing the short sha a reviewer spawn
 /// carries to match the READY's full sha.
 pub(crate) fn same_sha(a: &str, b: &str) -> bool {
@@ -436,7 +465,8 @@ fn settle_review(open: &mut OpenPr) {
 }
 
 fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
-    let implementer = || format!("{worker} is {key}'s implementer");
+    let implementer =
+        || format!("{worker} is {key}'s implementer; the lead or the root may give the verdict");
     match verdict.clone() {
         VerdictState::Ready {
             sha,
@@ -1025,6 +1055,25 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
 }
 
 #[cfg(test)]
+mod reviewer_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn a_reviewer_is_named_at_the_shorthand_of_its_sha() {
+        let review = ReviewState::Requested {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            worker: "agent:h/s/dv-7".into(),
+            spawn: "sp".into(),
+            task: "task:r/rv-7".into(),
+            reviewer: "agent:h/s/rv-7".into(),
+            since: Utc::now(),
+            down_since: None,
+        };
+        assert_eq!(review.reviewer_named_at("01234567"), Some("agent:h/s/rv-7"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1256,7 +1305,10 @@ mod tests {
         let VerdictState::Refused { why, .. } = &open.verdict else {
             panic!("not refused: {:?}", open.verdict)
         };
-        assert_eq!(why, "agent:h/s/dv is o/r#7's implementer");
+        assert_eq!(
+            why,
+            "agent:h/s/dv is o/r#7's implementer; the lead or the root may give the verdict"
+        );
     }
 
     #[test]
