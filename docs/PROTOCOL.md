@@ -378,7 +378,9 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `HANDOFF?`. A failed or expired spawn allows a retry. A `requested` replacement nobody
   will answer lapses to `failed` (#503): the fold moves it once the replacement's record is
   pruned, or once that request was never started `REQUEST_MAX_AGE` (15 min) after it was asked
-  with its agent not up. A late ok answer for the same request still turns it `replaced`. Task takeover authority and the
+  with its agent not up. The lapse reads the fold's order, not the writers' clocks: a late ok of the
+  lapsed attempt with no retry opened since is accepted and turns it `replaced`, while once a retry
+  is open the lapsed attempt's answers are refused. Task takeover authority and the
   replacement's work list read this state too: only `replaced` counts, never a bare
   `spawn.requested` scan. A legacy agent-id `replaces` is bound to the incarnation whose
   handoff the request opened, and every takeover read ends when that agent id is spawned
