@@ -523,10 +523,23 @@ impl Hub {
     /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
     /// one. Appends the doorbell to the asker and then `ask.answered` naming it, under one lock,
     /// so an answer is never recorded without its message. `approve` makes it an approval of the
-    /// exact question text. Only an ask in the Inbox (a lead's or the coordinator's) can be answered.
-    pub fn answer(&mut self, ask: &str, answer: &str, approve: bool) -> Result<Accepted, Reject> {
+    /// exact question text. `replaces` is the answer the card held when it was rendered; a
+    /// re-answer that names anything else is a conflict, so a stale tab cannot silently replace
+    /// a newer answer, while a post that repeats the held answer and `approve` is a duplicate —
+    /// the held tell's id comes back and nothing is appended. Only an ask in the Inbox (a
+    /// lead's or the coordinator's) can be answered.
+    pub fn answer(
+        &mut self,
+        ask: &str,
+        answer: &str,
+        approve: bool,
+        replaces: Option<&str>,
+    ) -> Result<Accepted, Reject> {
         let (open, prior) = match self.state.asks.get(ask) {
-            Some(crate::state::AskState::Answered(a)) => (a.ask.clone(), Some(a.answer.clone())),
+            Some(crate::state::AskState::Answered(a)) => (
+                a.ask.clone(),
+                Some((a.answer.clone(), a.approve, a.msg.clone())),
+            ),
             Some(crate::state::AskState::Open(a)) => (a.clone(), None),
             _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
@@ -540,6 +553,19 @@ impl Hub {
         if answer.is_empty() {
             return Err(Reject::BadRequest("the answer is empty".into()));
         }
+        if let Some((held, held_approve, held_msg)) = &prior {
+            if answer == *held && approve == *held_approve {
+                return Ok(Accepted {
+                    id: held_msg.clone(),
+                    duplicate: true,
+                });
+            }
+            if replaces != Some(held.as_str()) {
+                return Err(Reject::Conflict(format!(
+                    "the held answer changed since the card loaded: it now reads \"{held}\""
+                )));
+            }
+        }
         let operator = event::Actor {
             kind: event::ActorKind::Human,
             id: "human:board".into(),
@@ -549,7 +575,7 @@ impl Hub {
         } else {
             answer.to_string()
         };
-        if let Some(old) = prior {
+        if let Some((old, _, _)) = &prior {
             text = format!("{text} (replaces: {old})");
         }
         let msg = event::Envelope::new(
@@ -1397,6 +1423,9 @@ struct AnswerBody {
     answer: String,
     #[serde(default)]
     approve: bool,
+    /// The answer the card held, on a re-answer; a re-answer naming anything else is refused.
+    #[serde(default)]
+    replaces: Option<String>,
 }
 
 /// The one way a human writes: the holder of the shared token answers an Inbox question from
@@ -1412,9 +1441,12 @@ async fn post_answer(
             "only the shared token answers the board",
         );
     }
-    let result = hub.lock().unwrap().answer(&b.ask, &b.answer, b.approve);
+    let result = hub
+        .lock()
+        .unwrap()
+        .answer(&b.ask, &b.answer, b.approve, b.replaces.as_deref());
     match result {
-        Ok(a) => Json(json!({ "id": a.id })).into_response(),
+        Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate })).into_response(),
         Err(r) => reject(r),
     }
 }
@@ -3299,7 +3331,7 @@ mod tests {
         let ask = lead_asks(&mut h, lead, Level::DomainLead);
         assert_eq!(h.state.inbox().len(), 1);
 
-        h.answer(&ask, "b", false).unwrap();
+        h.answer(&ask, "b", false, None).unwrap();
         assert!(h.state.asks[&ask].open().is_none());
         let msgs = h.state.msgs();
         let (mid, m) = msgs.iter().next().expect("a doorbell is queued");
@@ -3344,8 +3376,8 @@ mod tests {
         let mut h = hub();
         let lead = "agent:h/s/lead";
         let ask = lead_asks(&mut h, lead, Level::DomainLead);
-        h.answer(&ask, "b", false).unwrap();
-        h.answer(&ask, "c", false).unwrap();
+        h.answer(&ask, "b", false, None).unwrap();
+        h.answer(&ask, "c", false, Some("b")).unwrap();
         let a = h.state.asks[&ask].answered().unwrap();
         assert_eq!((a.answer.as_str(), a.acked), ("c", None));
         let msgs = h.state.msgs();
@@ -3359,10 +3391,78 @@ mod tests {
     }
 
     #[test]
+    fn posting_the_held_answer_again_is_a_duplicate_and_sends_no_tell() {
+        let mut h = hub();
+        let lead = "agent:h/s/lead";
+        let ask = lead_asks(&mut h, lead, Level::DomainLead);
+        h.answer(&ask, "b", false, None).unwrap();
+        let first = h.state.asks[&ask].answered().unwrap();
+        let (msg, at) = (first.msg.clone(), first.at);
+        let dup = h.answer(&ask, "b", false, Some("b")).unwrap();
+        assert!(dup.duplicate);
+        assert_eq!(dup.id, msg, "the held tell's id");
+        let a = h.state.asks[&ask].answered().unwrap();
+        assert_eq!((a.msg.as_str(), a.at), (msg.as_str(), at), "nothing moved");
+        assert_eq!(h.state.msgs().len(), 1, "no second tell");
+        // The same answer with the approval bit flipped is a replacement, not a duplicate.
+        assert!(matches!(
+            h.answer(&ask, "b", true, Some("b")),
+            Ok(Accepted {
+                duplicate: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_re_answer_must_name_the_answer_the_card_held() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        h.answer(&ask, "b", false, None).unwrap();
+        for replaces in [None, Some("a")] {
+            assert!(
+                matches!(
+                    h.answer(&ask, "c", false, replaces),
+                    Err(Reject::Conflict(_))
+                ),
+                "{replaces:?}"
+            );
+            assert_eq!(h.state.asks[&ask].answered().unwrap().answer, "b");
+            assert_eq!(h.state.msgs().len(), 1);
+        }
+        h.answer(&ask, "c", false, Some("b")).unwrap();
+        assert_eq!(h.state.asks[&ask].answered().unwrap().answer, "c");
+    }
+
+    #[test]
+    fn a_withdrawn_ask_refuses_an_answer() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        withdraw(&mut h, "agent:h/s/lead", &ask).unwrap();
+        assert!(matches!(
+            h.answer(&ask, "a", false, None),
+            Err(Reject::BadRequest(_))
+        ));
+        assert!(h.state.msgs().is_empty());
+    }
+
+    #[test]
+    fn a_plain_re_answer_drops_the_approval() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        h.answer(&ask, "yes", true, None).unwrap();
+        h.answer(&ask, "reconsidered", false, Some("yes")).unwrap();
+        let a = h.state.asks[&ask].answered().unwrap();
+        assert_eq!((a.approve, a.approves.as_deref()), (false, None));
+        let m = &h.state.msgs()[&a.msg];
+        assert_eq!(m.kind, "ANSWER");
+    }
+
+    #[test]
     fn approve_is_explicit_and_records_what_it_applies_to() {
         let mut h = hub();
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::RootCoordinator);
-        h.answer(&ask, "yes", true).unwrap();
+        h.answer(&ask, "yes", true, None).unwrap();
         let a = h.state.asks[&ask].answered().unwrap();
         assert!(a.approve);
         assert_eq!(a.approves.as_deref(), Some("which one?"));
@@ -3376,23 +3476,23 @@ mod tests {
         let mut h = hub();
         let ask = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
         assert!(matches!(
-            h.answer(&ask, "a", false),
+            h.answer(&ask, "a", false, None),
             Err(Reject::Forbidden(_))
         ));
         assert!(h.state.msgs().is_empty() && h.state.asks[&ask].answered().is_none());
 
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::ImplementationLead);
         assert!(matches!(
-            h.answer(&ask, "  ", false),
+            h.answer(&ask, "  ", false, None),
             Err(Reject::BadRequest(_))
         ));
         assert!(matches!(
-            h.answer("nope", "a", false),
+            h.answer("nope", "a", false, None),
             Err(Reject::BadRequest(_))
         ));
-        h.answer(&ask, "a", false).unwrap();
-        // A second answer is a re-answer, not a conflict.
-        h.answer(&ask, "b", false).unwrap();
+        h.answer(&ask, "a", false, None).unwrap();
+        // A second answer is a re-answer, not a conflict — when it names the held one.
+        h.answer(&ask, "b", false, Some("a")).unwrap();
         assert_eq!(h.state.asks[&ask].answered().unwrap().answer, "b");
     }
 
@@ -3510,7 +3610,7 @@ mod tests {
     fn an_answered_ask_cannot_be_withdrawn() {
         let mut h = hub();
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
-        h.answer(&ask, "a", false).unwrap();
+        h.answer(&ask, "a", false, None).unwrap();
         assert!(matches!(
             withdraw(&mut h, "agent:h/s/lead", &ask),
             Err(Reject::Conflict(_))
@@ -3549,11 +3649,31 @@ mod tests {
         assert_eq!(ok.status(), 200);
         let b: Value = board(&http).await.unwrap().json().await.unwrap();
         assert_eq!(b["inbox"][0]["answer"]["answer"], "c");
-        // Answering again is a re-answer, not a conflict.
-        let again = http
+        // Posting the held answer again is a duplicate: the held tell's id, nothing appended.
+        let dup = http
+            .post(format!("{base}/board/answer"))
+            .bearer_auth("tok")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), 200);
+        assert_eq!(dup.json::<Value>().await.unwrap()["duplicate"], true);
+        let b: Value = board(&http).await.unwrap().json().await.unwrap();
+        assert_eq!(b["inbox"][0]["answer"]["answer"], "c");
+        // A different answer must name the held one; a stale card's guess is a conflict.
+        let stale = http
             .post(format!("{base}/board/answer"))
             .bearer_auth("tok")
             .json(&json!({ "ask": ask, "answer": "a" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), 409);
+        let again = http
+            .post(format!("{base}/board/answer"))
+            .bearer_auth("tok")
+            .json(&json!({ "ask": ask, "answer": "a", "replaces": "c" }))
             .send()
             .await
             .unwrap();
@@ -3772,7 +3892,7 @@ mod tests {
         // An answered ask takes no more pictures, and keeps the ones it has.
         let answered = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
         h.attach_image(&answered, PNG, &own).unwrap();
-        h.answer(&answered, "a", false).unwrap();
+        h.answer(&answered, "a", false, None).unwrap();
         assert!(matches!(
             h.attach_image(&answered, PNG, &own),
             Err(Reject::Conflict(_))
@@ -3929,7 +4049,7 @@ mod tests {
         assert!(!board_ask(&h.state, &implementer, &raised(&implementer)));
         let other = json!({"id": lead, "type": "msg.sent"}).to_string();
         assert!(!board_ask(&h.state, &lead, &other));
-        h.answer(&lead, "a", false).unwrap();
+        h.answer(&lead, "a", false, None).unwrap();
         assert!(
             !board_ask(&h.state, &lead, &raised(&lead)),
             "no longer open"

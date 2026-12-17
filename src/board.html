@@ -609,15 +609,20 @@ function inboxTab() {
 async function sendAnswer(ask, answer, approve, opt) {
   if (sending[ask]) return;
   delete sendErr[ask];
+  // A re-answer names the answer this card held; the hub refuses a stale tab's guess (409),
+  // and a post that repeats the held answer comes back a duplicate without a new tell.
+  const held = changing[ask] ? (data.inbox || []).find(i => i.id === ask)?.answer?.answer : undefined;
   sending[ask] = { opt: opt ?? null, sent: false };
   render();
   try {
-    const r = await fetch("/board/answer", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ ask, answer, approve }) });
+    const r = await fetch("/board/answer", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ ask, answer, approve, replaces: held }) });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `The hub answered ${r.status}.`);
     sending[ask].sent = true;
-    delete drafts[ask]; delete confirming[ask]; delete changing[ask];
+    delete drafts[ask]; delete confirming[ask];
     render();
     await refresh();
+    // Cleared only once the new answer is in `data`, so the card never flashes the old one.
+    delete changing[ask];
   } catch (e) { sendErr[ask] = e.message; }
   finally { delete sending[ask]; render(); }
 }

@@ -885,7 +885,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 return;
             };
             if item.answer.is_some() {
-                return app.say("already answered");
+                return app.say("answered — change it on the board");
             }
             let what = Input::Answer {
                 ask: item.id,

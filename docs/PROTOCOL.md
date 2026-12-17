@@ -105,7 +105,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
 | question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work) | task (none on a host's escalation) | agent, host |
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
-| | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`) | re = the ask | human |
+| | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`), when the post names the held one in `replaces` — a repeat of the held answer and `approve` is a duplicate (the held tell's id back, nothing appended) and a different `replaces` is `409` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
 | | `msg.delivered` | to, observed, rung?, attempts?, session? | re = the send | host |
 | | `msg.read` | — (a second one for a tell already read is acknowledged as a duplicate and not logged, #456) | re = the send | agent (the recipient) |
@@ -356,8 +356,11 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `task.assigned.agent`, `agent.role.agent`, `agent.role.lead`) a full agent id — or, for
   `msg.sent.to` only, the role name `coordinator`. A malformed or oversized event is `400`; a forbidden actor (any `human`,
   any `hub`, or a kind not in the table) is `403`. The board's `POST /board/answer`
-  (`{ask, answer, approve?}`) is `400` for an unknown ask or an empty answer, `403` for an ask
-  outside the Inbox; on one already answered it replaces the answer. Clients apply the same rules before sending,
+  (`{ask, answer, approve?, replaces?}`) is `400` for an unknown ask or an empty answer, `403` for
+  an ask outside the Inbox; on one already answered a post that repeats the held answer and
+  `approve` is a duplicate (the held tell's id back, nothing appended), a differing answer is a
+  re-answer only when `replaces` names the held one (`409` otherwise, so a stale tab cannot
+  silently replace a newer answer). Clients apply the same rules before sending,
   so an invalid event is refused locally and never spooled.
 - **Exclusive assignment and ownership writes.** `task.assigned` for a task that already has
   an owner is `409`. The check and the append happen under one lock. Release with
