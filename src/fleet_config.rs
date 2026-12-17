@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::event::Level;
-use crate::spawn::{browser_arg_conflict, browser_on, slug_of};
+use crate::spawn::slug_of;
 
 /// `brief` is required; `session` defaults to the caller's herdr session, `base` to `origin/main`.
 #[derive(Debug, Clone, Deserialize)]
@@ -701,10 +701,33 @@ impl FleetConfig {
     }
 }
 
+pub(crate) fn browser_on() -> bool {
+    true
+}
+
+/// Profile arguments that would undo `browser_off_args`: claude's MCP and Chrome switches, a
+/// codex `-c mcp_servers.…` override.
+pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
+    let flag = |a: &str, f: &str| a == f || a.starts_with(&format!("{f}="));
+    args.iter()
+        .find(|a| match kind {
+            "claude" => [
+                "--mcp-config",
+                "--strict-mcp-config",
+                "--chrome",
+                "--no-chrome",
+            ]
+            .iter()
+            .any(|f| flag(a, f)),
+            "codex" => a.contains("mcp_servers"),
+            _ => false,
+        })
+        .map(String::as_str)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::spawn::tests::{CFG, cfg};
 
     #[test]
     fn a_spawn_routes_by_the_target_repos_fleet_toml_not_the_callers() {
@@ -1088,5 +1111,38 @@ digest_sec = 0
         }
         let dup = CFG.replacen("prefix = \"s-\"", "prefix = \"dv-\"", 1);
         assert!(cfg(&dup).unwrap_err().to_string().contains("share prefix"));
+    }
+
+    pub(crate) const CFG: &str = r#"
+session = "s"
+brief = "b.md"
+[profiles.devin]
+kind = "devin"
+prefix = "dv-"
+cap = 2
+fallback = "sonnet"
+handoff_min = 5
+[profiles.sonnet]
+kind = "claude"
+args = ["--model", "sonnet"]
+unset_env = ["X"]
+prefix = "s-"
+[profiles.opus]
+kind = "claude"
+prefix = "o-"
+[[rules]]
+match = ["ios", "label:mobile"]
+profile = "devin"
+host = "mac.local"
+level = "implementation-lead"
+[[rules]]
+match = ["research"]
+profile = "opus"
+[[rules]]
+profile = "devin"
+"#;
+
+    pub(crate) fn cfg(src: &str) -> Result<FleetConfig> {
+        FleetConfig::parse(src)
     }
 }
