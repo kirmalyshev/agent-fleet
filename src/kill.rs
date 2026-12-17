@@ -82,19 +82,32 @@ fn flag_value<'a>(args: &'a str, flag: &str) -> Option<&'a str> {
     out
 }
 
-/// The directories a throwaway data root provably lives under: the machine's temp dirs
-/// (resolved — callers compare against resolved paths). Callers add the trees they hold: a
-/// daemon's data dir inside a worktree the caller owns is as disposable as the tree itself.
+/// The directories a throwaway data root provably lives under: the fixed temp roots
+/// (resolved — callers compare against resolved paths). The caller's `$TMPDIR` counts only
+/// when it is itself disposable space — inside a fixed root or the caller's home, never a
+/// bare `/` or a shared dir a stray `TMPDIR=/srv` would smuggle in. Callers add the trees
+/// they hold: a daemon's data dir inside a worktree the caller owns is as disposable as the
+/// tree itself.
 pub fn temp_roots() -> Vec<String> {
-    [
-        std::env::temp_dir(),
+    let mut out: Vec<String> = [
         PathBuf::from("/tmp"),
         PathBuf::from("/var/tmp"),
         PathBuf::from("/var/folders"),
     ]
     .into_iter()
     .map(|p| crate::scan::real(&p.to_string_lossy()))
-    .collect()
+    .collect();
+    let tmp = crate::scan::real(&std::env::temp_dir().to_string_lossy());
+    let under = |root: &str| tmp != root && crate::scan::inside(&tmp, root);
+    if out.iter().any(|r| under(r))
+        || std::env::var("HOME")
+            .ok()
+            .filter(|h| Path::new(h).is_absolute())
+            .is_some_and(|h| under(&crate::scan::real(&h)))
+    {
+        out.push(tmp);
+    }
+    out
 }
 
 /// The data dir `Paths::from_env(instance)` would take under the environment `env` reads, and
@@ -169,19 +182,14 @@ pub fn test_daemon(
         return false;
     }
     // The daemon's own data root may be a deployment the caller's list never saw: every
-    // other instance under it registers — the daemon's own entry proves nothing. A dir that
-    // is itself a fleet home (`AGENT_FLEET_HOME`) always meets one.
-    !crate::client::Paths::instances_in(Path::new(&base))
-        .into_iter()
-        .map(|(n, _)| {
-            (
-                n.clone(),
-                crate::scan::real(
-                    &crate::client::instance_dir(Path::new(&base), &n).to_string_lossy(),
-                ),
-            )
-        })
-        .any(|(n, d)| (n == instance || d == dir) && !(n == instance && d == dir))
+    // other instance under it registers — the daemon's own entry proves nothing, and the
+    // root itself (`dir == base`, an `AGENT_FLEET_HOME`) is no instance's dir. A root that
+    // cannot be listed whole proves nothing either.
+    let Some(own) = crate::client::Paths::instance_dirs_in(Path::new(&base)) else {
+        return false;
+    };
+    !own.iter()
+        .any(|(n, d)| d != &base && (n == &instance || d == &dir) && !(n == &instance && d == &dir))
 }
 
 /// Every process on this machine: pid → parent and name.
@@ -829,7 +837,9 @@ pub fn judge_in(
             name(t, a)
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
-        None if proved(false) => Ok(()),
+        // A doctor proof takes any caller's orphan in an unowned tree — a test daemon
+        // still needs a worktree the caller owns (orphan_in_worktree decides).
+        None if proved(false) && !test_daemon(pid) => Ok(()),
         None if !interactive(t, pid, &homes.sessions)
             && (held_in(homes, cwd(pid).as_deref()).is_some() || homes.marked.contains(&pid)) =>
         {
@@ -1038,6 +1048,7 @@ mod tests {
             (606, "agent-fleet --instance zzz hub"),
             (607, "agent-fleet --instance bench hub"),
             (608, "agent-fleet --instance bench hub"),
+            (609, "agent-fleet --instance bench hub"),
         ] {
             t.insert(
                 pid,
@@ -1057,16 +1068,18 @@ mod tests {
         .into_iter()
         .map(|(n, d)| (n.to_string(), d.to_string()))
         .collect();
+        // `HOME`, not `XDG_DATA_HOME`, puts the data root under /tmp on every platform:
+        // the XDG spell is Linux-only.
         let envs = |pid: u32, k: &str| match pid {
             601 => match k {
                 "XDG_DATA_HOME" => Some("/tmp/t1".into()),
-                "HOME" => Some("/u".into()),
+                "HOME" => Some("/tmp/t1".into()),
                 _ => None,
             },
             603 => match k {
                 "AGENT_FLEET_INSTANCE" => Some("throw".into()),
                 "XDG_DATA_HOME" => Some("/tmp/h3".into()),
-                "HOME" => Some("/u".into()),
+                "HOME" => Some("/tmp/h3".into()),
                 _ => None,
             },
             604 => match k {
@@ -1086,7 +1099,12 @@ mod tests {
             // A data dir nowhere disposable: no evidence of a test.
             608 => match k {
                 "XDG_DATA_HOME" => Some("/srv".into()),
-                "HOME" => Some("/u".into()),
+                "HOME" => Some("/srv".into()),
+                _ => None,
+            },
+            // A throwaway fleet home (`AGENT_FLEET_HOME` under a temp root) is a test too.
+            609 => match k {
+                "AGENT_FLEET_HOME" => Some("/tmp/h9".into()),
                 _ => None,
             },
             _ => None,
@@ -1102,10 +1120,11 @@ mod tests {
                 &grounds,
             )
         };
-        // A throwaway instance on a throwaway data root: a test hub (601) and, named only in
-        // its environment, a test host (603).
+        // A throwaway instance on a throwaway data root: a test hub (601), named only in
+        // its environment a test host (603), and a throwaway `AGENT_FLEET_HOME` (609).
         assert!(test(601));
         assert!(test(603));
+        assert!(test(609));
         // The default instance's own hub, a dir a registered instance owns, an environment
         // that spells no home and a dir under no temp root or held tree: daemons still.
         assert!(!test(602));
@@ -1163,9 +1182,10 @@ mod tests {
         );
         let registered: Vec<(String, String)> =
             vec![("default".into(), "/data/agent-fleet".into())];
+        // `HOME` must root the data dir under /tmp: the XDG spell is Linux-only.
         let envs = |_: u32, k: &str| match k {
             "XDG_DATA_HOME" => Some("/tmp/t1".into()),
-            "HOME" => Some("/u".into()),
+            "HOME" => Some("/tmp/t1".into()),
             _ => None,
         };
         let grounds: Vec<String> = vec!["/tmp".into()];

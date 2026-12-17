@@ -1743,7 +1743,9 @@ refuses, killing nothing, when any pid is:
   absence — the data dir sits under a temp root or inside a worktree the caller holds. An
   unprovable dir (a relative `AGENT_FLEET_HOME` or `HOME` included), a name `--instance`
   would reject, an unreadable environment and an instance's real daemons all stay refused.
-  A test daemon is then judged like
+  On macOS `XDG_DATA_HOME` is ignored, so a test hub isolated only by it writes into the
+  real platform base and stays refused: a test worker on macOS isolates with a temporary
+  `AGENT_FLEET_HOME` or `HOME` (and an unused instance name). A test daemon is then judged like
   anything else, except a lead's anywhere-orphan rule never applies to it: killable when
   the ownership rules make it the caller's (rooted in a
   worktree the caller owns or leads), and the `killed` line says so (#840);
