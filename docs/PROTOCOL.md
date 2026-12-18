@@ -835,11 +835,10 @@ it is dropped through the same `msg.delivered` with `attempts: 0` and no ack, on
 drop, never a ring. Dead is: expired; or tied by its reference to a task in a terminal state
 once it would otherwise relay (recipient gone, rerouted and unread, or a stale undelivered
 report), since the task it speaks of no longer exists to act on — the coordinator once got
-hundreds of them in one digest. The recipient's host writes the drop; the fold also takes the
-coordinator host's word for an expired one — the recipient's may be gone — and no other
-host's, though no host writes it yet: its writer ships once every hub folds this, and until
-then an expired quiet tell to a gone host's agent keeps the dead-letter fallback. A quiet
-tell in flight to a live reader is none of these: delivered, or digested, as before.
+hundreds of them in one digest. The recipient's host writes the drop; an expired one is also
+the coordinator host's to write — the recipient's may be gone — the same event either way,
+and no other host's word counts. A quiet tell in flight to a live reader is none of these:
+delivered, or digested, as before.
 
 Nothing is closed unrung either, with one exception (#456): a `MERGED` to the root coordinator
 whose `<owner/repo>#<n>` (ref first, then text) the log already ended with `merge.done`, and whose
