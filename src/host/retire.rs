@@ -539,6 +539,9 @@ struct Candidacy {
     born: Option<chrono::DateTime<chrono::Utc>>,
     siblings: bool,
     stash_kept: bool,
+    /// The retire's `decide` (a stash retires dirty work); `None` keeps the plain guards —
+    /// a dirty tree stops and is reported, nothing decided for it (#903).
+    decide: Option<crate::retire::Decide>,
     /// A sweep under the disk floor (#577): an unreadable process keeps no tree.
     floor: bool,
 }
@@ -1202,7 +1205,7 @@ impl Host {
             protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),
         };
         // Nothing is resolved or closed unless the read itself says the retire goes.
-        match crate::retire::assess(&plan, t, Some(crate::retire::Decide::Stash)) {
+        match crate::retire::assess(&plan, t, claim.decide) {
             crate::retire::Ready::Refused(why) => {
                 keep(rep, Some(ahead), why);
                 return;
@@ -1250,7 +1253,7 @@ impl Host {
         let outcome = crate::retire::guarded_panes(
             &plan,
             t,
-            Some(crate::retire::Decide::Stash),
+            claim.decide,
             crate::retire::WAIT,
             &panes,
             &self.cfg.mux,
@@ -1434,10 +1437,20 @@ impl Host {
             {
                 os.push(a.clone());
             }
-            if (!spawned && marked.is_none() && !scan::fleet_marked(&t, Some(repo)))
-                || os.is_empty()
+            // #903: the records themselves can prove a tree the fleet made with nobody left to
+            // down — the scan's `worktree.state` names it and a fleet PR ended on its head —
+            // and name a pane still up in one its owners all left.
+            let att = crate::retire::attributed(&state, &self.cfg.host, &t);
+            if (!spawned
+                && marked.is_none()
+                && !scan::fleet_marked(&t, Some(repo))
+                && att.record.is_none())
+                || (os.is_empty() && att.record.is_none())
             {
                 continue; // not the fleet's, or nobody it can prove dead
+            }
+            if !att.holders.is_empty() {
+                continue; // a pane is up in it, whoever the spawn records name
             }
             // A lead's tree is never the sweep's: leads retire only with --replace-lead.
             if os.iter().any(|o| {
@@ -1450,10 +1463,18 @@ impl Host {
             }
             // An owner still up — or whose death nothing proves — keeps its tree silently:
             // no git, no lsof, no du on a live tree.
-            let state_of = crate::tree::tree_of(&state, &os, now);
-            if !matches!(state_of, crate::tree::Tree::Dead { .. }) {
-                continue;
-            }
+            let state_of = match crate::tree::tree_of(&state, &os, now) {
+                t @ crate::tree::Tree::Dead { .. } => t,
+                // With every owner gone the record's own clock is the dead-since proof (#903).
+                _ if os.is_empty() => crate::tree::Tree::Dead {
+                    since: att
+                        .record
+                        .as_ref()
+                        .map(|w| w.agentless_since())
+                        .unwrap_or(now),
+                },
+                _ => continue,
+            };
             // The earliest moment the tree provably existed — the oldest claiming
             // spawn's landing (its request while in flight), or the spawn marker's
             // mtime when no spawn claims it.
@@ -1478,10 +1499,17 @@ impl Host {
                         .and_then(|g| std::fs::metadata(g.join(scan::SPAWN_MARK)).ok())
                         .and_then(|m| m.modified().ok())
                         .map(chrono::DateTime::<chrono::Utc>::from)
-                });
+                })
+                // No spawn and no marker: the record itself proves the tree existed at
+                // `since` — its scan wrote it (#903).
+                .or_else(|| att.record.as_ref().map(|w| w.since));
             // The floor's 10 minutes and its unseen-process pass hold only for a tree whose own
             // filesystem is still short (#577): one with room keeps `dead_tree_after`.
             let floor = floor && crate::sweep::short_here(self.fs, tree);
+            // A tree the records alone prove (#903): dirty work in it is nobody's to stash —
+            // it stops and is reported with its work written out — while an owned one still
+            // stashes and goes.
+            let ownerless = os.is_empty();
             let claim = Candidacy {
                 os,
                 marked,
@@ -1492,8 +1520,9 @@ impl Host {
                     after
                 },
                 born,
-                siblings: true,
-                stash_kept: false,
+                siblings: !ownerless,
+                stash_kept: ownerless,
+                decide: (!ownerless).then_some(crate::retire::Decide::Stash),
                 floor,
             };
             // Its lines are its owner's lead's (#456): the first owner a spawn record names.
@@ -1613,6 +1642,7 @@ impl Host {
                 born,
                 siblings: false,
                 stash_kept: true,
+                decide: Some(crate::retire::Decide::Stash),
                 floor: false,
             };
             self.retire_tree(rep, &mut cx, &tree, &t, &repo, &claim)
@@ -3098,6 +3128,156 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("live-wt") || p.contains("lead-wt")),
             "a live owner or a lead is skipped without a line: {rep:?}"
+        );
+    }
+
+    /// #903: a dead tree no spawn record owns still retires on the fleet's own records — the
+    /// scan's `worktree.state` heads at a sha a fleet PR ended on. Dirty work in one stops
+    /// and is reported with its work written out; a pane still up in it keeps it silently.
+    #[tokio::test]
+    async fn the_sweep_retires_an_ownerless_tree_a_merged_fleet_pr_proves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let old = chrono::Utc::now() - chrono::Duration::hours(8);
+        let host_actor = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let put = |e: Envelope<Known>| {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        };
+        let head = |wt: &Path| -> String {
+            let out = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(wt)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // The records' own fleet-made proof (#903): the scan's `worktree.state` of a tree
+        // whose head a fleet PR ended on. The record's slug is the checkout's `origin`.
+        let record = |wt: &Path, co: &Path, pr: u64| {
+            let ok = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(co)
+                .args(["remote", "add", "origin", "https://github.com/o/r"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let mut w = Envelope::new(
+                host_actor(),
+                "p",
+                Known::WorktreeState(crate::event::WorktreeState {
+                    host: "h".into(),
+                    path: wt.to_string_lossy().into_owned(),
+                    repo: co.to_string_lossy().into_owned(),
+                    branch: Some("feat".into()),
+                    head: head(wt),
+                    unpushed: 0,
+                    dirty: 0,
+                    dirty_submodules: 0,
+                    files: Vec::new(),
+                    last_commit: old,
+                    in_main: false,
+                    herdr: true,
+                }),
+            );
+            w.ts = old;
+            put(w);
+            let mut done = Envelope::new(
+                host_actor(),
+                "p",
+                Known::MergeDone(crate::event::MergeDone {
+                    repo: "o/r".into(),
+                    pr,
+                    sha: head(wt),
+                    commit: None,
+                    skip_review: None,
+                }),
+            );
+            done.ts = old;
+            put(done);
+        };
+        let (co1, wt1) = repo_tree(&root, "ownless");
+        let (co2, wt2) = repo_tree(&root, "dirty");
+        let (co3, wt3) = repo_tree(&root, "held");
+        record(&wt1, &co1, 7);
+        record(&wt2, &co2, 8);
+        record(&wt3, &co3, 9);
+        // wt2's work is uncommitted: nobody's to stash, it stops and is reported.
+        std::fs::write(wt2.join("new.txt"), "dirty\n").unwrap();
+        // wt3's pane is still up in it: a holder keeps it silently.
+        let mut u = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/held".into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:7".into()),
+            }),
+        );
+        u.ts = old;
+        put(u);
+        let mut usage = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUsage(crate::event::AgentUsage {
+                agent: "agent:h/s/held".into(),
+                session: None,
+                context_tokens: None,
+                context_session: None,
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some(wt3.to_string_lossy().into_owned()),
+            }),
+        );
+        usage.ts = old + chrono::Duration::seconds(1);
+        put(usage);
+        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3]
+            .into_iter()
+            .zip([&co1, &co2, &co3])
+            .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
+            .collect();
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600), false)
+            .await;
+        let mut rep = crate::sweep::Report::default();
+        for r in by_lead.into_values() {
+            rep.removed.extend(r.removed);
+            rep.kept.extend(r.kept);
+        }
+        // A same-uid process /proc hides keeps the tree when it may postdate the record:
+        // the ownerless case retires wherever nothing unreadable postdates it.
+        let ownless = rep.removed.iter().any(|l| l.contains("ownless-wt"))
+            || rep.kept.iter().any(|(p, ..)| p.contains("ownless-wt"));
+        assert!(
+            ownless,
+            "the records prove it the fleet's, either way a line: {rep:?}"
+        );
+        if rep.removed.iter().any(|l| l.contains("ownless-wt")) {
+            assert!(!wt1.exists(), "{rep:?}");
+        } else {
+            assert!(wt1.exists(), "{rep:?}");
+        }
+        assert!(wt2.exists(), "dirty ownerless tree stops and asks: {rep:?}");
+        assert!(wt3.exists(), "a pane up in it keeps it: {rep:?}");
+        assert!(
+            rep.kept.iter().any(|(p, ..)| p.contains("dirty-wt")),
+            "{rep:?}"
+        );
+        assert!(
+            rep.kept.iter().all(|(p, ..)| !p.contains("held-wt")),
+            "a holder is skipped without a line: {rep:?}"
         );
     }
 

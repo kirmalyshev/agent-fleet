@@ -200,6 +200,7 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     }
     let idle_rule = r.request.rule.as_deref() == Some(crate::idle::AUTO_RETIRE_RULE);
     let review_rule = r.request.rule.as_deref() == Some(crate::review::RECORDED_RETIRE_RULE);
+    let ended_rule = r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE);
     // Judged over the whole idle stretch the rule relied on, not from `r.since`: work can
     // arrive between the decision and the request.
     let waiting = up.is_some_and(|a| crate::idle::waiting_work(state, agent, a));
@@ -217,8 +218,13 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     let review_new_work = up.is_some_and(|a| {
         a.state == crate::event::AgentState::Working || a.worked.is_some_and(|t| t > r.since)
     }) || waiting;
-    (review_rule && review_new_work)
-        .then(|| format!("{agent} has new work since its review was recorded"))
+    if review_rule && review_new_work {
+        return Some(format!(
+            "{agent} has new work since its review was recorded"
+        ));
+    }
+    // The task.ended rule is judged on the same new work, at the same point (#903).
+    (ended_rule && review_new_work).then(|| format!("{agent} has new work since its task ended"))
 }
 
 /// Why the run of `id` must not close anything any more.
@@ -485,7 +491,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             None => unrecorded(state, &req.request.agent, &host.cfg.host)
                 .ok()
                 .flatten()
-                .map(|u| u.tree),
+                .and_then(|u| u.tree),
         };
         let tree = found.or_else(|| journaled.clone());
         let unjournaled = served
@@ -542,7 +548,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                         };
                         let args = PathArgs {
                             state,
-                            wt: &u.tree,
+                            wt: u.tree.as_deref().unwrap_or_default(),
                             host: &host.cfg.host,
                             decide,
                             machine: host.cfg.config_dir.clone(),
@@ -643,6 +649,24 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                         .re(&id),
                 );
             }
+        }
+        // A task-ended retire was the host's own call: the lead hears what it did (#903).
+        if done.outcome.removed()
+            && req.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE)
+            && let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent)
+        {
+            send.push(Envelope::new(
+                host.actor(),
+                &project,
+                crate::event::Known::MsgSent(crate::event::MsgSent {
+                    to: crate::spawn::lead_now(state, sp),
+                    kind: "INFO".into(),
+                    reference: req.request.agent.clone(),
+                    text: done.text.clone(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ));
         }
         let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
         send.push(
@@ -928,6 +952,99 @@ mod tests {
             ),
         );
         assert!(stale(&s, &review_rule_ask(id, now, Some("up-1"))).is_some());
+    }
+
+    /// #903: the task.ended rule voids its own ask on work since it was written, and on a
+    /// tell or open task still waiting on the pane — the review rule's judgment (#712).
+    #[test]
+    fn a_task_ended_retire_is_stale_on_new_work_or_a_waiting_tell() {
+        let now = chrono::Utc::now();
+        let id = "agent:h/s/a";
+        let asked = |life: Option<&str>| {
+            Retire::requested(
+                crate::event::RetireRequested {
+                    agent: id.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                    replace_lead: None,
+                },
+                "host:h".into(),
+                "p".into(),
+                now,
+                life.map(Into::into),
+            )
+        };
+        let mut s = up_in(id, "/");
+        s.agents.get_mut(id).unwrap().life = "up-1".into();
+        assert!(stale(&s, &asked(Some("up-1"))).is_none());
+        s.agents.get_mut(id).unwrap().worked = Some(now + chrono::Duration::seconds(1));
+        assert_eq!(
+            stale(&s, &asked(Some("up-1"))).as_deref(),
+            Some(format!("{id} has new work since its task ended").as_str())
+        );
+        s.agents.get_mut(id).unwrap().worked = None;
+        // A tell awaiting the pane is the lead's call first.
+        let stretch = s.agents[id].stretch();
+        s.told
+            .insert(id.into(), stretch + chrono::Duration::seconds(1));
+        assert!(stale(&s, &asked(Some("up-1"))).is_some());
+    }
+
+    /// #903: a task-ended retire is the host's own call — once it removed the agent the lead
+    /// hears what it did.
+    #[tokio::test]
+    async fn serve_tells_the_lead_what_a_task_ended_retire_did() {
+        let f = fx();
+        configure(&f);
+        let (sock, _calls) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let mut up = Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "s",
+            crate::event::Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/t-1".into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: Some("p1".into()),
+            }),
+        )
+        .into_event();
+        up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
+        store.append(&up).unwrap();
+        let rid = wrote(
+            &store,
+            crate::event::Known::RetireRequested(crate::event::RetireRequested {
+                agent: "agent:h/s/t-1".into(),
+                host: "h".into(),
+                decide: None,
+                rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                replace_lead: None,
+            }),
+            1,
+        );
+        serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+        let view = host.view().unwrap();
+        assert_eq!(
+            view.state.retires[&rid].closed().map(|c| c.0),
+            Some(RetireOutcome::Retired),
+            "{:?}",
+            view.state.retires[&rid].closed()
+        );
+        let told = host.replica.lock().unwrap().all().unwrap().iter().any(|e| {
+            matches!(
+                &e.body,
+                crate::event::Body::Known(crate::event::Known::MsgSent(m))
+                    if m.kind == "INFO" && m.to == "agent:h/s/me" && m.reference == "agent:h/s/t-1"
+            )
+        });
+        assert!(told, "the lead was not told what the retire did");
     }
 
     #[tokio::test]

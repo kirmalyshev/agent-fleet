@@ -3611,7 +3611,7 @@ profile = "devin"
         )]);
         assert_eq!(
             existing.retire_block("agent:h/s/dv", "h"),
-            Some(RetireBlock::NotFleetMade)
+            Some(RetireBlock::NotFleetMade("/main".into()))
         );
         assert_eq!(
             existing.retire_block("agent:h/s/dv", "other"),
@@ -3632,7 +3632,7 @@ profile = "devin"
         for agent in ["agent:h/s/a", "agent:h/s/x"] {
             assert_eq!(
                 s.retire_block(agent, "h"),
-                Some(RetireBlock::NotFleetMade),
+                Some(RetireBlock::NotFleetMade("/main".into())),
                 "retiring the other agent can never make this tree the fleet's"
             );
         }

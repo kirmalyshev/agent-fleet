@@ -2287,9 +2287,11 @@ impl State {
                     a.state == AgentState::Working || !a.is_stretch(e.re.as_deref())
                 });
                 let refuse = match d.rule.as_deref() {
-                    Some(crate::state::AUTO_RETIRE_RULE | crate::review::RECORDED_RETIRE_RULE) => {
-                        stale_idle || duplicate
-                    }
+                    Some(
+                        crate::state::AUTO_RETIRE_RULE
+                        | crate::state::TASK_ENDED_RULE
+                        | crate::review::RECORDED_RETIRE_RULE,
+                    ) => stale_idle || duplicate,
                     _ => false,
                 };
                 if refuse {
