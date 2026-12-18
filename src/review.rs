@@ -315,8 +315,7 @@ fn scan_borrow(
                 .map(|branch| (w.state.path.clone(), branch))
         })
         .find(|(path, _)| {
-            crate::scan::marked_agent(path)
-                .is_some_and(|marked| implementers.contains(&marked))
+            crate::scan::marked_agent(path).is_some_and(|marked| implementers.contains(&marked))
                 && tree_at_head(path, sha)
         })
 }
