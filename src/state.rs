@@ -2052,19 +2052,22 @@ impl State {
                     // (an upgrade folding its log) never comes back. `attempts: 0` closes a stale
                     // report unrung: nothing was shown, nothing to read. For an `FYI` it is the
                     // recipient host's drop of informational mail to a gone agent, delivered or not.
-                    // #456: the same word closes a tell whose reference names a task already in a
-                    // terminal state — the host drops it instead of dead-lettering it, since the
-                    // task it speaks of no longer exists to act on. An older binary folds it as a
-                    // ring that showed nothing: no wire shape changes, and the tell simply relays
-                    // there as it did before.
-                    let drop_unrung = from_host
-                        && d.attempts == Some(0)
+                    // #456: the same word closes a quiet tell that is dead anyway — `moot`, its
+                    // task ended, or expired — the recipient's host's word for either, and the
+                    // coordinator host's for an expired one, the recipient's being possibly gone.
+                    // An older binary folds it as a ring that showed nothing: no wire shape
+                    // changes, and the tell simply relays there as it did before.
+                    let from_coordinator = e.actor.kind == ActorKind::Host
+                        && e.actor
+                            .id
+                            .strip_prefix("host:")
+                            .is_some_and(|h| self.coordinator_on(h));
+                    let drop_unrung = d.attempts == Some(0)
                         && self.mail.get(re).is_some_and(|m| {
-                            m.msg.kind == "FYI"
-                                || self
-                                    .tasks
-                                    .get(&m.msg.reference)
-                                    .is_some_and(|t| t.state().is_terminal())
+                            m.msg.kind == "FYI" && from_host
+                                || quiet_kind(&m.msg.kind)
+                                    && (from_host && (m.msg.expired(ts) || self.moot(&m.msg))
+                                        || from_coordinator && m.msg.expired(ts))
                         });
                     if drop_unrung {
                         self.move_mail(re, MailEvent::Drop { at: ts });
