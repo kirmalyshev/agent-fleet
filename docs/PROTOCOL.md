@@ -607,6 +607,7 @@ A tell's state, with the only moves the fold makes (any other event leaves it as
 | `sent` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`at`, `rings` 1) |
 | `sent` | any other `msg.delivered` | `dropped` |
 | `delivered` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`rings` + 1; 1 if rung to another agent) |
+| `delivered` | `msg.delivered` with `attempts` 0 and no `ack`, the tell an `FYI` or tied by its ref to a terminal task | `dropped` |
 | `delivered` | the `agent.down` of the agent rung (not `gone from herdr`), or its `agent.cleared` | `delivered` (`rings` 0: no recipient has had one) |
 | `sent`, `delivered` | a `TELL-DIGEST` naming it | `digested` (`digest`) |
 | `sent`, `delivered`, `digested` | the recipient's `msg.read`, of it or of its digest | `read` (`by`, `at`) |
@@ -810,7 +811,13 @@ agent holds the role; the board counts them. The `FYI` kind alone is the excepti
 recipient: its host writes `msg.delivered` with `attempts: 0` and no ack, which drops it without a
 `DEADLETTER` (only that host's drop counts, so an `FYI` to an agent whose host is gone stays
 queued); `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other kind keep the
-dead-letter fallback.
+dead-letter fallback. And whatever its kind, a tell whose reference names a task in a terminal
+state is never dead-lettered or digested at all (#456): it is moot, since the task it speaks of
+no longer exists to act on, and the coordinator once got hundreds of them in one digest. The
+recipient's host drops it through the same `msg.delivered` with `attempts: 0` and no ack, one
+log line a drop, never a ring — again only that host's, so a moot tell whose recipient's host is
+gone stays queued. The tie is the id alone: a tell without a task reference, or one naming an
+open task, dead-letters as before.
 
 Nothing is closed unrung either, with one exception (#456): a `MERGED` to the root coordinator
 whose `<owner/repo>#<n>` (ref first, then text) the log already ended with `merge.done`, and whose

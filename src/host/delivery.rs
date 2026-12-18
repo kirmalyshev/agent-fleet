@@ -82,6 +82,25 @@ impl Host {
                     eprintln!("agent-fleet host: {id} to {to}: gone, FYI dropped");
                 }
             }
+            // #456: a tell tied to an ended task is moot whatever it says: dropped unrung through
+            // the same shape, one log line each, instead of dead-lettered or digested to the
+            // coordinator.
+            for (id, to) in view.state.moot_tells(&self.cfg.host, now) {
+                let mut e = self
+                    .presence(Known::MsgDelivered(MsgDelivered {
+                        to: to.clone(),
+                        observed: AgentState::Done,
+                        rung: None,
+                        attempts: Some(0),
+                        ack: false,
+                        session: None,
+                    }))
+                    .re(&id);
+                e.id = dead_letter_id(&[id.clone(), "drop-moot".into()]);
+                if self.publish(e).await {
+                    eprintln!("agent-fleet host: {id} to {to}: its task ended, tell dropped");
+                }
+            }
             // Status reports that waited out a reconnect: one digest per pass, never one each.
             if let Some((ids, digest)) = view.state.report_digest(&self.cfg.host, now) {
                 let mut e = self.presence(Known::MsgSent(digest));
@@ -1865,6 +1884,96 @@ mod tests {
         // A replay of the same hand-over is the same event: the hub keeps one.
         let orig = got[0].re.clone().unwrap();
         assert_eq!(dead_letter_id(&[orig]), got[0].id);
+    }
+
+    /// #456: an expired tell tied to an ended task is dropped at the host's word — one
+    /// `msg.delivered` with `attempts` 0, no `DEADLETTER` to the coordinator, never rung.
+    #[tokio::test]
+    async fn an_expired_tell_tied_to_an_ended_task_is_dropped_not_dead_lettered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        // The task the tell speaks of, ended by its owner before the tell expired.
+        let created = Envelope::new(
+            host.actor(),
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: "work".into(),
+                url: None,
+            }),
+        )
+        .task("task:p/1");
+        let assign = Envelope::new(
+            host.actor(),
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/a".into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1");
+        let done = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            },
+            "p",
+            Known::TaskState(TaskStateChanged {
+                state: crate::event::TaskState::Completed,
+            }),
+        )
+        .task("task:p/1")
+        .re(&assign.id);
+        for e in [created, assign, done] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        let mut msg = tell("ASK").into_event();
+        if let Body::Known(Known::MsgSent(m)) = &mut msg.body {
+            m.reference = "task:p/1".into();
+        }
+        msg.ts -= chrono::Duration::hours(25);
+        let tell_id = msg.id.clone();
+        host.replica.lock().unwrap().append(&msg).unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        // Several passes: no dead letter ever, no ring.
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            host.wake.notify_one();
+        }
+        let log = host.replica.lock().unwrap().all().unwrap();
+        assert!(
+            !log.iter().any(
+                |e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "DEADLETTER")
+            ),
+            "never dead-lettered"
+        );
+        let drops: Vec<_> = log
+            .iter()
+            .filter(|e| {
+                matches!(&e.body, Body::Known(Known::MsgDelivered(d)) if d.attempts == Some(0))
+                    && e.re.as_deref() == Some(tell_id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            drops.len(),
+            1,
+            "dropped once, at the host's word: {drops:?}"
+        );
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "an expired tell is never rung"
+        );
+        let view = host.view().unwrap();
+        assert!(
+            view.state.mail.get(&tell_id).is_none_or(|m| !m.queued()),
+            "the tell is closed: {:?}",
+            view.state.mail.get(&tell_id).map(|m| m.state())
+        );
     }
 
     /// `a`'s codex hook reporting `signal`, `ago` before now.

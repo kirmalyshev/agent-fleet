@@ -383,6 +383,48 @@ impl State {
             .collect()
     }
 
+    /// #456: the tell's reference names a task in a terminal state. Whatever it asks, reports or
+    /// announces is moot — the task it speaks of no longer exists to act on — so it is dropped
+    /// at the recipient host's word instead of dead-lettered or relayed to the coordinator.
+    /// Only the id ties it: a tell without a task reference, or one naming an open task, goes
+    /// through as before.
+    fn moot(&self, reference: &str) -> bool {
+        self.tasks
+            .get(reference)
+            .is_some_and(|t| t.state().is_terminal())
+    }
+
+    /// Queued tells tied to an ended task that `host` would otherwise hand to the coordinator
+    /// this pass — dead-letter eligible (expired, or its recipient gone) or digest eligible (a
+    /// stale undelivered report) — as `(tell id, recipient)`: the host drops them unrung instead
+    /// and logs the drop, never a ring. The recipient's own host only, as `gone_fyis`: the fold
+    /// refuses another host's drop, so a tell whose host is gone stays queued (the same
+    /// ponytail). A tell that is neither expired nor orphaned nor stale is in flight to a live
+    /// reader and is none of these.
+    pub fn moot_tells(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
+        self.queued()
+            .filter(|(_, m)| m.msg.kind != DEADLETTER && self.moot(&m.msg.reference))
+            .filter_map(|(id, mail)| {
+                let m = &mail.msg;
+                let to = self.recipient(&m.to)?;
+                let mine = agent_host(to) == Some(host);
+                let gone = !self.agents.contains_key(to)
+                    && self
+                        .agents
+                        .away_since(to)
+                        .is_some_and(|at| now - at >= GONE_AFTER);
+                let rerouted = mine
+                    && m.text.ends_with(REROUTED)
+                    && matches!(mail.state(), MailState::Delivered { at, rings, .. }
+                        if *rings >= REROUTED_RINGS
+                            && now - *at >= crate::host::retransmit_after(*rings));
+                let dead_lettered = mine && (m.expired(now) || gone || rerouted);
+                let digested = *mail.state() == MailState::Sent && m.stale(now).is_some() && mine;
+                (dead_lettered || digested).then(|| (id.clone(), to.to_string()))
+            })
+            .collect()
+    }
+
     /// `FYI` tells to recipients of `host` gone for `GONE_AFTER`, as `(tell id, recipient)`:
     /// informational mail is dropped instead of dead-lettered.
     pub fn gone_fyis(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
@@ -412,6 +454,8 @@ impl State {
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
             .filter(|(_, m)| m.msg.kind != DEADLETTER)
+            // #456: tied to an ended task, it is the drop of `moot_tells`, never a relay.
+            .filter(|(_, m)| !self.moot(&m.msg.reference))
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
                 // An undelivered stale report goes in the digest (`report_digest`) instead.
@@ -754,6 +798,8 @@ impl State {
                     agent_host(to) == Some(host) || (m.expired(now) && self.coordinator_on(host))
                 })
             })
+            // #456: tied to an ended task, it is the drop of `moot_tells`, never a relay.
+            .filter(|(_, m)| !self.moot(&m.reference))
             .collect();
         if stale.is_empty() {
             return None;
@@ -1489,6 +1535,258 @@ mod tests {
         let n = s.msgs().len();
         s.apply(&dead(ActorKind::Host, "old"));
         assert_eq!(s.msgs().len(), n);
+    }
+
+    /// #456: the coordinator's digest once relayed hundreds of dead letters at once, every one
+    /// about a task that had already ended — nothing in them to act on. A tell whose reference
+    /// names a task in a terminal state is moot: it is dropped at the recipient host's word,
+    /// never dead-lettered or digested to the coordinator.
+    #[test]
+    fn a_tell_tied_to_an_ended_task_is_dropped_not_relayed() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let msg = |to: &str, kind: &str, reference: &str, mins: i64| Msg {
+            from: "agent:h/s/lead".into(),
+            to: to.into(),
+            kind: kind.into(),
+            reference: reference.into(),
+            text: "which?".into(),
+            since: now - chrono::Duration::minutes(mins),
+        };
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "h", "state": "idle", "since": now
+            }))
+            .unwrap(),
+        );
+        s.tasks.insert(
+            "task:p/1".into(),
+            crate::state::task_for_test(
+                "p",
+                "ended",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                now - chrono::Duration::hours(30),
+            ),
+        );
+        s.tasks.insert(
+            "task:p/2".into(),
+            crate::state::task_for_test(
+                "p",
+                "open",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                now - chrono::Duration::hours(30),
+            ),
+        );
+        // Expired, tied to the ended task: moot.
+        s.mail.insert(
+            "moot-expired".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/a", "ASK", "task:p/1", 25 * 60)),
+        );
+        // Expired, tied to an open task: still the root's to hear.
+        s.mail.insert(
+            "open-task".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/a", "ASK", "task:p/2", 25 * 60)),
+        );
+        // Expired, no task in its reference at all: still relayed.
+        s.mail.insert(
+            "no-task".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/a", "ASK", "x#1", 25 * 60)),
+        );
+        let dead: BTreeSet<String> = s
+            .dead_letters("h", now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            dead,
+            BTreeSet::from(["open-task".to_string(), "no-task".to_string()]),
+            "only the moot one is missing"
+        );
+        assert_eq!(
+            s.moot_tells("h", now),
+            vec![("moot-expired".to_string(), "agent:h/s/a".to_string())],
+            "and it is the drop, on the recipient's host"
+        );
+        assert_eq!(
+            s.moot_tells("k", now),
+            vec![],
+            "another host neither relays nor drops it"
+        );
+    }
+
+    /// #456: a tell to a recipient gone, tied to an ended task, drops like an expired one —
+    /// the recipient will never read it and the task it spoke of no longer exists.
+    #[test]
+    fn a_gone_recipients_tell_tied_to_an_ended_task_is_dropped_not_relayed() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.agents
+            .insert_away("agent:h/s/gone".into(), now - chrono::Duration::minutes(11));
+        s.tasks.insert(
+            "task:p/1".into(),
+            crate::state::task_for_test(
+                "p",
+                "ended",
+                crate::event::TaskState::Completed,
+                None,
+                now - chrono::Duration::hours(30),
+            ),
+        );
+        s.mail.insert(
+            "moot-gone".into(),
+            crate::tell::Mail::sent(Msg {
+                from: "host:h".into(),
+                to: "agent:h/s/gone".into(),
+                kind: "READY".into(),
+                reference: "task:p/1".into(),
+                text: "done".into(),
+                since: now - chrono::Duration::minutes(12),
+            }),
+        );
+        assert!(
+            s.dead_letters("h", now).is_empty(),
+            "not dead-lettered: {:?}",
+            s.dead_letters("h", now)
+        );
+        assert_eq!(
+            s.moot_tells("h", now),
+            vec![("moot-gone".to_string(), "agent:h/s/gone".to_string())]
+        );
+    }
+
+    /// #456: a stale status report tied to an ended task is dropped, never digested to the
+    /// coordinator — the report's task is no longer there to be slow or stuck.
+    #[test]
+    fn a_stale_report_tied_to_an_ended_task_is_dropped_not_digested() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "h", "state": "idle", "since": now
+            }))
+            .unwrap(),
+        );
+        s.tasks.insert(
+            "task:p/1".into(),
+            crate::state::task_for_test(
+                "p",
+                "ended",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                now - chrono::Duration::hours(30),
+            ),
+        );
+        let report = |reference: &str| Msg {
+            from: "agent:h/s/a".into(),
+            to: "agent:h/s/a".into(),
+            kind: "DONE".into(),
+            reference: reference.into(),
+            text: "still working".into(),
+            since: now - chrono::Duration::hours(7),
+        };
+        s.mail.insert(
+            "moot-report".into(),
+            crate::tell::Mail::sent(report("task:p/1")),
+        );
+        s.mail.insert(
+            "plain-report".into(),
+            crate::tell::Mail::sent(report("x#1")),
+        );
+        let digest = s.report_digest("h", now);
+        assert!(
+            digest
+                .as_ref()
+                .is_some_and(|(ids, _)| ids == &["plain-report".to_string()]),
+            "only the live report digests: {digest:?}"
+        );
+        assert!(
+            s.moot_tells("h", now)
+                .contains(&("moot-report".to_string(), "agent:h/s/a".to_string())),
+            "the moot report drops: {:?}",
+            s.moot_tells("h", now)
+        );
+    }
+
+    /// #456: the fold closes a moot tell at the recipient host's `attempts: 0` word, as it
+    /// does an FYI to a gone agent — and a tell whose task is open is not closed by it.
+    #[test]
+    fn the_fold_drops_a_moot_tell_at_the_recipient_hosts_word() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "h", "state": "idle", "since": now
+            }))
+            .unwrap(),
+        );
+        for (task, state) in [
+            ("task:p/1", crate::event::TaskState::Completed),
+            ("task:p/2", crate::event::TaskState::Working),
+        ] {
+            s.tasks.insert(
+                task.into(),
+                crate::state::task_for_test(
+                    "p",
+                    "t",
+                    state,
+                    Some("agent:h/s/a".into()),
+                    now - chrono::Duration::hours(30),
+                ),
+            );
+        }
+        for (id, reference) in [("moot", "task:p/1"), ("live", "task:p/2")] {
+            s.mail.insert(
+                id.into(),
+                crate::tell::Mail::delivered(
+                    Msg {
+                        from: "host:h".into(),
+                        to: "agent:h/s/a".into(),
+                        kind: "READY".into(),
+                        reference: reference.into(),
+                        text: "t".into(),
+                        since: now - chrono::Duration::hours(25),
+                    },
+                    now - chrono::Duration::hours(24),
+                    6,
+                ),
+            );
+        }
+        let drop = |re: &str| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/a".into(),
+                    observed: AgentState::Done,
+                    rung: None,
+                    attempts: Some(0),
+                    ack: false,
+                    session: None,
+                }),
+            )
+            .re(re)
+            .into_event();
+            e.ts = now;
+            e
+        };
+        s.apply(&drop("moot"));
+        assert_eq!(
+            s.mail_status("moot"),
+            Some(MailStatus::Dropped),
+            "the moot tell closes unrung: {:?}",
+            s.mail.get("moot").map(|m| m.state())
+        );
+        s.apply(&drop("live"));
+        assert_ne!(
+            s.mail_status("live"),
+            Some(MailStatus::Dropped),
+            "a tell whose task is open is no drop: {:?}",
+            s.mail.get("live").map(|m| m.state())
+        );
     }
 
     #[test]
