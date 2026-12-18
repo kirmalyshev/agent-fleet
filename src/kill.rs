@@ -157,7 +157,11 @@ fn data_dir_of(env: &dyn Fn(&str) -> Option<String>, instance: &str) -> Option<(
 /// (`AGENT_FLEET_HOME`, else the platform dir its environment spells) is none of the
 /// registered dirs and none another instance under the daemon's own data root owns either,
 /// and — positive evidence, not absence — its data dir sits under one of `grounds` (the
-/// machine's temp roots, a tree the caller holds). `registered` pairs each listed instance's
+/// machine's temp roots, a tree the caller holds) or `own`. `own` are the per-agent grounds (a
+/// retired agent's worktree and fleet scratch, the caller's own tree, a led agent's scratch):
+/// only there may a daemon of the default instance name count, never under a bare temp root
+/// (#891). The dir check still refuses one whose data dir is a registered instance's, the
+/// default's included. `registered` pairs each listed instance's
 /// name with its resolved data dir (`client::Paths::instance_dirs`: the platform base, which
 /// ignores `AGENT_FLEET_HOME` but on Linux follows the caller's `XDG_DATA_HOME`, so absence
 /// from it is never evidence). An argv or environment `kill` cannot read proves
@@ -168,6 +172,7 @@ pub fn test_daemon(
     registered: &[(String, String)],
     env: &dyn Fn(&str) -> Option<String>,
     grounds: &[String],
+    own: &[String],
 ) -> bool {
     if name != "agent-fleet" {
         return false;
@@ -194,10 +199,13 @@ pub fn test_daemon(
     );
     // Absence from the list is never evidence of a test: the data dir must sit somewhere
     // provably disposable.
-    if !grounds.iter().any(|g| crate::scan::inside(&dir, g)) {
+    let under = |gs: &[String]| gs.iter().any(|g| crate::scan::inside(&dir, g));
+    let in_own = under(own);
+    if !in_own && !under(grounds) {
         return false;
     }
-    if registered.iter().any(|(n, d)| n == &instance || d == &dir) {
+    let by_name = |n: &str| n == instance && !(in_own && n == crate::client::DEFAULT_INSTANCE);
+    if registered.iter().any(|(n, d)| by_name(n) || d == &dir) {
         return false;
     }
     // The daemon's own data root may be a deployment the caller's list never saw: every
@@ -1151,6 +1159,7 @@ mod tests {
                 &registered,
                 &|k| envs(pid, k),
                 &grounds,
+                &[],
             )
         };
         // A throwaway instance on a throwaway data root: a test hub (601), named only in
@@ -1233,6 +1242,7 @@ mod tests {
                 &registered,
                 &|k| (k == "AGENT_FLEET_HOME").then(|| home.clone()),
                 &grounds,
+                &[],
             )
         };
         // A plain throwaway fleet home is a test daemon; the link to the registered dir,
@@ -1335,6 +1345,7 @@ mod tests {
                 &registered,
                 &|k| envs(pid, k),
                 &grounds,
+                &[],
             )
         };
         assert!(test(601));
