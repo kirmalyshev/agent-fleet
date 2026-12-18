@@ -20,7 +20,7 @@ use crate::event::{
 };
 use crate::host::{Host, herdr_call, short};
 use crate::state::State;
-pub(crate) use crate::state::{Record, names_record, record_of};
+pub(crate) use crate::state::{Record, record_of};
 
 /// `[chores]` in fleet.toml. Every part is off unless its table is present.
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -18,9 +18,7 @@ use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
 use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
 use crate::state::State;
-pub(crate) use crate::state::{
-    MADE, PUNCT, borrowed, borrowed_root, made, made_parts, pr_of, sha_of, task_of,
-};
+pub(crate) use crate::state::{MADE, borrowed, made, made_parts, pr_of, sha_of, task_of};
 
 /// The reviewer brief when the repository's fleet.toml names no `review_brief`.
 pub const GENERIC: &str = "\

@@ -7,8 +7,11 @@
   schema/agent-fleet.schema.json`. The schema test fails until the last step is done.
   An event only one context reads gets its case in that context's `fold_<context>`
   (`src/state/<context>.rs`) and its variant in the dispatch arm `fold_one` sends there; a test
-  fails while the two lists differ.
-- The reducer is pure: no I/O, no clock. Test it by folding events.
+  fails while the two lists differ. A context with no `fold_<context>` yet gets one, and its file
+  goes in that test's file list.
+- The reducer is pure: no I/O, no clock. Test it by folding events. Its code (`src/state.rs`,
+  `src/state/`) calls none of review, doctor, stuck, chores, broadcast and idle, built on it;
+  its tests may read a folded state through them.
 - The wire rule. Event types refuse unknown fields (`#[serde(deny_unknown_fields)]`); `State`
   does not. The hub and the hosts update at different times, in either order, and every host
   must be able to roll back. So a new field, variant or shape ships in two PRs wherever an older

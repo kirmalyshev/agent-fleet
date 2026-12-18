@@ -80,14 +80,14 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table, its wire maps, `may_withdraw`, and the lead-level inbox. |
-| `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports. |
-| `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised. |
+| `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
+| `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
 | `src/state/org.rs` | The reducer's org chart and renames: lead chains, the root and the coordinator role, where a report or an outcome goes, the fleet tree, and `agent.renamed` with its aliases. |
-| `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), and the implementer, reviewer and verdict checks. |
+| `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), the implementer, reviewer and verdict checks, the PR and sha a tell names (`pr_of`, `sha_of`), and what a reviewer spawn's `why` carries (`made`, `made_parts`, `task_of`). |
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
 | `src/state/retire.rs` | The reducer's worktrees: who works in a tree (`workers`), who holds it (`held_by_another`, `TreeHolder`), and which tree a closed pane retires (`retire_target`, `retire_block`). |
 | `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns. |
-| `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, and the release of a gone owner's tasks. |
+| `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
@@ -173,8 +173,13 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
   An event only one context reads gets its case in that context's `fold_<context>`
   (`src/state/<context>.rs`), and its variant joins the dispatch arm in `fold_one` that calls
   that method. `every_variant_fold_one_dispatches_has_an_arm_in_its_fold` fails while the two
-  lists differ: a variant only in the dispatch arm would fold to nothing.
-- **The reducer is pure**: no I/O, no clock. Test it by folding events.
+  lists differ: a variant only in the dispatch arm would fold to nothing. A context with no
+  `fold_<context>` yet gets one, and its file goes in that test's `files` list; the test also
+  fails while that list and the methods `fold_one` calls differ in number.
+- **The reducer is pure**: no I/O, no clock. Test it by folding events. Its code (`src/state.rs`
+  and `src/state/`) calls none of the modules built on it: review, doctor, stuck, chores,
+  broadcast and idle. What the reducer needs of theirs lives in a state child, and they re-export
+  it. Its tests may read a folded state through those modules (doctor's findings, say).
 - **Tests live next to the code** they cover, in a `#[cfg(test)]` module. Tests that need the
   built binary, and standalone examples, go in `tests/`. Use temp directories, never a real data or config directory.
 - **Docs change in the same commit as the code.** `docs/PROTOCOL.md` describes what the code

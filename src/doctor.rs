@@ -6,8 +6,6 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use crate::event::{AgentState, Level};
-#[cfg(test)]
-pub(crate) use crate::state::WORKER_WALKS;
 use crate::state::{Agent, Hold, State, Worktree};
 pub(crate) use crate::state::{workers, worktree_of};
 use crate::ui::{ago, at, dur, hold};

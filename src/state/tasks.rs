@@ -509,7 +509,7 @@ impl State {
                     .map(|r| (r.clone(), std::path::PathBuf::new()))
             })
             .collect();
-        crate::chores::record_of(task, t.url.as_deref(), &connected)
+        crate::state::record_of(task, t.url.as_deref(), &connected)
             .is_some_and(|rec| h.repos.contains(&rec.repo))
     }
 
@@ -907,7 +907,7 @@ impl State {
             .iter()
             .filter(|(_, t)| !t.state().is_terminal() && t.owner_or_last_owner() == Some(agent))
             .filter_map(|(id, t)| {
-                let record = crate::chores::names_record(id, t.url.as_deref()) || !gone;
+                let record = crate::state::names_record(id, t.url.as_deref()) || !gone;
                 self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at, record))
                     .ok()
                     .filter(|next| *next != t.phase)
