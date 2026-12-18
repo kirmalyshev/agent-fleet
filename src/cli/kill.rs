@@ -206,12 +206,14 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // A provable test daemon — an `agent-fleet hub`/`host` whose instance and data
     // dir no registered instance owns, AND whose data dir sits under a temp root or
     // a tree the caller holds — loses the daemon refusal; the judge's worktree and
-    // orphan rules still decide whose it is. Read once, before the process can be
-    // gone: the `killed` line is printed after TERM.
+    // orphan rules still decide whose it is. Only the caller's own tree and a led
+    // agent's scratch are per-agent grounds, where a default-named daemon may count
+    // (#891). Read once, before the process can be gone: the `killed` line is printed
+    // after TERM.
     let mut grounds = kill::temp_roots();
-    grounds.extend(homes.mine.iter().cloned());
     grounds.extend(homes.held.iter().cloned());
-    grounds.extend(kill::scratch_grounds(
+    let mut own: Vec<String> = homes.mine.iter().cloned().collect();
+    own.extend(kill::scratch_grounds(
         tmpdir::cache_base().as_deref(),
         led.iter().map(String::as_str),
     ));
@@ -228,6 +230,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                             reg,
                             &|k| scan::env_value(pid, k),
                             &grounds,
+                            &own,
                         )
                     })
                 }),

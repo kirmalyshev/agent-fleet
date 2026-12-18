@@ -1371,8 +1371,9 @@ pub async fn finish(
 
 /// The provable test daemons rooted in `dir` (`kill::test_daemon`): `agent-fleet` hub/host
 /// processes whose instance and data dir no `agent-fleet instances` entry owns, with the
-/// positive evidence of a throwaway — a data dir under a temp root or inside the retired
-/// tree itself. They are the tree's own leak — a caller's stray test hub must never need a
+/// positive evidence of a throwaway — a data dir under a temp root, inside the retired tree
+/// itself or in the retired agent's fleet scratch; a daemon of the default instance name
+/// only in the tree or the scratch, never under a bare temp root (#891). They are the tree's own leak — a caller's stray test hub must never need a
 /// person — while a registered instance's daemon stays foreign and keeps refusing the
 /// retire. `me` (the caller's lineage) is never one, and an unreadable registry proves none.
 fn test_daemons(
@@ -1384,10 +1385,10 @@ fn test_daemons(
     let Some(registered) = crate::client::Paths::instance_dirs() else {
         return Vec::new();
     };
-    let mut grounds = crate::kill::temp_roots();
-    grounds.push(crate::scan::real(dir));
+    // The tree and the agent's scratch are per-agent grounds (`kill::test_daemon`'s `own`).
+    let mut own = vec![crate::scan::real(dir)];
     // `cache_base`, not `base`: the agent's real scratch, also under `cfg(test)`.
-    grounds.extend(crate::kill::scratch_grounds(
+    own.extend(crate::kill::scratch_grounds(
         crate::tmpdir::cache_base().as_deref(),
         agent,
     ));
@@ -1396,19 +1397,21 @@ fn test_daemons(
         dir,
         me,
         &registered,
-        &grounds,
+        &crate::kill::temp_roots(),
+        &own,
         &crate::scan::env_value,
     )
 }
 
-/// `test_daemons` over an instance registry, the throwaway grounds and an environment read
-/// given to it.
+/// `test_daemons` over an instance registry, the throwaway grounds (temp roots, and the
+/// per-agent `own`) and an environment read given to it.
 fn test_daemons_in(
     procs: &crate::scan::Procs,
     dir: &str,
     me: &std::collections::HashSet<u32>,
     registered: &[(String, String)],
     grounds: &[String],
+    own: &[String],
     env: &dyn Fn(u32, &str) -> Option<String>,
 ) -> Vec<crate::scan::Leftover> {
     let dir = &crate::scan::real(dir);
@@ -1421,6 +1424,7 @@ fn test_daemons_in(
                     registered,
                     &|k| env(pid, k),
                     grounds,
+                    own,
                 )
         })
     };
@@ -3880,8 +3884,8 @@ mod tests {
         // 50 is the retire command's own lineage: never a leftover to signal. 47 is under a
         // reparented shell that leaked into the tree: part of the same leak, stopped too.
         let me = std::collections::HashSet::from([50, 99]);
-        let grounds = vec!["/tmp".to_string(), "/wt".to_string()];
-        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &env);
+        let (grounds, own) = (["/tmp".to_string()], ["/wt".to_string()]);
+        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &own, &env);
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
         assert_eq!(pids, [40, 47, 49, 62]);
     }
@@ -3914,18 +3918,61 @@ mod tests {
             _ => None,
         };
         let registered = vec![("default".to_string(), "/data/agent-fleet".to_string())];
-        let mut grounds = vec!["/wt".to_string()];
-        grounds.extend(crate::kill::scratch_grounds(
+        let mut own = vec!["/wt".to_string()];
+        own.extend(crate::kill::scratch_grounds(
             Some(Path::new(base)),
             Some("agent:h/s/me"),
         ));
         let me = std::collections::HashSet::new();
-        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &env);
+        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &[], &own, &env);
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
         assert_eq!(pids, [40]);
         // With no agent named, its scratch is no ground: refused too.
-        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &["/wt".into()], &env);
+        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &[], &["/wt".into()], &env);
         assert!(daemons.is_empty());
+    }
+
+    /// #891: a hub of the default instance name (no `--instance`, no `AGENT_FLEET_INSTANCE`)
+    /// counts as a test daemon only in a per-agent ground: in the retired agent's scratch it
+    /// is stopped; under a bare temp root, or on the registered default instance's own data
+    /// dir, it is refused.
+    #[test]
+    fn a_default_named_test_hub_counts_only_in_a_per_agent_ground() {
+        let hub = |pid: u32| crate::scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 0,
+            name: "agent-fleet".into(),
+            cwd: Some("/wt".into()),
+            deleted: false,
+            args: Some("t-base/debug/agent-fleet hub --listen 127.0.0.1:7715".into()),
+            started: Some(chrono::Utc::now()),
+            pgid: Some(pid),
+            sid: None,
+            zombie: false,
+            service: None,
+        };
+        let procs = crate::scan::Procs([(40, hub(40)), (41, hub(41)), (42, hub(42))].into());
+        let base = "/cache/agent-fleet/tmp";
+        let env = |pid: u32, k: &str| match (pid, k) {
+            (40, "AGENT_FLEET_HOME") => Some(format!("{base}/s/me/h1")),
+            (41, "AGENT_FLEET_HOME") => Some("/tmp/h1".into()),
+            (42, "AGENT_FLEET_HOME") => Some(format!("{base}/s/me/fleet")),
+            (_, "HOME") => Some("/u".into()),
+            _ => None,
+        };
+        // The registered default instance's data dir happens to sit in the agent's scratch.
+        let registered = vec![("default".to_string(), format!("{base}/s/me/fleet"))];
+        let mut own = vec!["/wt".to_string()];
+        own.extend(crate::kill::scratch_grounds(
+            Some(Path::new(base)),
+            Some("agent:h/s/me"),
+        ));
+        let me = std::collections::HashSet::new();
+        let grounds = ["/tmp".to_string()];
+        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &own, &env);
+        let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
+        assert_eq!(pids, [40]);
     }
 
     const FLEET_TOML: &str = r#"
