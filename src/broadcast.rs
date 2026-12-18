@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
+use crate::agent_id::short;
 use crate::event::{COORDINATOR, Level, MsgSent};
 pub(crate) use crate::state::LOOP_WINDOW;
 use crate::state::{Hold, State};
@@ -172,10 +173,6 @@ pub fn may_broadcast(s: &State, actor: &str) -> bool {
         s.roles.get(actor).map(|r| r.level),
         Some(Level::RootCoordinator | Level::DomainLead)
     )
-}
-
-fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
 }
 
 /// What the doorbell and the digest show before the text: `1 of 4 via --repo o/r, by sender`.

@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
 
+use crate::agent_id::short;
 use crate::state::{Hold, State};
 use crate::stats::{Dist, LogStats};
 
@@ -140,10 +141,6 @@ fn state_name<T: serde::Serialize>(v: T) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default()
-}
-
-fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
 }
 
 /// `kind` for views: `kind·profile` when the fleet spawned the agent.

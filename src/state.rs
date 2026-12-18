@@ -1,5 +1,6 @@
 //! `state = fold(events)`. Pure: no I/O, no clock.
 
+pub(crate) use crate::agent_id::agent_host;
 use crate::idle_state::{Episode, RingEvent};
 use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1078,11 +1079,6 @@ fn reset_ring(idle: &mut BTreeMap<String, Episode>, agent: &str) {
     if let Some(e) = idle.get_mut(agent) {
         e.apply(RingEvent::Reset, false);
     }
-}
-
-/// The host part of `agent:<host>/<session>/<name>`.
-pub(crate) fn agent_host(id: &str) -> Option<&str> {
-    id.strip_prefix("agent:")?.split('/').next()
 }
 
 impl State {
