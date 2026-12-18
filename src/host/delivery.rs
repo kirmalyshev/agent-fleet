@@ -76,6 +76,7 @@ impl Host {
                         attempts: Some(0),
                         ack: false,
                         session: None,
+                        taken: false,
                     }))
                     .re(&id);
                 e.id = dead_letter_id(&[id.clone(), "drop-quiet".into()]);
@@ -277,6 +278,7 @@ impl Host {
                         attempts: Some(0),
                         ack: false,
                         session: None,
+                        taken: false,
                     };
                     let how = format!(
                         "{} to {}, closed unrung: merge.done says it",
@@ -309,6 +311,7 @@ impl Host {
                             attempts: Some(ring.attempts),
                             ack: true,
                             session: None,
+                            taken: false,
                         };
                         let how = format!("{} to {} at a tool call", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
@@ -527,6 +530,7 @@ impl Host {
                             attempts: Some(attempt),
                             ack: true,
                             session: None,
+                            taken: false,
                         };
                         let how = format!("{} to {}", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
@@ -732,6 +736,7 @@ impl Host {
             attempts: Some(ring.attempts.max(1)),
             ack: true,
             session: None,
+            taken: false,
         };
         let how = format!("delivered to {to} (seen queued)");
         self.deliver(ring, id, key, cycle, delivered, &how).await;
@@ -1403,6 +1408,7 @@ mod tests {
                 attempts: Some(1),
                 ack: true,
                 session: None,
+                taken: false,
             }),
         )
         .re(&id);
@@ -1476,6 +1482,7 @@ mod tests {
                     attempts: Some(1),
                     ack: true,
                     session: None,
+                    taken: false,
                 },
                 written: None,
             },
@@ -2485,6 +2492,7 @@ mod tests {
                 attempts: Some(1),
                 ack: true,
                 session: None,
+                taken: false,
             }))
             .re(&msg.id)
             .into_event();
@@ -2738,6 +2746,7 @@ mod tests {
                     attempts: Some(1),
                     ack: true,
                     session: None,
+                    taken: false,
                 }),
             )
             .re(&tell.id)

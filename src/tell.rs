@@ -29,6 +29,9 @@ pub enum MailState {
         rings: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
+        /// The last ring was proven taken (#811): the agent holds the text.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        taken: bool,
     },
     /// The coordinator digest `digest` stands for it.
     Digested { digest: String },
@@ -47,6 +50,7 @@ pub enum MailEvent<'a> {
     Ring {
         at: DateTime<Utc>,
         shown: bool,
+        taken: bool,
         from_host: bool,
         to: &'a str,
     },
@@ -80,6 +84,7 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
             E::Ring {
                 at,
                 shown,
+                taken,
                 from_host: true,
                 to,
             },
@@ -87,6 +92,7 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
             at,
             rings: 1,
             to: Some(to.into()),
+            taken,
         },
         (
             S::Sent,
@@ -101,6 +107,7 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
             E::Ring {
                 at,
                 shown: true,
+                taken,
                 from_host: true,
                 to,
             },
@@ -112,11 +119,14 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
                 1
             },
             to: Some(to.into()),
+            taken,
         },
+        // A new program holds none of the text: it is shown in full again.
         (S::Delivered { at, .. }, E::Left) => S::Delivered {
             at: *at,
             rings: 0,
             to: None,
+            taken: false,
         },
         (S::Sent | S::Delivered { .. }, E::Digest { digest }) => S::Digested {
             digest: digest.into(),
@@ -151,6 +161,7 @@ impl Mail {
                 at,
                 rings,
                 to: None,
+                taken: false,
             },
         }
     }
@@ -397,6 +408,7 @@ mod tests {
             at: at(1),
             rings: 1,
             to: Some("b".into()),
+            taken: false,
         };
         let digested = S::Digested { digest: "g".into() };
         let finals = [
@@ -415,6 +427,7 @@ mod tests {
             shown,
             from_host,
             to: "b",
+            taken: false,
         };
         let events = [
             ring(true, true),
@@ -463,6 +476,7 @@ mod tests {
             attempts: Some(1),
             ack: true,
             session: None,
+            taken: false,
         };
         let post = Move::Post {
             key: key("1"),

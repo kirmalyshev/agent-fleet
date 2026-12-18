@@ -380,6 +380,7 @@ mod tests {
                     attempts: None,
                     ack: false,
                     session: None,
+                    taken: false,
                 }),
             )
             .re(&mid)
@@ -537,6 +538,7 @@ mod tests {
                     attempts: None,
                     ack: false,
                     session: None,
+                    taken: false,
                 }),
             )
             .re(&mid)
@@ -577,6 +579,7 @@ mod tests {
                     attempts: None,
                     ack: false,
                     session: None,
+                    taken: false,
                 }),
             )
             .re(re)

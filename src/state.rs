@@ -2085,6 +2085,7 @@ impl State {
                             MailEvent::Ring {
                                 at: ts,
                                 shown,
+                                taken: d.taken,
                                 from_host,
                                 to: &d.to,
                             },
