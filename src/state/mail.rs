@@ -114,7 +114,11 @@ impl Msg {
     /// gets one retransmit, in case its first was dropped from a queue, not the whole backoff:
     /// ringing it on only repeats what the recipient most likely saw (#803).
     pub fn max_rings(&self) -> u32 {
-        if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
+        // A HELD is news once: the same wait re-rung is noise a person, not the recipient,
+        // is the one to clear, and idle.rs re-sends nothing of the same text either (#456).
+        if self.kind == "HELD" {
+            1
+        } else if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
             2
         } else {
             crate::host::MAX_RINGS
@@ -667,12 +671,6 @@ impl State {
         let due = |id: &String, m: &Mail| match m.state() {
             MailState::Sent => true,
             MailState::Delivered { .. } => unread.get(id).is_some_and(|u| {
-                // A HELD is news once: the same wait re-rung in digest after digest is
-                // noise a person, not the coordinator, is the one to clear (#456). Its
-                // source re-sends on its own backoff when it is still news.
-                if m.msg.kind == "HELD" && u.rings >= 1 {
-                    return false;
-                }
                 u.rings < m.msg.max_rings()
                     && (u.rings == 0 || now - u.delivered >= crate::host::retransmit_after(u.rings))
             }),
