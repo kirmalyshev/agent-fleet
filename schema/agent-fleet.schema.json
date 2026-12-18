@@ -1925,7 +1925,7 @@
               ]
             },
             "rule": {
-              "description": "The rule that asked, when a rule and not a person did: `idle.auto_retire`.",
+              "description": "The rule that asked, when a rule and not a person did: `idle.auto_retire` or\n`review.recorded`.",
               "type": [
                 "string",
                 "null"
@@ -5965,6 +5965,13 @@
               },
               "type": "array"
             },
+            "recorded_reviews": {
+              "description": "Every post promoted to `Reviewed`. A newer READY starts another attempt, but does not\nerase the fact that the reviewer of a finished attempt recorded its review.",
+              "items": {
+                "$ref": "#/$defs/ReviewPost"
+              },
+              "type": "array"
+            },
             "review": {
               "$ref": "#/$defs/ReviewState",
               "default": "not-required"
@@ -6191,6 +6198,13 @@
                 "string",
                 "null"
               ]
+            },
+            "recorded_reviews": {
+              "description": "The reviews this attempt recorded before it ended, kept so each reviewer's own end is\nstill due after the terminal merge.",
+              "items": {
+                "$ref": "#/$defs/ReviewPost"
+              },
+              "type": "array"
             },
             "sha": {
               "type": "string"
@@ -7315,7 +7329,7 @@
               ]
             },
             "rule": {
-              "description": "The rule that asked, when a rule and not a person did: `idle.auto_retire`.",
+              "description": "The rule that asked, when a rule and not a person did: `idle.auto_retire` or\n`review.recorded`.",
               "type": [
                 "string",
                 "null"

@@ -5,8 +5,8 @@
 //! PR commit in it (#617), and otherwise gets a fresh worktree of the PR head (#616). The
 //! reviewer posts one PR comment ending
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), writes the durable `review.posted`, marks
-//! its task done and tells the worker's lead `DONE`; the lead still decides and merges, and
-//! `auto_retire` retires it.
+//! its task done and tells the worker's lead `DONE`; the lead still decides and merges. Once the
+//! lifecycle records its review, its host retires the idle reviewer.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -19,6 +19,39 @@ use crate::host::Host;
 use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
 use crate::state::State;
 pub(crate) use crate::state::{MADE, borrowed, made, made_parts, pr_of, sha_of, task_of};
+
+/// `retire.requested.rule` of the retire a host asks when a reviewer's review is recorded.
+pub const RECORDED_RETIRE_RULE: &str = "review.recorded";
+
+/// When the PR lifecycle recorded a review by `agent`, if it has. `Reviewed` exists only once
+/// that reviewer's spawn result landed, so a post still pending on that proof never answers this.
+/// The recording is durable evidence: a newer READY, a terminal merge or a reopen does not erase it.
+pub(crate) fn recorded_at(s: &State, agent: &str) -> Option<DateTime<Utc>> {
+    use crate::pr_lifecycle::{PrLifecycle, ReviewState};
+    s.prs
+        .values()
+        .filter_map(|lifecycle| {
+            let posts = match lifecycle {
+                PrLifecycle::Open(open) => &open.recorded_reviews,
+                PrLifecycle::Ended(ended) => &ended.recorded_reviews,
+            };
+            let recorded = posts
+                .iter()
+                .filter(|review| review.by == agent)
+                .map(|review| review.at);
+            // A snapshot predating `recorded_reviews` still has the recording in the open
+            // state itself.
+            let current = match lifecycle {
+                PrLifecycle::Open(open) => match &open.review {
+                    ReviewState::Reviewed { by, at, .. } if by == agent => Some(*at),
+                    _ => None,
+                },
+                PrLifecycle::Ended(_) => None,
+            };
+            recorded.chain(current).max()
+        })
+        .max()
+}
 
 /// The reviewer brief when the repository's fleet.toml names no `review_brief`.
 pub const GENERIC: &str = "\

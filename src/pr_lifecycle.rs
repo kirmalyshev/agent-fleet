@@ -60,6 +60,10 @@ pub struct OpenPr {
     /// READY drops the prior attempt's posts; promotion compares writer, sha and attempt time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_posts: Vec<ReviewPost>,
+    /// Every post promoted to `Reviewed`. A newer READY starts another attempt, but does not
+    /// erase the fact that the reviewer of a finished attempt recorded its review.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recorded_reviews: Vec<ReviewPost>,
     #[serde(default)]
     pub verdict: VerdictState,
     #[serde(default)]
@@ -309,6 +313,10 @@ pub struct PrEnded {
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_review: Option<String>,
+    /// The reviews this attempt recorded before it ended, kept so each reviewer's own end is
+    /// still due after the terminal merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recorded_reviews: Vec<ReviewPost>,
     pub at: DateTime<Utc>,
 }
 
@@ -454,13 +462,39 @@ fn settle_review(open: &mut OpenPr) {
                 .find(|post| post.by == *reviewer && same_sha(&post.sha, sha) && post.at >= *since)
         })
         .flatten();
-    if let Some(post) = post {
+    if let Some(post) = post.cloned() {
         open.review = ReviewState::Reviewed {
             sha: post.sha.clone(),
             findings: post.findings,
             by: post.by.clone(),
             at: post.at,
         };
+        remember_review(open);
+    }
+}
+
+/// Keep a `Reviewed` state among the attempt's recorded reviews, once.
+fn remember_review(open: &mut OpenPr) {
+    let ReviewState::Reviewed {
+        sha,
+        findings,
+        by,
+        at,
+    } = &open.review
+    else {
+        return;
+    };
+    if !open
+        .recorded_reviews
+        .iter()
+        .any(|post| post.by == *by && same_sha(&post.sha, sha) && post.at == *at)
+    {
+        open.recorded_reviews.push(ReviewPost {
+            sha: sha.clone(),
+            findings: *findings,
+            by: by.clone(),
+            at: *at,
+        });
     }
 }
 
@@ -562,6 +596,7 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
                 }
             };
             if reopen {
+                remember_review(open);
                 open.review_posts.retain(|post| post.at >= evidence.at);
                 open.review = ReviewState::Due {
                     sha,
@@ -588,7 +623,10 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             PrEvent::Ready {
                 sha: Some(_), at, ..
             } if at > &ended.at => {
-                state = PrLifecycle::Open(Box::default());
+                state = PrLifecycle::Open(Box::new(OpenPr {
+                    recorded_reviews: ended.recorded_reviews.clone(),
+                    ..OpenPr::default()
+                }));
             }
             _ => return state,
         }
@@ -937,10 +975,12 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             if newer_attempt {
                 return PrLifecycle::Open(open);
             }
+            remember_review(&mut open);
             return PrLifecycle::Ended(PrEnded {
                 sha: sha.clone(),
                 commit: commit.clone(),
                 skip_review: skip_review.clone(),
+                recorded_reviews: open.recorded_reviews.clone(),
                 at: *at,
             });
         }

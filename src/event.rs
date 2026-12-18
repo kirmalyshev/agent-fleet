@@ -1668,7 +1668,8 @@ pub struct RetireRequested {
     /// `delete`, `keep` or `stash`: what to do with real uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide: Option<String>,
-    /// The rule that asked, when a rule and not a person did: `idle.auto_retire`.
+    /// The rule that asked, when a rule and not a person did: `idle.auto_retire` or
+    /// `review.recorded`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     /// `--replace-lead <reason>`: why a standing lead may be retired.

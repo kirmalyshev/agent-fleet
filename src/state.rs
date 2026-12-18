@@ -2280,15 +2280,23 @@ impl State {
                 }
             }
             Known::RetireRequested(d) => 'ask: {
-                // The idle rule asks from a snapshot: not of an agent that works or has worked
-                // since, and not while an earlier ask of its still runs.
-                if d.rule.as_deref() == Some(crate::state::AUTO_RETIRE_RULE)
-                    && (self.agents.get(&d.agent).is_none_or(|a| {
-                        a.state == AgentState::Working || !a.is_stretch(e.re.as_deref())
-                    }) || self.retires.values().any(|r| {
-                        r.open() && r.request.agent == d.agent && r.request.rule == d.rule
-                    }))
-                {
+                // A rule asks from a snapshot: not of an agent that works or has worked since,
+                // and not while an earlier ask of its still runs. The evidence that moved the
+                // host to ask is not re-judged here: the review lifecycle may have moved on.
+                let duplicate = self
+                    .retires
+                    .values()
+                    .any(|r| r.open() && r.request.agent == d.agent && r.request.rule == d.rule);
+                let stale_idle = self.agents.get(&d.agent).is_none_or(|a| {
+                    a.state == AgentState::Working || !a.is_stretch(e.re.as_deref())
+                });
+                let refuse = match d.rule.as_deref() {
+                    Some(crate::state::AUTO_RETIRE_RULE | crate::review::RECORDED_RETIRE_RULE) => {
+                        stale_idle || duplicate
+                    }
+                    _ => false,
+                };
+                if refuse {
                     break 'ask;
                 }
                 let life = self.agents.get(&d.agent).map(|a| a.life.clone());

@@ -433,6 +433,7 @@ mod tests {
                 sha: H.into(),
                 commit: Some("m1".into()),
                 skip_review: None,
+                recorded_reviews: Vec::new(),
                 at: Utc::now(),
             }),
         );
