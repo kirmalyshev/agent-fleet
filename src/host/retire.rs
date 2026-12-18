@@ -964,7 +964,11 @@ impl Host {
         {
             why = format!("{why}; its work is in {notes}");
         }
-        let b = crate::sweep::measured_size(tree).await;
+        let b = if crate::sweep::quiet_keep(&why) {
+            0
+        } else {
+            crate::sweep::measured_size(tree).await
+        };
         rep.kept
             .push((crate::scan::real(&tree.to_string_lossy()), b, why));
     }
@@ -1728,11 +1732,7 @@ impl Host {
                 .iter()
                 .any(|(a, s)| a != agent && live.contains(a) && s.contains(p))
             {
-                rep.kept.push((
-                    t,
-                    crate::sweep::measured_size(&tree).await,
-                    "a live agent uses it too".into(),
-                ));
+                rep.kept.push((t, 0, "a live agent uses it too".into()));
                 continue;
             }
             if spawned.contains(&t) {
@@ -3080,10 +3080,10 @@ mod tests {
         assert_eq!(told, ["kept /w/a w"], "l2's tell failed: told again later");
     }
 
-    /// #456: a share that freed 0.0 GB sends no INFO to its lead; an unreadable-path
-    /// keep still leaves as its one BLOCKED ask.
+    /// #456: a share that freed 0.0 GB still sends the INFO its fresh kept work earns;
+    /// an unreadable-path keep leaves as its one BLOCKED ask beside it.
     #[tokio::test]
-    async fn a_zero_freed_dead_share_sends_no_info_but_its_unreadable_ask() {
+    async fn a_zero_freed_dead_share_sends_fresh_work_info_and_its_unreadable_ask() {
         let unreadable = "unproven: unreadable /w/db/data (owner uid 999): Permission denied";
         let share = crate::sweep::Report {
             kept: vec![
@@ -3108,10 +3108,18 @@ mod tests {
         )
         .await;
         let sent = sent.into_inner();
-        assert_eq!(sent.len(), 1, "the ask alone goes out: {sent:?}");
+        assert_eq!(
+            sent.len(),
+            2,
+            "the ask and the fresh-work INFO go out: {sent:?}"
+        );
         assert_eq!(sent[0].1, "BLOCKED");
         assert!(sent[0].2.contains("/w/db"), "{sent:?}");
-        assert_eq!(told, [format!("kept /w/db {unreadable}")]);
+        assert_eq!(sent[1].1, "INFO");
+        assert!(sent[1].2.contains("/w/big"), "{sent:?}");
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told.contains(&format!("kept /w/db {unreadable}")));
+        assert!(told.contains(&"kept /w/big dirty".to_string()));
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree

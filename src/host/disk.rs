@@ -440,8 +440,10 @@ struct SweepDone {
     reaped: Vec<(String, BTreeSet<String>)>,
     /// Keys of kept lines and asks whose tells were sent.
     told: Vec<String>,
-    /// The retired agents' full reap reports, joined into `report` when the task ends.
+    /// The retired agents' full reap reports, joined into `reap_report` when the task ends.
     reap_reports: Vec<String>,
+    /// Retired-agent reap detail, kept beside the due sweep report in `sweep-last.json`.
+    reap_report: Option<String>,
     /// The sweep's full report, kept in `sweep-last.json`.
     report: Option<String>,
     /// The asks it answers and their answer: the report and the free space per filesystem.
@@ -476,7 +478,10 @@ impl Sweeps {
     /// Drop what a reap took from the attribution and remember what was told.
     fn apply(&mut self, done: SweepDone, dir: &Path) {
         self.schedule.note_told(&done.told, dir);
-        self.told.extend(done.told);
+        self.told = self.schedule.told().iter().cloned().collect();
+        if let Some(r) = done.reap_report {
+            self.schedule.note_reap(r, dir);
+        }
         if let Some(r) = done.report {
             self.schedule.note(r, dir);
         }
@@ -671,6 +676,8 @@ impl Host {
             crate::sweep::short_filesystems(&fleet_roots, crate::sweep::floor_line(), self.fs);
         let disk = disk || !short.is_empty() || !floor_short.is_empty();
         let now = Utc::now().timestamp();
+        sw.schedule.prune_told(now, &self.cfg.data_dir);
+        sw.told = sw.schedule.told().iter().cloned().collect();
         // The newest retire this host answered: its leftovers are swept soon, not next day.
         let retired = state
             .retires
@@ -1106,16 +1113,17 @@ impl Host {
         }
         let reap_reports = std::mem::take(&mut done.reap_reports);
         if !reap_reports.is_empty() {
-            let mut report = reap_reports.join("\n");
-            if let Some(due) = done.report.take() {
-                report.push('\n');
-                report.push_str(&due);
-            }
-            done.report = Some(report);
+            done.reap_report = Some(reap_reports.join("\n"));
         }
         if !job.asked.is_empty() {
             let after = crate::sweep::free_by_fs(&job.roots, self.fs);
-            let mut answer = done.report.clone().unwrap_or_default();
+            let mut answer = done.reap_report.clone().unwrap_or_default();
+            if let Some(due) = &done.report {
+                if !answer.is_empty() {
+                    answer.push('\n');
+                }
+                answer.push_str(due);
+            }
             for l in crate::sweep::free_lines(&job.free_before, &after) {
                 answer.push('\n');
                 answer.push_str(&l);
@@ -1230,13 +1238,39 @@ mod tests {
             free_before: Vec::new(),
         };
         let done = host.run_sweep(job).await;
-        let report = done.report.expect("the reap's detail is kept on disk");
+        let report = done
+            .reap_report
+            .expect("the reap's detail is kept beside the sweep report");
         assert!(
             report.contains("disk sweep (agent:h/s/old retired)")
                 && report.contains("extra")
                 && report.contains("unproven:"),
             "{report}"
         );
+        assert!(
+            done.report.is_none(),
+            "no due sweep ran, so its stored report is not replaced"
+        );
+    }
+
+    #[test]
+    fn a_reap_report_does_not_replace_the_due_sweep_report_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sw = Sweeps::load(dir.path());
+        sw.schedule.note("due report".into(), dir.path());
+        sw.apply(
+            SweepDone {
+                reap_report: Some("reap report".into()),
+                ..SweepDone::default()
+            },
+            dir.path(),
+        );
+        let stored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("sweep-last.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["report"], "due report");
+        assert_eq!(stored["reap_report"], "reap report");
     }
 
     #[tokio::test]

@@ -225,11 +225,14 @@ The pane is closed, uncommitted changes are stashed as a patch under the data di
 `retire --worktree`, and a stale spawn record of the gone agent is resolved failed so it no
 longer blocks a retire of the path. Every removal and every kept tree — with the reason — is
 a line in `sweep-last.json`. The sweep's INFO is one line: the GB freed plus at most the
-three largest kept items not already told over 0.1 GB, and it is sent only when the sweep freed at least 0.1 GB.
-A tree kept because a live agent holds it, or only because its dead-tree dwell has not
-passed yet, is never in it. A broken sweep configuration, a failed repo clean or cache prune
-is one BLOCKED tell, once; an unreadable path inside a tree instead raises
-one ask naming the path, its owner uid when proven and the repo retire hook that can make it removable.
+three largest fresh kept items selected for a tell, and it is sent when the sweep freed at
+least 0.1 GB or it has such a keep to name. Plain kept bytes of at most 0.1 GB are never
+news; uncommitted or unpushed work, a stopped rebase, commits no branch or remote protects,
+and a tree stuck in a claim, boot or retire are news whatever their size. A tree kept
+because a live agent holds it, or only because its dead-tree dwell has not passed yet, is
+never in it. A broken sweep configuration, a failed repo clean or cache prune is one
+BLOCKED tell per episode; an unreadable path inside a tree instead raises one ask naming
+the path, its owner uid when proven and the repo retire hook that can make it removable.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or

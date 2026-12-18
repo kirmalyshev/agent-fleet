@@ -1511,8 +1511,8 @@ the host re-reads it each minute.
   refused), whose newest mtime anywhere inside is older than `target_cache_max_age` (default
   `"2d"`, `<n>d` or `<n>h`, at least 1h), and that nothing has open or runs from (the orphan sweep's
   check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache enters the sweep notice under the one-line rule below, never every sweep. The removals and GB freed go
-  in `report` of `sweep-last.json` (rewritten at every sweep). A sweep that freed at least 0.1 GB also
-  sends an INFO tell to its recipient; one that freed less (its text would read `freed 0.0 GB`)
+  in `report` of `sweep-last.json` (rewritten at every sweep). A sweep that freed at least 0.1 GB,
+  or that has a fresh kept item to name, sends an INFO tell to its recipient; one with neither
   sends no INFO. Low disk by this
   knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
   cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
@@ -1574,8 +1574,8 @@ the host re-reads it each minute.
   `git worktree add` lands in, and only when the tree was made while the agent was up). A
   kept extra tree is never the only copy of its work: unpushed commits and uncommitted
   changes leave first as two fixed-name patches under `retired-patches`, and the kept line
-  names them. The reap's full report joins `sweep-last.json` even when no due sweep runs;
-  one that runs with it follows the reaps in the same file.
+  names them. The reap's full report is `reap_report` in `sweep-last.json`, beside rather
+  than in place of the due sweep's `report`; a sweep answer joins them with the reaps first.
 - Orphan trees (#424, #226): a due sweep removes a linked worktree of a connected repo that
   sits under the Claude scratch root, or, outside it, one with a **detached** HEAD and fleet
   evidence: it sits under a temp root (`/tmp`, `/var/tmp`, the temp dir, the cache root), or
@@ -1608,15 +1608,20 @@ the host re-reads it each minute.
   free-space gates; its `sweep.result` is the report with one `free on <root>: <before> GB →
   <after> GB (+<gain>)` line per filesystem the fleet writes to. Every removal is proved either
   way; the interval's cost is the walks and one GitHub lookup per proved detached tree no remote
-  branch holds. A recipient's INFO tell is one line: `freed X GB` plus at most the three largest kept items
-  not already told over 0.1 GB. A tree kept because a live agent holds it, or only because its dead-tree
-  dwell has not passed yet, is never in it, and a sweep
-  that freed less than 0.1 GB sends no INFO. A broken sweep or retire configuration, a failed
-  repo clean or cache prune, or an unreadable free-space probe is one BLOCKED tell instead:
-  it has no tree size, so the floor must not silence it. A tree kept because a path inside it cannot be read
-  during the unique-work proof raises one BLOCKED ask instead, naming the path, its owner uid
-  when proven and the repo retire hook that can make it removable. Each kept tree or problem is told once
-  per path and reason (the full report in `sweep-last.json` and an ask's answer keep them all).
+  branch holds. A recipient's INFO tell is one line: `freed X GB` plus at most the three
+  largest fresh kept items selected for a tell. Plain kept bytes of at most 0.1 GB are never
+  selected; uncommitted or unpushed work, a stopped rebase, commits no branch or remote
+  protects, and a tree stuck in a claim, boot or retire are selected whatever their size. A
+  tree kept because a live agent holds it, or only because its dead-tree dwell has not passed
+  yet, is never in it. The INFO goes out when the sweep freed at least 0.1 GB or it has such
+  a keep to name. A broken sweep or retire configuration, a failed repo clean or cache prune,
+  or an unreadable free-space probe is one BLOCKED tell instead: it has no tree size, so the
+  floor must not silence it. A tree kept because a path inside it cannot be read during the
+  unique-work proof raises one BLOCKED ask instead, naming the path, its owner uid when
+  proven and the repo retire hook that can make it removable. Each kept tree or problem is
+  told once per path and reason within 24 hours; after that its key expires, so a later
+  recurrence is fresh news and the store does not grow forever (the full report in
+  `sweep-last.json` and an ask's answer keep them all).
 - Every filesystem the fleet writes to (#515): beside the host's own disk figure, each scan
   reads the free space of home, the cache root, the temp dir, `/tmp`, `/var/tmp`, the data
   dir, the connected checkouts and herdr's worktree dir, once per device. One under the
@@ -1647,7 +1652,8 @@ the host re-reads it each minute.
   the signed GB delta on its volume join `clean_report` of
   `sweep-last.json` as `clean owner/repo: …` lines; the one-line INFO carries the total
   freed. A skipped, failing or hanging command is a kept `clean owner/repo` line there and
-  one deduplicated BLOCKED tell, never retried inside a sweep. In the machine's fleet.toml
+  one deduplicated BLOCKED tell, never retried inside a sweep; its dedupe key names the
+  repo and failure class, not the changing delta or output tail. In the machine's fleet.toml
   the key parses but is never run.
 - `[retire] transcripts` (the machine's fleet.toml; `script` shares the table): with `"delete"`
   a due disk sweep also takes dead claude transcript folders — every `projects` dir of the
@@ -2328,8 +2334,9 @@ alone; when the process is still there one watch sweep later, the notice escalat
 that owns the agent, not to the coordinator too: host notices are the owning lead's, the
 coordinator keeps decisions, blockers and READY PRs (#456). The root coordinator hears only when
 there is no lead in the fleet tree (no agent, no lead, or a lead outside the tree). The disk
-sweep's one-line `INFO` about the space it freed for a retired agent goes to that agent's lead
-when it freed at least 0.1 GB; its `BLOCKED` asks go there too, and so do a dead agent's
+sweep's one-line `INFO` about a retired agent's share goes to that agent's lead when the
+share freed at least 0.1 GB or has a fresh kept item to name; its `BLOCKED` asks go there
+too, and so do a dead agent's
 worktree lines (`dead_tree_after`): one `INFO` per lead, the coordinator keeping only what
 has no lead. When the agent is down or unknown, that escalation is immediate. Each recipient
 is told once per episode, and a hung tell waits until its report is in the log. An episode is the process itself: it
