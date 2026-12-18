@@ -47,13 +47,10 @@ impl std::fmt::Display for NotTaken {
 
 impl std::error::Error for NotTaken {}
 
-/// How long herdr may take to answer one request. A herdr that accepts and never replies would
-/// otherwise hang every caller past its own deadline (#420). The failure is not `NotTaken`: the
-/// request may have been acted on.
-const REPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
-
+/// A herdr that accepts and never replies must not outlast a caller's deadline (#420); the
+/// timeout is not `NotTaken`, since the request may have been acted on.
 async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> {
-    send_within(sock, method, params, REPLY_WITHIN).await
+    send_within(sock, method, params, super::CALL_TIMEOUT).await
 }
 
 async fn send_within(
