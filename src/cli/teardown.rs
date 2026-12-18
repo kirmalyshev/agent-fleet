@@ -146,6 +146,8 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             decide: *decide,
             machine: spawn::machine_dir(&ctx.cli.instance),
             data_dir: &ctx.paths.dir,
+            rule: false,
+            prs: &crate::retire::gh_prs,
         })
         .await;
         if done.ok {
@@ -163,14 +165,18 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     // the request's fold pins the life it is about, and only the agent's host may write
     // the result that releases its tasks and keeps.
     let sweeps_before: std::collections::HashSet<String> = state.sweeps.keys().cloned().collect();
+    let me = ctx.me().await?;
     let (project, req) = retire::request(
         &state,
         agent,
         &host,
-        *decide,
-        replace_lead.as_deref(),
-        *pane_only,
+        retire::How {
+            decide: *decide,
+            replace_lead: replace_lead.as_deref(),
+            pane_only: *pane_only,
+        },
         &ctx.cli.project,
+        &me.id,
     )?;
     let target_agent = req.agent.clone();
     let target_host = req.host.clone();
@@ -182,10 +188,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         // The answer is the standing-lead refusal, and the host's `retire.result`
         // is the logged refusal: don't hold the operator on a host that may be
         // down. Best-effort — the refusal stands whether the write lands or not.
-        if let Err(e) = ctx
-            .write(Envelope::new(ctx.me().await?, &project, body))
-            .await
-        {
+        if let Err(e) = ctx.write(Envelope::new(me.clone(), &project, body)).await {
             eprintln!("the refusal was not logged: {e:#}");
         }
         eprintln!("standing lead; leads are not retired");
@@ -194,7 +197,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     if let Some(why) = retire::unheard(&state, &target_agent, &target_host, chrono::Utc::now()) {
         bail!("{agent}: {why}");
     }
-    let e = Envelope::new(ctx.me().await?, &project, body);
+    let e = Envelope::new(me, &project, body);
     let (ty, id) = (e.body.type_name(), e.id.clone());
     // The hub's append order is the life-pinning order: a spooled request the host has
     // not seen is not a retire this command can wait on, so it is sent or refused here.

@@ -123,6 +123,13 @@ pub struct State {
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
+    /// Every `(host, worktree)` a `spawn.requested` was GIVEN: a borrowed tree is never the
+    /// fleet's to remove (#903). Spawn records prune after a day; this set does not, so a
+    /// borrowed tree never becomes fleet-made once its record is gone. Entries carry the
+    /// request's spelling plus, once an `ok` answer lands, the answer's canonical one —
+    /// a request written away from its host may name a symlink path.
+    #[serde(default)]
+    pub given: BTreeSet<(String, String)>,
     /// Answers whose request has not folded yet, by that request's id: replica order is not
     /// causal, so an early answer waits here and the request's fold applies the first valid one.
     #[serde(default)]
@@ -2287,9 +2294,11 @@ impl State {
                     a.state == AgentState::Working || !a.is_stretch(e.re.as_deref())
                 });
                 let refuse = match d.rule.as_deref() {
-                    Some(crate::state::AUTO_RETIRE_RULE | crate::review::RECORDED_RETIRE_RULE) => {
-                        stale_idle || duplicate
-                    }
+                    Some(
+                        crate::state::AUTO_RETIRE_RULE
+                        | crate::state::TASK_ENDED_RULE
+                        | crate::review::RECORDED_RETIRE_RULE,
+                    ) => stale_idle || duplicate,
                     _ => false,
                 };
                 if refuse {

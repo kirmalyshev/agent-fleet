@@ -37,8 +37,9 @@ impl TreeHolder {
 pub(crate) enum RetireBlock {
     /// No answered-ok spawn on this host gave the agent a worktree it owns.
     NoWorktree,
-    /// The tree exists in the log, but nothing proves the fleet made it.
-    NotFleetMade,
+    /// The tree exists in the log, but nothing proves the fleet made it. The path is the
+    /// tree the records name — what the retire leaves and says it left (#903).
+    NotFleetMade(String),
     /// Another agent still holds the tree.
     Held(TreeHolder),
 }
@@ -123,6 +124,11 @@ pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
 /// `retire.requested.rule` of a retire the idle policy asks for.
 pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
 
+/// `retire.requested.rule` of the retire a host asks for an implementer once its task ended
+/// (#903): no opt-in and no timer — the task's end is the ask, and the host's own retire
+/// decides on the tree's live state and refuses on work left behind.
+pub const TASK_ENDED_RULE: &str = "idle.task_ended";
+
 impl State {
     /// The (repo, worktree, issue) to retire when `agent`'s last pane on `host` closes: the worktree of
     /// its latest answered-ok spawn, if the fleet MADE that tree (some spawn with no `worktree`
@@ -148,7 +154,7 @@ impl State {
             return Some(RetireBlock::NoWorktree);
         };
         if !target.made {
-            return Some(RetireBlock::NotFleetMade);
+            return Some(RetireBlock::NotFleetMade(target.tree));
         }
         if let Some(holder) = target.holder {
             return Some(RetireBlock::Held(holder));
@@ -294,19 +300,5 @@ impl State {
         } else {
             (s.since > since && (in_tree || pending)).then_some(TreeHolder::NewerHandoff(id))
         }
-    }
-
-    /// Whether another agent holds a tree `agent` got by its spawn of `since`: up in it now,
-    /// or handed it in a newer spawn that is answered ok or not answered yet (the window before
-    /// its pane exists). A reviewer that borrowed it (#569) holds it from its request until it
-    /// goes down: it hands nothing on. `names` says whether a path is that tree; the reviewer
-    /// spawn's author metadata also answers that when canonical and recorded spellings differ.
-    pub(crate) fn held_by_another(
-        &self,
-        agent: &str,
-        since: DateTime<Utc>,
-        names: impl Fn(&str) -> bool,
-    ) -> bool {
-        self.tree_holder(agent, since, names).is_some()
     }
 }

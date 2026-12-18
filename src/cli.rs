@@ -408,24 +408,28 @@ pub(crate) enum Cmd {
         #[arg(long)]
         fresh: bool,
     },
-    /// Close a spawned agent and retire its worktree, locked: real uncommitted changes stop the
+    /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
     /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
     /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
-    /// through the hub, so the request and the host's result are in the log.
+    /// through the hub, so the request and the host's result are in the log. An agent whose
+    /// spawn record is gone still retires: the pane closes and it is down, and the answer
+    /// names the tree it left and why.
     /// `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's
-    /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
+    /// record, the marker spawn left in its git dir, or a `worktree.state` record headed at a
+    /// sha a fleet PR ended on proves the fleet made. A live pane the hub
     /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
     /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
     /// `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover
     /// the handoff could not close; the worktree is the replacement's.
     Retire {
-        /// The agent: a name or full id with a spawn record.
+        /// The agent: a name or full id.
         #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
         agent: Option<String>,
         /// A worktree to retire by path instead, locally and with no agent lifecycle record.
-        /// The tree still has to prove the fleet made it: a spawn's record, or the marker a
-        /// spawn left in its git admin dir.
+        /// The tree still has to prove the fleet made it: a spawn's record, the marker a
+        /// spawn left in its git admin dir, or a `worktree.state` record headed at a sha a
+        /// fleet PR ended on.
         #[arg(long)]
         worktree: Option<String>,
         /// What to do with real uncommitted changes: delete, keep, or stash.

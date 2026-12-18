@@ -998,7 +998,8 @@ impl Host {
                         // Each dead agent's trees are its lead's to hear about (#456); the
                         // coordinator's share (no lead) joins the host-wide report.
                         let mut by_lead = BTreeMap::new();
-                        self.retire_dead(&mut by_lead, &made, after, floor).await;
+                        self.retire_dead(&mut by_lead, &made, after, floor, &crate::retire::gh_prs)
+                            .await;
                         let (own, leads) = split_dead(by_lead, &job.told);
                         fresh.extend(own.told);
                         rep.freed += own.report.freed;

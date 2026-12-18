@@ -14,7 +14,8 @@ pub const DEAD_AFTER: Duration = Duration::hours(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tree {
-    /// Not made by the fleet: never killed, never retired.
+    /// Nothing the fleet owns answers for it: never killed, and retired only through
+    /// `Orphaned` — the records' own proof that its last worker went down (#903).
     Foreign,
     /// A spawn asked for this tree; its result is not in yet.
     Claimed {
@@ -74,6 +75,12 @@ pub enum Event {
     },
     /// The spawn's agent never came up within `DEAD_AFTER` of the answer: dead since `at`.
     BootTimeout {
+        at: DateTime<Utc>,
+    },
+    /// No spawn or marker owns the tree, but the records prove its last worker went down
+    /// at `at` — a `worktree.state` whose head a fleet PR ended on carries the
+    /// `agentless_since` clock (#903).
+    Orphaned {
         at: DateTime<Utc>,
     },
     RetireRefused {
@@ -138,6 +145,9 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
             }
         }
         (T::Booting { .. }, E::BootTimeout { at }) => Some(T::Dead { since: *at }),
+        // Only a tree nothing claims may take a record's clock: a spawn or an owner up or
+        // down answers for it first.
+        (T::Foreign, E::Orphaned { at }) => Some(T::Dead { since: *at }),
         (T::Dead { since }, E::RetireStart { by, at, after }) if *at - *since >= *after => {
             Some(T::Retiring {
                 by: by.clone(),
@@ -511,6 +521,7 @@ mod tests {
             Event::RetireDone { at: at(1) },
             Event::Missing { at: at(1) },
             Event::BootTimeout { at: at(1) },
+            Event::Orphaned { at: at(1) },
         ];
         let mut moved: Vec<(&str, &str, &str)> = Vec::new();
         for t in all_states() {
@@ -523,6 +534,7 @@ mod tests {
         let mut expected = vec![
             ("foreign", "spawn-requested", "claimed"),
             ("foreign", "missing", "gone"),
+            ("foreign", "orphaned", "dead"),
             ("claimed", "spawn-result-ok", "booting"),
             ("claimed", "spawn-result-failed", "dead"),
             ("claimed", "missing", "gone"),
@@ -711,6 +723,7 @@ mod tests {
             Event::RetireDone { .. } => "retire-done",
             Event::Missing { .. } => "missing",
             Event::BootTimeout { .. } => "boot-timeout",
+            Event::Orphaned { .. } => "orphaned",
         }
     }
 

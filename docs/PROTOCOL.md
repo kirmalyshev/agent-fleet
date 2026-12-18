@@ -116,7 +116,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
 | | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused. The retry runs in the host's session | re = the `spawn.queued` | host |
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
-| | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire` or `review.recorded`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
+| | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`, `idle.task_ended` or `review.recorded`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
@@ -276,7 +276,7 @@ that end is a consequence of the fold, so a refold shows `canceled` written by n
 event. `kept`, `refused` and `expired` release
 nothing. A request is `requested` until its one answer closes it with that outcome. It pins the
 agent's life (the `agent.up` that began it; a re-up in the same pane keeps it) at the moment it was
-asked: a newer life — or, for `idle.auto_retire` or `review.recorded`, new work since the rule's decision — is refused by the host, and a late
+asked: a newer life — or, for `idle.auto_retire`, `idle.task_ended` or `review.recorded`, new work since the rule's decision — is refused by the host, and a late
 answer releases nothing of a newer life. The host answers a request older than 15 min `expired`; a session that does not run the agent does so only after 30 min. If the retire ran all the same, its `retired`, `stashed` or `gone` replaces that `expired` and releases as above. This release is part of the
 fold, not a synthetic event appended behind anyone's back. A domain-lead or root-coordinator is a
 standing lead: `agent-fleet retire` refuses one (`standing lead; leads are not retired`) wherever
@@ -1323,8 +1323,9 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 
 ## Idle agents
 
-A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default false).
-An agent not `working` for `stale_min` gets its lead one
+A project's fleet.toml `[idle]` sets `stale_min` (default 20); `auto_retire` is still
+parsed, and `false` opts the repo's agents out of the `task.ended` retire — a task's end
+retires the implementer with no opt-in (#903). An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
 comes again only after the agent works or changes state. While the agent is parked on a rate
@@ -1354,10 +1355,12 @@ replaced it (#458), else the lead's own lead, and so on up the chain; then the n
 coordinator. Notices from the watch use the same lookup. A lead
 is down or gone when it is not up and its latest incarnation ended: its `agent.down`, a failed
 spawn, or a spawn nobody answered or that never booted for an hour. A lead with a spawn
-requested or booting, or one the log knows nothing of, is still addressed. With `auto_retire`, an agent that reported
-`MERGED` after it last worked (or every task it owns ended) and has idled 10 min gets a host
-`retire.requested` (`rule: idle.auto_retire`), asked once per idle stretch: the same locked retire, which stops on
-uncommitted work and rings the lead. A `DONE` alone does not finish it: agents send `DONE` for one step
+requested or booting, or one the log knows nothing of, is still addressed. An agent that reported
+`MERGED` after it last worked (or every task it owns ended) has a task that ended: the host asks the
+ordinary `retire.requested` itself (`rule: idle.task_ended`, #903), once per idle stretch and with no
+timer — the same locked retire, which stops on uncommitted work and rings the lead, and once it
+removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
+already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
 lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand)
@@ -1373,18 +1376,20 @@ it is delivered, and that once — its unread tells are never re-rung. It is nev
 `agent-fleet retire --worktree <path>` removes its tree by hand, under the same locks, refusals
 and leftover stops a recorded retire runs — a main checkout, a live agent's tree and one a
 spawn in flight claims still refuse, and so does any tree the fleet cannot prove it made (no
-spawn record names it and the spawn's marker is not in its git admin dir); a pane the hub has
+spawn record names it, the spawn's marker is not in its git admin dir, and no `worktree.state`
+record heads it at a sha a fleet PR ended on); a pane the hub has
 no agent for must be closed by hand first.
 `agent-fleet retire <name>` for an up agent on this host whose spawn record aged out (or no
 longer proves the tree it was made: `no worktree to retire`) asks the host as every retire by name
-does; the host falls back to the worktree its first cwd is in, when that is a linked worktree whose
-spawn marker names this agent, or one that the agent's latest ok spawn received by handoff and no
-later spawn took on: the tree is read
-under the same locks and refusals (the agent's own claim on it aside), then the agent's pane
-closes and the tree retires; a refusal leaves the pane up and, for a request a host runs, sends
-the lead the BLOCKED. A short name that names two up agents here wants the full id. A standing
-lead is never retired this way, `--replace-lead` or not. With no such tree the answer stays
-as it was (#390).
+does. The agent's pane closes and its down is written either way (#903): the host falls back to
+the worktree its first cwd is in, and retires it under the same locks and refusals (the agent's own
+claim on it aside) when the fleet's records prove it — the spawn record, the marker, or a
+`worktree.state` record whose head a fleet PR ended on — and no other up agent works in or is
+assigned it. A tree it cannot prove, or one another up agent holds, is left and the answer names
+it and why; with no recorded tree at all the answer says so. Only live work leaves the pane up
+with the tree and, for a request a host runs, sends the lead the BLOCKED. A short name that
+names two up agents here wants the full id. A standing lead is never retired this way,
+`--replace-lead` or not.
 An agent whose claude footer reads `N shell(s) still running` is waiting on its own background job: the host
 neither rings it `IDLE`/`HELD` nor retires it while the footer shows, for at most 8 h of idling (a shell that never
 ends does not mute it forever); an unreadable screen changes nothing.
@@ -1506,8 +1511,13 @@ the host re-reads it each minute.
   tags a target only when it creates the directory: a `CARGO_TARGET_DIR` made beforehand has
   no tag and is never taken.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
-  also retires a dead agent's own worktree — one a spawn record or the marker names, never a
-  tree the fleet did not make — once every agent the record or marker names has been down that
+  also retires a dead agent's own worktree — one a spawn record or the marker names, or (#903)
+  a `worktree.state` record on this host, under herdr's worktree dir and not the main
+  checkout, whose head a fleet PR ended on (`PrEnded`'s own sha, never the merge commit)
+  on the PR's own head branch as `gh pr list` names it — a detached tree's missing branch
+  or `gh` not answering proves nothing, and a tree any `spawn --worktree` was given is
+  borrowed forever (`State.given`, which never prunes) — never a tree the
+  fleet did not make — once every agent the record or marker names has been down that
   long (`agent.down`, or the last spawn activity of an agent never up — request,
   `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
   unnamed tree is never touched), its HEAD has no
@@ -1517,7 +1527,21 @@ the host re-reads it each minute.
   its uncommitted changes stashed as a patch under `retired-patches` in the data dir (the
   `retire_patches` override applies), and the tree retired the way `retire --worktree`
   does it — hook and all; a spawn record of a gone agent still claiming the path is resolved
-  failed first, so it stops refusing `retire --worktree`. Each removal and each kept tree —
+  failed first, so it stops refusing `retire --worktree`. A tree only the records prove
+  (nobody the fleet can name an owner) retires on the record's own agentless clock instead,
+  and a pane still up in it keeps it silently; a marked tree whose agent the log forgot
+  entirely — down and pruned — moves `Foreign` to `Dead` (`Orphaned`) and goes under the
+  same guards, the marker naming only this instance's own `agent:<host>/<session>/` agent —
+  another instance's mark is nobody's proof and its tree is never touched. The Orphaned
+  clock is the record's agentless-since, else the oldest claiming spawn's landing or the
+  marker's mtime — but with owners the log still knows, never earlier than the latest of
+  that and their own downs (#903); dirty
+  work in a tree nobody owns is nobody's to
+  decide, so it stops and is reported with its work written out. The residual the record
+  proof accepts, by owner decision: an operator's own herdr tree made with
+  `gh pr checkout` of a fleet PR — on the PR's head branch, at the merged head, clean and
+  pushed — reads exactly like a fleet-made one and can be removed (#903). Each removal and
+  each kept tree —
   with why — is a line in `sweep-last.json` and in the INFO tell when the sweep freed bytes.
 - An agent's own `git worktree add` trees are the fleet's too (#442): a pane process's cwd
   sights linked worktrees into the `agent-trees.json` record, and a linked worktree of a
