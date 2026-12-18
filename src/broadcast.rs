@@ -5,17 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 
 use crate::event::{COORDINATOR, Level, MsgSent};
+pub(crate) use crate::state::LOOP_WINDOW;
 use crate::state::{Hold, State};
 
 /// `owner/repo` → the connected checkout (the machine's `[repos]`).
 pub type Checkouts = BTreeMap<String, PathBuf>;
-
-/// The window and the head-count of the loop guard: the same sender+type+text to this many other
-/// agents within this long is forwarded to the sender's lead instead of rung.
-pub const LOOP_WINDOW: Duration = Duration::minutes(10);
 pub const LOOP_LIMIT: usize = 3;
 
 /// Who a broadcast reaches. Exactly one per broadcast.
@@ -372,6 +369,7 @@ mod tests {
     use super::*;
     use crate::event::AgentState;
     use crate::state::{Agent, Resource, Role};
+    use chrono::Duration;
 
     fn now() -> DateTime<Utc> {
         "2026-12-06T10:00:00Z".parse().unwrap()

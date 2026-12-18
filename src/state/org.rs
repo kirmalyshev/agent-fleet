@@ -545,7 +545,9 @@ impl State {
 }
 
 impl State {
-    /// The fold of the events only the org chart reads: renames and roles.
+    /// The fold of `agent.renamed` and `agent.role`. A rename rewrites every record in the
+    /// state that names the agent (`rename`), not only the org chart; a role sets the agent's
+    /// place in the chart.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_org(&mut self, e: &Event, k: &Known) {

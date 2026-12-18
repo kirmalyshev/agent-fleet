@@ -71,11 +71,13 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 
 | File | What |
 |---|---|
-| `src/main.rs` | The binary's entry: the module list, and `main()`. It picks the instance and runs, before any context, `api schema`, the `hook` commands, `init`, the bare `coordinator`, `repo add` and `repo ls`, `dev ls`, `dev clean`, `dev agents`, `dev prs` and `tui --all`; then it builds `Ctx` and dispatches every other command. The handlers not yet in `src/cli/` and their helpers are still here. |
+| `src/main.rs` | The binary's entry: the module list, and `main()`. It picks the instance and runs, before any context, `api schema`, the `hook` commands, `init`, the bare `coordinator`, `repo add` and `repo ls`, every `dev` command but `dev ls`, `dev clean`, `dev agents` and `dev prs`, and `tui --all`; then it builds `Ctx` and dispatches every other command. The handlers not yet in `src/cli/` and their helpers are still here. |
 | `src/cli.rs` | The command line's clap definitions (`Cli`, `Cmd` and every subcommand enum) and the parsers of argument values (`--expect`, `--until`, `--repo`, …). |
 | `src/cli/coordinator.rs` | The coordinator's commands: the machine config that `init`, the bare `coordinator`, `repo add` and `repo ls` read or write (`machine_config`); `coordinator rotate`, which hands the role to a fresh session, with its start, recovery and failure reports; `coordinator tick`. |
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
-| `src/cli/kill.rs` | `agent-fleet kill`: a pid is stopped only when a proof allows it. |
+| `src/cli/kill.rs` | `agent-fleet kill`: TERM, then KILL after `--grace`, only to your own processes, orphans `doctor` proved and processes the watch reported hung; a refusal kills nothing, and is logged when the writer is known. |
+| `src/cli/merges.rs` | `review-posted`, `verdict` and `merge`: the first two write the evidence `merge` reads. Why a review or verdict does not count at a sha, naming the fleet.toml cause when the file proves it (the profile has no `review`, or a reviewer is owed but not yet spawned). |
+| `src/cli/spawns.rs` | `spawn`, `unqueue` and `handoff`: the `spawn.requested` event, what `unqueue` reports, whether the spawn CLI may still assign a task for a host older than #376, and a handoff's tree and the other shells in the agent's pane. |
 | `src/cli/teardown.rs` | `agent-fleet sweep`, `keep` and `retire`. |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
@@ -85,6 +87,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/state/org.rs` | The reducer's org chart and renames: lead chains, the root and the coordinator role, where a report or an outcome goes, the fleet tree, and `agent.renamed` with its aliases. |
 | `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), and the implementer, reviewer and verdict checks. |
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
+| `src/state/retire.rs` | The reducer's worktrees: who works in a tree (`workers`), who holds it (`held_by_another`, `TreeHolder`), and which tree a closed pane retires (`retire_target`, `retire_block`). |
 | `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns. |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, and the release of a gone owner's tasks. |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
@@ -95,7 +98,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: herdr presence, replica; starts the delivery loop. |
 | `src/host/delivery.rs` | The host's tell delivery: the delivery loop and each tell's ring, the rings kept across a restart (`unseen-rings.json`), the pane mailbox and `hook mail`, retransmits (`MAX_RINGS`, `retransmit_after`), dead-letter ids, the doorbell text. |
-| `src/host/disk.rs` | The host's disk breakdown: the roots it measures (worktrees and declared caches, never the rest of home, never a root on another mount than home), `dust` over them within one budget (`DUST_TIMEOUT`), the order roots are measured in, and the split of cache use into each agent's own dirs. |
+| `src/host/disk.rs` | The host's disk breakdown: the roots it measures (worktrees and declared caches, never the rest of home, never a root on another mount than home), `dust` over them within one budget (`DUST_TIMEOUT`), the order roots are measured in, and the split of cache use into each agent's own dirs; and the disk sweep: `sweep_once` (attribution; a sweep when asked, daily, or short on disk), the job it runs off the scan loop (`run_sweep`, `SweepJob`, `SweepDone`), a repo's own `[sweep] clean` (`run_repo_cleans`), and what it keeps between scans (`Sweeps`). |
 | `src/host/retire.rs` | The host's side of retiring a tree: who claims a tree (a spawn, a marker, a name), the ground a process may stand in (`Ground`), a retire's own claim (`claim_tree`, `LiveRetire`) and its end, the recovery of a retire nothing runs, a closed pane's retire, the dead-tree retire (`retire_dead`, `retire_tree`, `kept_patches`) and its per-lead report, and the reap of a retired agent's extra trees and clones (`reap_extras`, `CloneScan`). |
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca or tmux), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
 | `src/mux/herdr.rs` | The herdr side of the port: the socket transport, `herdr_call` and the subscribe every multiplexer answers, `NotTaken` and `mux_gone`. |
@@ -169,6 +172,10 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
   in `State::apply` (`src/state.rs`), a row in `docs/PROTOCOL.md`, and a regenerated schema:
   `cargo run -q -- api schema > schema/agent-fleet.schema.json`. The schema test fails until the
   last step is done.
+  An event only one context reads gets its case in that context's `fold_<context>`
+  (`src/state/<context>.rs`), and its variant joins the dispatch arm in `fold_one` that calls
+  that method. `every_variant_fold_one_dispatches_has_an_arm_in_its_fold` fails while the two
+  lists differ: a variant only in the dispatch arm would fold to nothing.
 - **The reducer is pure**: no I/O, no clock. Test it by folding events.
 - **Tests live next to the code** they cover, in a `#[cfg(test)]` module. Tests that need the
   built binary, and standalone examples, go in `tests/`. Use temp directories, never a real data or config directory.

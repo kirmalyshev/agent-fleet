@@ -2,6 +2,7 @@
 //! and never-started ladders, and hot and hung process reports, each with its transition table.
 
 use super::*;
+use chrono::Duration;
 
 /// Why a stopped agent is stopped — an `agent.stuck` cause or a program signal's stop kind,
 /// the reset only on the two causes that name one.
@@ -1263,6 +1264,124 @@ impl State {
             _ => {}
         }
     }
+}
+
+/// An out-of-quota agent whose reset is at most this far out is just reported; further out
+/// its work moves to the profile's `on_quota`.
+pub const QUOTA_WAIT: Duration = Duration::minutes(30);
+
+/// A rate-limit line without a number waits this long before the `continue`.
+pub(crate) const RL_DEFAULT: Duration = Duration::minutes(5);
+
+/// "reset(s) in ~?N", "retry after N" and friends: the wait a rate-limit line names,
+/// including a compound one such as `4h2m29s`.
+/// Only a line that is itself about a limit — "git reset in 3 steps" is not one.
+pub(crate) fn retry_in(line: &str) -> Option<Duration> {
+    let low = line.to_lowercase();
+    if !(low.contains("limit") || low.contains("retry") || low.contains("quota")) {
+        return None;
+    }
+    for needle in ["reset", "retry after"] {
+        let Some(pos) = low.find(needle) else {
+            continue;
+        };
+        let rest = low[pos + needle.len()..]
+            .trim_start_matches(['s', ' '])
+            .trim_start();
+        let rest = if needle == "reset" {
+            let Some(r) = rest.strip_prefix("in") else {
+                continue;
+            };
+            r.trim_start().trim_start_matches('~').trim_start()
+        } else {
+            rest
+        };
+        let mut rest = rest;
+        let mut total = Duration::zero();
+        let mut parts = 0;
+        loop {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 {
+                break;
+            }
+            let Ok(n) = rest[..digits].parse::<i64>() else {
+                break;
+            };
+            let after = &rest[digits..];
+            let unit = after.trim_start();
+            let letters = unit.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+            let (wait, word) = match unit.chars().next() {
+                Some('s') => (Duration::seconds(n), true),
+                Some('h') => (Duration::hours(n), true),
+                Some('m') => (Duration::minutes(n), true),
+                _ => (Duration::minutes(n), false),
+            };
+            total += wait;
+            parts += 1;
+            if !word {
+                break;
+            }
+            let letters = letters.max(1);
+            rest = unit[letters..].trim_start();
+            if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                break;
+            }
+        }
+        if parts > 0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+/// When a limit `cause` stopped at `since` lifts, as `recorded_reset`.
+pub(crate) fn reset_of(cause: crate::state::EpisodeCause, since: DateTime<Utc>) -> DateTime<Utc> {
+    cause.until().unwrap_or_else(|| {
+        since
+            + if matches!(cause, crate::state::EpisodeCause::RateLimit { .. }) {
+                RL_DEFAULT
+            } else {
+                QUOTA_WAIT
+            }
+    })
+}
+
+/// The longest a limit's reset mutes an agent's rings, whatever reset it names.
+pub const LIMIT_CAP: Duration = Duration::hours(24);
+
+/// Whether a rate limit or an exhausted quota that has not reset yet holds `id` (#808): what
+/// the idle, slow and stall rings skip, since nothing is to be done until it lifts. Its own
+/// stop (the record or the program's signal) until its reset, a reset it does not name being
+/// `RL_DEFAULT` or `QUOTA_WAIT` after it and none past `LIMIT_CAP`, so no stop holds for good;
+/// and, while it is not working, for devin its host's shared rate limit (the devin path of
+/// `quota_block_reason`), else its account's quota out on its host since before it idled
+/// (`stopped_by_outage`). Not the rest of the spawn gate, which also refuses agy for a stale
+/// report or a low bucket.
+pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    use crate::state::EpisodeCause as C;
+    // A reset misread days ahead (a weekly one) mutes for at most `LIMIT_CAP`.
+    let holds = |c: C, since: DateTime<Utc>| {
+        matches!(c, C::RateLimit { .. } | C::Quota { .. })
+            && reset_of(c, since).min(since + LIMIT_CAP) > now
+    };
+    let own = s.episodes.get(id).is_some_and(|e| {
+        holds(e.cause, e.since) || e.program.as_ref().is_some_and(|p| holds(p.cause, p.since))
+    });
+    // The host's account only for an agent not working, idle since the outage began: one still
+    // at work is not held by it, and its HUNG or STALLED must still page.
+    own || s.agents.get(id).is_some_and(|a| {
+        a.state != crate::event::AgentState::Working
+            && match a.kind.as_deref() {
+                Some("devin") => {
+                    crate::spawn::quota_block_reason(s, &a.host, "devin", now).is_some()
+                }
+                Some(k) => s
+                    .quotas
+                    .get(&format!("{}:{k}", a.host))
+                    .is_some_and(|q| q.stopped_by_outage(a.since, now)),
+                None => false,
+            }
+    })
 }
 
 #[cfg(test)]
@@ -3448,5 +3567,22 @@ mod tests {
             s.never_started.get(a),
             Some(NeverStarted::Started { session }) if session == &s4
         ));
+    }
+
+    #[test]
+    fn retry_in_reads_compound_durations() {
+        assert_eq!(
+            retry_in("RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h2m29s."),
+            Some(Duration::hours(4) + Duration::minutes(2) + Duration::seconds(29))
+        );
+        assert_eq!(
+            retry_in("rate limit, retry after 30s"),
+            Some(Duration::seconds(30))
+        );
+        assert_eq!(
+            retry_in("quota resets in ~45 minutes"),
+            Some(Duration::minutes(45))
+        );
+        assert_eq!(retry_in("git reset in 3 steps"), None);
     }
 }

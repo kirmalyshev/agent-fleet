@@ -20,6 +20,7 @@ use crate::event::{
 };
 use crate::host::{Host, herdr_call, short};
 use crate::state::State;
+pub(crate) use crate::state::{Record, names_record, record_of};
 
 /// `[chores]` in fleet.toml. Every part is off unless its table is present.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1032,70 +1033,6 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
     }
 }
 
-/// The kind of GitHub record an open task's check asks after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum RecordKind {
-    Issue,
-    Pull,
-}
-
-/// The issue or pull request of `repo` (`owner/name`) that is an open task's record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Record {
-    pub repo: String,
-    pub kind: RecordKind,
-    pub n: u64,
-}
-
-/// The record the task's history links: its `url` when that names a GitHub issue or pull
-/// request, else `task:<project>/<n>` with `n` all digits names issue `n` of the one
-/// connected repository the project names. `None` is work with no record — or a project
-/// name two connected repositories share, which cannot be told apart.
-pub(crate) fn record_of(
-    id: &str,
-    url: Option<&str>,
-    checkouts: &BTreeMap<String, PathBuf>,
-) -> Option<Record> {
-    if let Some(r) = url.and_then(record_url) {
-        return Some(r);
-    }
-    let (p, n) = crate::spawn::issue_of(id)?;
-    let mut hits = checkouts
-        .keys()
-        .filter(|k| crate::spawn::task_project(k) == p);
-    match (hits.next(), hits.next()) {
-        (Some(repo), None) => Some(Record {
-            repo: repo.clone(),
-            kind: RecordKind::Issue,
-            n,
-        }),
-        _ => None,
-    }
-}
-
-/// Whether a task names a GitHub record at all — by its `task:<project>/<n>` id or by its
-/// url. The rule the owner's end and `repo rm` share: a record's task outlives its owner, a
-/// bare one does not (#785).
-pub(crate) fn names_record(id: &str, url: Option<&str>) -> bool {
-    crate::spawn::issue_of(id).is_some() || url.is_some_and(|u| record_url(u).is_some())
-}
-
-/// `https://github.com/<owner>/<repo>/issues|pull/<n>`; anything else is no record.
-fn record_url(url: &str) -> Option<Record> {
-    let mut it = url.strip_prefix("https://github.com/")?.split('/');
-    let (o, r, kind, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
-    let kind = match kind {
-        "issues" => RecordKind::Issue,
-        "pull" => RecordKind::Pull,
-        _ => return None,
-    };
-    Some(Record {
-        repo: format!("{o}/{r}"),
-        kind,
-        n: n.parse().ok()?,
-    })
-}
-
 /// `gh api graphql` asking after all of `recs` at once: `r<i>` aliases keep the caller's
 /// indexing. `issueOrPullRequest` covers a task's number either way the record was made —
 /// a union takes no field directly, so `state` aliases per fragment and `verdict` reads
@@ -2024,65 +1961,6 @@ mod tests {
         assert_eq!(
             n.step("⠋ thinking (esc to interrupt)\nnow on y", &[], t(20)),
             None
-        );
-    }
-
-    #[test]
-    fn a_task_record_is_its_issue_or_the_url_its_record_names() {
-        let mut checkouts = BTreeMap::from([
-            ("o/app".to_string(), PathBuf::from("/a")),
-            ("o/tool".to_string(), PathBuf::from("/b")),
-        ]);
-        let rec = |id: &str, url: Option<&str>| record_of(id, url, &checkouts);
-        assert_eq!(
-            rec("task:app/12", None),
-            Some(Record {
-                repo: "o/app".into(),
-                kind: RecordKind::Issue,
-                n: 12,
-            })
-        );
-        assert_eq!(rec("task:app/fix-the-thing", None), None, "named work");
-        assert_eq!(rec("task:gone/1", None), None, "no connected repo names it");
-        assert_eq!(
-            rec("task:tool/1", Some("https://elsewhere/o/tool/issues/1")),
-            Some(Record {
-                repo: "o/tool".into(),
-                kind: RecordKind::Issue,
-                n: 1,
-            }),
-            "a url that is no github record falls back to the id"
-        );
-        checkouts.insert("x/app".to_string(), PathBuf::from("/c"));
-        assert_eq!(
-            record_of("task:app/12", None, &checkouts),
-            None,
-            "two connected repositories share the name"
-        );
-        assert_eq!(
-            record_of(
-                "task:app/12",
-                Some("https://github.com/x/app/issues/12"),
-                &checkouts
-            ),
-            Some(Record {
-                repo: "x/app".into(),
-                kind: RecordKind::Issue,
-                n: 12,
-            }),
-            "the url names its repository"
-        );
-        assert_eq!(
-            record_of(
-                "task:app/rev",
-                Some("https://github.com/o/app/pull/7"),
-                &checkouts
-            ),
-            Some(Record {
-                repo: "o/app".into(),
-                kind: RecordKind::Pull,
-                n: 7,
-            })
         );
     }
 

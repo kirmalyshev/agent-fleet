@@ -18,6 +18,9 @@ use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
 use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
 use crate::state::State;
+pub(crate) use crate::state::{
+    MADE, PUNCT, borrowed, borrowed_root, made, made_parts, pr_of, sha_of, task_of,
+};
 
 /// `retire.requested.rule` of the retire a host asks when a reviewer's review is recorded.
 pub const RECORDED_RETIRE_RULE: &str = "review.recorded";
@@ -65,34 +68,6 @@ You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR
 5. Never write a `VERDICT`, never push, never merge: the lead decides.
 6. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
 ";
-
-/// What a reviewer spawn's `why` says before the review profile; `made` reads it back.
-const MADE: &str = " has review = ";
-
-/// Whether `sp` is a reviewer's spawn, as `serve` writes it (a host asks, `why` names the
-/// review profile): its tree holds no work, which `retire` reads (#383).
-pub fn made(sp: &crate::state::Spawn) -> bool {
-    sp.by.starts_with("host:") && sp.request.why.contains(MADE)
-}
-
-/// The worker, PR and full sha a reviewer spawn's `why` carries, as `serve` writes it:
-/// `<worker> READY <owner/repo>#<pr> at <sha>; profile …`.
-pub(crate) fn made_parts(why: &str) -> Option<(String, String, u64, String)> {
-    let (worker, rest) = why.split_once(" READY ")?;
-    let (target, rest) = rest.split_once(" at ")?;
-    let (slug, pr) = pr_of(target, "")?;
-    let sha = rest
-        .split_whitespace()
-        .next()?
-        .trim_end_matches(';')
-        .to_ascii_lowercase();
-    ((7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some((
-        worker.to_string(),
-        slug,
-        pr,
-        sha,
-    ))
-}
 
 /// How many reviewer spawns the log already holds for this PR at this sha. One PR's review is
 /// one attempt chain, however its implementer was handed off: they make the next attempt's name
@@ -147,38 +122,6 @@ pub(crate) fn reviewer_name(
         1 => base,
         n => format!("{base}-r{n}"),
     }
-}
-
-/// The reviewer spawn at the root of `sp`'s handoff chain when it borrows its author's tree.
-pub(crate) fn borrowed_root<'a>(
-    s: &'a State,
-    sp: &'a crate::state::Spawn,
-) -> Option<&'a crate::state::Spawn> {
-    let mut at = sp;
-    loop {
-        if made(at) && at.request.worktree.is_some() {
-            return Some(at);
-        }
-        // Each step goes to an older spawn, so the walk ends. Only a replacement proven by
-        // its target incarnation's handoff inherits what the target borrowed.
-        at = s.handoff_target(at).map(|(_, sp)| sp)?;
-    }
-}
-
-/// Whether `sp` is a reviewer that works in its author's tree (#569), or a handoff of one
-/// (`replaces`, followed back through the fold): that borrowed tree is the author's, never the
-/// reviewer's to retire or to be counted against. A fresh reviewer owns its own tree (#616).
-pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
-    borrowed_root(s, sp).is_some()
-}
-
-/// The deterministic task id `serve` gives the reviewer spawn.
-pub fn task_of(sp: &crate::state::Spawn) -> String {
-    format!(
-        "task:{}/{}",
-        task_project(&sp.request.repo),
-        sp.request.name
-    )
 }
 
 /// Whether this host process wrote the reviewer spawn and therefore owes its task writes. The
@@ -278,37 +221,6 @@ fn agent_place(agent: &str) -> Option<(&str, &str)> {
 pub struct Repo {
     pub cfg: FleetConfig,
     pub brief: Option<String>,
-}
-
-/// What a word in a tell may be wrapped in.
-pub(crate) const PUNCT: &[char] = &[',', '.', ';', ':', '(', ')', '[', ']', '`', '"', '\'', '*'];
-
-/// The first `<owner>/<repo>#<n>` word in `ref`, then in `text`: any repository's, since a
-/// worker may open its PR in another one (a submodule's, say).
-pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
-    let part = |p: &str| {
-        !p.is_empty()
-            && p.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    [reference, text]
-        .iter()
-        .flat_map(|s| s.split_whitespace())
-        .find_map(|w| {
-            let (slug, n) = w.trim_matches(PUNCT).split_once('#')?;
-            let (owner, repo) = slug.split_once('/')?;
-            (part(owner) && part(repo)).then_some(())?;
-            Some((slug.to_string(), n.parse().ok()?))
-        })
-}
-
-/// The last word of `text` that is a full commit sha (40 hex digits), lowercased. A short sha
-/// would give the same commit a second reviewer name; `merge` needs the full one anyway.
-pub(crate) fn sha_of(text: &str) -> Option<String> {
-    text.split_whitespace()
-        .map(|w| w.trim_matches(PUNCT))
-        .rfind(|w| w.len() == 40 && w.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
 }
 
 /// The reviewers to spawn now for agents spawned on `host` in `session` (one host process per

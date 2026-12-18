@@ -26,6 +26,7 @@ mod mail;
 mod org;
 mod pr;
 mod proofs;
+mod retire;
 mod spawns;
 mod tasks;
 pub(crate) use asks::*;
@@ -34,6 +35,7 @@ pub(crate) use mail::*;
 pub(crate) use org::*;
 pub(crate) use pr::*;
 pub(crate) use proofs::*;
+pub(crate) use retire::*;
 pub(crate) use spawns::*;
 pub(crate) use tasks::*;
 
@@ -1081,53 +1083,6 @@ fn reset_ring(idle: &mut BTreeMap<String, Episode>, agent: &str) {
 /// The host part of `agent:<host>/<session>/<name>`.
 pub(crate) fn agent_host(id: &str) -> Option<&str> {
     id.strip_prefix("agent:")?.split('/').next()
-}
-
-/// Which agent keeps a worktree from being retired, and the kind of claim it has.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TreeHolder {
-    /// A reviewer working in its author's tree (#569).
-    BorrowingReviewer(String),
-    /// A newer handoff into the tree, answered or still landing.
-    NewerHandoff(String),
-    /// An agent up in the tree now.
-    UpInTree(String),
-}
-
-impl TreeHolder {
-    pub(crate) fn agent(&self) -> &str {
-        match self {
-            Self::BorrowingReviewer(agent) | Self::NewerHandoff(agent) | Self::UpInTree(agent) => {
-                agent
-            }
-        }
-    }
-
-    pub(crate) fn why(&self) -> &'static str {
-        match self {
-            Self::BorrowingReviewer(_) => "a borrowing reviewer",
-            Self::NewerHandoff(_) => "a newer handoff to it",
-            Self::UpInTree(_) => "up in it",
-        }
-    }
-}
-
-/// Why an agent with a recorded tree has no retire target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RetireBlock {
-    /// No answered-ok spawn on this host gave the agent a worktree it owns.
-    NoWorktree,
-    /// The tree exists in the log, but nothing proves the fleet made it.
-    NotFleetMade,
-    /// Another agent still holds the tree.
-    Held(TreeHolder),
-}
-
-struct RetireTree<'a> {
-    mine: &'a Spawn,
-    tree: String,
-    made: bool,
-    holder: Option<TreeHolder>,
 }
 
 impl State {
@@ -2633,192 +2588,6 @@ impl State {
                 .spawns
                 .values()
                 .any(|s| s.request.agent == agent || s.request.lead.as_deref() == Some(agent))
-    }
-
-    /// The (repo, worktree, issue) to retire when `agent`'s last pane on `host` closes: the worktree of
-    /// its latest answered-ok spawn, if the fleet MADE that tree (some spawn with no `worktree`
-    /// in its request answered with it) and no newer spawn handed it to another agent. A handoff
-    /// therefore retires nothing until its last agent closes; a spawn into an existing
-    /// directory (a main checkout) never retires anything.
-    pub fn retire_target(&self, agent: &str, host: &str) -> Option<(String, String, Option<u64>)> {
-        let target = self.retire_tree(agent, host)?;
-        (target.made && target.holder.is_none()).then(|| {
-            (
-                target.mine.request.repo.clone(),
-                target.tree,
-                target.mine.request.issue,
-            )
-        })
-    }
-
-    /// Why `retire_target` finds nothing for `agent` on `host`; `None` when there is a target.
-    /// The split is the operator's next step: no tree here, no fleet-made tree, or a named
-    /// holder to retire first (#708).
-    pub(crate) fn retire_block(&self, agent: &str, host: &str) -> Option<RetireBlock> {
-        let Some(target) = self.retire_tree(agent, host) else {
-            return Some(RetireBlock::NoWorktree);
-        };
-        if !target.made {
-            return Some(RetireBlock::NotFleetMade);
-        }
-        if let Some(holder) = target.holder {
-            return Some(RetireBlock::Held(holder));
-        }
-        None
-    }
-
-    /// The tree `agent`'s latest answered-ok spawn on `host` names, with the fleet-made proof
-    /// and the holder that keeps it from being retired.
-    fn retire_tree(&self, agent: &str, host: &str) -> Option<RetireTree<'_>> {
-        let ok = |s: &Spawn| s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone());
-        let (mine, tree) = self
-            .spawns
-            .values()
-            .filter(|s| s.request.host == host && s.request.agent == agent)
-            .filter_map(|s| ok(s).map(|t| (s, t)))
-            .max_by_key(|(s, _)| s.since)?;
-        // A READY reviewer works in its author's tree (#569): never its own to retire.
-        if crate::review::borrowed(self, mine) {
-            return None;
-        }
-        // A handoff answers the canonical spelling of the tree its request names; an older
-        // record may still carry the request's spelling. Follow the replacements back, so the
-        // maker's spelling is known however many handoffs ago the spelling changed.
-        let mut spellings: HashSet<String> = [Some(tree.clone()), mine.request.worktree.clone()]
-            .into_iter()
-            .flatten()
-            .collect();
-        let mut seen: HashSet<&str> = [mine.request.agent.as_str()].into();
-        let mut at = mine;
-        while at.request.replaces.is_some() {
-            let Some((_, prev)) = self.handoff_target(at) else {
-                break;
-            };
-            if !seen.insert(prev.request.agent.as_str()) {
-                break;
-            }
-            let prev_spellings: HashSet<String> = [
-                prev.request.worktree.clone(),
-                prev.result()
-                    .filter(|r| r.ok)
-                    .and_then(|r| r.worktree.clone()),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            // A replacement hands over the tree its request names. Without a shared spelling this
-            // is not that chain: importing the record would mark an unrelated tree as fleet-made.
-            if spellings.is_disjoint(&prev_spellings) {
-                break;
-            }
-            spellings.extend(prev_spellings);
-            at = prev;
-        }
-        let made = self.spawns.values().any(|s| {
-            s.request.worktree.is_none()
-                && !s.request.in_place
-                && ok(s).as_deref().is_some_and(|w| spellings.contains(w))
-        });
-        // A borrowed submodule checkout is inside its author's tree (#617): retiring that
-        // tree would remove the reviewer's cwd with it, so containment holds it too. The rule is
-        // deliberately general, since removing an outer tree removes any nested worktree in it.
-        // This is a pure path comparison of what the spawns recorded, not a filesystem lookup;
-        // `tree_holder` also treats a reviewer whose spawn says it borrowed this agent's
-        // tree as inside it, since canonical and recorded path spellings can differ.
-        let holder = self.tree_holder(agent, mine.since, |w| {
-            let claimed = std::path::Path::new(w);
-            spellings
-                .iter()
-                .any(|tree| claimed.starts_with(std::path::Path::new(tree)))
-        });
-        Some(RetireTree {
-            mine,
-            tree,
-            made,
-            holder,
-        })
-    }
-
-    /// The newest agent holding a tree `agent` got by its spawn of `since`, if one does. See
-    /// `held_by_another` for the claim rules; the value names the agent a refusal must point
-    /// at (#708).
-    fn tree_holder(
-        &self,
-        agent: &str,
-        since: DateTime<Utc>,
-        names: impl Fn(&str) -> bool,
-    ) -> Option<TreeHolder> {
-        let mut best: Option<(&Spawn, TreeHolder)> = None;
-        for s in self.spawns.values() {
-            let Some(holder) = self.hold_in_tree(s, agent, since, &names) else {
-                continue;
-            };
-            let newer = match &best {
-                None => true,
-                Some((at, _)) => {
-                    s.since > at.since || s.since == at.since && s.request.agent > at.request.agent
-                }
-            };
-            if newer {
-                best = Some((s, holder));
-            }
-        }
-        best.map(|(_, holder)| holder)
-    }
-
-    /// `s`'s claim on the tree `agent` got by its spawn of `since`, if it is a holder.
-    fn hold_in_tree(
-        &self,
-        s: &Spawn,
-        agent: &str,
-        since: DateTime<Utc>,
-        names: &impl Fn(&str) -> bool,
-    ) -> Option<TreeHolder> {
-        if s.request.agent == agent {
-            return None;
-        }
-        let in_tree = s.result().is_some_and(|r| r.ok)
-            && (s
-                .result()
-                .and_then(|r| r.worktree.as_deref())
-                .is_some_and(names)
-                || s.request.worktree.as_deref().is_some_and(names));
-        let pending = s.result().is_none() && s.request.worktree.as_deref().is_some_and(names);
-        // A replaced incarnation still up is a leftover a handoff failed to close
-        // (#652), not a holder: the chain's last agent owns the tree and retires it.
-        let up = self.agents.contains_key(&s.request.agent)
-            && self.superseded(&s.request.agent).is_none();
-        let borrowed_root = crate::review::borrowed_root(self, s);
-        let borrows_agent = borrowed_root
-            .and_then(|sp| crate::review::made_parts(&sp.request.why))
-            .is_some_and(|(worker, ..)| worker == agent);
-        let id = s.request.agent.clone();
-        if borrowed_root.is_some() {
-            let down = self
-                .agents
-                .away_since(&s.request.agent)
-                .is_some_and(|t| t >= s.answered().unwrap_or(s.since));
-            (pending || (in_tree || borrows_agent) && (up || !down))
-                .then_some(TreeHolder::BorrowingReviewer(id))
-        } else if in_tree && up {
-            Some(TreeHolder::UpInTree(id))
-        } else {
-            (s.since > since && (in_tree || pending)).then_some(TreeHolder::NewerHandoff(id))
-        }
-    }
-
-    /// Whether another agent holds a tree `agent` got by its spawn of `since`: up in it now,
-    /// or handed it in a newer spawn that is answered ok or not answered yet (the window before
-    /// its pane exists). A reviewer that borrowed it (#569) holds it from its request until it
-    /// goes down: it hands nothing on. `names` says whether a path is that tree; the reviewer
-    /// spawn's author metadata also answers that when canonical and recorded spellings differ.
-    pub(crate) fn held_by_another(
-        &self,
-        agent: &str,
-        since: DateTime<Utc>,
-        names: impl Fn(&str) -> bool,
-    ) -> bool {
-        self.tree_holder(agent, since, names).is_some()
     }
 }
 
@@ -6602,5 +6371,87 @@ mod tests {
         assert!(
             matches!(&s.spawns[first].handoff, Handoff::Replaced { by, .. } if by == "agent:h/s/a-2")
         );
+    }
+
+    /// Every variant `fold_one` hands to a `fold_<context>` has an arm of its own there. A variant
+    /// added to a dispatch arm but not to its method would reach the method's `_ => {}` and fold
+    /// to nothing, silently. A check of the source, since the compiler cannot see it.
+    #[test]
+    fn every_variant_fold_one_dispatches_has_an_arm_in_its_fold() {
+        use std::collections::{BTreeMap, BTreeSet};
+        // The lines of the fn that starts at `head`, up to its closing brace.
+        let body = |src: &'static str, head: &str| -> Vec<&'static str> {
+            let lines: Vec<&str> = src[src.find(head).unwrap()..].lines().collect();
+            let end = lines.iter().position(|l| *l == "    }").unwrap();
+            lines[..end].to_vec()
+        };
+        // An arm's pattern line (`Known::X(..)`, or `| Known::X(..)` continuing one): the part
+        // before `=>` and the part after.
+        let arm = |l: &'static str| {
+            let pat = l.strip_prefix("            ")?;
+            (pat.starts_with("Known::") || pat.starts_with("| Known::"))
+                .then(|| pat.split_once("=>").unwrap_or((pat, "")))
+        };
+        let variants = |pat: &str| -> Vec<String> {
+            pat.split('|')
+                .filter_map(|p| p.trim().strip_prefix("Known::"))
+                .map(|p| p[..p.find('(').unwrap()].to_string())
+                .collect()
+        };
+        let fold = |code: &str| {
+            let m = code.trim().strip_prefix("self.fold_")?;
+            Some(m[..m.find('(')?].to_string())
+        };
+        // fold_one: the variants of each arm whose body is `self.fold_<context>(e, k)`.
+        let mut sent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut run: Vec<String> = vec![];
+        let mut braced = false;
+        for l in body(include_str!("state.rs"), "    fn fold_one(") {
+            if braced {
+                braced = false;
+                if let Some(m) = fold(l) {
+                    sent.entry(m).or_default().extend(run.drain(..));
+                    continue;
+                }
+            }
+            let Some((pat, tail)) = arm(l) else {
+                continue;
+            };
+            if !pat.starts_with('|') {
+                run.clear();
+            }
+            run.extend(variants(pat));
+            if let Some(m) = fold(tail) {
+                sent.entry(m).or_default().extend(run.drain(..));
+            } else if tail.trim() == "{" {
+                braced = true;
+            }
+        }
+        let files = [
+            include_str!("state/asks.rs"),
+            include_str!("state/episodes.rs"),
+            include_str!("state/org.rs"),
+            include_str!("state/proofs.rs"),
+            include_str!("state/spawns.rs"),
+            include_str!("state/tasks.rs"),
+        ];
+        assert_eq!(
+            sent.len(),
+            files.len(),
+            "the methods fold_one dispatches to: {sent:?}"
+        );
+        for (method, want) in &sent {
+            let head = format!("    pub(super) fn fold_{method}(");
+            let src = files.iter().find(|f| f.contains(&head)).unwrap();
+            let got: BTreeSet<String> = body(src, &head)
+                .into_iter()
+                .filter_map(arm)
+                .flat_map(|(pat, _)| variants(pat))
+                .collect();
+            assert_eq!(
+                &got, want,
+                "fold_{method}'s arms against its dispatch arm in fold_one"
+            );
+        }
     }
 }

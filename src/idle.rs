@@ -2,9 +2,6 @@
 //! (`due`); the host's `idle` pass runs them against the log from `spawn_loop`, and its
 //! `still_waiting` pass re-rings an ask left unanswered.
 
-/// `retire.requested.rule` of a retire the idle policy asks for.
-pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
-
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
@@ -15,6 +12,7 @@ use crate::event::{AgentState, Envelope, Known, Level, MsgSent};
 use crate::host::Host;
 use crate::idle_state::Ring;
 use crate::spawn::{agent_prefix, find_spawn, load_in, short};
+pub(crate) use crate::state::AUTO_RETIRE_RULE;
 use crate::state::State;
 use crate::ui::ago;
 
