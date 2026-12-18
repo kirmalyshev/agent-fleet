@@ -1083,6 +1083,14 @@ async fn followable_with(
         })
 }
 
+/// The pointer file a hub on `db` writes: the instance's own `hub` file for its own db (or none
+/// given), else none, so a test or copy never repoints the instance's clients (#809).
+pub fn hub_file_for(db: Option<&Path>, paths: &crate::client::Paths) -> Option<PathBuf> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    db.is_none_or(|d| canon(d) == canon(&paths.hub_db()))
+        .then(|| paths.hub_file())
+}
+
 /// Serves the hub on every address in `listen`. Once bound, writes one URL to `hub_file` when
 /// given (#809: not for a hub on a db that is not the instance's), where this instance's clients
 /// look: the loopback one when given, so a client on this host does not
@@ -4691,23 +4699,23 @@ console.log("ok");
         task.abort();
     }
 
-    /// #809: a hub on a db of its own leaves the instance's pointer alone.
-    #[tokio::test]
-    async fn a_hub_given_no_hub_file_writes_none() {
+    /// #809: only the instance's own db (however spelled) repoints the instance's clients.
+    #[test]
+    fn only_the_instances_own_db_gets_the_hub_file() {
         let dir = tempfile::tempdir().unwrap();
-        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:0".parse().unwrap()];
-        let db = dir.path().join("h.db");
-        let task =
-            tokio::spawn(
-                async move { serve(&addrs, &db, None, Tokens::new("t".into()), false).await },
-            );
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
-        task.abort();
-        assert!(
-            std::fs::read_dir(dir.path())
-                .unwrap()
-                .all(|e| e.unwrap().file_name() != "hub")
+        let paths = crate::client::Paths {
+            dir: dir.path().to_path_buf(),
+        };
+        let own = Some(paths.hub_file());
+        assert_eq!(hub_file_for(None, &paths), own);
+        assert_eq!(hub_file_for(Some(&paths.hub_db()), &paths), own);
+        std::fs::write(paths.hub_db(), "").unwrap();
+        let dotted = dir.path().join(".").join("hub.db");
+        assert_eq!(hub_file_for(Some(&dotted), &paths), own);
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            hub_file_for(Some(&other.path().join("hub.db")), &paths),
+            None
         );
     }
 

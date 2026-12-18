@@ -300,12 +300,12 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| ctx.paths.token());
             let token = client::read_or_create_token(&token_file)?;
             let tokens = hub::Tokens::load(token, &ctx.paths.hub_tokens())?;
-            // A db other than the instance's is a test or a copy: it must not repoint the
-            // instance's clients (#809).
-            let hub_file = db
-                .as_ref()
-                .is_none_or(|d| *d == ctx.paths.hub_db())
-                .then(|| ctx.paths.hub_file());
+            let hub_file = hub::hub_file_for(db.as_deref(), &ctx.paths);
+            if hub_file.is_none() {
+                eprintln!(
+                    "agent-fleet hub: --db is not this instance's db; not writing its hub file (clients: set AGENT_FLEET_HUB)"
+                );
+            }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let open_asks = match spawn::machine_dir(&ctx.cli.instance)
