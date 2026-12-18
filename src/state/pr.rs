@@ -3,6 +3,7 @@
 //! checks.
 
 use super::*;
+use crate::spawn::task_project;
 
 /// One `pr.state` observation: what the PR looked like, who read it and when.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -879,6 +880,74 @@ impl State {
             }
         }
     }
+}
+
+/// What a reviewer spawn's `why` says before the review profile; `made` reads it back.
+pub(crate) const MADE: &str = " has review = ";
+
+/// Whether `sp` is a reviewer's spawn, as `serve` writes it (a host asks, `why` names the
+/// review profile): its tree holds no work, which `retire` reads (#383).
+pub fn made(sp: &crate::state::Spawn) -> bool {
+    sp.by.starts_with("host:") && sp.request.why.contains(MADE)
+}
+
+/// The worker, PR and full sha a reviewer spawn's `why` carries, as `serve` writes it:
+/// `<worker> READY <owner/repo>#<pr> at <sha>; profile …`.
+pub(crate) fn made_parts(why: &str) -> Option<(String, String, u64, String)> {
+    let (worker, rest) = why.split_once(" READY ")?;
+    let (target, rest) = rest.split_once(" at ")?;
+    let (slug, pr) = pr_of(target, "")?;
+    let sha = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(';')
+        .to_ascii_lowercase();
+    ((7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some((
+        worker.to_string(),
+        slug,
+        pr,
+        sha,
+    ))
+}
+
+/// The deterministic task id `serve` gives the reviewer spawn.
+pub fn task_of(sp: &crate::state::Spawn) -> String {
+    format!(
+        "task:{}/{}",
+        task_project(&sp.request.repo),
+        sp.request.name
+    )
+}
+
+/// What a word in a tell may be wrapped in.
+pub(crate) const PUNCT: &[char] = &[',', '.', ';', ':', '(', ')', '[', ']', '`', '"', '\'', '*'];
+
+/// The first `<owner>/<repo>#<n>` word in `ref`, then in `text`: any repository's, since a
+/// worker may open its PR in another one (a submodule's, say).
+pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    [reference, text]
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .find_map(|w| {
+            let (slug, n) = w.trim_matches(PUNCT).split_once('#')?;
+            let (owner, repo) = slug.split_once('/')?;
+            (part(owner) && part(repo)).then_some(())?;
+            Some((slug.to_string(), n.parse().ok()?))
+        })
+}
+
+/// The last word of `text` that is a full commit sha (40 hex digits), lowercased. A short sha
+/// would give the same commit a second reviewer name; `merge` needs the full one anyway.
+pub(crate) fn sha_of(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(PUNCT))
+        .rfind(|w| w.len() == 40 && w.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
 }
 
 #[cfg(test)]

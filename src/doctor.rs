@@ -6,7 +6,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use crate::event::{AgentState, Level};
+#[cfg(test)]
+pub(crate) use crate::state::WORKER_WALKS;
 use crate::state::{Agent, Hold, State, Worktree};
+pub(crate) use crate::state::{workers, worktree_of};
 use crate::ui::{ago, at, dur, hold};
 use crate::update::short;
 
@@ -263,22 +266,6 @@ fn self_check_in(
     }
 }
 
-/// The worktree an agent works in: the deepest one on its host containing its cwd.
-pub fn worktree_of<'a>(s: &'a State, a: &Agent) -> Option<(&'a String, &'a Worktree)> {
-    containing(s, &a.host, a.usage.as_ref()?.cwd.as_deref()?)
-}
-
-/// The deepest known worktree on `host` containing `dir`.
-fn containing<'a>(s: &'a State, host: &str, dir: &str) -> Option<(&'a String, &'a Worktree)> {
-    s.worktrees
-        .iter()
-        .filter(|(_, w)| {
-            w.state.host == host
-                && (dir == w.state.path || dir.starts_with(&format!("{}/", w.state.path)))
-        })
-        .max_by_key(|(_, w)| w.state.path.len())
-}
-
 /// #455: the worktrees on `host` the fleet made (herdr or a spawn) that no agent holds, with
 /// commits on no remote that main does not already hold (a squash-merged branch whose remote
 /// was pruned), agentless for `ORPHAN_ASK` (`Worktree::agentless_since`). Each is the coordinator's to ask about;
@@ -300,40 +287,6 @@ pub fn orphan_asks<'a>(
                 && !workers.contains_key(*key)
         })
         .collect()
-}
-
-// How many times this thread walked the fleet in `workers`, for the tests of its callers.
-#[cfg(test)]
-thread_local!(pub(crate) static WORKER_WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
-
-/// Worktree key → the live agents that work in it: their cwd is in it, or they were spawned into
-/// it (`State::assigned_worktrees`). Neither `forgotten` nor `dev clean` touches these.
-pub fn workers(s: &State) -> BTreeMap<String, Vec<String>> {
-    #[cfg(test)]
-    WORKER_WALKS.with(|n| n.set(n.get() + 1));
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut add = |key: String, id: &str| {
-        let v = out.entry(key).or_default();
-        if !v.iter().any(|a| a == id) {
-            v.push(id.to_string());
-        }
-    };
-    for (id, a) in &s.agents {
-        if let Some((key, _)) = worktree_of(s, a) {
-            add(key.clone(), id);
-        }
-    }
-    let hosts: std::collections::BTreeSet<&String> = s.agents.values().map(|a| &a.host).collect();
-    for host in hosts {
-        for (id, tree) in s.assigned_worktrees(host) {
-            if let Some(t) = tree {
-                let key = containing(s, host, &t)
-                    .map_or_else(|| crate::state::worktree_key(host, &t), |(k, _)| k.clone());
-                add(key, &id);
-            }
-        }
-    }
-    out
 }
 
 /// Who a resource holder is for a capacity rule: its worktree, else its cwd, else its pid.
