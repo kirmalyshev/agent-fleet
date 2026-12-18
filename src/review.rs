@@ -59,7 +59,7 @@ You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR
 
 @@TREE@@
 
-1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the lead decides.
+1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the host closes it and re-asks the review in a fresh worktree; the lead decides only what the re-ask cannot fix.
 2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
 3. Review the commit, not the working files: `git diff <merge base> @@SHA@@` and `git show @@SHA@@:<path>`. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while `git status --porcelain` prints nothing (they reuse the tree's own build output); otherwise say in your comment that they were not run because the tree had uncommitted changes.
 4. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
@@ -195,6 +195,63 @@ pub struct Want {
 }
 
 /// The worker facts a durable READY carries even after the worker's own spawn record prunes.
+/// Reviewer attempts a recorded HEAD mismatch ended: `(agent, task)` of each. Neither an
+/// attempt still live in the review state, nor one that went on to post at this sha — only
+/// the stopped mismatch reporter. Its task is open on purpose: closing it while the attempt
+/// was live would have ended the review `Gone` and let merge pass unreviewed.
+fn mismatch_ended_attempts(s: &State) -> Vec<(String, String)> {
+    use crate::pr_lifecycle::{PrLifecycle, ReviewState, same_sha};
+    let mut out = Vec::new();
+    for sp in s.spawns.values() {
+        let Some((_, slug, pr, sha)) = crate::state::made_parts(&sp.request.why) else {
+            continue;
+        };
+        let Some(PrLifecycle::Open(open)) = s.prs.get(&State::verdict_key(&slug, pr)) else {
+            continue;
+        };
+        if !open.review_mismatches.iter().any(|m| same_sha(m, &sha)) {
+            continue;
+        }
+        let agent = &sp.request.agent;
+        let current = match &open.review {
+            ReviewState::Requested { reviewer, .. } | ReviewState::Running { reviewer, .. } => {
+                reviewer == agent
+            }
+            _ => false,
+        };
+        let posted = match &open.review {
+            ReviewState::Reviewed {
+                by, sha: at_sha, ..
+            } if by == agent && same_sha(at_sha, &sha) => true,
+            _ => open
+                .recorded_reviews
+                .iter()
+                .any(|r| &r.by == agent && same_sha(&r.sha, &sha)),
+        };
+        if current || posted {
+            continue;
+        }
+        out.push((agent.clone(), crate::state::task_of(sp)));
+    }
+    out
+}
+
+/// `(agent, task)` of mismatch-ended reviewer attempts whose task is still open. The re-due
+/// stands in state before the host writes this close, so the late `ReviewerTaskClosed` is a
+/// no-op in the lifecycle: the close frees the reviewer for #712's retire and nothing else.
+pub(crate) fn mismatch_open_tasks(s: &State) -> Vec<(String, String)> {
+    mismatch_ended_attempts(s)
+        .into_iter()
+        .filter(|(_, task)| s.tasks.get(task).is_some_and(|t| !t.state().is_terminal()))
+        .collect()
+}
+
+/// Whether a reviewer attempt of this agent ended in a HEAD mismatch: its job is over as
+/// surely as a posted review ends it (#712), so the host retires it on the same rule.
+pub(crate) fn mismatch_ended(s: &State, agent: &str) -> bool {
+    mismatch_ended_attempts(s).iter().any(|(a, _)| a == agent)
+}
+
 struct WorkerFacts {
     id: String,
     host: String,
@@ -233,11 +290,22 @@ pub struct Repo {
 /// tree, and the live `rev-parse` is the spawn-time check the borrow depends on. Detached
 /// trees are skipped — a light review tree of an earlier attempt is not the author's branch —
 /// and so is anything the live check cannot confirm.
-fn scan_borrow(s: &State, host: &str, dir: &Path, sha: &str) -> Option<(String, String)> {
+fn scan_borrow(
+    s: &State,
+    host: &str,
+    dir: &Path,
+    sha: &str,
+    implementers: &[String],
+) -> Option<(String, String)> {
     let want = crate::scan::real(&dir.to_string_lossy());
     s.worktrees
         .values()
         .filter(|w| w.state.host == host)
+        // Whose tree matters as much as where it points: the scan lists every worktree,
+        // including the main checkout an in-place author — or the operator — works in.
+        // Only a herdr-linked tree the fleet itself made for the worker (or a predecessor it
+        // inherited the work from) is the author's; its spawn marker outlives the record.
+        .filter(|w| w.state.herdr && w.state.path != w.state.repo)
         .filter(|w| w.state.repo == want || w.state.repo == dir.to_string_lossy().as_ref())
         .filter(|w| crate::pr_lifecycle::same_sha(&w.state.head, sha))
         .filter_map(|w| {
@@ -246,7 +314,11 @@ fn scan_borrow(s: &State, host: &str, dir: &Path, sha: &str) -> Option<(String, 
                 .clone()
                 .map(|branch| (w.state.path.clone(), branch))
         })
-        .find(|(path, _)| tree_at_head(path, sha))
+        .find(|(path, _)| {
+            crate::scan::marked_agent(path)
+                .is_some_and(|marked| implementers.contains(&marked))
+                && tree_at_head(path, sha)
+        })
 }
 
 /// The reviewers to spawn now for agents spawned on `host` in `session` (one host process per
@@ -337,7 +409,10 @@ pub fn due(
         // the scan still knows the author's tree. An in-place author works in the host's own
         // checkout; that is never borrowed, so no scan substitutes for it either.
         if tree.is_none() && !in_place {
-            tree = scan_borrow(s, worker_host, &repo.dir, &ready.sha);
+            let implementers: Vec<String> = std::iter::once(worker.clone())
+                .chain(open.implementer_predecessors.iter().cloned())
+                .collect();
+            tree = scan_borrow(s, worker_host, &repo.dir, &ready.sha, &implementers);
         }
         let facts = WorkerFacts {
             id: worker.clone(),
@@ -415,16 +490,12 @@ pub(crate) struct Placement {
 /// asks "Is this a project you trust?" in a checkout it was never told to trust, and the fleet
 /// never answers (#487): a claude reviewer goes only where the target host's last `host.health`
 /// does not list `repo` in `claude_untrusted`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn reviewer_place(
     s: &State,
     (kind, pin): (&str, Option<&str>),
     worker_host: &str,
-    _worker_repo: &str,
-    _pr_repo: &str,
     checkout_repo: &str,
     borrowable_tree: bool,
-    _worker: &str,
 ) -> Result<Placement, String> {
     let pinned = pin.filter(|p| *p != worker_host);
     let host = pinned.unwrap_or(worker_host).to_string();
@@ -751,11 +822,8 @@ fn want(
         s,
         (&prof.kind, prof.host.as_deref()),
         &w.host,
-        &w.repo,
-        slug,
         opened_repo,
         borrowable_tree,
-        worker,
     )
     .map_err(skip)?;
     let (tree, branch) = if place.fresh {
@@ -1173,6 +1241,34 @@ pub async fn serve(
             );
         }
     }
+    for (agent, task) in mismatch_open_tasks(state) {
+        // The re-due is already folded, so this close cannot end the review `Gone` — the
+        // lifecycle only lets a live attempt's task do that. The open task did its job while
+        // the attempt was live; now it only keeps a stopped reviewer looking busy (#713).
+        let Some(t) = state.tasks.get(&task) else {
+            continue;
+        };
+        let mut e = crate::event::Envelope::new(
+            host.actor(),
+            t.project.clone(),
+            Known::TaskState(crate::event::TaskStateChanged {
+                state: crate::event::TaskState::Canceled,
+            }),
+        )
+        .task(&task);
+        if let Some(re) = t.attempt() {
+            e = e.re(re);
+        }
+        if let Some(why) = state.refuses_task_event(&e.clone().into_event()) {
+            eprintln!("agent-fleet host: review: {task} stays open ({why})");
+            continue;
+        }
+        if host.publish(e).await {
+            eprintln!(
+                "agent-fleet host: review: {task} closed: {agent}'s tree moved before the review"
+            );
+        }
+    }
     for (task, title, url, assigned, project) in
         missing_tasks(state, &host.cfg.host, &host.cfg.session)
     {
@@ -1252,6 +1348,54 @@ mod tests {
         sh(&tree, &["commit", "-qm", "one"]);
         let sha = sh(&tree, &["rev-parse", "HEAD"]);
         (d, tree, sha)
+    }
+
+    /// A real checkout `co` with a linked worktree `tree` at its only commit — what the scan
+    /// reports for the author's tree, with the fleet's spawn marker written the way
+    /// `run_spawn` writes it — and the commit sha. Returns (guard, co, tree, sha).
+    fn linked_tree() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+    ) {
+        let d = tempfile::tempdir().unwrap();
+        let co = d.path().join("co");
+        std::fs::create_dir_all(&co).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        std::fs::write(co.join("f"), "f\n").unwrap();
+        sh(&co, &["add", "f"]);
+        sh(&co, &["commit", "-qm", "one"]);
+        let sha = sh(&co, &["rev-parse", "HEAD"]);
+        let tree = d.path().join("tree");
+        sh(
+            &co,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                tree.to_str().unwrap(),
+                "-b",
+                "dv-7",
+            ],
+        );
+        let gd = crate::scan::worktree_gitdir(tree.to_str().unwrap()).unwrap();
+        std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-7").unwrap();
+        (d, co, tree, sha)
+    }
+
+    fn due_one(s: &State, co: &std::path::Path) -> Want {
+        let mut r = repos(TOML, None);
+        r.get_mut("o/r").unwrap().dir = co.to_path_buf();
+        due(s, "h", "s", &r).remove(0).unwrap()
+    }
+
+    /// A worker whose spawn record is gone, a READY at `sha` folded.
+    fn pruned_worker(sha: &str) -> State {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", sha);
+        s.spawns.clear();
+        s
     }
 
     /// A parent checkout with `src/platform` initialized as an `o/sub` gitlink submodule, and
@@ -1484,6 +1628,161 @@ mod tests {
             retry.request.brief.contains("light review worktree"),
             "{}",
             retry.request.brief
+        );
+    }
+
+    /// The retry-fixture of `a_borrowed_reviewer_reporting_a_head_mismatch_is_re_attempted_once`:
+    /// the first reviewer's spawn folded, its BLOCKED mismatch in, the review due again.
+    fn mismatched_state() -> (State, Want, String) {
+        let (_d, tree, sha) = git_tree();
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.result_mut_for_test().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
+        }
+        tell(&mut s, "READY", "o/r#12", &sha);
+        let first = oks(&s, &repos(TOML, None)).remove(0);
+        let host_actor = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let req = Envelope::new(
+            host_actor(),
+            "r",
+            Known::SpawnRequested(Box::new(first.request.clone())),
+        );
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        // The task the serve loop writes with the spawn.
+        for known in [
+            Known::TaskCreated(crate::event::TaskCreated {
+                title: first.title.clone(),
+                url: None,
+            }),
+            Known::TaskAssigned(crate::event::TaskAssigned {
+                expect: None,
+                agent: first.request.agent.clone(),
+                lead: None,
+            }),
+        ] {
+            let mut e = Envelope::new(host_actor(), "r", known);
+            e.task = Some(first.task.clone());
+            s.apply(&e.into_event());
+        }
+        let result = Envelope::new(
+            host_actor(),
+            "r",
+            Known::SpawnResult(crate::event::SpawnResult {
+                agent: first.request.agent.clone(),
+                ok: true,
+                pane: None,
+                worktree: first.request.worktree.clone(),
+                error: None,
+            }),
+        )
+        .re(&spawn_id);
+        s.apply(&result.into_event());
+        let sha8 = &sha[..8];
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            &first.request.agent,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "BLOCKED".into(),
+                reference: "o/r#12".into(),
+                text: format!("HEAD is 0123456789abcdef, not {sha8}: not reviewed"),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        (s, first, sha)
+    }
+
+    /// #713 should-fix: the first reviewer stopped on the mismatch with its task open, as the
+    /// brief tells it to. Once the review is due again the host closes that task — it did its
+    /// job while the attempt was live — and #712's retire can end the reviewer.
+    #[test]
+    fn a_re_due_review_closes_the_mismatched_reviewers_open_task() {
+        let (s, first, _sha) = mismatched_state();
+        let got = mismatch_open_tasks(&s);
+        assert_eq!(
+            got,
+            vec![(first.request.agent.clone(), first.task.clone())],
+            "the stopped reviewer's open task is the host's to close"
+        );
+    }
+
+    /// The retry's own task is never the host's: while the retry runs it is the live attempt,
+    /// and once its review is recorded the mismatch in the list is not its doing.
+    #[test]
+    fn the_retrys_task_is_never_closed_for_it() {
+        let (mut s, _first, sha) = mismatched_state();
+        let retry = oks(&s, &repos(TOML, None)).remove(0);
+        let host_actor = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let req = Envelope::new(
+            host_actor(),
+            "r",
+            Known::SpawnRequested(Box::new(retry.request.clone())),
+        );
+        s.apply(&req.into_event());
+        let mut e = Envelope::new(
+            host_actor(),
+            "r",
+            Known::TaskCreated(crate::event::TaskCreated {
+                title: retry.title.clone(),
+                url: None,
+            }),
+        );
+        e.task = Some(retry.task.clone());
+        s.apply(&e.into_event());
+        assert!(
+            !mismatch_open_tasks(&s)
+                .iter()
+                .any(|(_, t)| *t == retry.task),
+            "the running retry's open task is not the host's"
+        );
+        // Nor after its review posts: `recorded_reviews` then names it at this sha.
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            &retry.request.agent,
+            Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 12,
+                sha: sha.clone(),
+                findings: 0,
+            }),
+        );
+        assert!(
+            !mismatch_open_tasks(&s)
+                .iter()
+                .any(|(_, t)| *t == retry.task),
+            "the posted retry's open task is its own to close"
+        );
+    }
+
+    /// The close is one-shot: a terminal task is not offered again.
+    #[test]
+    fn a_closed_mismatch_task_is_not_closed_twice() {
+        let (mut s, first, _sha) = mismatched_state();
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            Known::TaskState(crate::event::TaskStateChanged {
+                state: crate::event::TaskState::Canceled,
+            }),
+        );
+        e.task = Some(first.task.clone());
+        s.apply(&e.into_event());
+        assert!(
+            mismatch_open_tasks(&s).is_empty(),
+            "closed once, then never"
         );
     }
 
@@ -2344,6 +2643,18 @@ mod tests {
     /// A `worktree.state` of host h: the scan's word for a tree on `branch` at `head`, its
     /// repository's main checkout at `repo`.
     fn scan_tree(s: &mut State, path: &str, repo: &str, head: &str) {
+        scan_tree_as(s, path, repo, head, Some("main"), true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_tree_as(
+        s: &mut State,
+        path: &str,
+        repo: &str,
+        head: &str,
+        branch: Option<&str>,
+        herdr: bool,
+    ) {
         apply(
             s,
             ActorKind::Host,
@@ -2352,7 +2663,7 @@ mod tests {
                 host: "h".into(),
                 path: path.into(),
                 repo: repo.into(),
-                branch: Some("main".into()),
+                branch: branch.map(Into::into),
                 head: head.into(),
                 unpushed: 0,
                 dirty: 0,
@@ -2360,7 +2671,7 @@ mod tests {
                 files: vec![],
                 last_commit: Utc::now(),
                 in_main: false,
-                herdr: false,
+                herdr,
             }),
         );
     }
@@ -2370,17 +2681,11 @@ mod tests {
     /// PR's commit, is borrowed as if the record still stood.
     #[test]
     fn a_pruned_spawn_record_borrows_the_scanned_tree_still_at_the_pr_head() {
-        let (d, tree, sha) = git_tree();
-        let co = d.path().join("co");
-        std::fs::create_dir_all(&co).unwrap();
-        let mut s = worker("devin");
-        tell(&mut s, "READY", "o/r#12", &sha);
-        s.spawns.clear();
+        let (_d, co, tree, sha) = linked_tree();
+        let mut s = pruned_worker(&sha);
         let path = tree.to_string_lossy().into_owned();
         scan_tree(&mut s, &path, &co.to_string_lossy(), &sha);
-        let mut r = repos(TOML, None);
-        r.get_mut("o/r").unwrap().dir = co.clone();
-        let w = due(&s, "h", "s", &r).remove(0).unwrap();
+        let w = due_one(&s, &co);
         assert_eq!(
             w.request.worktree.as_deref(),
             Some(path.as_str()),
@@ -2394,24 +2699,81 @@ mod tests {
         );
     }
 
+    /// The scan lists the main checkout first: an in-place author whose record pruned must not
+    /// hand the reviewer the host's own checkout.
+    #[test]
+    fn a_scanned_main_checkout_is_never_borrowed() {
+        let (_d, co, _tree, sha) = linked_tree();
+        let mut s = pruned_worker(&sha);
+        scan_tree_as(
+            &mut s,
+            &co.to_string_lossy(),
+            &co.to_string_lossy(),
+            &sha,
+            Some("main"),
+            true,
+        );
+        let w = due_one(&s, &co);
+        assert_eq!(
+            w.request.worktree, None,
+            "the main checkout is not the author's tree"
+        );
+    }
+
+    /// A tree the fleet never made — an operator's `gh pr checkout` or another agent's — is not
+    /// the author's however well its HEAD fits: the spawn marker is the proof whose it is.
+    #[test]
+    fn an_unmarked_or_strangers_tree_at_the_pr_head_is_not_borrowed() {
+        let (_d, co, tree, sha) = linked_tree();
+        let path = tree.to_string_lossy().into_owned();
+        // The marker naming a stranger is as refusing as none at all.
+        for marker in [None, Some("agent:h/s/other")].into_iter().flat_map(|m| {
+            let gd = crate::scan::worktree_gitdir(&path).unwrap();
+            match m {
+                None => {
+                    std::fs::remove_file(gd.join(crate::scan::SPAWN_MARK)).unwrap();
+                    vec![None]
+                }
+                Some(x) => {
+                    std::fs::write(gd.join(crate::scan::SPAWN_MARK), x).unwrap();
+                    vec![Some(x)]
+                }
+            }
+        }) {
+            let mut s = pruned_worker(&sha);
+            scan_tree(&mut s, &path, &co.to_string_lossy(), &sha);
+            let w = due_one(&s, &co);
+            assert_eq!(
+                w.request.worktree, None,
+                "marker {marker:?}: not the worker's tree"
+            );
+        }
+    }
+
+    /// A detached scanned tree is skipped: a light review tree of an earlier attempt sits at
+    /// the same commit but is nobody's branch to borrow.
+    #[test]
+    fn a_detached_scanned_tree_is_not_borrowed() {
+        let (_d, co, tree, sha) = linked_tree();
+        let mut s = pruned_worker(&sha);
+        let path = tree.to_string_lossy().into_owned();
+        scan_tree_as(&mut s, &path, &co.to_string_lossy(), &sha, None, true);
+        let w = due_one(&s, &co);
+        assert_eq!(w.request.worktree, None, "no branch, no borrow");
+    }
+
     /// #713: the scan's word is only as fresh as its last sweep. A scanned tree whose live
     /// HEAD moved past the PR's commit since is not borrowed: the light form instead.
     #[test]
     fn a_scanned_tree_at_another_commit_is_not_borrowed() {
-        let (d, tree, sha) = git_tree();
-        let co = d.path().join("co");
-        std::fs::create_dir_all(&co).unwrap();
-        let mut s = worker("devin");
-        tell(&mut s, "READY", "o/r#12", &sha);
-        s.spawns.clear();
+        let (_d, co, tree, sha) = linked_tree();
+        let mut s = pruned_worker(&sha);
         let path = tree.to_string_lossy().into_owned();
         scan_tree(&mut s, &path, &co.to_string_lossy(), &sha);
         std::fs::write(tree.join("f"), "ff\n").unwrap();
         sh(&tree, &["add", "f"]);
         sh(&tree, &["commit", "-qm", "two"]);
-        let mut r = repos(TOML, None);
-        r.get_mut("o/r").unwrap().dir = co.clone();
-        let w = due(&s, "h", "s", &r).remove(0).unwrap();
+        let w = due_one(&s, &co);
         assert_eq!(
             w.request.worktree, None,
             "the live check disproves the stale scan: the light form"

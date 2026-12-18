@@ -929,6 +929,11 @@ async fn run_spawn(
         git(Path::new(&wt), &["checkout", "-q", "--detach", sha])
             .await
             .with_context(|| format!("detaching the review tree at {sha}"))?;
+        // The tree was made at the branch tip: a submodule pointer the reviewed commit moves
+        // is stale under the detached HEAD. No-op where the commit moves none.
+        git(Path::new(&wt), &["submodule", "update", "-q", "--init"])
+            .await
+            .with_context(|| format!("updating submodules of the review tree at {sha}"))?;
     }
     if made.fresh {
         let light = review_at.is_some() && !prof.review_ready;

@@ -565,11 +565,8 @@ fn reviewer_candidate(
         state,
         (reviewer.map(|p| p.kind.as_str()).unwrap_or_default(), pin),
         worker_host,
-        worker_repo,
-        repo,
         checkout_repo,
         borrowable_tree,
-        worker,
     ) {
         Ok(place) => ReviewDue::Waiting {
             agent: format!("agent:{}/{session}/{name}", place.host),
