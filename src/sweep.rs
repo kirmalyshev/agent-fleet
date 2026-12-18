@@ -865,7 +865,7 @@ pub async fn judge(
             Err(e) => return Err(format!("unpushed; PR lookup failed: {e}")),
         }
     }
-    if crate::retire::submodules_pushed(tree, false) == Some(false) {
+    if submodules_pushed_blocking(tree).await == Some(false) {
         return Err("a submodule with uncommitted or unpushed work".into());
     }
     Ok(tip)
@@ -879,7 +879,11 @@ pub async fn judge(
 /// only then one `--force` (never two, which would also take a locked tree).
 async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
     // Its own repository's checkout: the tree may be a second clone's.
-    let main = crate::retire::main_of(tree).ok_or("no main checkout for it")?;
+    let t = tree.to_path_buf();
+    let main = tokio::task::spawn_blocking(move || crate::retire::main_of(&t))
+        .await
+        .map_err(|e| format!("unproven: {e}"))?
+        .ok_or("no main checkout for it")?;
     if git(tree, &["rev-parse", "HEAD"]).await?.trim() != vetted {
         return Err("HEAD moved since the proof".into());
     }
@@ -901,12 +905,21 @@ async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
     let t = tree.to_string_lossy();
     // Ignored files (build output) do not stop it; no prune, which would drop other trees'
     // metadata too.
-    let args: &[&str] = match crate::retire::submodules_pushed(tree, false) {
+    let args: &[&str] = match submodules_pushed_blocking(tree).await {
         None => &["worktree", "remove", &t],
         Some(true) => &["worktree", "remove", "--force", &t],
         Some(false) => return Err("a submodule with uncommitted or unpushed work".into()),
     };
     git(&main, args).await.map(|_| ())
+}
+
+/// `retire::submodules_pushed` off the async executor: it shells out to git per submodule.
+async fn submodules_pushed_blocking(tree: &Path) -> Option<bool> {
+    let t = tree.to_path_buf();
+    // A join error (panic) reads as "not provably pushed", which keeps the tree.
+    tokio::task::spawn_blocking(move || crate::retire::submodules_pushed(&t, false))
+        .await
+        .unwrap_or(Some(false))
 }
 
 /// How long one PR lookup may take: a hung `gh` must not hold the sweep job, and so every

@@ -246,10 +246,20 @@ fn ancestor(dir: &Path, tip: &str, of: &str) -> bool {
     git(dir, &["merge-base", "--is-ancestor", tip, of]).is_some()
 }
 
-/// Your PRs in `slug`: one `gh pr list`. `AGENT_FLEET_GH` names the binary.
+/// How long `gh pr list` may run: a hung `gh` must not hold a sweep job (#919).
+const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Your PRs in `slug`: one `gh pr list`, killed (with its process group) past `GH_LIST_LIMIT`.
+/// `AGENT_FLEET_GH` names the binary.
 pub fn prs(slug: &str) -> Result<Vec<Pr>> {
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    let out = std::process::Command::new(&gh)
+    prs_with(&gh, slug, GH_LIST_LIMIT)
+}
+
+fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new(gh)
         .args([
             "pr", "list", "-R", slug, "--state", "all", "--author", "@me",
         ])
@@ -259,11 +269,44 @@ pub fn prs(slug: &str) -> Result<Vec<Pr>> {
             "--json",
             "headRefName,state,headRefOid,number",
         ])
-        .output()?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    // Drain both pipes on threads so a full pipe never stalls the child while we poll.
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let o = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out.read_to_end(&mut v);
+        v
+    });
+    let e = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err.read_to_end(&mut v);
+        v
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if start.elapsed() > limit {
+            // The group, not just `gh`: its children hold the pipes open.
+            // SAFETY: kill(2) on the child's own process group.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("gh pr list timed out after {}s", limit.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let (stdout, stderr) = (o.join().unwrap_or_default(), e.join().unwrap_or_default());
+    if !status.success() {
+        bail!("{}", String::from_utf8_lossy(&stderr).trim());
     }
-    Ok(serde_json::from_slice(&out.stdout)?)
+    Ok(serde_json::from_slice(&stdout)?)
 }
 
 /// What `clean` does with a worktree; the `ls` column and the `clean` lines
@@ -605,6 +648,23 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hung_gh_is_killed_at_the_limit() {
+        let d = std::env::temp_dir().join(format!("hang-gh-{}", std::process::id()));
+        std::fs::write(&d, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let t = std::time::Instant::now();
+        let e = prs_with(
+            d.to_str().unwrap(),
+            "x/y",
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_file(&d);
+        assert!(format!("{e:#}").contains("timed out"), "{e:#}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
     use crate::event::{AgentState, WorktreeState};
     use crate::state::{Agent, Usage, Worktree};
     use chrono::Utc;
