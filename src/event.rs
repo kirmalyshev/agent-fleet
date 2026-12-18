@@ -1937,13 +1937,19 @@ pub enum UpdateOutcome {
     Skipped { running: String, target: String },
     /// Built and installed; the host restarts onto `commit`. Always written, because a deployed
     /// reader refuses the shape without it; empty only when a legacy `ok` answer named none.
-    Replaced { commit: String },
+    Replaced {
+        #[serde(default)]
+        #[schemars(required)]
+        commit: String,
+    },
     /// It did not get there: `running` is the commit it still runs (absent when the binary
     /// cannot say it) and `error` what stopped it. `error` is always written, because a deployed
     /// reader refuses the shape without it; empty only when a legacy answer named none.
     Failed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         running: Option<String>,
+        #[serde(default)]
+        #[schemars(required)]
         error: String,
     },
 }
@@ -2537,6 +2543,26 @@ mod tests {
             .error()
             .is_none()
         );
+        // The reader still accepts an outcome with neither field (wire rule).
+        for (data, want) in [
+            (
+                serde_json::json!({"status": "replaced"}),
+                UpdateOutcome::Replaced {
+                    commit: String::new(),
+                },
+            ),
+            (
+                serde_json::json!({"status": "failed"}),
+                UpdateOutcome::Failed {
+                    running: None,
+                    error: String::new(),
+                },
+            ),
+        ] {
+            let r: UpdateResult =
+                serde_json::from_value(serde_json::json!({"host": "h", "outcome": data})).unwrap();
+            assert_eq!(r.outcome, want);
+        }
         // A legacy answer naming no commit or error reads, then writes the fields a deployed
         // reader requires.
         let legacy: UpdateResult =

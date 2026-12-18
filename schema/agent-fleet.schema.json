@@ -2688,6 +2688,7 @@
               "description": "Built and installed; the host restarts onto `commit`. Always written, because a deployed\nreader refuses the shape without it; empty only when a legacy `ok` answer named none.",
               "properties": {
                 "commit": {
+                  "default": "",
                   "type": "string"
                 },
                 "status": {
@@ -2696,8 +2697,7 @@
                 }
               },
               "required": [
-                "status",
-                "commit"
+                "status"
               ],
               "type": "object"
             },
@@ -2706,6 +2706,7 @@
               "description": "It did not get there: `running` is the commit it still runs (absent when the binary\ncannot say it) and `error` what stopped it. `error` is always written, because a deployed\nreader refuses the shape without it; empty only when a legacy answer named none.",
               "properties": {
                 "error": {
+                  "default": "",
                   "type": "string"
                 },
                 "running": {
@@ -2720,8 +2721,7 @@
                 }
               },
               "required": [
-                "status",
-                "error"
+                "status"
               ],
               "type": "object"
             }
