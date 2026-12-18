@@ -76,6 +76,12 @@ pub enum Event {
     BootTimeout {
         at: DateTime<Utc>,
     },
+    /// No spawn or marker owns the tree, but the records prove its last worker went down
+    /// at `at` — a `worktree.state` whose head a fleet PR ended on carries the
+    /// `agentless_since` clock (#903).
+    Orphaned {
+        at: DateTime<Utc>,
+    },
     RetireRefused {
         reason: String,
     },
@@ -138,6 +144,9 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
             }
         }
         (T::Booting { .. }, E::BootTimeout { at }) => Some(T::Dead { since: *at }),
+        // Only a tree nothing claims may take a record's clock: a spawn or an owner up or
+        // down answers for it first.
+        (T::Foreign, E::Orphaned { at }) => Some(T::Dead { since: *at }),
         (T::Dead { since }, E::RetireStart { by, at, after }) if *at - *since >= *after => {
             Some(T::Retiring {
                 by: by.clone(),
@@ -711,6 +720,7 @@ mod tests {
             Event::RetireDone { .. } => "retire-done",
             Event::Missing { .. } => "missing",
             Event::BootTimeout { .. } => "boot-timeout",
+            Event::Orphaned { .. } => "orphaned",
         }
     }
 

@@ -553,6 +553,8 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             decide,
                             machine: host.cfg.config_dir.clone(),
                             data_dir: &host.cfg.data_dir,
+                            rule: req.request.rule.is_some(),
+                            head_branch: &crate::retire::pr_branch,
                         };
                         (
                             run_unrecorded_rechecked(
@@ -612,6 +614,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     sp,
                     host: &host.cfg.host,
                     decide,
+                    rule: req.request.rule.is_some(),
                     replace_lead: req.request.replace_lead.as_deref(),
                     machine: host.cfg.config_dir.clone(),
                     // The host's `--repo` flags too, as a spawn resolves its checkout.

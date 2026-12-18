@@ -23,8 +23,9 @@ pub struct Config {
     /// Minutes an agent may sit not working before its lead is rung `IDLE`/`HELD`; rung again
     /// (`HELD` with unchanged text is never rung again, #456).
     pub stale_min: u64,
-    /// Still parsed so an old fleet.toml loads (#903): a task that ended now retires the
-    /// implementer without it, and `RETIRE_AFTER` is the stale bound of an ask already open.
+    /// `false` opts the repo's agents out of the `task.ended` retire (#903); still parsed so
+    /// an old fleet.toml that set it loads, and `RETIRE_AFTER` is the stale bound of an ask
+    /// already open.
     pub auto_retire: bool,
     /// Agents never rung or retired: a name, or the basename of the worktree they work in.
     pub exempt: Vec<String>,
@@ -34,7 +35,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             stale_min: 20,
-            auto_retire: false,
+            auto_retire: true,
             exempt: Vec::new(),
         }
     }
@@ -106,6 +107,9 @@ pub fn due(
         {
             continue;
         }
+        // A pane with a prompt waiting (Blocked) or a screen the host could not read
+        // (Unknown) is not the idle pane a retire rule may close (#903).
+        let pane_idle = matches!(a.state, AgentState::Idle | AgentState::Done);
         // A host-spawned reviewer's job ends when its review is recorded. This is not the
         // idle policy and waits for no timer or `auto_retire`: ask once for the ordinary
         // retire, and ring nobody while that ask is still open (#712). Work already waiting
@@ -114,7 +118,7 @@ pub fn due(
         // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
         let recorded = crate::review::recorded_at(s, id);
         let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
-        if finished && sp.is_some() {
+        if finished && sp.is_some() && pane_idle {
             let asks: Vec<_> = s
                 .retires
                 .values()
@@ -162,22 +166,28 @@ pub fn due(
             .values()
             .filter(|t| t.owner_or_finisher() == Some(id))
             .collect();
-        // Every task it owns ended, or it reported MERGED since it last worked. A DONE alone is
-        // not enough: agents send it for one step of a job (#352). A tell from its lead since
-        // then is new work: the report no longer stands.
+        // Every task it owns ended. A MERGED report alone is not enough: an agent that still
+        // owns open work is not finished, whatever it reported — it may be waiting on another
+        // task's PR (#903). A DONE alone is not enough either: agents send it for one step of
+        // a job (#352). A tell from its lead since then is new work: nothing stands.
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
         let told = told_unanswered(s, id, a);
-        let finished = !told
-            && (report.is_some_and(|r| r.kind == "MERGED")
-                || (!mine.is_empty() && mine.iter().all(|t| t.state().is_terminal())));
+        let finished = !told && !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
         // #903: a task that ended is itself the retire ask, the way a recorded review is for
-        // its reviewer above (#712) — once per idle stretch, with no timer and no `auto_retire`
-        // opt-in: the host's own retire decides on the tree's live state and refuses on work
-        // left behind. Work already waiting for it — a lead's unanswered tell or a task
-        // assigned in this stretch — is the lead's or the operator's call first.
-        if finished && !is_lead && !leads_live && sp.is_some() && !waiting_work(s, id, a) {
+        // its reviewer above (#712) — once per idle stretch, with no timer and `auto_retire`
+        // as the opt-out: the host's own retire decides on the tree's live state and refuses
+        // on work left behind. Work already waiting for it — a lead's unanswered tell or a
+        // task assigned in this stretch — is the lead's or the operator's call first.
+        if finished
+            && !is_lead
+            && !leads_live
+            && sp.is_some()
+            && pane_idle
+            && c.auto_retire
+            && !waiting_work(s, id, a)
+        {
             let asked: Vec<_> = s
                 .retires
                 .values()
@@ -1076,6 +1086,80 @@ mod tests {
         }
     }
 
+    /// #903: the report is not the job — a MERGED one with open work still owned, or with no
+    /// task at all, is no finish; a pane a prompt waits on (Blocked) or the host could not
+    /// read (Unknown) is no pane a rule may close; and `auto_retire = false` is the opt-out.
+    #[test]
+    fn a_task_ended_retire_needs_terminal_tasks_an_idle_pane_and_no_opt_out() {
+        // A MERGED report with open work still owned: not finished.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        s.tasks.insert(
+            "task:p/open".into(),
+            crate::state::task_for_test(
+                "p",
+                "open",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        assert!(
+            acts(&s, 30, Config::default())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded),
+            "a MERGED report with open work is no finish"
+        );
+        // A MERGED report and no task it ever owned: nothing ended.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.reports.insert(
+            "agent:h/s/a".into(),
+            Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "#5".into(),
+                since: t0(),
+            },
+        );
+        assert!(
+            acts(&s, 30, Config::default())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded),
+            "a MERGED report alone is no finish"
+        );
+        // Blocked or Unknown: the pane is not the idle one a rule may close.
+        for st in [AgentState::Blocked, AgentState::Unknown] {
+            let mut s = state();
+            spawned(&mut s, "agent:h/s/a");
+            merged(&mut s);
+            s.agents.get_mut("agent:h/s/a").unwrap().state = st;
+            assert!(
+                acts(&s, 30, Config::default())
+                    .iter()
+                    .all(|(_, a)| *a != Act::RetireEnded),
+                "{st:?}: no retire over a waiting or unread pane"
+            );
+        }
+        // `auto_retire = false` opts the repo's agents out of the ask; the default asks.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let no = Config {
+            auto_retire: false,
+            ..Config::default()
+        };
+        assert!(
+            acts(&s, 30, no).iter().all(|(_, a)| *a != Act::RetireEnded),
+            "auto_retire = false is the opt-out"
+        );
+        assert!(
+            is_retire(&acts(&s, 30, Config::default())),
+            "control: finished and idle, so asked"
+        );
+    }
+
     /// #903: the same rules as the rest of the idle pass — a working agent is not idle, a
     /// standing lead and a lead with live reports are never retired by it, `[idle] exempt`
     /// wins, and a DONE alone is not an ended task (#352).
@@ -1543,7 +1627,17 @@ mod tests {
                 since: t0(),
             },
         );
-        // told before the MERGED: still finished
+        // told before the MERGED: still finished — the merged PR ended its task too (#903)
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
         s.told
             .insert("agent:h/s/a".into(), t0() - Duration::minutes(1));
         assert_eq!(acts(&s, 10, on.clone())[0].1, Act::RetireEnded);
@@ -1618,6 +1712,16 @@ mod tests {
                 since: t0(),
             },
         );
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
         assert_eq!(acts(&s, 10, on)[0].1, Act::RetireEnded);
     }
 
@@ -1626,23 +1730,12 @@ mod tests {
         // #903: the task's end is the ask — no `auto_retire`, no `RETIRE_AFTER`.
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        s.reports.insert(
-            "agent:h/s/a".into(),
-            Report {
-                kind: "MERGED".into(),
-                reference: String::new(),
-                text: "#5".into(),
-                since: t0(),
-            },
-        );
+        merged(&mut s);
         assert_eq!(acts(&s, 1, Config::default())[0].1, Act::RetireEnded);
-        // it worked again after the report: not finished
+        // It worked again after its tasks ended: still finished — the stretch moved, so the
+        // ask is written for the new one and `stale` voids it on work newer than it (#903).
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(t0() + Duration::minutes(1));
-        assert!(
-            !acts(&s, 30, Config::default())
-                .iter()
-                .any(|(_, a)| *a == Act::RetireEnded)
-        );
+        assert_eq!(acts(&s, 30, Config::default())[0].1, Act::RetireEnded);
     }
 
     #[test]
@@ -1668,7 +1761,9 @@ mod tests {
         let got = acts(&s, 30, Config::default());
         assert!(!is_retire(&got));
         assert!(matches!(&got[..], [(_, Act::Ring { kind: "IDLE", .. })]));
-        // MERGED finishes it
+        // MERGED finishes it once the merged PR's own task is done with it (#903)
+        s.tasks
+            .insert("t1".into(), task(crate::event::TaskState::Completed));
         merged(&mut s);
         assert_eq!(acts(&s, 10, Config::default())[0].1, Act::RetireEnded);
         // so does every task it owns ending, with no report
@@ -1678,6 +1773,8 @@ mod tests {
         assert_eq!(acts(&s, 10, Config::default())[0].1, Act::RetireEnded);
     }
 
+    /// A merged PR means the task ended too: the report and the terminal task it was for
+    /// (#903 — the report alone is no finish while it owns open work).
     fn merged(s: &mut State) {
         s.reports.insert(
             "agent:h/s/a".into(),
@@ -1687,6 +1784,16 @@ mod tests {
                 text: "#5".into(),
                 since: t0(),
             },
+        );
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
         );
     }
 
@@ -2345,6 +2452,17 @@ mod tests {
                 since: Utc::now() - chrono::Duration::minutes(12),
             },
         );
+        // The merged PR's task ended with it: the report alone is no finish (#903).
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some(a.into()),
+                Utc::now() - chrono::Duration::minutes(12),
+            ),
+        );
         replica_moves(&host, a, &[true, false]);
         idle(&host, &s).await;
         let retires = host
@@ -2550,6 +2668,17 @@ mod tests {
                 since: Utc::now() - chrono::Duration::minutes(12),
             },
         );
+        // The merged PR's task ended with it: the report alone is no finish (#903).
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some(a.into()),
+                Utc::now() - chrono::Duration::minutes(12),
+            ),
+        );
         let fold = |s: &mut State| {
             let all = host.replica.lock().unwrap().all().unwrap();
             for e in all {
@@ -2575,6 +2704,7 @@ mod tests {
         assert_eq!(count("IDLE"), 0);
         // an agent that asked to be retired is rung once past stale_min when the task.ended rule finds nothing
         s.reports.clear();
+        s.tasks.clear();
         s.retires.clear();
         idle(&host, &s).await;
         fold(&mut s);

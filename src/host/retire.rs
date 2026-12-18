@@ -1380,12 +1380,15 @@ impl Host {
     /// idle pane shells inside; those panes are then closed, uncommitted changes stashed as
     /// a patch under the data dir, and the tree removed. A stale spawn record of a gone
     /// agent still claiming the tree is resolved failed first, so it stops naming the path.
+    /// `head_branch` is the caller's answer to "the head branch of this repo's PR whose tip is
+    /// this sha" — `retire::pr_branch` in the binary, a stub in tests (#903).
     pub(super) async fn retire_dead(
         &self,
         reps: &mut BTreeMap<String, crate::sweep::Report>,
         made: &[(PathBuf, String)],
         after: Duration,
         floor: bool,
+        head_branch: &(dyn Fn(&str, &str) -> Option<String> + Send + Sync),
     ) {
         let state = match self.view() {
             Ok(v) => v.state.clone(),
@@ -1438,9 +1441,9 @@ impl Host {
                 os.push(a.clone());
             }
             // #903: the records themselves can prove a tree the fleet made with nobody left to
-            // down — the scan's `worktree.state` names it and a fleet PR ended on its head —
-            // and name a pane still up in one its owners all left.
-            let att = crate::retire::attributed(&state, &self.cfg.host, &t);
+            // down — the scan's `worktree.state` names it, under herdr's dir on the branch a
+            // fleet PR ended on — and name a pane still up in one its owners all left.
+            let att = crate::retire::attributed(&state, &self.cfg.host, &t, head_branch);
             if (!spawned
                 && marked.is_none()
                 && !scan::fleet_marked(&t, Some(repo))
@@ -1450,7 +1453,21 @@ impl Host {
                 continue; // not the fleet's, or nobody it can prove dead
             }
             if !att.holders.is_empty() {
-                continue; // a pane is up in it, whoever the spawn records name
+                // A pane up in it is a live holder, whoever the records name: the tree stays
+                // and the report says why (#903).
+                let lead = os
+                    .iter()
+                    .find_map(|o| {
+                        crate::spawn::find_spawn(&state, o)
+                            .map(|sp| crate::spawn::lead_now(&state, sp))
+                    })
+                    .unwrap_or_else(|| crate::event::COORDINATOR.into());
+                reps.entry(lead).or_default().kept.push((
+                    t.clone(),
+                    0,
+                    format!("{} is up in it", att.holders.join(", ")),
+                ));
+                continue;
             }
             // A lead's tree is never the sweep's: leads retire only with --replace-lead.
             if os.iter().any(|o| {
@@ -1465,14 +1482,20 @@ impl Host {
             // no git, no lsof, no du on a live tree.
             let state_of = match crate::tree::tree_of(&state, &os, now) {
                 t @ crate::tree::Tree::Dead { .. } => t,
-                // With every owner gone the record's own clock is the dead-since proof (#903).
-                _ if os.is_empty() => crate::tree::Tree::Dead {
-                    since: att
-                        .record
-                        .as_ref()
-                        .map(|w| w.agentless_since())
-                        .unwrap_or(now),
-                },
+                // With every owner gone the record's own clock is the dead-since proof: the
+                // state machine's Orphaned step reads it off the `worktree.state` (#903).
+                crate::tree::Tree::Foreign if os.is_empty() => att
+                    .record
+                    .as_ref()
+                    .and_then(|w| {
+                        crate::tree::next(
+                            &crate::tree::Tree::Foreign,
+                            &crate::tree::Event::Orphaned {
+                                at: w.agentless_since(),
+                            },
+                        )
+                    })
+                    .unwrap_or(crate::tree::Tree::Foreign),
                 _ => continue,
             };
             // The earliest moment the tree provably existed — the oldest claiming
@@ -3062,8 +3085,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(wt1.exists(), "refused while draining");
         let mut by_lead = BTreeMap::new();
-        host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600), false)
-            .await;
+        host.retire_dead(
+            &mut by_lead,
+            &made,
+            Duration::from_secs(3600),
+            false,
+            &|_, _| None,
+        )
+        .await;
         // #456: the dead agent's tree is its lead's to hear about (its spawn's writer here).
         let ret = |r: &crate::sweep::Report| {
             r.removed.iter().any(|l| l.contains("ret-wt"))
@@ -3171,6 +3200,16 @@ mod tests {
                 .unwrap()
                 .success();
             assert!(ok);
+            // A remote-tracking ref at the tree's head: zero commits on no remote, so the
+            // sweep's commit-safety needs no `gh` call and nothing here is flaky.
+            let ok = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(co)
+                .args(["update-ref", "refs/remotes/origin/feat", &head(wt)])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
             let mut w = Envelope::new(
                 host_actor(),
                 "p",
@@ -3189,7 +3228,9 @@ mod tests {
                     herdr: true,
                 }),
             );
-            w.ts = old;
+            // `since` is the tree's birth for the unreadable-process check and its dead-since
+            // for the retire: fresh, and `after = 0` still lets it go.
+            w.ts = chrono::Utc::now();
             put(w);
             let mut done = Envelope::new(
                 host_actor(),
@@ -3208,9 +3249,38 @@ mod tests {
         let (co1, wt1) = repo_tree(&root, "ownless");
         let (co2, wt2) = repo_tree(&root, "dirty");
         let (co3, wt3) = repo_tree(&root, "held");
+        let (co4, wt4) = repo_tree(&root, "given");
         record(&wt1, &co1, 7);
         record(&wt2, &co2, 8);
         record(&wt3, &co3, 9);
+        record(&wt4, &co4, 10);
+        // wt4 a spawn was GIVEN (`--worktree`): the record may say what it says — the fleet
+        // borrowed, never made it.
+        let mut given = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnRequested(Box::new(crate::event::SpawnRequested {
+                name: "t-9".into(),
+                agent: "agent:h/s/t-9".into(),
+                host: "h".into(),
+                session: "s".into(),
+                repo: "o/r".into(),
+                issue: None,
+                branch: "feat".into(),
+                profile: "p".into(),
+                brief: "x".into(),
+                why: "t".into(),
+                level: None,
+                lead: None,
+                worktree: Some(wt4.to_string_lossy().into_owned()),
+                in_place: false,
+                replaces: None,
+                handoff: None,
+                expect: None,
+            })),
+        );
+        given.ts = old;
+        put(given);
         // wt2's work is uncommitted: nobody's to stash, it stops and is reported.
         std::fs::write(wt2.join("new.txt"), "dirty\n").unwrap();
         // wt3's pane is still up in it: a holder keeps it silently.
@@ -3243,32 +3313,27 @@ mod tests {
         );
         usage.ts = old + chrono::Duration::seconds(1);
         put(usage);
-        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3]
+        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4]
             .into_iter()
-            .zip([&co1, &co2, &co3])
+            .zip([&co1, &co2, &co3, &co4])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
         let mut by_lead = BTreeMap::new();
-        host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600), false)
-            .await;
+        host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, &|_, _| {
+            Some("feat".into())
+        })
+        .await;
         let mut rep = crate::sweep::Report::default();
         for r in by_lead.into_values() {
             rep.removed.extend(r.removed);
             rep.kept.extend(r.kept);
         }
-        // A same-uid process /proc hides keeps the tree when it may postdate the record:
-        // the ownerless case retires wherever nothing unreadable postdates it.
-        let ownless = rep.removed.iter().any(|l| l.contains("ownless-wt"))
-            || rep.kept.iter().any(|(p, ..)| p.contains("ownless-wt"));
+        // The records alone prove wt1 the fleet's: the sweep takes it and says so.
         assert!(
-            ownless,
-            "the records prove it the fleet's, either way a line: {rep:?}"
+            rep.removed.iter().any(|l| l.contains("ownless-wt")),
+            "the records prove it the fleet's, and it goes: {rep:?}"
         );
-        if rep.removed.iter().any(|l| l.contains("ownless-wt")) {
-            assert!(!wt1.exists(), "{rep:?}");
-        } else {
-            assert!(wt1.exists(), "{rep:?}");
-        }
+        assert!(!wt1.exists(), "{rep:?}");
         assert!(wt2.exists(), "dirty ownerless tree stops and asks: {rep:?}");
         assert!(wt3.exists(), "a pane up in it keeps it: {rep:?}");
         assert!(
@@ -3276,8 +3341,14 @@ mod tests {
             "{rep:?}"
         );
         assert!(
-            rep.kept.iter().all(|(p, ..)| !p.contains("held-wt")),
-            "a holder is skipped without a line: {rep:?}"
+            rep.kept
+                .iter()
+                .any(|(p, _, w)| p.contains("held-wt") && w.contains("up")),
+            "a holder's skip is reported too: {rep:?}"
+        );
+        assert!(
+            wt4.exists() && rep.removed.iter().all(|l| !l.contains("given-wt")),
+            "a tree a spawn was given is borrowed, never the fleet's to sweep: {rep:?}"
         );
     }
 
