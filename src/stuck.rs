@@ -17,7 +17,7 @@ use crate::spawn::{
     replacement_open, task_id,
 };
 use crate::state::{Agent, Quota, Spawn, State};
-pub(crate) use crate::state::{QUOTA_WAIT, RL_DEFAULT, limited, reset_of, retry_in};
+pub(crate) use crate::state::{QUOTA_WAIT, RL_DEFAULT, limited, recorded_reset, retry_in};
 
 /// A stuck agent's cause: `detail` as the screen showed it, `until` when it lifts.
 pub struct Cause {
@@ -672,13 +672,6 @@ pub(crate) fn codex_screen(
         AgentState::Idle
     };
     Some(screen(state, until, until.is_some()))
-}
-
-/// When a limit the recorded `stop` names lifts: the reset its cause carries; with none,
-/// 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice with no time is re-checked,
-/// never held for good).
-pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
-    reset_of(stop.cause, stop.since)
 }
 
 /// `until` re-read off a screen names the recorded reset `r` again: the same minute, or that

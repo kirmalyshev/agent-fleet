@@ -1373,7 +1373,7 @@ pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
         a.state != crate::event::AgentState::Working
             && match a.kind.as_deref() {
                 Some("devin") => {
-                    crate::spawn::quota_block_reason(s, &a.host, "devin", now).is_some()
+                    crate::state::quota_block_reason(s, &a.host, "devin", now).is_some()
                 }
                 Some(k) => s
                     .quotas
@@ -1382,6 +1382,96 @@ pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
                 None => false,
             }
     })
+}
+
+/// When a limit the recorded `stop` names lifts: the reset its cause carries; with none,
+/// 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice with no time is re-checked,
+/// never held for good).
+pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
+    reset_of(stop.cause, stop.since)
+}
+/// agy's 5-hour Gemini bucket must have at least this much left to start a session when its
+/// reset is far away. The weekly bucket must have at least 15% left. The figures are the issue's
+/// measured operating floor: two heavy agents can drain half a 5-hour bucket in under an hour.
+pub const AGY_5H_MIN_REMAINING_PCT: f64 = 50.0;
+
+pub const AGY_WEEK_MIN_REMAINING_PCT: f64 = 15.0;
+
+pub const AGY_FAR_RESET: chrono::Duration = chrono::Duration::minutes(30);
+
+pub const AGY_QUOTA_STALE: chrono::Duration = chrono::Duration::minutes(10);
+
+fn agy_window<'a>(q: &'a crate::state::Quota, name: &str) -> Option<&'a QuotaWindow> {
+    q.windows.iter().find(|w| w.name == name)
+}
+
+/// Why `kind` cannot start on `host` for lack of quota or login. Most kinds are blocked only by
+/// their generic exhausted state. agy is stricter because its account is shared per host and its
+/// CLI tells us both buckets: no fresh login/quota row, a logged-out probe, a 5-hour Gemini bucket
+/// under 50% with a reset over 30 minutes away, or a Gemini week under 15% all refuse the spawn.
+pub(crate) fn quota_block_reason(
+    state: &State,
+    host: &str,
+    kind: &str,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    // Devin's free-model rate limit, read off one agent's screen, is the host's login: every
+    // devin there waits for its reset (#297). Another program's `rate_limit` is its turn's.
+    let limited = state
+        .agents
+        .iter()
+        .filter(|(_, a)| kind == "devin" && a.host == host && a.kind.as_deref() == Some(kind))
+        .filter_map(|(id, _)| state.episodes.get(id)?.program.as_ref())
+        .filter(|p| matches!(p.cause, crate::state::EpisodeCause::RateLimit { .. }))
+        .map(crate::state::recorded_reset)
+        .filter(|r| *r > now)
+        .max();
+    if let Some(until) = limited {
+        return Some(format!(
+            "{kind} rate limited until {} UTC",
+            until.format("%H:%M")
+        ));
+    }
+    let q = state.quotas.get(&format!("{host}:{kind}"));
+    if kind == "agy" && q.is_none() {
+        return Some("no agy quota/login report on this host".into());
+    }
+    let q = q?;
+    if kind != "agy" {
+        return q
+            .exhausted_at(now)
+            .then(|| format!("{kind} quota exhausted"));
+    }
+    if now - q.read_at > AGY_QUOTA_STALE {
+        return Some("agy quota report is stale".into());
+    }
+    if q.windows.is_empty() && q.exhausted {
+        return Some("agy is not logged in".into());
+    }
+    // Claude/GPT buckets share the report but not this profile's model: only the Gemini rows
+    // gate an agy spawn.
+    let Some(five_h) = agy_window(q, "gemini 5h") else {
+        return Some("agy quota report has no Gemini 5-hour bucket".into());
+    };
+    let five_h_remaining = 100.0 - five_h.used_pct;
+    let far = five_h
+        .resets_at
+        .is_none_or(|reset| reset - now > AGY_FAR_RESET);
+    if five_h_remaining < AGY_5H_MIN_REMAINING_PCT && far {
+        return Some(format!(
+            "agy Gemini 5-hour quota has {five_h_remaining:.0}% left and resets too far out"
+        ));
+    }
+    let Some(week) = agy_window(q, "gemini week") else {
+        return Some("agy quota report has no Gemini weekly bucket".into());
+    };
+    let week_remaining = 100.0 - week.used_pct;
+    if week_remaining < AGY_WEEK_MIN_REMAINING_PCT {
+        return Some(format!(
+            "agy Gemini weekly quota has {week_remaining:.0}% left"
+        ));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -3584,5 +3674,133 @@ mod tests {
             Some(Duration::minutes(45))
         );
         assert_eq!(retry_in("git reset in 3 steps"), None);
+    }
+
+    #[test]
+    fn agy_spawn_quota_requires_login_and_gemini_headroom() {
+        let now = Utc::now();
+        let far = now + chrono::Duration::hours(2);
+        let near = now + chrono::Duration::minutes(10);
+        let q = |five_left: f64, five_reset, week_left: f64, read_at| crate::state::Quota {
+            windows: vec![
+                QuotaWindow {
+                    name: "gemini 5h".into(),
+                    used_pct: 100.0 - five_left,
+                    resets_at: Some(five_reset),
+                },
+                QuotaWindow {
+                    name: "gemini week".into(),
+                    used_pct: 100.0 - week_left,
+                    resets_at: Some(far),
+                },
+            ],
+            plan: None,
+            exhausted: false,
+            read_at,
+            ts: now,
+            exhausted_since: None,
+        };
+        let mut s = State::default();
+        assert_eq!(
+            quota_block_reason(&s, "h", "agy", now).as_deref(),
+            Some("no agy quota/login report on this host")
+        );
+        s.quotas.insert(
+            "h:agy".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now),
+            },
+        );
+        assert_eq!(
+            quota_block_reason(&s, "h", "agy", now).as_deref(),
+            Some("agy is not logged in")
+        );
+        s.quotas.insert("h:agy".into(), q(60.0, far, 30.0, now));
+        assert_eq!(quota_block_reason(&s, "h", "agy", now), None);
+        s.quotas.insert(
+            "h:agy".into(),
+            q(60.0, far, 30.0, now - chrono::Duration::minutes(11)),
+        );
+        assert_eq!(
+            quota_block_reason(&s, "h", "agy", now).as_deref(),
+            Some("agy quota report is stale")
+        );
+        s.quotas.insert("h:agy".into(), q(49.0, far, 30.0, now));
+        assert!(
+            quota_block_reason(&s, "h", "agy", now)
+                .unwrap()
+                .contains("5-hour quota has 49% left")
+        );
+        // Near the reset the same headroom is enough: waiting beats moving the work.
+        s.quotas.insert("h:agy".into(), q(49.0, near, 30.0, now));
+        assert_eq!(quota_block_reason(&s, "h", "agy", now), None);
+        s.quotas.insert("h:agy".into(), q(80.0, far, 14.0, now));
+        assert!(
+            quota_block_reason(&s, "h", "agy", now)
+                .unwrap()
+                .contains("weekly quota has 14% left")
+        );
+        // A Claude/GPT bucket at zero does not gate a Gemini agy spawn.
+        let mut mixed = q(80.0, far, 30.0, now);
+        mixed.windows.push(QuotaWindow {
+            name: "claude/gpt 5h".into(),
+            used_pct: 100.0,
+            resets_at: Some(far),
+        });
+        mixed.exhausted = true;
+        s.quotas.insert("h:agy".into(), mixed);
+        assert_eq!(quota_block_reason(&s, "h", "agy", now), None);
+    }
+
+    #[test]
+    fn a_devin_rate_limit_blocks_devin_on_its_host_until_its_reset() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let agent = |host: &str| crate::state::Agent {
+            life: String::new(),
+            host: host.into(),
+            kind: Some("devin".into()),
+            pane: None,
+            state: AgentState::Blocked,
+            since: now,
+            worked: None,
+            finished: None,
+            session: String::new(),
+            usage: None,
+        };
+        s.agents.insert("agent:h/s/dv-1".into(), agent("h"));
+        s.agents.insert("agent:g/s/dv-2".into(), agent("g"));
+        s.episodes.insert(
+            "agent:h/s/dv-1".into(),
+            crate::state::signalled(
+                "rate_limit",
+                Some("rate limit resets in 30 minutes (at 15:01 UTC)"),
+                "devin",
+                now,
+            )
+            .unwrap(),
+        );
+        // The free-model limit is the host's login: every devin there waits for its reset.
+        let reason = quota_block_reason(&s, "h", "devin", now).unwrap();
+        assert!(reason.contains("devin rate limited"), "{reason}");
+        assert_eq!(quota_block_reason(&s, "g", "devin", now), None);
+        assert_eq!(quota_block_reason(&s, "h", "codex", now), None);
+        let after = now + chrono::Duration::minutes(31);
+        assert_eq!(quota_block_reason(&s, "h", "devin", after), None);
+        // Claude's 429 at a turn's end is that turn's, not the login's: claude spawns go on.
+        let mut claude = agent("h");
+        claude.kind = Some("claude".into());
+        s.agents.insert("agent:h/s/c-1".into(), claude);
+        let mut sig = s.episodes["agent:h/s/dv-1"].clone();
+        let p = sig.program.as_mut().unwrap();
+        p.name = "claude".into();
+        p.detail = String::new();
+        s.episodes.insert("agent:h/s/c-1".into(), sig);
+        assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
     }
 }
