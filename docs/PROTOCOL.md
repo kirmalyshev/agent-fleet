@@ -827,8 +827,7 @@ derived from the tell's id, so a retry or a second writer is the same event and 
 once. The coordinator redistributes it. A dead letter never expires itself and waits while no
 agent holds the role; the board counts them. The `FYI` kind alone is the exception for a gone
 recipient: its host writes `msg.delivered` with `attempts: 0` and no ack, which drops it without a
-`DEADLETTER` (only that host's drop counts — until the tell expires, when the coordinator's host
-writes the same drop); `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other
+`DEADLETTER`; `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other
 action kind keep the dead-letter fallback, whatever their reference. A quiet tell — a status
 report (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) or informational (`ACK`, `INFO`, `FYI`),
 nothing for anyone to act on — that is dead anyway never reaches the coordinator at all (#456):
@@ -836,10 +835,11 @@ it is dropped through the same `msg.delivered` with `attempts: 0` and no ack, on
 drop, never a ring. Dead is: expired; or tied by its reference to a task in a terminal state
 once it would otherwise relay (recipient gone, rerouted and unread, or a stale undelivered
 report), since the task it speaks of no longer exists to act on — the coordinator once got
-hundreds of them in one digest. The recipient's host writes the drop; an expired one is also
-the coordinator host's to write — the recipient's may be gone — the same event either way, and
-no other host's word counts. A quiet tell in flight to a live reader is none of these:
-delivered, or digested, as before.
+hundreds of them in one digest. The recipient's host writes the drop; the fold also takes the
+coordinator host's word for an expired one — the recipient's may be gone — and no other
+host's, though no host writes it yet: its writer ships once every hub folds this, and until
+then an expired quiet tell to a gone host's agent keeps the dead-letter fallback. A quiet
+tell in flight to a live reader is none of these: delivered, or digested, as before.
 
 Nothing is closed unrung either, with one exception (#456): a `MERGED` to the root coordinator
 whose `<owner/repo>#<n>` (ref first, then text) the log already ended with `merge.done`, and whose

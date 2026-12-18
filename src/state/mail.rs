@@ -412,10 +412,12 @@ impl State {
     /// ring — instead of dead-lettering or digesting them to the coordinator. The recipient's
     /// host drops one expired, an `FYI` whose recipient is `GONE_AFTER` gone, or a `moot` one
     /// that would relay (recipient gone, rerouted and unread past its rings, or a stale
-    /// undelivered report); the coordinator's host drops an expired one too — the recipient's
-    /// host may be gone — and both write the same event. The fold refuses any other host's
-    /// word. A quiet tell that is none of these is in flight to a live reader: delivered, or
-    /// digested, as before.
+    /// undelivered report). Only the recipient's host writes: the fold would take the
+    /// coordinator host's word for an expired one — the recipient's may be gone — but its
+    /// writer ships in a follow-up, once every hub folds it; until then such a tell keeps the
+    /// dead-letter path (`dead_letters`). The fold refuses any other host's word. A quiet
+    /// tell that is none of these is in flight to a live reader: delivered, or digested, as
+    /// before.
     pub fn quiet_drops(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
         self.queued()
             .filter(|(_, m)| m.msg.kind != DEADLETTER && quiet_kind(&m.msg.kind))
@@ -434,8 +436,10 @@ impl State {
                             && now - *at >= crate::host::retransmit_after(*rings));
                 let stale = *mail.state() == MailState::Sent && m.stale(now).is_some();
                 let moot = self.moot(m);
-                (m.expired(now) && (mine || self.coordinator_on(host))
-                    || mine && (gone && m.kind == "FYI" || moot && (gone || rerouted || stale)))
+                (mine
+                    && (m.expired(now)
+                        || gone && m.kind == "FYI"
+                        || moot && (gone || rerouted || stale)))
                     .then(|| (id.clone(), to.to_string()))
             })
             .collect()
@@ -448,9 +452,8 @@ impl State {
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
             .filter(|(_, m)| m.msg.kind != DEADLETTER)
-            // #456: a quiet tell dead anyway — moot, or expired — is the drop of
-            // `quiet_drops`, never a relay.
-            .filter(|(_, m)| !self.moot(&m.msg) && !(quiet_kind(&m.msg.kind) && m.msg.expired(now)))
+            // #456: a moot tell is the drop of `quiet_drops`, never a relay.
+            .filter(|(_, m)| !self.moot(&m.msg))
             // A digest standing for nothing stays unrung and never dead-letters either (#456).
             .filter(|(id, _)| !self.digest_spent(id))
             .filter_map(|(id, mail)| {
@@ -467,6 +470,12 @@ impl State {
                         .away_since(to)
                         .is_some_and(|at| now - at >= GONE_AFTER);
                 if gone && m.kind == "FYI" {
+                    return None;
+                }
+                // #456: an expired quiet tell drops at this host's word (`quiet_drops`), never
+                // a relay; on another's it keeps the expired path — the coordinator host's
+                // drop writer ships in a follow-up.
+                if mine && quiet_kind(&m.kind) && m.expired(now) {
                     return None;
                 }
                 let why = if m.expired(now) && (mine || self.coordinator_on(host)) {
@@ -1511,13 +1520,17 @@ mod tests {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        assert_eq!(ids, vec!["elsewhere", "old"], "never a gone one");
-        // And the coordinator's host drops an expired quiet tell for a recipient whose host is
-        // gone: the same event the recipient's host would write.
+        // The coordinator's host does not write the drop yet (`quiet_drops` is the
+        // recipient's host's only, until its writer ships): the expired FYI keeps the
+        // dead-letter path.
+        assert_eq!(
+            ids,
+            vec!["elsewhere", "old", "unread-old"],
+            "never a gone one"
+        );
         assert!(
-            s.quiet_drops("k", now)
-                .contains(&("unread-old".to_string(), "agent:h/s/a".to_string())),
-            "the coordinator's host drops it too: {:?}",
+            s.quiet_drops("k", now).is_empty(),
+            "no drop from another host: {:?}",
             s.quiet_drops("k", now)
         );
 
@@ -1841,7 +1854,10 @@ mod tests {
     }
 
     /// #456: the recipient's host may be gone itself: an expired quiet tell is also the
-    /// coordinator host's to close — the same `attempts: 0` word, and no third host's.
+    /// coordinator host's to close — the same `attempts: 0` word, and no third host's. The
+    /// fold takes it now (the reader), but no host writes it yet — the coordinator host's
+    /// writer ships once every hub folds this — so until then the tell keeps the expired
+    /// dead-letter path.
     #[test]
     fn an_expired_quiet_tell_drops_at_the_coordinator_hosts_word_too() {
         let now = Utc::now();
@@ -1879,10 +1895,18 @@ mod tests {
                 }),
             );
         }
+        assert!(
+            s.quiet_drops("k", now).is_empty(),
+            "the coordinator's host writes no drop yet: {:?}",
+            s.quiet_drops("k", now)
+        );
         assert_eq!(
-            s.quiet_drops("k", now),
-            vec![("expired".to_string(), "agent:h/s/a".to_string())],
-            "the coordinator's host drops the expired one"
+            s.dead_letters("k", now)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec!["expired".to_string()],
+            "it keeps the dead-letter path until then"
         );
         let drop = |re: &str, host: &str| {
             let mut e = Envelope::new(
