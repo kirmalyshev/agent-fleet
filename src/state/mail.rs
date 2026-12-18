@@ -848,11 +848,12 @@ impl State {
         v
     }
 
-    /// Whether the last ring of the tell `id` is proven taken (#811).
-    pub fn taken(&self, id: &str) -> bool {
+    /// Whether the last ring of the tell `id` is proven taken by `me` (#811): rung to `me`, not
+    /// to another holder of its role.
+    pub fn taken(&self, id: &str, me: &str) -> bool {
         matches!(
             self.mail.get(id).map(Mail::state),
-            Some(MailState::Delivered { taken: true, .. })
+            Some(MailState::Delivered { taken: true, to: Some(to), .. }) if to == me
         )
     }
 

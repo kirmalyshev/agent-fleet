@@ -238,7 +238,7 @@ pub fn unread_output(
         return None;
     }
     // A tell whose ring was proven taken is already in the agent's context (#811): one line.
-    let (taken, shown): (Vec<_>, Vec<_>) = unread.iter().partition(|(id, _)| s.taken(id));
+    let (taken, shown): (Vec<_>, Vec<_>) = unread.iter().partition(|(id, _)| s.taken(id, &me.id));
     let mut lines: Vec<String> = shown
         .iter()
         .map(|(id, m)| crate::ui::mail_line(id, m))
@@ -720,7 +720,11 @@ mod tests {
             .re(&sent),
         );
         let s = fold(&es);
-        assert!(s.taken(&sent), "the fold records it");
+        assert!(s.taken(&sent, &b.id), "the fold records it");
+        assert!(
+            !s.taken(&sent, "agent:h/s/other"),
+            "only for the agent rung"
+        );
         let (out, acks) = unread_output(&s, &b, "p", chrono::Utc::now()).unwrap();
         assert!(!out.contains("do the secret thing"), "{out}");
         assert!(out.contains(&sent), "{out}");

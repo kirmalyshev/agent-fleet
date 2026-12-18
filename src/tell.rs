@@ -56,6 +56,9 @@ pub enum MailEvent<'a> {
     },
     /// The program of the agent it was rung to left.
     Left,
+    /// The ring may no longer be in the agent's context (a compaction, a program under the
+    /// same id that did not see it). Still unread, no longer `taken`.
+    Untake,
     Digest {
         digest: &'a str,
     },
@@ -120,6 +123,12 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
             },
             to: Some(to.into()),
             taken,
+        },
+        (S::Delivered { at, rings, to, .. }, E::Untake) => S::Delivered {
+            at: *at,
+            rings: *rings,
+            to: to.clone(),
+            taken: false,
         },
         // A new program holds none of the text: it is shown in full again.
         (S::Delivered { at, .. }, E::Left) => S::Delivered {
@@ -399,6 +408,62 @@ mod tests {
 
     fn at(n: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(n, 0).unwrap()
+    }
+
+    #[test]
+    fn taken_follows_the_ring_and_is_cleared_by_left_and_untake() {
+        use MailState as S;
+        let ring = |taken| MailEvent::Ring {
+            at: at(2),
+            shown: true,
+            from_host: true,
+            to: "b",
+            taken,
+        };
+        let sent = S::Sent;
+        let taken = next(&sent, &ring(true)).unwrap();
+        assert!(matches!(taken, S::Delivered { taken: true, .. }));
+        // a re-ring carries its own value
+        let re = next(&taken, &ring(false)).unwrap();
+        assert!(matches!(
+            re,
+            S::Delivered {
+                taken: false,
+                rings: 2,
+                ..
+            }
+        ));
+        let re = next(&re, &ring(true)).unwrap();
+        assert!(matches!(
+            re,
+            S::Delivered {
+                taken: true,
+                rings: 3,
+                ..
+            }
+        ));
+        // Left clears it (and the ring count)
+        assert!(matches!(
+            next(&re, &MailEvent::Left),
+            Some(S::Delivered {
+                taken: false,
+                rings: 0,
+                to: None,
+                ..
+            })
+        ));
+        // Untake clears it and keeps the rest
+        assert!(matches!(
+            next(&re, &MailEvent::Untake),
+            Some(S::Delivered {
+                taken: false,
+                rings: 3,
+                to: Some(_),
+                ..
+            })
+        ));
+        // Untake moves nothing else
+        assert!(next(&sent, &MailEvent::Untake).is_none());
     }
 
     #[test]
