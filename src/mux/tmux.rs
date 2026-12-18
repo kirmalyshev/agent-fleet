@@ -627,11 +627,21 @@ impl Tmux {
         };
         // The id, or the window's name: a spawn cut off before its pane was named still has
         // its window under the spawn's label, and a restarted host holds nothing else (#729).
-        let Some(w) = list
+        let hits: Vec<Vec<&str>> = list
             .lines()
             .map(|l| l.splitn(4, '\t').collect::<Vec<_>>())
-            .find(|f| f[0] == win || f[1] == win)
-        else {
+            .filter(|f| f[0] == win || f[1] == win)
+            .collect();
+        // Two windows of one exact name: which one a close would kill is a guess, and a
+        // close that guesses is one that can kill the wrong agent's. Refuse instead (#729).
+        if hits.len() > 1 {
+            return Err(NotTaken(format!(
+                "ambiguous_workspace: {hits_len} windows answer to {win:?}",
+                hits_len = hits.len()
+            ))
+            .into());
+        }
+        let Some(w) = hits.into_iter().next() else {
             return Err(NotTaken(format!("workspace_not_found: no tmux window {win:?}")).into());
         };
         if w.get(2) != Some(&"1") {
@@ -1158,6 +1168,40 @@ mod tests {
         let fake = dir.join("claude");
         std::fs::copy(sh, &fake).unwrap();
         fake.to_string_lossy().into_owned()
+    }
+
+    /// #729: two windows of one exact name — a close would have to guess which, so it is
+    /// refused and both survive.
+    #[tokio::test]
+    async fn a_close_is_refused_when_two_windows_share_the_exact_name() {
+        let Some(srv) = Server::start() else { return };
+        let t = &srv.tmux;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = crate::scan::real(&dir.path().to_string_lossy());
+        t.call("ping", json!({})).await.unwrap();
+        for _ in 0..2 {
+            t.call(
+                "workspace.create",
+                json!({ "cwd": cwd, "label": "dv-7 #7", "focus": false }),
+            )
+            .await
+            .unwrap();
+        }
+        let e = t
+            .call("workspace.close", json!({ "workspace_id": "dv-7 #7" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:?}").contains("ambiguous"), "{e:?}");
+        let target = t.target();
+        let left = t
+            .run(&["list-windows", "-t", &target, "-F", "#{window_name}"])
+            .await
+            .unwrap();
+        assert_eq!(
+            left.lines().filter(|l| *l == "dv-7 #7").count(),
+            2,
+            "both survive the refused close: {left}"
+        );
     }
 
     /// #729 must-fix 4: `dv-7 #3` is a prefix of `dv-7 #30`, and tmux's own `-t` resolution
