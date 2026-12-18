@@ -147,7 +147,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             machine: spawn::machine_dir(&ctx.cli.instance),
             data_dir: &ctx.paths.dir,
             rule: false,
-            head_branch: &crate::retire::pr_branch,
+            prs: &crate::retire::gh_prs,
         })
         .await;
         if done.ok {

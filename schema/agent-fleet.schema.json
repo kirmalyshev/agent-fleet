@@ -9426,6 +9426,25 @@
           "description": "The cwd an agent's own host first reported for its pane (`agent.usage`), by agent id; fixed\nuntil `agent.down`, so a later `cd` does not move it. The root of an agent nobody spawned.",
           "type": "object"
         },
+        "given": {
+          "default": [],
+          "description": "Every `(host, worktree)` a `spawn.requested` was GIVEN: a borrowed tree is never the\nfleet's to remove (#903). Spawn records prune after a day; this set does not, so a\nborrowed tree never becomes fleet-made once its record is gone.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "gone": {
           "additionalProperties": {
             "format": "date-time",

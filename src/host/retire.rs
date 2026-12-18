@@ -1380,15 +1380,16 @@ impl Host {
     /// idle pane shells inside; those panes are then closed, uncommitted changes stashed as
     /// a patch under the data dir, and the tree removed. A stale spawn record of a gone
     /// agent still claiming the tree is resolved failed first, so it stops naming the path.
-    /// `head_branch` is the caller's answer to "the head branch of this repo's PR whose tip is
-    /// this sha" — `retire::pr_branch` in the binary, a stub in tests (#903).
+    /// `prs` is the caller's answer to "the repo's PRs as `gh` knows them" —
+    /// `retire::gh_prs` in the binary, a stub in tests. One `gh pr list` serves a whole
+    /// sweep: the repo's answer is cached for the run (#903).
     pub(super) async fn retire_dead(
         &self,
         reps: &mut BTreeMap<String, crate::sweep::Report>,
         made: &[(PathBuf, String)],
         after: Duration,
         floor: bool,
-        head_branch: &(dyn Fn(&str, &str) -> Option<String> + Send + Sync),
+        prs: &(dyn Fn(&str) -> Vec<crate::worktree::Pr> + Send + Sync),
     ) {
         let state = match self.view() {
             Ok(v) => v.state.clone(),
@@ -1396,6 +1397,18 @@ impl Host {
                 eprintln!("agent-fleet host: dead worktrees skipped, no view: {e:#}");
                 return;
             }
+        };
+        // `gh pr list` is a repo's answer, not a tree's: one call serves every candidate
+        // the sweep asks the record proof about (#903).
+        let prs_cache: std::sync::Mutex<BTreeMap<String, Vec<crate::worktree::Pr>>> =
+            std::sync::Mutex::new(BTreeMap::new());
+        let prs = |slug: &str| {
+            prs_cache
+                .lock()
+                .unwrap()
+                .entry(slug.to_string())
+                .or_insert_with(|| prs(slug))
+                .clone()
         };
         // The agents a spawn record ties to each tree on this host: `true` marks an answered
         // spawn's tree (the fleet made it); an in-flight request still claims the path and
@@ -1443,7 +1456,7 @@ impl Host {
             // #903: the records themselves can prove a tree the fleet made with nobody left to
             // down — the scan's `worktree.state` names it, under herdr's dir on the branch a
             // fleet PR ended on — and name a pane still up in one its owners all left.
-            let att = crate::retire::attributed(&state, &self.cfg.host, &t, head_branch);
+            let att = crate::retire::attributed(&state, &self.cfg.host, &t, &prs);
             if (!spawned
                 && marked.is_none()
                 && !scan::fleet_marked(&t, Some(repo))
@@ -1478,26 +1491,6 @@ impl Host {
             }) {
                 continue;
             }
-            // An owner still up — or whose death nothing proves — keeps its tree silently:
-            // no git, no lsof, no du on a live tree.
-            let state_of = match crate::tree::tree_of(&state, &os, now) {
-                t @ crate::tree::Tree::Dead { .. } => t,
-                // With every owner gone the record's own clock is the dead-since proof: the
-                // state machine's Orphaned step reads it off the `worktree.state` (#903).
-                crate::tree::Tree::Foreign if os.is_empty() => att
-                    .record
-                    .as_ref()
-                    .and_then(|w| {
-                        crate::tree::next(
-                            &crate::tree::Tree::Foreign,
-                            &crate::tree::Event::Orphaned {
-                                at: w.agentless_since(),
-                            },
-                        )
-                    })
-                    .unwrap_or(crate::tree::Tree::Foreign),
-                _ => continue,
-            };
             // The earliest moment the tree provably existed — the oldest claiming
             // spawn's landing (its request while in flight), or the spawn marker's
             // mtime when no spawn claims it.
@@ -1526,13 +1519,43 @@ impl Host {
                 // No spawn and no marker: the record itself proves the tree existed at
                 // `since` — its scan wrote it (#903).
                 .or_else(|| att.record.as_ref().map(|w| w.since));
+            // An owner is answered for when the log proves it dead or forgot it entirely
+            // — a marker may name an agent the log no longer knows (#903).
+            let answered = |o: &String| {
+                !state.knows_agent(o, now)
+                    || matches!(
+                        crate::tree::tree_of(&state, std::slice::from_ref(o), now),
+                        crate::tree::Tree::Dead { .. }
+                    )
+            };
+            // An owner still up — or whose death nothing proves — keeps its tree silently:
+            // no git, no lsof, no du on a live tree.
+            let state_of = match crate::tree::tree_of(&state, &os, now) {
+                t @ crate::tree::Tree::Dead { .. } => t,
+                // With every owner proven dead or forgotten the records' own clock is the
+                // dead-since proof: the state machine's Orphaned step reads it off the
+                // `worktree.state` — else the marker's mtime is the bound (#903).
+                crate::tree::Tree::Foreign if os.iter().all(&answered) => att
+                    .record
+                    .as_ref()
+                    .map(|w| w.agentless_since())
+                    .or(born)
+                    .and_then(|at| {
+                        crate::tree::next(
+                            &crate::tree::Tree::Foreign,
+                            &crate::tree::Event::Orphaned { at },
+                        )
+                    })
+                    .unwrap_or(crate::tree::Tree::Foreign),
+                _ => continue,
+            };
             // The floor's 10 minutes and its unseen-process pass hold only for a tree whose own
             // filesystem is still short (#577): one with room keeps `dead_tree_after`.
             let floor = floor && crate::sweep::short_here(self.fs, tree);
             // A tree the records alone prove (#903): dirty work in it is nobody's to stash —
             // it stops and is reported with its work written out — while an owned one still
-            // stashes and goes.
-            let ownerless = os.is_empty();
+            // stashes and goes. An owner the log forgot entirely is nobody's too.
+            let ownerless = os.is_empty() || os.iter().all(|o| !state.knows_agent(o, now));
             let claim = Candidacy {
                 os,
                 marked,
@@ -3090,7 +3113,7 @@ mod tests {
             &made,
             Duration::from_secs(3600),
             false,
-            &|_, _| None,
+            &|_| vec![],
         )
         .await;
         // #456: the dead agent's tree is its lead's to hear about (its spawn's writer here).
@@ -3250,10 +3273,38 @@ mod tests {
         let (co2, wt2) = repo_tree(&root, "dirty");
         let (co3, wt3) = repo_tree(&root, "held");
         let (co4, wt4) = repo_tree(&root, "given");
+        let (co5, wt5) = repo_tree(&root, "forgotten");
         record(&wt1, &co1, 7);
         record(&wt2, &co2, 8);
         record(&wt3, &co3, 9);
         record(&wt4, &co4, 10);
+        // wt5's spawn marker names an agent the log forgot — down so long its records
+        // pruned — and no `worktree.state` covers it. Nobody inside, clean and pushed: the
+        // marker's own mtime orphans it and the sweep takes it (#903).
+        let ok = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&co5)
+            .args(["remote", "add", "origin", "https://github.com/o/r"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let ok = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&co5)
+            .args(["update-ref", "refs/remotes/origin/feat", &head(&wt5)])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let born5 = {
+            let gd = scan::worktree_gitdir(&scan::real(&wt5.to_string_lossy())).unwrap();
+            let mark = gd.join(scan::SPAWN_MARK);
+            std::fs::write(&mark, "agent:h/s/old-1").unwrap();
+            chrono::DateTime::<chrono::Utc>::from(
+                std::fs::metadata(&mark).unwrap().modified().unwrap(),
+            )
+        };
         // wt4 a spawn was GIVEN (`--worktree`): the record may say what it says — the fleet
         // borrowed, never made it.
         let mut given = Envelope::new(
@@ -3279,7 +3330,9 @@ mod tests {
                 expect: None,
             })),
         );
-        given.ts = old;
+        // Two days old: its spawn record is pruned on the next fold, and `State.given`
+        // keeps the tree borrowed anyway — the guard is durable (#903).
+        given.ts = old - chrono::Duration::hours(40);
         put(given);
         // wt2's work is uncommitted: nobody's to stash, it stops and is reported.
         std::fs::write(wt2.join("new.txt"), "dirty\n").unwrap();
@@ -3313,14 +3366,24 @@ mod tests {
         );
         usage.ts = old + chrono::Duration::seconds(1);
         put(usage);
-        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4]
+        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5]
             .into_iter()
-            .zip([&co1, &co2, &co3, &co4])
+            .zip([&co1, &co2, &co3, &co4, &co5])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
         let mut by_lead = BTreeMap::new();
-        host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, &|_, _| {
-            Some("feat".into())
+        // `gh pr list` names each ended PR's head branch — `gh pr checkout` shape: the
+        // local branch is the PR's `headRefName` (#903).
+        host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, &|_| {
+            [&wt1, &wt2, &wt3, &wt4, &wt5]
+                .iter()
+                .map(|wt| crate::worktree::Pr {
+                    branch: "feat".into(),
+                    state: "MERGED".into(),
+                    tip: head(wt),
+                    number: 7,
+                })
+                .collect()
         })
         .await;
         let mut rep = crate::sweep::Report::default();
@@ -3350,6 +3413,29 @@ mod tests {
             wt4.exists() && rep.removed.iter().all(|l| !l.contains("given-wt")),
             "a tree a spawn was given is borrowed, never the fleet's to sweep: {rep:?}"
         );
+        // wt5: the marker's forgotten agent leaves it orphaned; clean and pushed, it goes.
+        // A same-uid process /proc hides keeps it only when it started after the marker:
+        // the same ambient check `a_sweep_leaves` runs, on the marker's own clock.
+        let procs = scan::Procs::read();
+        let ambient = scan::open_in(&root)
+            .await
+            .map(|p| p.unseen)
+            .unwrap_or_default();
+        if crate::sweep::unseen_after(&procs, &ambient, born5) > 0 {
+            assert!(
+                wt5.exists()
+                    && rep
+                        .kept
+                        .iter()
+                        .any(|(p, _, w)| p.contains("forgotten-wt") && w.contains("unreadable")),
+                "{rep:?}"
+            );
+        } else {
+            assert!(
+                !wt5.exists() && rep.removed.iter().any(|l| l.contains("forgotten-wt")),
+                "a marked tree whose agent the log forgot is orphaned and swept: {rep:?}"
+            );
+        }
     }
 
     /// #442, the retire half: a retired agent's attributed extra trees go under the same

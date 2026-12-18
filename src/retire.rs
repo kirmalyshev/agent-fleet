@@ -1808,9 +1808,11 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         let mut closed = "no pane to close".to_string();
         if h.decide != Some(Decide::Keep) {
             // #903: a rule closes no pane over work it cannot prove finished — an in-place
-            // or borrowed agent's checkout holds it. A person's ask still closes the pane,
-            // and a replaced incarnation's tree is its replacement's, so it is no proof here.
-            if h.rule && up && replaced.is_none() {
+            // agent's checkout holds it. A person's ask still closes the pane; a borrowed
+            // reviewer's tree is its author's (the author answers for its work, and a dirty
+            // author tree mid-fix must not keep the reviewer's pane up), and a replaced
+            // incarnation's tree is its replacement's — neither is a proof here.
+            if h.rule && up && replaced.is_none() && !borrowed {
                 let tree = sp
                     .result()
                     .and_then(|r| r.worktree.clone())
@@ -1950,7 +1952,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         machine: h.machine.clone(),
                         data_dir: h.data_dir,
                         rule: h.rule,
-                        head_branch: &pr_branch,
+                        prs: &gh_prs,
                     };
                     try_path(&args, Some((&u, h.sock.as_ref())), h.recheck).await?
                 }
@@ -2250,9 +2252,9 @@ pub struct PathArgs<'a> {
     /// A rule asked (`retire.requested.rule`), not a person: an up pane closes only over a
     /// tree left behind proven clean and pushed (#903).
     pub rule: bool,
-    /// The ended-PR head-branch lookup `attributed`'s record proof needs: `pr_branch` in the
-    /// binary (`gh`), a stub in tests (#903).
-    pub head_branch: &'a (dyn Fn(&str, &str) -> Option<String> + Sync),
+    /// The repo's PRs `attributed`'s record proof checks the head branch on: `gh pr list`
+    /// in the binary (empty when it cannot answer), a stub in tests (#903).
+    pub prs: &'a (dyn Fn(&str) -> Vec<crate::worktree::Pr> + Sync),
 }
 
 /// An up agent on this host whose spawn record no longer proves a tree (it aged out, or is not
@@ -2647,23 +2649,21 @@ async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
     ))
 }
 
-/// The head branch of `slug`'s PR whose head is `sha`, as `gh` knows it (#903).
-pub(crate) fn pr_branch(slug: &str, sha: &str) -> Option<String> {
-    crate::worktree::prs(slug)
-        .ok()?
-        .into_iter()
-        .find(|p| p.tip == sha)
-        .map(|p| p.branch)
+/// `slug`'s PRs as `gh pr list` knows them — empty when `gh` cannot answer, which proves
+/// nothing (#903).
+pub(crate) fn gh_prs(slug: &str) -> Vec<crate::worktree::Pr> {
+    crate::worktree::prs(slug).unwrap_or_default()
 }
 
 /// What the fleet's own records say about `wt` on `host`, past spawn records and the marker
 /// (#903): `holders` — up agents whose recorded cwd (a pane's first cwd, or its live usage)
 /// sits inside the tree (a pane in an enclosing directory holds nothing) — and `record` —
 /// the scan's `worktree.state` for it when the records prove the fleet made it: under
-/// herdr's worktree dir, not the main checkout, on the branch and head a fleet PR ended on
-/// (`PrEnded`'s own sha — never its merge commit), and only when no spawn was GIVEN the
-/// tree (`spawn --worktree` borrows it). It carries the agentless-since clock a dead tree
-/// is retired on.
+/// herdr's worktree dir, not the main checkout, on the head a fleet PR ended on
+/// (`PrEnded`'s own sha — never its merge commit) and on the PR's own head branch as `gh`
+/// names it — a detached tree's empty branch, or `gh` not answering, proves nothing — and
+/// only when no spawn was GIVEN the tree (`spawn --worktree` borrows it). It carries the
+/// agentless-since clock a dead tree is retired on.
 pub(crate) struct Attributed {
     pub(crate) holders: Vec<String>,
     pub(crate) record: Option<crate::state::Worktree>,
@@ -2673,7 +2673,7 @@ pub(crate) fn attributed(
     s: &crate::state::State,
     host: &str,
     wt: &str,
-    head_branch: &dyn Fn(&str, &str) -> Option<String>,
+    prs: &dyn Fn(&str) -> Vec<crate::worktree::Pr>,
 ) -> Attributed {
     let inside = |dir: &str| crate::scan::inside(&crate::scan::real(dir), wt);
     let mut holders: Vec<String> = s
@@ -2691,14 +2691,20 @@ pub(crate) fn attributed(
         .collect();
     holders.sort();
     // A spawn the operator handed a tree to (`--worktree`) borrowed it: whatever the scan
-    // wrote later, the fleet never made it and may never remove it.
-    let given = s.spawns.values().any(|s| {
-        s.request.host == host
-            && s.request
-                .worktree
-                .as_deref()
-                .is_some_and(|w| crate::scan::real(w) == wt)
-    });
+    // wrote later, the fleet never made it and may never remove it. `State.given` keeps the
+    // set past the spawn record's day (#903); the record itself is read too, for logs folded
+    // before the set existed.
+    let given = s
+        .given
+        .iter()
+        .any(|(h, w)| h == host && crate::scan::real(w) == wt)
+        || s.spawns.values().any(|s| {
+            s.request.host == host
+                && s.request
+                    .worktree
+                    .as_deref()
+                    .is_some_and(|w| crate::scan::real(w) == wt)
+        });
     let record = s
         .worktrees
         .values()
@@ -2710,16 +2716,24 @@ pub(crate) fn attributed(
                 && !given
                 && crate::spawn::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
                     let prefix = format!("{}#", slug.to_ascii_lowercase());
-                    s.prs.iter().any(|(k, p)| {
+                    // `gh` answers only when an ended PR sits on this head: a tree with
+                    // none, a detached HEAD's missing branch, or `gh` not answering
+                    // proves nothing (#903).
+                    let ended_at_head = s.prs.iter().any(|(k, p)| {
                         k.starts_with(&prefix)
                             && matches!(
                                 p,
                                 crate::pr_lifecycle::PrLifecycle::Ended(e)
                                     if e.sha == w.state.head
-                                        && head_branch(&slug, &w.state.head).as_deref()
-                                            == w.state.branch.as_deref()
                             )
-                    })
+                    });
+                    ended_at_head
+                        && match w.state.branch.as_deref() {
+                            Some(b) if !b.is_empty() => prs(&slug)
+                                .iter()
+                                .any(|pr| pr.tip == w.state.head && pr.branch == b),
+                            _ => false,
+                        }
                 })
         })
         .cloned();
@@ -2813,7 +2827,7 @@ async fn try_path(
     let wt = crate::scan::real(h.wt);
     // What the records add past spawn results and the marker (#903): up holders by their
     // recorded cwds, and the scan's own `worktree.state` when a fleet PR ended on its head.
-    let att = attributed(h.state, h.host, &wt, h.head_branch);
+    let att = attributed(h.state, h.host, &wt, h.prs);
     // Nobody up may claim it: not an agent's assigned worktree (its first cwd may sit inside
     // the tree), and no agent's usage puts it inside either — a live agent's tree is refused,
     // whoever made it.
@@ -4225,7 +4239,7 @@ mod tests {
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         };
         let d = run_unrecorded(&u, &path, Some(&sock)).await;
         assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
@@ -5199,7 +5213,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(done.ok, "{}", done.text);
@@ -5314,7 +5328,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                head_branch: &|_, _| None,
+                prs: &|_| vec![],
             },
             Some(sock),
         )
@@ -5400,7 +5414,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                head_branch: &|_, _| None,
+                prs: &|_| vec![],
             },
             Some(&sock),
         )
@@ -5482,8 +5496,13 @@ profile = "p"
                 }),
             );
             assert_eq!(
-                attributed(&s, "h", &crate::scan::real(f.wt()), &|_, _| {
-                    Some("feat".into())
+                attributed(&s, "h", &crate::scan::real(f.wt()), &|_| {
+                    vec![crate::worktree::Pr {
+                        branch: "feat".into(),
+                        state: "MERGED".into(),
+                        tip: head.clone(),
+                        number: 7,
+                    }]
                 })
                 .record
                 .is_some(),
@@ -5497,7 +5516,14 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                head_branch: &|_, _| Some("feat".into()),
+                prs: &|_| {
+                    vec![crate::worktree::Pr {
+                        branch: "feat".into(),
+                        state: "MERGED".into(),
+                        tip: head.clone(),
+                        number: 7,
+                    }]
+                },
             })
             .await;
             assert_eq!(done.ok, ok, "{}", done.text);
@@ -5550,8 +5576,16 @@ profile = "p"
         };
         let wt = crate::scan::real(f.wt());
         let key = |path: &str| format!("h:{path}");
-        // `head_branch` answers for `feat` — the ended PR's own branch — as `gh` would.
-        let gh = |_: &str, _: &str| Some("feat".to_string());
+        // `prs` answers the ended PR's own head branch `feat` at its head, as `gh` would —
+        // `gh pr checkout` names the local branch after the PR's `headRefName` (#903).
+        let gh = |_: &str| {
+            vec![crate::worktree::Pr {
+                branch: "feat".into(),
+                state: "MERGED".into(),
+                tip: head.clone(),
+                number: 7,
+            }]
+        };
         let att = |s: &crate::state::State| attributed(s, "h", &wt, &gh).record.is_some();
         // A: the operator's own linked tree — not under herdr's dir — sitting at the tip a
         // fleet merge just landed on. The ended PR's merge commit is no proof.
@@ -5563,13 +5597,38 @@ profile = "p"
             !att(&s),
             "a fleet merge's commit on a stranger's tree is no proof"
         );
-        // B: a `gh pr checkout` tree — under herdr's dir and at the PR's head, but on the
-        // branch gh named it, not the PR's own `feat`.
+        // B: a `gh pr checkout` tree — under herdr's dir, at the PR's head, and on the
+        // branch gh named after the PR's `headRefName`. It reads exactly like the fleet's
+        // own and is proven: the accepted residual, named in PROTOCOL (#903).
+        let mut s = crate::state::State::default();
+        s.worktrees
+            .insert(key(&wt), record(&wt, "feat", &head, true));
+        s.prs.insert("o/r#7".into(), ended(&head, None));
+        assert!(
+            att(&s),
+            "a `gh pr checkout` tree on the PR's own branch is indistinguishable — the accepted residual"
+        );
+        // A checkout on any other branch — renamed, or a hand-picked name — is no proof.
         let mut s = crate::state::State::default();
         s.worktrees
             .insert(key(&wt), record(&wt, "pr-7", &head, true));
         s.prs.insert("o/r#7".into(), ended(&head, None));
-        assert!(!att(&s), "a pr checkout's own branch is no proof");
+        assert!(!att(&s), "another branch's name is no proof");
+        // A detached HEAD has no branch to match — `gh` not answering proves nothing either.
+        let mut s = crate::state::State::default();
+        let mut detached = record(&wt, "feat", &head, true);
+        detached.state.branch = None;
+        s.worktrees.insert(key(&wt), detached);
+        s.prs.insert("o/r#7".into(), ended(&head, None));
+        assert!(!att(&s), "a detached tree carries no branch proof");
+        let mut s = crate::state::State::default();
+        s.worktrees
+            .insert(key(&wt), record(&wt, "feat", &head, true));
+        s.prs.insert("o/r#7".into(), ended(&head, None));
+        assert!(
+            !attributed(&s, "h", &wt, &|_| vec![]).record.is_some(),
+            "gh not answering is no proof"
+        );
         // The main checkout itself: the repo's own path is never a tree it made.
         let co = crate::scan::real(&f.co.to_string_lossy());
         let mut s = crate::state::State::default();
@@ -5599,6 +5658,14 @@ profile = "p"
             crate::state::Spawn::requested(req, "agent:h/s/me".into(), "p".into(), now),
         );
         assert!(!att(&s), "a tree handed to a spawn is borrowed, never made");
+        // The spawn record pruned a day later: `State.given` still refuses the proof —
+        // a borrowed tree never turns fleet-made (#903).
+        s.given.insert(("h".into(), wt.clone()));
+        s.spawns.clear();
+        assert!(
+            !att(&s),
+            "the record gone, `given` still holds the tree borrowed"
+        );
     }
 
     /// #903 review: a pane counts as a holder only when its recorded cwd sits inside the
@@ -5614,7 +5681,7 @@ profile = "p"
         let sub = f.wt.join("sub");
         std::fs::create_dir(&sub).unwrap();
         add_up(&mut s, "agent:h/s/inner", &sub.to_string_lossy());
-        let att = attributed(&s, "h", &wt, &|_, _| None);
+        let att = attributed(&s, "h", &wt, &|_| vec![]);
         assert_eq!(att.holders, ["agent:h/s/inner"]);
     }
 
@@ -5633,7 +5700,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule,
-                head_branch: &|_, _| None,
+                prs: &|_| vec![],
             }
         }
         // The tree is nobody's the fleet made: the leave reason is "no worktree the fleet
@@ -6013,7 +6080,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(!done.ok, "{}", done.text);
@@ -6071,7 +6138,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(done.ok, "{}", done.text);
@@ -6138,7 +6205,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                head_branch: &|_, _| None,
+                prs: &|_| vec![],
             })
             .await;
             assert_eq!(done.ok, retired, "{why}: {}", done.text);
@@ -6217,7 +6284,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(
@@ -6241,7 +6308,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(!done.ok, "{}", done.text);
@@ -6272,7 +6339,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(!done.ok);
@@ -6286,7 +6353,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(!done.ok);
@@ -6330,7 +6397,7 @@ profile = "p"
                     machine: None,
                     data_dir: f.co.parent().unwrap(),
                     rule: false,
-                    head_branch: &|_, _| None,
+                    prs: &|_| vec![],
                 })
                 .await
             };
@@ -6446,7 +6513,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                head_branch: &|_, _| None,
+                prs: &|_| vec![],
             })
             .await;
             assert!(done.ok, "{shape}: {}", done.text);
@@ -6496,7 +6563,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(!done.ok, "{}", done.text);
@@ -6514,7 +6581,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            head_branch: &|_, _| None,
+            prs: &|_| vec![],
         })
         .await;
         assert!(!done.text.contains("a spawn in flight"), "{}", done.text);

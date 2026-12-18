@@ -123,6 +123,11 @@ pub struct State {
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
+    /// Every `(host, worktree)` a `spawn.requested` was GIVEN: a borrowed tree is never the
+    /// fleet's to remove (#903). Spawn records prune after a day; this set does not, so a
+    /// borrowed tree never becomes fleet-made once its record is gone.
+    #[serde(default)]
+    pub given: BTreeSet<(String, String)>,
     /// Answers whose request has not folded yet, by that request's id: replica order is not
     /// causal, so an early answer waits here and the request's fold applies the first valid one.
     #[serde(default)]

@@ -1299,9 +1299,9 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 
 ## Idle agents
 
-A project's fleet.toml `[idle]` sets `stale_min` (default 20); `auto_retire` is still parsed
-so an old file loads, and does nothing — a task's end retires the implementer with no opt-in
-(#903). An agent not `working` for `stale_min` gets its lead one
+A project's fleet.toml `[idle]` sets `stale_min` (default 20); `auto_retire` is still
+parsed, and `false` opts the repo's agents out of the `task.ended` retire — a task's end
+retires the implementer with no opt-in (#903). An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
 comes again only after the agent works or changes state. While the agent is parked on a rate
@@ -1488,7 +1488,11 @@ the host re-reads it each minute.
   no tag and is never taken.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, or (#903)
-  a `worktree.state` record on this host whose head a fleet PR ended on, never a tree the
+  a `worktree.state` record on this host, under herdr's worktree dir and not the main
+  checkout, whose head a fleet PR ended on (`PrEnded`'s own sha, never the merge commit)
+  on the PR's own head branch as `gh pr list` names it — a detached tree's missing branch
+  or `gh` not answering proves nothing, and a tree any `spawn --worktree` was given is
+  borrowed forever (`State.given`, which never prunes) — never a tree the
   fleet did not make — once every agent the record or marker names has been down that
   long (`agent.down`, or the last spawn activity of an agent never up — request,
   `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
@@ -1501,8 +1505,13 @@ the host re-reads it each minute.
   does it — hook and all; a spawn record of a gone agent still claiming the path is resolved
   failed first, so it stops refusing `retire --worktree`. A tree only the records prove
   (nobody the fleet can name an owner) retires on the record's own agentless clock instead,
-  and a pane still up in it keeps it silently; dirty work in such a tree is nobody's to
-  decide, so it stops and is reported with its work written out (#903). Each removal and
+  and a pane still up in it keeps it silently; a marked tree whose agent the log forgot
+  entirely — down and pruned — moves `Foreign` to `Dead` (`Orphaned`) on the marker's mtime
+  and goes under the same guards (#903); dirty work in a tree nobody owns is nobody's to
+  decide, so it stops and is reported with its work written out. The residual the record
+  proof accepts, by owner decision: an operator's own herdr tree made with
+  `gh pr checkout` of a fleet PR — on the PR's head branch, at the merged head, clean and
+  pushed — reads exactly like a fleet-made one and can be removed (#903). Each removal and
   each kept tree —
   with why — is a line in `sweep-last.json` and in the INFO tell when the sweep freed bytes.
 - An agent's own `git worktree add` trees are the fleet's too (#442): a pane process's cwd

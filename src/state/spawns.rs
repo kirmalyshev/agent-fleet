@@ -747,6 +747,10 @@ impl State {
             why: d.handoff.unwrap_or(crate::handoff::Why::Manual),
             at,
         };
+        // A given tree is borrowed forever: the set outlives this record's day (#903).
+        if let Some(w) = d.worktree.clone() {
+            self.given.insert((d.host.clone(), w));
+        }
         let spawn = Spawn::requested(d, by, project, at);
         self.spawns.insert(id.to_string(), spawn);
         if let Some(sp) = target.and_then(|t| self.spawns.get_mut(&t))

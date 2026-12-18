@@ -14,7 +14,8 @@ pub const DEAD_AFTER: Duration = Duration::hours(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tree {
-    /// Not made by the fleet: never killed, never retired.
+    /// Nothing the fleet owns answers for it: never killed, and retired only through
+    /// `Orphaned` — the records' own proof that its last worker went down (#903).
     Foreign,
     /// A spawn asked for this tree; its result is not in yet.
     Claimed {
@@ -520,6 +521,7 @@ mod tests {
             Event::RetireDone { at: at(1) },
             Event::Missing { at: at(1) },
             Event::BootTimeout { at: at(1) },
+            Event::Orphaned { at: at(1) },
         ];
         let mut moved: Vec<(&str, &str, &str)> = Vec::new();
         for t in all_states() {
@@ -532,6 +534,7 @@ mod tests {
         let mut expected = vec![
             ("foreign", "spawn-requested", "claimed"),
             ("foreign", "missing", "gone"),
+            ("foreign", "orphaned", "dead"),
             ("claimed", "spawn-result-ok", "booting"),
             ("claimed", "spawn-result-failed", "dead"),
             ("claimed", "missing", "gone"),
