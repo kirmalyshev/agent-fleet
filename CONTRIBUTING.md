@@ -71,11 +71,13 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 
 | File | What |
 |---|---|
-| `src/main.rs` | The binary's entry: the module list, and `main()`. It picks the instance and runs, before any context, `api schema`, the `hook` commands, `init`, the bare `coordinator`, `repo add` and `repo ls`, `dev ls`, `dev clean`, `dev agents`, `dev prs` and `tui --all`; then it builds `Ctx` and dispatches every other command. The handlers not yet in `src/cli/` and their helpers are still here. |
+| `src/main.rs` | The binary's entry: the module list, and `main()`. It picks the instance and runs, before any context, `api schema`, the `hook` commands, `init`, the bare `coordinator`, `repo add` and `repo ls`, every `dev` command but `dev ls`, `dev clean`, `dev agents` and `dev prs`, and `tui --all`; then it builds `Ctx` and dispatches every other command. The handlers not yet in `src/cli/` and their helpers are still here. |
 | `src/cli.rs` | The command line's clap definitions (`Cli`, `Cmd` and every subcommand enum) and the parsers of argument values (`--expect`, `--until`, `--repo`, …). |
 | `src/cli/coordinator.rs` | The coordinator's commands: the machine config that `init`, the bare `coordinator`, `repo add` and `repo ls` read or write (`machine_config`); `coordinator rotate`, which hands the role to a fresh session, with its start, recovery and failure reports; `coordinator tick`. |
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
-| `src/cli/kill.rs` | `agent-fleet kill`: a pid is stopped only when a proof allows it. |
+| `src/cli/kill.rs` | `agent-fleet kill`: TERM, then KILL after `--grace`, only to your own processes, orphans `doctor` proved and processes the watch reported hung; a refusal kills nothing, and is logged when the writer is known. |
+| `src/cli/merges.rs` | `review-posted`, `verdict` and `merge`: the first two write the evidence `merge` reads. Why a review or verdict does not count at a sha, naming the fleet.toml cause when the file proves it (the profile has no `review`, or a reviewer is owed but not yet spawned). |
+| `src/cli/spawns.rs` | `spawn`, `unqueue` and `handoff`: the `spawn.requested` event, what `unqueue` reports, whether the spawn CLI may still assign a task for a host older than #376, and a handoff's tree and the other shells in the agent's pane. |
 | `src/cli/teardown.rs` | `agent-fleet sweep`, `keep` and `retire`. |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
