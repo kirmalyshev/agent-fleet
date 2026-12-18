@@ -649,11 +649,14 @@ pub async fn run(
 mod tests {
     use super::*;
 
+    use crate::event::{AgentState, WorktreeState};
+    use crate::state::{Agent, Usage, Worktree};
+    use chrono::Utc;
+
     #[test]
     fn a_hung_gh_is_killed_at_the_limit() {
         let d = std::env::temp_dir().join(format!("hang-gh-{}", std::process::id()));
-        std::fs::write(&d, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::write_script(&d, "#!/bin/sh\nsleep 30\n");
         let t = std::time::Instant::now();
         let e = prs_with(
             d.to_str().unwrap(),
@@ -665,9 +668,6 @@ mod tests {
         assert!(format!("{e:#}").contains("timed out"), "{e:#}");
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
-    use crate::event::{AgentState, WorktreeState};
-    use crate::state::{Agent, Usage, Worktree};
-    use chrono::Utc;
 
     fn pr(branch: &str, state: &str, tip: &str) -> Pr {
         Pr {
