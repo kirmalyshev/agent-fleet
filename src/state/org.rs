@@ -355,7 +355,7 @@ impl State {
                     matches!(r.level, Level::DomainLead | Level::ImplementationLead)
                 })
                 && !self.stopped_on_account(l)
-                && !crate::stuck::limited(self, l, now)
+                && !crate::state::limited(self, l, now)
         })
     }
 
@@ -545,9 +545,10 @@ impl State {
 }
 
 impl State {
-    /// The fold of `agent.renamed` and `agent.role`. A rename rewrites every record in the
-    /// state that names the agent (`rename`), not only the org chart; a role sets the agent's
-    /// place in the chart.
+    /// The fold of `agent.renamed` and `agent.role`. An `agent-fleet rename` (rule `RENAME`)
+    /// rewrites every record in the state that names the agent (`rename`). Any other
+    /// `agent.renamed` moves only roles and leads in the org chart, and a role sets the agent's
+    /// place in it.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_org(&mut self, e: &Event, k: &Known) {

@@ -1494,7 +1494,7 @@ impl State {
                     // A worker seen in the tree restarts its agentless clock: a worker that leaves
                     // without a down leaves it counting from here (#477).
                     let a = a.clone();
-                    if let Some((key, _)) = crate::doctor::worktree_of(self, &a) {
+                    if let Some((key, _)) = crate::state::worktree_of(self, &a) {
                         let key = key.clone();
                         if let Some(w) = self.worktrees.get_mut(&key) {
                             w.orphaned = Some(ts);
@@ -1684,7 +1684,7 @@ impl State {
                 }
                 let closed_pane = self.agents.get(&d.agent).and_then(|a| a.pane.clone());
                 // The trees whose last worker this was start their agentless clock.
-                let worked = crate::doctor::workers(self);
+                let worked = crate::state::workers(self);
                 self.agents.apply(&d.agent, down);
                 if let Some(pane) = closed_pane {
                     self.close_handed_off(&d.agent, &pane);
@@ -1706,7 +1706,7 @@ impl State {
                 self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                 self.never_started_move(&d.agent, None, crate::stall::NeverStartedInput::Gone);
                 self.release_tasks_of_gone(&d.agent, ts);
-                let left = crate::doctor::workers(self);
+                let left = crate::state::workers(self);
                 for (key, ids) in worked {
                     if ids.contains(&d.agent)
                         && !left.contains_key(&key)
@@ -1881,7 +1881,7 @@ impl State {
                 }
                 match e.actor.kind {
                     ActorKind::Agent => {
-                        let window = crate::broadcast::LOOP_WINDOW;
+                        let window = crate::state::LOOP_WINDOW;
                         self.recent_tells.retain(|t| ts - t.ts <= window);
                         if self.recent_tells.len() >= MAX_RECENT_TELLS {
                             self.recent_tells.remove(0);
@@ -2291,7 +2291,7 @@ impl State {
                     a.state == AgentState::Working || !a.is_stretch(e.re.as_deref())
                 });
                 let refuse = match d.rule.as_deref() {
-                    Some(crate::idle::AUTO_RETIRE_RULE | crate::review::RECORDED_RETIRE_RULE) => {
+                    Some(crate::state::AUTO_RETIRE_RULE | crate::review::RECORDED_RETIRE_RULE) => {
                         stale_idle || duplicate
                     }
                     _ => false,
@@ -3293,7 +3293,7 @@ mod tests {
     #[test]
     fn a_refused_down_does_not_walk_the_fleet() {
         // The hub folds under its lock: a batch of late downs must stay cheap.
-        let walks = || crate::doctor::WORKER_WALKS.with(|n| n.get());
+        let walks = || crate::state::WORKER_WALKS.with(|n| n.get());
         let down = |session: Option<&str>| {
             ev(
                 ActorKind::Host,
@@ -4430,7 +4430,7 @@ mod tests {
                 session: None,
             })
         };
-        let rule = Some(crate::idle::AUTO_RETIRE_RULE);
+        let rule = Some(crate::state::AUTO_RETIRE_RULE);
         let mut s = State::default();
         let up = Known::AgentUp(AgentUp {
             agent: a.into(),
@@ -6399,33 +6399,47 @@ mod tests {
                 .map(|p| p[..p.find('(').unwrap()].to_string())
                 .collect()
         };
-        let fold = |code: &str| {
-            let m = code.trim().strip_prefix("self.fold_")?;
-            Some(m[..m.find('(')?].to_string())
-        };
-        // fold_one: the variants of each arm whose body is `self.fold_<context>(e, k)`.
-        let mut sent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut run: Vec<String> = vec![];
-        let mut braced = false;
+        // fold_one, split into arms: an arm starts at a pattern line at the arms' indent and runs
+        // to the next one. An arm whose body calls `self.fold_<context>(e, k)` anywhere sends
+        // that method every variant of its pattern.
+        let mut arms: Vec<(Vec<String>, Vec<&str>)> = vec![];
+        let mut in_pattern = false;
         for l in body(include_str!("state.rs"), "    fn fold_one(") {
-            if braced {
-                braced = false;
-                if let Some(m) = fold(l) {
-                    sent.entry(m).or_default().extend(run.drain(..));
-                    continue;
+            let starts = l
+                .strip_prefix("            ")
+                .is_some_and(|p| p.starts_with("Known::") || p.starts_with("_ =>"));
+            match arm(l) {
+                Some((pat, _)) if starts || (in_pattern && pat.starts_with('|')) => {
+                    if starts {
+                        arms.push((vec![], vec![]));
+                    }
+                    let (vars, lines) = arms.last_mut().unwrap();
+                    vars.extend(variants(pat));
+                    lines.push(l);
+                    in_pattern = !l.contains("=>");
+                }
+                _ => {
+                    if starts {
+                        arms.push((vec![], vec![]));
+                    }
+                    in_pattern = false;
+                    if let Some((_, lines)) = arms.last_mut() {
+                        lines.push(l);
+                    }
                 }
             }
-            let Some((pat, tail)) = arm(l) else {
-                continue;
-            };
-            if !pat.starts_with('|') {
-                run.clear();
-            }
-            run.extend(variants(pat));
-            if let Some(m) = fold(tail) {
-                sent.entry(m).or_default().extend(run.drain(..));
-            } else if tail.trim() == "{" {
-                braced = true;
+        }
+        let mut sent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (vars, lines) in arms {
+            let code = lines.join("\n");
+            for (at, _) in code.match_indices("self.fold_") {
+                let m = &code[at + "self.fold_".len()..];
+                let m = &m[..m.find('(').unwrap()];
+                if code[at..].starts_with(&format!("self.fold_{m}(e, k)")) {
+                    sent.entry(m.to_string())
+                        .or_default()
+                        .extend(vars.iter().cloned());
+                }
             }
         }
         let files = [

@@ -177,10 +177,10 @@ impl SignalKind {
     /// The stop kind this signal is, with the reset its `detail` names read against `at`:
     /// a `rate_limit` with no readable wait retries in 5 min, a `quota` names one or none.
     fn stop_cause(&self, detail: Option<&str>, at: DateTime<Utc>) -> Option<EpisodeCause> {
-        let wait = || detail.and_then(crate::stuck::retry_in);
+        let wait = || detail.and_then(crate::state::retry_in);
         Some(match self {
             Self::RateLimit => EpisodeCause::RateLimit {
-                until: Some(at + wait().unwrap_or(crate::stuck::RL_DEFAULT)),
+                until: Some(at + wait().unwrap_or(crate::state::RL_DEFAULT)),
             },
             Self::Quota => EpisodeCause::Quota {
                 until: wait().map(|w| at + w),

@@ -197,10 +197,10 @@ impl State {
             && self
                 .recipient(&m.to)
                 .is_some_and(|to| Some(to) == self.coordinator())
-            && crate::review::pr_of(&m.reference, &m.text).is_some_and(|(repo, pr)| {
+            && crate::state::pr_of(&m.reference, &m.text).is_some_and(|(repo, pr)| {
                 let key = Self::verdict_key(&repo, pr);
                 let only = |w: &str| {
-                    let w = w.trim_matches(crate::review::PUNCT);
+                    let w = w.trim_matches(crate::state::PUNCT);
                     w.is_empty()
                         || ["merged", "at", "pr"].contains(&w.to_ascii_lowercase().as_str())
                         || (w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit()))

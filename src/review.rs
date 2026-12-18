@@ -18,9 +18,7 @@ use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
 use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
 use crate::state::State;
-pub(crate) use crate::state::{
-    MADE, PUNCT, borrowed, borrowed_root, made, made_parts, pr_of, sha_of, task_of,
-};
+pub(crate) use crate::state::{MADE, borrowed, made, made_parts, pr_of, sha_of, task_of};
 
 /// `retire.requested.rule` of the retire a host asks when a reviewer's review is recorded.
 pub const RECORDED_RETIRE_RULE: &str = "review.recorded";

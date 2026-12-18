@@ -75,7 +75,7 @@ impl State {
     fn spawn_text(&self, sp: &Spawn) -> String {
         let title = self
             .tasks
-            .get(&crate::review::task_of(sp))
+            .get(&crate::state::task_of(sp))
             .map(|t| t.title.as_str())
             .unwrap_or_default();
         format!("{}\n{}", sp.request.why, title).to_ascii_lowercase()
@@ -87,7 +87,7 @@ impl State {
     /// (#516).
     fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64) -> bool {
         let text = self.spawn_text(sp);
-        if crate::review::made(sp) {
+        if crate::state::made(sp) {
             return sp.result().is_some_and(|r| r.ok)
                 && text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
         }
@@ -125,7 +125,7 @@ impl State {
             return false;
         }
         let text = self.spawn_text(sp);
-        if crate::review::made(sp) {
+        if crate::state::made(sp) {
             return text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
         }
         let names = text
@@ -325,7 +325,7 @@ impl State {
                 at,
             });
         }
-        let task = crate::review::task_of(sp);
+        let task = crate::state::task_of(sp);
         if let Some(t) = self.tasks.get(&task)
             && t.state().is_terminal()
         {
@@ -356,7 +356,7 @@ impl State {
             Known::MsgSent(d)
                 if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY") =>
             {
-                if let Some((slug, pr)) = crate::review::pr_of(&d.reference, &d.text) {
+                if let Some((slug, pr)) = crate::state::pr_of(&d.reference, &d.text) {
                     let key = Self::verdict_key(&slug, pr);
                     // A replaced worker's READY may fold after its successful handoff. It is
                     // evidence for the replacement now accountable for the same work only when
@@ -387,7 +387,7 @@ impl State {
                         key,
                         PrEvent::Ready {
                             worker: worker.clone(),
-                            sha: crate::review::sha_of(&d.text),
+                            sha: crate::state::sha_of(&d.text),
                             implementer_candidate: self.implementer_candidate(&slug, pr, &worker),
                             profile,
                             repo,
@@ -399,9 +399,9 @@ impl State {
             }
             Known::SpawnRequested(d) => {
                 if e.actor.id.starts_with("host:")
-                    && let Some((worker, slug, pr, sha)) = crate::review::made_parts(&d.why)
+                    && let Some((worker, slug, pr, sha)) = crate::state::made_parts(&d.why)
                     && let Some(sp) = self.spawns.get(&e.id)
-                    && crate::review::made(sp)
+                    && crate::state::made(sp)
                 {
                     let key = Self::verdict_key(&slug, pr);
                     one.push((
@@ -410,7 +410,7 @@ impl State {
                             id: e.id.clone(),
                             worker,
                             sha,
-                            task: crate::review::task_of(sp),
+                            task: crate::state::task_of(sp),
                             reviewer: d.agent.clone(),
                             at: ts,
                         },
@@ -435,9 +435,9 @@ impl State {
                 if let Some(re) = &e.re
                     && let Some(sp) = self.spawns.get(re)
                     && sp.result() == Some(d)
-                    && crate::review::made(sp)
+                    && crate::state::made(sp)
                     && let Some((worker, slug, pr, _sha)) =
-                        crate::review::made_parts(&sp.request.why)
+                        crate::state::made_parts(&sp.request.why)
                 {
                     let _ = worker;
                     one.push((
@@ -750,9 +750,9 @@ impl State {
                     .spawns
                     .iter()
                     .filter(|(_, sp)| {
-                        crate::review::made(sp)
+                        crate::state::made(sp)
                             && sp.since >= *since
-                            && crate::review::made_parts(&sp.request.why).is_some_and(
+                            && crate::state::made_parts(&sp.request.why).is_some_and(
                                 |(spawn_worker, spawn_slug, spawn_pr, spawn_sha)| {
                                     spawn_worker == *worker
                                         && Self::verdict_key(&spawn_slug, spawn_pr) == key
@@ -772,7 +772,7 @@ impl State {
                             id: id.clone(),
                             worker: worker.clone(),
                             sha: sha.clone(),
-                            task: crate::review::task_of(&sp),
+                            task: crate::state::task_of(&sp),
                             reviewer: sp.request.agent.clone(),
                             at: sp.since,
                         },
