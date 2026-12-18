@@ -662,17 +662,20 @@ pub async fn hand_off(
     let req = host_handoff_request(host, state, sp, to, extra).await?;
     // The envelope's project is the original request's, so the task id it feeds is the same
     // convention the requester used.
-    if !host
-        .publish(Envelope::new(
+    match host
+        .publish_outcome(Envelope::new(
             host.actor(),
             &sp.project,
             Known::SpawnRequested(Box::new(req)),
         ))
         .await
     {
-        bail!("the handoff spawn.requested was not written");
+        crate::host::PublishOutcome::Written => Ok(()),
+        // The hub's status and text, or the transport error: the HANDOFF? ring and log name it.
+        crate::host::PublishOutcome::Refused(why) | crate::host::PublishOutcome::Unwritten(why) => {
+            bail!("the handoff spawn.requested was not written: {why}")
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1162,6 +1165,23 @@ mod tests {
         canonicalize_worktree_at_writer(&mut r, "h");
 
         assert_eq!(r.worktree.as_deref(), Some(canonical.as_str()));
+    }
+
+    /// #912: the request the host writes for an agent in a borrowed worktree is one the hub's
+    /// handoff table accepts, as it accepts the CLI's.
+    #[test]
+    fn the_hub_accepts_the_hosts_handoff_of_an_agent_in_a_borrowed_tree() {
+        let old_agent = "agent:h/s/dv-7";
+        let mut s = State::default();
+        for e in spawned_old(old_agent) {
+            s.apply(&e);
+        }
+        let mut sp = s.spawns.values().next().unwrap().clone();
+        sp.request.worktree = Some("/borrowed/tree".into());
+        let mut r = handed(&s, &sp);
+        r.replaces = Some(old_agent.into());
+        let e = Envelope::new(host_actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        assert_eq!(s.refuses_handoff_request(&e), None);
     }
 
     #[tokio::test]

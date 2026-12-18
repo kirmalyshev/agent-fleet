@@ -320,7 +320,7 @@ pub(crate) enum PublishOutcome {
     /// The hub gave a verdict: retrying the same fact cannot help.
     Refused(String),
     /// Not written for a reason that may repair itself.
-    Unwritten,
+    Unwritten(String),
 }
 
 impl Host {
@@ -555,7 +555,7 @@ impl Host {
                 return if refused {
                     PublishOutcome::Refused(text)
                 } else {
-                    PublishOutcome::Unwritten
+                    PublishOutcome::Unwritten(text)
                 };
             }
         };
