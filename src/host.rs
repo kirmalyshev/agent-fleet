@@ -1968,6 +1968,8 @@ struct Incarnations {
     asked: HashMap<String, Instant>,
     /// Agents whose changed session still waits for its `agent.up`.
     owed_up: HashSet<String>,
+    /// Agents whose devin pane stands at its output-limit banner and was already sent `continue`.
+    continued: HashSet<String>,
 }
 
 impl Host {
@@ -2000,6 +2002,31 @@ impl Host {
                 .await
                 .filter(|t| !crate::stuck::dialog_open(t));
             let screen = read.as_deref().and_then(|t| reader(t, now, tz));
+            // Output limit (#917): the pane reads idle but needs a message. One `continue` per
+            // banner; a later idle pass rings the lead if it did not resume.
+            let truncated =
+                kind == "devin" && read.as_deref().is_some_and(crate::stuck::devin_truncated);
+            if !truncated {
+                self.incarnations.lock().unwrap().continued.remove(&agent);
+            } else if self
+                .incarnations
+                .lock()
+                .unwrap()
+                .continued
+                .insert(agent.clone())
+            {
+                eprintln!("agent-fleet host: {agent}: output limit; typing continue");
+                let sent = herdr_call(
+                    &self.cfg.mux,
+                    "agent.prompt",
+                    json!({ "target": pane, "text": "continue" }),
+                )
+                .await
+                .is_ok();
+                if !sent {
+                    self.incarnations.lock().unwrap().continued.remove(&agent);
+                }
+            }
             // This episode's signalled stop and reset, fixed when first seen: a countdown
             // re-read each pass would move with the clock and never lift.
             let episode = |signal: &str| {
@@ -3058,6 +3085,33 @@ pub(crate) mod tests {
             until(|| !fake.prompts.lock().unwrap().is_empty()).await,
             "rung at its prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn a_devin_at_its_output_limit_is_sent_continue_once_and_an_idle_one_is_not() {
+        // #917: the banner reads idle; only a message resumes the pane.
+        let banner = devin_screen(
+            " ▲ Response truncated\n   The response was cut short because it hit the model's max output token limit. Send a message to continue\n",
+            "Ask Devin to build features",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "devin", (&banner, false)).await;
+        for _ in 0..2 {
+            host.program_screens(&host.view().unwrap().state).await;
+        }
+        assert_eq!(*fake.prompts.lock().unwrap(), ["continue"]);
+        // The banner gone and back is a new occurrence.
+        *fake.screen.lock().unwrap() = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
+        host.program_screens(&host.view().unwrap().state).await;
+        *fake.screen.lock().unwrap() = banner;
+        host.program_screens(&host.view().unwrap().state).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
+        let (host, fake, _) = fake_host(dir.path(), "idle", "devin", (&plain, false)).await;
+        host.program_screens(&host.view().unwrap().state).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
