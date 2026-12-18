@@ -1510,9 +1510,9 @@ the host re-reads it each minute.
   (default `["*-target"]`, `*` any run of characters; a glob of only `*` or with `/` is
   refused), whose newest mtime anywhere inside is older than `target_cache_max_age` (default
   `"2d"`, `<n>d` or `<n>h`, at least 1h), and that nothing has open or runs from (the orphan sweep's
-  check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache is told once, not every sweep. The removals and GB freed go
+  check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache enters the sweep notice under the one-line rule below, never every sweep. The removals and GB freed go
   in `report` of `sweep-last.json` (rewritten at every sweep). A sweep that freed at least 0.1 GB also
-  sends an INFO tell to the coordinator; one that freed less (its text would read `freed 0.0 GB`)
+  sends an INFO tell to its recipient; one that freed less (its text would read `freed 0.0 GB`)
   sends no INFO. Low disk by this
   knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
   cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
@@ -1558,7 +1558,7 @@ the host re-reads it each minute.
   `gh pr checkout` of a fleet PR — on the PR's head branch, at the merged head, clean and
   pushed — reads exactly like a fleet-made one and can be removed (#903). Each removal and
   each kept tree —
-  with why — is a line in `sweep-last.json` and in the INFO tell when the sweep freed bytes.
+  with why — is a line in `sweep-last.json`; the INFO tell keeps only the one-line form below.
 - An agent's own `git worktree add` trees are the fleet's too (#442): a pane process's cwd
   sights linked worktrees into the `agent-trees.json` record, and a linked worktree of a
   connected repo whose directory or branch names exactly one non-lead agent of this host
@@ -1607,8 +1607,12 @@ the host re-reads it each minute.
   free-space gates; its `sweep.result` is the report with one `free on <root>: <before> GB →
   <after> GB (+<gain>)` line per filesystem the fleet writes to. Every removal is proved either
   way; the interval's cost is the walks and one GitHub lookup per proved detached tree no remote
-  branch holds. The coordinator's INFO tell says each `kept` line once per path and reason (the
-  report in `sweep-last.json` and an ask's answer keep them all).
+  branch holds. A recipient's INFO tell is one line: `freed X GB` plus at most the three largest kept items
+  not already told over 0.1 GB. A tree kept because a live agent holds it is never in it, and a sweep
+  that freed less than 0.1 GB sends no INFO. A tree kept because a path cannot be read raises
+  one BLOCKED ask instead, naming the path, its owner uid and the repo retire hook that can
+  make it removable. Each kept tree is told once per path and reason (the full report in
+  `sweep-last.json` and an ask's answer keep them all).
 - Every filesystem the fleet writes to (#515): beside the host's own disk figure, each scan
   reads the free space of home, the cache root, the temp dir, `/tmp`, `/var/tmp`, the data
   dir, the connected checkouts and herdr's worktree dir, once per device. One under the
@@ -1636,15 +1640,16 @@ the host re-reads it each minute.
   the checkout that is tracked, unmodified, not ignored and identical to the default branch's
   (`git diff --quiet origin/HEAD`), as must the fleet.toml itself — a working-tree difference
   is `skipped`, never run — and each repo's exit status and
-  the signed GB delta on its volume join the same INFO tell and `clean_report` of
-  `sweep-last.json` as `clean owner/repo: …` lines. A failing or hanging command is reported,
+  the signed GB delta on its volume join `clean_report` of
+  `sweep-last.json` as `clean owner/repo: …` lines; the one-line INFO carries the total freed. A failing or hanging command is reported,
   never retried inside a sweep. In the machine's fleet.toml the key parses but is never run.
 - `[retire] transcripts` (the machine's fleet.toml; `script` shares the table): with `"delete"`
   a due disk sweep also takes dead claude transcript folders — every `projects` dir of the
   default config dir and each claude profile's, and the per-uid scratch root itself; the
   folders named an encoded path under the
   host's agent-tree roots or the scratch root whose decoded paths are all gone and whose
-  name no live agent's tree claims. The count and bytes join the sweep notice. The folder a
+  name no live agent's tree claims. The count and bytes join the full sweep report, the bytes
+  part of the notice's total freed. The folder a
   live agent's retire takes is under the same switch, read from the fleet.toml that routed the
   agent (a checkout's own file replaces the machine's wholesale, as for every key).
 
@@ -2317,8 +2322,8 @@ alone; when the process is still there one watch sweep later, the notice escalat
 that owns the agent, not to the coordinator too: host notices are the owning lead's, the
 coordinator keeps decisions, blockers and READY PRs (#456). The root coordinator hears only when
 there is no lead in the fleet tree (no agent, no lead, or a lead outside the tree). The disk
-sweep's `INFO` about what it removed for a retired agent goes to that agent's lead when it freed
-bytes, as
+sweep's one-line `INFO` about the space it freed for a retired agent goes to that agent's lead
+when it freed at least 0.1 GB, as
 its `BLOCKED` about what it kept already did, and so do a dead agent's worktree lines
 (`dead_tree_after`): one `INFO` per lead, the coordinator keeping only what has no lead. When the
 agent is down or unknown, that escalation is immediate. Each recipient is told once per episode,

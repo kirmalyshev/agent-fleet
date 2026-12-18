@@ -374,7 +374,7 @@ impl Schedule {
 }
 
 /// What a reap or sweep did, for the log and the tell.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Report {
     pub freed: u64,
     pub removed: Vec<String>,
@@ -389,7 +389,7 @@ pub struct Report {
 }
 
 impl Report {
-    /// Keep a full sweep report on disk, but wake the coordinator only when space was freed.
+    /// Keep a full sweep report on disk, but ring its recipient only when space was freed.
     /// Worth an INFO only when the text says something was freed: under 0.1 GB it reads
     /// "freed 0.0 GB".
     pub fn info_worthy(&self) -> bool {
@@ -403,27 +403,42 @@ impl Report {
             && self.transcripts.count == 0
     }
 
-    /// This report for a tell: each `kept` line only once per path and reason (`told` holds
-    /// the keys already said), so a sweep every few hours does not repeat an unchanged one;
-    /// removals and the rest stay. Also returns the keys of the kept lines it says.
-    pub fn untold(&self, told: &HashSet<String>) -> (Report, Vec<String>) {
-        let key = |p: &str, w: &str| format!("kept {p} {w}");
-        let kept: Vec<_> = self
-            .kept
-            .iter()
-            .filter(|(p, _, w)| !told.contains(&key(p, w)))
-            .cloned()
-            .collect();
-        let fresh = kept.iter().map(|(p, _, w)| key(p, w)).collect();
-        let r = Report {
-            freed: self.freed,
-            removed: self.removed.clone(),
-            kept,
-            ran: self.ran.clone(),
-            transcripts: self.transcripts.clone(),
-            short: self.short.clone(),
-        };
-        (r, fresh)
+    /// Fold another sweep part into this report, for the full record kept on disk.
+    pub fn absorb(&mut self, other: Report) {
+        self.freed += other.freed;
+        self.removed.extend(other.removed);
+        self.kept.extend(other.kept);
+        self.ran.extend(other.ran);
+        self.transcripts.count += other.transcripts.count;
+        self.transcripts.bytes += other.transcripts.bytes;
+        self.short.extend(other.short);
+    }
+
+    /// The sweep's one-line INFO (#456): the space freed, plus the three largest items
+    /// over the floor. The full report stays in `text` for
+    /// `sweep-last.json` and sweep answers; the notice never grows a line per item.
+    pub fn notice(&self, why: &str) -> String {
+        let mut t = format!(
+            "disk sweep ({why}): freed {:.1} GB",
+            self.freed as f64 / 1e9
+        );
+        let mut items: Vec<(u64, String)> = Vec::new();
+        for (p, b, w) in &self.kept {
+            if *b > KEPT_TELL_FLOOR && !quiet_keep(w) && !unreadable_keep(w) {
+                items.push((*b, format!("kept {p}")));
+            }
+        }
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
+        if !items.is_empty() {
+            t.push_str("; top items: ");
+            for (i, (b, item)) in items.iter().take(3).enumerate() {
+                if i > 0 {
+                    t.push_str(", ");
+                }
+                t.push_str(&format!("{item} ({:.1} GB)", *b as f64 / 1e9));
+            }
+        }
+        t
     }
 
     pub fn text(&self, why: &str) -> String {
@@ -452,6 +467,91 @@ impl Report {
         }
         t
     }
+}
+
+/// A kept line of at most this many bytes is never told (#456): it costs nothing, it is
+/// no decision, and a tree that matters grows past the floor into its first tell.
+pub const KEPT_TELL_FLOOR: u64 = 100_000_000;
+
+/// Whether a keep reason means something live holds the tree — by design, never news:
+/// the tree is exactly where it should be while its agent or a process uses it.
+pub fn quiet_keep(why: &str) -> bool {
+    why.starts_with("in use")
+        || why.starts_with("its agent is up or unproven")
+        || why.starts_with("a live agent uses it too")
+        || why.contains(" is up in it")
+        || why.contains(" in it is no idle shell")
+}
+
+/// Whether a keep reason is an unreadable path inside the tree (`repos_pushed` marks
+/// its io failures "unreadable"): the one keep a person can act on, so it becomes an
+/// ask rather than a repeated notice.
+pub fn unreadable_keep(why: &str) -> bool {
+    why.contains("unproven: unreadable ")
+}
+
+/// What of a sweep report is told, and how, given the keys already told (#456):
+/// quiet keeps (a live holder) and small ones never enter a tell; an unreadable-path
+/// keep becomes one ask, never a repeated notice; the rest are the report's kept
+/// lines, once per path and reason. `keys` marks what to remember once its tell or
+/// ask actually publishes — each ask carries its own key.
+#[derive(Default, Debug)]
+pub struct Told {
+    pub info: Report,
+    /// `(key, text)`: one per unreadable-path keep, each its own ask.
+    pub asks: Vec<(String, String)>,
+    /// Keys of the info report's kept lines; the asks' keys ride on the asks.
+    pub keys: Vec<String>,
+}
+
+pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
+    let key = |p: &str, w: &str| format!("kept {p} {w}");
+    let mut out = Told {
+        info: Report {
+            freed: rep.freed,
+            removed: rep.removed.clone(),
+            ran: rep.ran.clone(),
+            transcripts: rep.transcripts.clone(),
+            short: rep.short.clone(),
+            ..Report::default()
+        },
+        ..Told::default()
+    };
+    let mut fresh = Vec::new();
+    let mut selected = HashSet::new();
+    for (p, b, w) in &rep.kept {
+        if quiet_keep(w) || *b <= KEPT_TELL_FLOOR && !unreadable_keep(w) {
+            continue;
+        }
+        let k = key(p, w);
+        if told.contains(&k) || !selected.insert(k.clone()) {
+            continue;
+        }
+        if unreadable_keep(w) {
+            out.asks.push((k, unreadable_ask(p, w)));
+        } else {
+            fresh.push((p.clone(), *b, w.clone(), k));
+        }
+    }
+    // A notice names at most the three largest fresh keeps; only a keep it names is
+    // marked told, so one crowded out by larger news can still surface in a later sweep.
+    fresh.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (p, b, w, k) in fresh.into_iter().take(3) {
+        out.info.kept.push((p, b, w));
+        out.keys.push(k);
+    }
+    out
+}
+
+/// The one ask an unreadable-path keep becomes (#456): the tree, the path and its
+/// owner as the reason names them, and the actions that can work — the repo's retire
+/// hook (which can stop and remove its containers and volumes first), or removal of
+/// the path by its owner — where `retire --worktree`, run again, decides the tree.
+pub(crate) fn unreadable_ask(tree: &str, why: &str) -> String {
+    format!(
+        "{tree} cannot be swept: {why}. A retire hook in the repo's `.agent-fleet/fleet.toml` that tears down what owns it (containers and volumes), or the path's owner removing it, lets the fleet take the tree; `agent-fleet retire --worktree {}` then decides it.",
+        crate::rotate::sh_quote(tree)
+    )
 }
 
 /// `git -C dir`, pinned like retire's: no fsmonitor command, no hooks, no inherited index —
@@ -2444,30 +2544,201 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    #[test]
-    fn a_tell_repeats_no_kept_line_but_says_every_removal() {
+    fn keptrep(lines: &[(&str, u64, &str)]) -> Report {
         let mut rep = Report::default();
-        rep.removed.push("/t/a (1.0 GB)".into());
-        rep.kept.push(("/t/b".into(), 5, "dirty".into()));
-        rep.kept.push(("/t/c".into(), 5, "in use".into()));
-        let (tell, fresh) = rep.untold(&HashSet::new());
-        assert_eq!(tell.kept.len(), 2);
-        let told: HashSet<String> = fresh.into_iter().collect();
-        let mut again = Report::default();
-        again.kept.push(("/t/b".into(), 5, "dirty".into()));
-        again.kept.push(("/t/c".into(), 5, "held by pid 7".into()));
-        let (tell, fresh) = again.untold(&told);
-        assert_eq!(
-            tell.kept,
-            [("/t/c".to_string(), 5, "held by pid 7".to_string())],
-            "a new reason is news"
-        );
-        assert_eq!(fresh.len(), 1);
-        let (tell, _) = rep.untold(&told);
+        for (p, b, w) in lines {
+            rep.kept.push((p.to_string(), *b, w.to_string()));
+        }
+        rep
+    }
+
+    #[test]
+    fn a_live_holder_keep_is_never_news_and_a_sweep_of_only_them_sends_nothing() {
+        // The live example of #456: the coordinator's own tree kept because an agent
+        // is up in it, in a sweep that freed nothing, must not ring.
+        let rep = keptrep(&[
+            ("/t/up", 0, "its agent is up or unproven"),
+            (
+                "/t/shell",
+                2_300_000_000,
+                "pid 26313 (zsh) in it is no idle shell; its work is in patch-a",
+            ),
+            ("/t/used", 5_000_000_000, "in use"),
+            ("/t/shared", 5_000_000_000, "a live agent uses it too"),
+            ("/t/pane", 2_000_000_000, "agent:h/s/a is up in it"),
+        ]);
+        let told = select_told(&rep, &HashSet::new());
+        assert!(told.info.kept.is_empty(), "live-holder keeps stay out");
+        assert!(told.asks.is_empty());
+        assert!(told.info.empty(), "nothing else: the sweep sends nothing");
+        assert!(told.keys.is_empty(), "never told, never marked");
+    }
+
+    #[test]
+    fn a_small_keep_is_silent_until_it_grows_past_the_floor() {
+        let small = keptrep(&[("/t/b", 5, "dirty")]);
+        let told = select_told(&small, &HashSet::new());
+        assert!(told.info.kept.is_empty(), "under the floor: silent");
+        assert!(told.keys.is_empty());
+        let big = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "dirty")]);
+        let told = select_told(&big, &HashSet::new());
+        assert_eq!(told.info.kept.len(), 1, "grown past the floor: news");
+    }
+
+    #[test]
+    fn a_keep_at_the_floor_is_still_silent() {
+        let rep = keptrep(&[("/t/exact", KEPT_TELL_FLOOR, "dirty")]);
+        let told = select_told(&rep, &HashSet::new());
         assert!(
-            !tell.empty() && tell.kept.is_empty(),
-            "the removal is still said"
+            told.info.kept.is_empty(),
+            "only growth past the floor is news"
         );
+        assert!(told.keys.is_empty());
+    }
+
+    #[test]
+    fn a_zero_freed_selection_is_never_info_worthy() {
+        let mut rep = keptrep(&[("/t/big", KEPT_TELL_FLOOR + 1, "dirty")]);
+        let told = select_told(&rep, &HashSet::new());
+        assert!(!told.info.info_worthy(), "0.0 GB rings no one");
+        rep.freed = 100_000_000;
+        let told = select_told(&rep, &HashSet::new());
+        assert!(told.info.info_worthy(), "0.1 GB is worth one INFO");
+    }
+
+    #[test]
+    fn a_notice_is_one_line_with_the_top_three_items_over_the_floor() {
+        let mut rep = Report {
+            freed: 2_100_000_000,
+            removed: vec!["/t/r-big (1.0 GB)".into(), "/t/r-small (0.0 GB)".into()],
+            ..Report::default()
+        };
+        rep.kept
+            .push(("/t/k-high".into(), 800_000_000, "dirty".into()));
+        rep.kept
+            .push(("/t/k-mid".into(), 500_000_000, "dirty".into()));
+        rep.kept
+            .push(("/t/k-low".into(), 200_000_000, "dirty".into()));
+        rep.kept
+            .push(("/t/k-fourth".into(), 150_000_000, "dirty".into()));
+        rep.kept
+            .push(("/t/k-tiny".into(), 99_000_000, "dirty".into()));
+        rep.kept.push((
+            "/t/k-live".into(),
+            900_000_000,
+            "agent:h/s/a is up in it".into(),
+        ));
+        rep.kept.push((
+            "/t/k-db".into(),
+            900_000_000,
+            "unproven: unreadable /t/k-db/data (owner uid 999): Permission denied".into(),
+        ));
+        let notice = rep.notice("disk pressure");
+        assert_eq!(notice.lines().count(), 1, "{notice}");
+        assert!(notice.contains("freed 2.1 GB"), "{notice}");
+        for item in ["/t/k-high", "/t/k-mid", "/t/k-low"] {
+            assert!(notice.contains(item), "{item} missing: {notice}");
+        }
+        for item in [
+            "/t/k-fourth",
+            "/t/k-tiny",
+            "/t/k-live",
+            "/t/k-db",
+            "/t/r-big",
+            "/t/r-small",
+        ] {
+            assert!(
+                !notice.contains(item),
+                "{item} is outside the notice's top three: {notice}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_told_marks_only_the_three_keeps_a_notice_can_name() {
+        let rep = keptrep(&[
+            ("/t/a", 500_000_000, "dirty"),
+            ("/t/b", 400_000_000, "dirty"),
+            ("/t/c", 300_000_000, "dirty"),
+            ("/t/d", 200_000_000, "dirty"),
+        ]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.info.kept.len(), 3);
+        assert_eq!(told.keys.len(), 3);
+        assert!(
+            told.info.kept.iter().all(|(p, ..)| p != "/t/d"),
+            "the fourth-largest keep is not named: {:?}",
+            told.info.kept
+        );
+    }
+
+    #[test]
+    fn a_duplicated_keep_in_one_report_is_selected_once() {
+        let rep = keptrep(&[
+            ("/t/b", KEPT_TELL_FLOOR + 1, "dirty"),
+            ("/t/b", KEPT_TELL_FLOOR + 1, "dirty"),
+        ]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.info.kept.len(), 1, "{:?}", told.info.kept);
+        assert_eq!(told.keys.len(), 1);
+    }
+
+    #[test]
+    fn a_big_keep_is_told_once_per_path_and_reason() {
+        let rep = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "dirty")]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.keys.len(), 1);
+        let marked: HashSet<String> = told.keys.iter().cloned().collect();
+        let again = select_told(&rep, &marked);
+        assert!(again.info.kept.is_empty(), "same tree, same reason: once");
+        let changed = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "unpushed")]);
+        let told = select_told(&changed, &marked);
+        assert_eq!(told.info.kept.len(), 1, "a new reason is news");
+    }
+
+    #[test]
+    fn an_unreadable_keep_becomes_one_ask_naming_path_owner_and_the_way_out() {
+        let rep = keptrep(&[(
+            "/t/db-tree",
+            0,
+            "unproven: unreadable /t/db-tree/pgdata (owner uid 999): Permission denied",
+        )]);
+        let told = select_told(&rep, &HashSet::new());
+        assert!(told.info.kept.is_empty(), "an ask instead of a kept line");
+        assert_eq!(told.asks.len(), 1);
+        let ask = &told.asks[0].1;
+        assert!(ask.contains("/t/db-tree"), "the tree: {ask}");
+        assert!(ask.contains("pgdata"), "the unreadable path: {ask}");
+        assert!(ask.contains("uid 999"), "the owner: {ask}");
+        assert!(ask.contains("retire"), "a way out: {ask}");
+        assert!(
+            ask.contains(".agent-fleet/fleet.toml"),
+            "the hook's home: {ask}"
+        );
+        assert!(
+            unreadable_ask(
+                "/t/db tree",
+                "unproven: unreadable /t/db tree/data (owner uid 999): x"
+            )
+            .contains("--worktree '/t/db tree'"),
+            "the command stays one shell word when the path has a space"
+        );
+        assert!(!told.asks[0].0.is_empty(), "the ask carries its told key");
+        let marked: HashSet<String> = told.asks.iter().map(|(k, _)| k.clone()).collect();
+        let again = select_told(&rep, &marked);
+        assert!(again.asks.is_empty(), "the one ask is never repeated");
+    }
+
+    #[test]
+    fn removals_and_clean_keeps_still_tell_together() {
+        let mut rep = keptrep(&[
+            ("/t/up", 0, "in use"),
+            ("/t/c", KEPT_TELL_FLOOR + 1, "dirty"),
+        ]);
+        rep.removed.push("/t/a (1.0 GB)".into());
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.info.removed.len(), 1);
+        assert_eq!(told.info.kept.len(), 1, "the real keep stays");
     }
 
     #[test]

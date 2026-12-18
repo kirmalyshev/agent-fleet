@@ -546,50 +546,83 @@ struct Candidacy {
     floor: bool,
 }
 
-/// One recipient's share of the dead-tree sweep: its lines, and the keys that mark its kept
-/// ones told once sent.
+/// One recipient's share of the dead-tree sweep: its lines, the keys that mark its kept
+/// ones told once sent, and its unreadable-path keeps as asks (`select_told`, #456).
 #[derive(Debug, Default)]
 pub(super) struct DeadShare {
-    pub(super) report: crate::sweep::Report,
+    /// Every removal and keep, for `sweep-last.json` and an ask's answer.
+    pub(super) full: crate::sweep::Report,
+    /// The tell's share after `select_told`: quiet and small keeps out, at most three items.
+    pub(super) info: crate::sweep::Report,
     pub(super) told: Vec<String>,
+    pub(super) asks: Vec<(String, String)>,
 }
 
-/// The dead-tree report per lead (#456), less what `told` already holds: the coordinator's share
-/// (trees with no lead) joins the host-wide report, each other lead's non-empty share is its own
-/// `INFO`.
+/// The dead-tree report per lead (#456), through `select_told`: a live holder's and a
+/// small keep never enter it, an unreadable-path keep leaves as one ask, and nothing is
+/// repeated. The coordinator's share (trees with no lead) joins the host-wide report;
+/// each other lead's selected share is its own tell, while every full share stays in
+/// the report kept on disk.
+pub(super) struct DeadSplit {
+    pub(super) own: DeadShare,
+    pub(super) leads: Vec<(String, DeadShare)>,
+    /// Every lead-owned share, whether its tell has anything to say: the stored report
+    /// loses no line, though the coordinator hears only its own share.
+    pub(super) lead_full: crate::sweep::Report,
+}
+
 pub(super) fn split_dead(
     by_lead: BTreeMap<String, crate::sweep::Report>,
     told: &HashSet<String>,
-) -> (DeadShare, Vec<(String, DeadShare)>) {
-    let key = |p: &str, w: &str| format!("dead-tree {p} {w}");
-    let mut own = DeadShare::default();
-    let mut leads = Vec::new();
-    for (lead, mut report) in by_lead {
-        report.kept.retain(|(p, _, w)| !told.contains(&key(p, w)));
-        let keys = report.kept.iter().map(|(p, _, w)| key(p, w)).collect();
+) -> DeadSplit {
+    let mut out = DeadSplit {
+        own: DeadShare::default(),
+        leads: Vec::new(),
+        lead_full: crate::sweep::Report::default(),
+    };
+    for (lead, report) in by_lead {
+        let t = crate::sweep::select_told(&report, told);
+        let share = DeadShare {
+            full: report,
+            info: t.info,
+            told: t.keys,
+            asks: t.asks,
+        };
         if lead == crate::event::COORDINATOR {
-            own = DeadShare { report, told: keys };
-        } else if !report.empty() {
-            leads.push((lead, DeadShare { report, told: keys }));
+            out.own = share;
+        } else {
+            out.lead_full.absorb(share.full.clone());
+            if !share.info.empty() || !share.asks.is_empty() {
+                out.leads.push((lead, share));
+            }
         }
     }
-    (own, leads)
+    out
 }
 
-/// Each lead's dead-tree share as its own `INFO` through `send(lead, text)`; the told keys of
-/// the shares that went out, so a lead whose tell failed hears its kept trees next time.
+/// Each lead's dead-tree share: its unreadable-path keeps as one `BLOCKED` ask apiece,
+/// then its non-empty report as an `INFO`, through `send(lead, kind, text)`; the told
+/// keys of what went out, so a lead whose tell failed hears its kept trees next time.
 pub(super) async fn tell_leads<F, Fut>(
     leads: Vec<(String, DeadShare)>,
     why: &str,
     mut send: F,
 ) -> Vec<String>
 where
-    F: FnMut(String, String) -> Fut,
+    F: FnMut(String, String, String) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     let mut told = Vec::new();
     for (lead, d) in leads {
-        if send(lead, d.report.text(why)).await {
+        for (key, ask) in &d.asks {
+            if send(lead.clone(), "BLOCKED".into(), ask.clone()).await {
+                told.push(key.clone());
+            }
+        }
+        if !d.info.empty()
+            && d.info.info_worthy()
+            && send(lead, "INFO".into(), d.info.notice(why)).await
+        {
             told.extend(d.told);
         }
     }
@@ -968,7 +1001,7 @@ impl Host {
             {
                 why = format!("{why}; its work is in {notes}");
             }
-            rep.kept.push((t.into(), 0, why));
+            rep.kept.push((t.into(), crate::tmpdir::size(tree), why));
         };
         let tip = crate::worktree::git(tree, &["rev-parse", "HEAD"]);
         let ahead =
@@ -1671,7 +1704,11 @@ impl Host {
                 .iter()
                 .any(|(a, s)| a != agent && live.contains(a) && s.contains(p))
             {
-                rep.kept.push((t, 0, "a live agent uses it too".into()));
+                rep.kept.push((
+                    t,
+                    crate::tmpdir::size(&tree),
+                    "a live agent uses it too".into(),
+                ));
                 continue;
             }
             if spawned.contains(&t) {
@@ -1690,7 +1727,7 @@ impl Host {
                 } else {
                     "unproven: outside the scratch roots and unmarked"
                 };
-                rep.kept.push((t, 0, why.into()));
+                rep.kept.push((t, crate::tmpdir::size(&tree), why.into()));
                 continue;
             }
             let born = crate::sweep::made_at(&t).map(chrono::DateTime::<chrono::Utc>::from);
@@ -2917,10 +2954,17 @@ mod tests {
     #[test]
     fn the_dead_tree_report_is_split_per_lead() {
         let report = |removed: &[&str], kept: &[&str]| crate::sweep::Report {
+            freed: 200_000_000,
             removed: removed.iter().map(|r| r.to_string()).collect(),
             kept: kept
                 .iter()
-                .map(|k| (k.to_string(), 0, "w".to_string()))
+                .map(|k| {
+                    (
+                        k.to_string(),
+                        crate::sweep::KEPT_TELL_FLOOR + 1,
+                        "w".to_string(),
+                    )
+                })
                 .collect(),
             ..Default::default()
         };
@@ -2929,10 +2973,11 @@ mod tests {
             ("agent:h/s/l1".to_string(), report(&["/w/a"], &["/w/ak"])),
             ("agent:h/s/l2".to_string(), report(&[], &["/w/told"])),
         ]);
-        let told = HashSet::from(["dead-tree /w/told w".to_string()]);
-        let (own, leads) = split_dead(by_lead, &told);
-        assert_eq!(own.report.removed, ["/w/c"]);
-        assert_eq!(own.told, ["dead-tree /w/ck w"]);
+        let told = HashSet::from(["kept /w/told w".to_string()]);
+        let split = split_dead(by_lead, &told);
+        let (own, leads) = (split.own, split.leads);
+        assert_eq!(own.full.removed, ["/w/c"]);
+        assert_eq!(own.told, ["kept /w/ck w"]);
         assert_eq!(
             leads.len(),
             1,
@@ -2940,8 +2985,42 @@ mod tests {
         );
         let (lead, d) = &leads[0];
         assert_eq!(lead, "agent:h/s/l1");
-        assert_eq!(d.report.removed, ["/w/a"]);
-        assert_eq!(d.told, ["dead-tree /w/ak w"]);
+        assert_eq!(d.info.removed, ["/w/a"]);
+        assert_eq!(d.told, ["kept /w/ak w"]);
+        assert_eq!(
+            split.lead_full.removed,
+            ["/w/a"],
+            "the stored report keeps it"
+        );
+        assert!(
+            !split.lead_full.removed.contains(&"/w/c".to_string()),
+            "the coordinator's own share is already in the host report"
+        );
+    }
+
+    /// #456: selection shapes only the tell; the full share keeps every line for
+    /// `sweep-last.json` and an ask's answer.
+    #[test]
+    fn the_dead_tree_full_share_keeps_what_its_info_filters() {
+        let report = crate::sweep::Report {
+            kept: vec![
+                ("/w/live".into(), 0, "in use".into()),
+                ("/w/small".into(), 5, "dirty".into()),
+                (
+                    "/w/db".into(),
+                    0,
+                    "unproven: unreadable /w/db/data (owner uid 999): Permission denied".into(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let by_lead = BTreeMap::from([(crate::event::COORDINATOR.to_string(), report)]);
+        let split = split_dead(by_lead, &HashSet::new());
+        let (own, leads) = (split.own, split.leads);
+        assert!(leads.is_empty());
+        assert_eq!(own.full.kept.len(), 3, "the report on disk loses nothing");
+        assert!(own.info.kept.is_empty(), "the tell carries none of them");
+        assert_eq!(own.asks.len(), 1, "the unreadable keep is its ask");
     }
 
     /// #476: each lead's share goes out as its own tell, and only a share whose tell went out
@@ -2949,20 +3028,27 @@ mod tests {
     #[tokio::test]
     async fn only_a_dead_tree_share_that_was_sent_counts_as_told() {
         let share = |kept: &str| DeadShare {
-            report: crate::sweep::Report {
-                kept: vec![(kept.to_string(), 0, "w".to_string())],
+            full: crate::sweep::Report::default(),
+            info: crate::sweep::Report {
+                freed: 200_000_000,
+                kept: vec![(
+                    kept.to_string(),
+                    crate::sweep::KEPT_TELL_FLOOR + 1,
+                    "w".to_string(),
+                )],
                 ..Default::default()
             },
-            told: vec![format!("dead-tree {kept} w")],
+            told: vec![format!("kept {kept} w")],
+            asks: Vec::new(),
         };
         let leads = vec![
             ("agent:h/s/l1".to_string(), share("/w/a")),
             ("agent:h/s/l2".to_string(), share("/w/b")),
         ];
         let sent = std::cell::RefCell::new(Vec::new());
-        let told = tell_leads(leads, "sweep", |lead, text| {
+        let told = tell_leads(leads, "sweep", |lead, kind, text| {
             let ok = lead != "agent:h/s/l2";
-            sent.borrow_mut().push((lead, text));
+            sent.borrow_mut().push((lead, kind, text));
             async move { ok }
         })
         .await;
@@ -2970,15 +3056,45 @@ mod tests {
         assert_eq!(sent.len(), 2, "one tell per lead");
         assert_eq!(sent[0].0, "agent:h/s/l1");
         assert!(
-            sent[0].1.contains("/w/a") && !sent[0].1.contains("/w/b"),
+            sent[0].2.contains("/w/a") && !sent[0].2.contains("/w/b"),
             "{sent:?}"
         );
-        assert!(sent[1].1.contains("/w/b"), "{sent:?}");
-        assert_eq!(
-            told,
-            ["dead-tree /w/a w"],
-            "l2's tell failed: told again later"
-        );
+        assert!(sent[1].2.contains("/w/b"), "{sent:?}");
+        assert_eq!(told, ["kept /w/a w"], "l2's tell failed: told again later");
+    }
+
+    /// #456: a share that freed 0.0 GB sends no INFO to its lead; an unreadable-path
+    /// keep still leaves as its one BLOCKED ask.
+    #[tokio::test]
+    async fn a_zero_freed_dead_share_sends_no_info_but_its_unreadable_ask() {
+        let share = DeadShare {
+            full: crate::sweep::Report::default(),
+            info: crate::sweep::Report {
+                kept: vec![(
+                    "/w/big".into(),
+                    crate::sweep::KEPT_TELL_FLOOR + 1,
+                    "dirty".into(),
+                )],
+                ..Default::default()
+            },
+            told: vec!["kept /w/big dirty".into()],
+            asks: vec![("kept /w/db unreadable".into(), "fix /w/db".into())],
+        };
+        let sent = std::cell::RefCell::new(Vec::new());
+        let told = tell_leads(
+            vec![("agent:h/s/l1".into(), share)],
+            "sweep",
+            |lead, kind, text| {
+                sent.borrow_mut().push((lead, kind, text));
+                async move { true }
+            },
+        )
+        .await;
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 1, "the ask alone goes out: {sent:?}");
+        assert_eq!(sent[0].1, "BLOCKED");
+        assert_eq!(sent[0].2, "fix /w/db");
+        assert_eq!(told, ["kept /w/db unreadable"]);
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree

@@ -431,7 +431,7 @@ struct SweepJob {
 struct SweepDone {
     /// Per reaped agent, the trees still kept.
     reaped: Vec<(String, BTreeSet<String>)>,
-    /// `<agent> <path>` keys of BLOCKED tells that were sent.
+    /// Keys of kept lines and asks whose tells were sent.
     told: Vec<String>,
     /// The orphan and target-cache sweep's report, kept in `sweep-last.json`.
     report: Option<String>,
@@ -827,15 +827,32 @@ impl Host {
                 agent.clone(),
                 rep.kept.iter().map(|(p, ..)| p.clone()).collect(),
             ));
+            let key = |p: &str, w: &str| format!("kept {p} {w}");
             let fresh: Vec<_> = rep
                 .kept
                 .iter()
-                .filter(|(p, ..)| !job.told.contains(&format!("{agent} {p}")))
+                .filter(|(p, _, w)| !crate::sweep::quiet_keep(w) && !job.told.contains(&key(p, w)))
                 .collect();
             let news = !fresh.is_empty() || !rep.removed.is_empty();
             if !fresh.is_empty() {
                 let mut lines = Vec::new();
+                let mut keys = Vec::new();
                 for (p, _, w) in &fresh {
+                    if crate::sweep::unreadable_keep(w) {
+                        // The action that can work is the repo's hook or its owner, never
+                        // the same failing remove again (#456): one ask per tree.
+                        if self
+                            .tell(
+                                job.leads[agent].clone(),
+                                "BLOCKED",
+                                crate::sweep::unreadable_ask(p, w),
+                            )
+                            .await
+                        {
+                            done.told.push(key(p, w));
+                        }
+                        continue;
+                    }
                     let dir = PathBuf::from(p);
                     let b = tokio::task::spawn_blocking(move || crate::tmpdir::size(&dir))
                         .await
@@ -844,23 +861,24 @@ impl Host {
                         "{agent} left {p} ({:.1} GB): {w}; not removed",
                         b as f64 / 1e9
                     ));
+                    keys.push(key(p, w));
                 }
                 // Marked told only once sent: a lost tell is tried again next scan.
-                if self
-                    .tell(job.leads[agent].clone(), "BLOCKED", lines.join("\n"))
-                    .await
+                if !lines.is_empty()
+                    && self
+                        .tell(job.leads[agent].clone(), "BLOCKED", lines.join("\n"))
+                        .await
                 {
-                    done.told
-                        .extend(fresh.iter().map(|(p, ..)| format!("{agent} {p}")));
+                    done.told.extend(keys);
                 }
             }
-            if news {
+            if news && rep.info_worthy() {
                 // ponytail: a lost INFO is not retried; the removal is in the host log.
                 // The agent's own lead hears of its sweep, the coordinator only without one (#456).
                 self.tell(
                     job.leads[agent].clone(),
                     "INFO",
-                    rep.text(&format!("{agent} retired")),
+                    rep.notice(&format!("{agent} retired")),
                 )
                 .await;
             }
@@ -984,10 +1002,10 @@ impl Host {
                 )
                 .await;
             }
-            let mut fresh = Vec::new();
             rep.freed += trep.freed;
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
+            let mut dead_lead_full = crate::sweep::Report::default();
             // Dead agents' own worktrees the fleet made (#438): the same due sweep retires
             // each one proved safe, a `removed`/`kept` line apiece in this report — a kept
             // one once, like the target caches'. A broken `[sweep]` is said by the "target
@@ -1000,13 +1018,18 @@ impl Host {
                         let mut by_lead = BTreeMap::new();
                         self.retire_dead(&mut by_lead, &made, after, floor, &crate::retire::gh_prs)
                             .await;
-                        let (own, leads) = split_dead(by_lead, &job.told);
-                        fresh.extend(own.told);
-                        rep.freed += own.report.freed;
-                        rep.removed.extend(own.report.removed);
-                        rep.kept.extend(own.report.kept);
-                        done.told
-                            .extend(tell_leads(leads, why, |l, t| self.tell(l, "INFO", t)).await);
+                        let split = split_dead(by_lead, &job.told);
+                        rep.absorb(split.own.full);
+                        // Every lead's full lines stay in the stored report, though only
+                        // the coordinator's share shapes the coordinator's own notice.
+                        dead_lead_full = split.lead_full;
+                        done.told.extend(
+                            tell_leads(split.leads, why, |l, k, t| {
+                                let host = self;
+                                async move { host.tell(l, &k, t).await }
+                            })
+                            .await,
+                        );
                     }
                     Err(e) => rep.kept.push((
                         "dead worktrees".into(),
@@ -1053,8 +1076,7 @@ impl Host {
                 }
             }
             // The whole report goes to sweep-last.json (an empty one clearing the last) and to
-            // an ask's answer; the tell says each kept line once (#226: a sweep every few hours
-            // must not repeat them).
+            // an ask's answer; selection shapes the one-line INFO and its asks (#456).
             // Still under the floor with nothing regenerable left (#577): one decision card,
             // never a question per path; once a day per short filesystem.
             if floor {
@@ -1079,16 +1101,25 @@ impl Host {
                     }
                 }
             }
-            done.report = Some(rep.text(why));
-            let (tell, kept_keys) = rep.untold(&job.told);
-            fresh.extend(kept_keys);
-            if !tell.empty()
-                && tell.info_worthy()
+            let mut full = rep.clone();
+            full.absorb(dead_lead_full);
+            done.report = Some(full.text(why));
+            let t = crate::sweep::select_told(&rep, &job.told);
+            for (key, ask) in t.asks {
+                if self
+                    .tell(crate::event::COORDINATOR.into(), "BLOCKED", ask)
+                    .await
+                {
+                    done.told.push(key);
+                }
+            }
+            if !t.info.empty()
+                && t.info.info_worthy()
                 && self
-                    .tell(crate::event::COORDINATOR.into(), "INFO", tell.text(why))
+                    .tell(crate::event::COORDINATOR.into(), "INFO", t.info.notice(why))
                     .await
             {
-                done.told.extend(fresh);
+                done.told.extend(t.keys);
             }
         }
         if !job.asked.is_empty() {
@@ -1105,8 +1136,8 @@ impl Host {
     }
 
     /// The connected repos' own `[sweep] clean` commands (#430), on their own task so a long
-    /// one never holds the sweep job. Returns the `disk sweep` report text — the INFO tell —
-    /// for `sweep-last.json`; `None` when nothing ran.
+    /// one never holds the sweep job. Returns the full `disk sweep` report text for
+    /// `sweep-last.json`; `None` when nothing ran.
     async fn run_repo_cleans(
         &self,
         checkouts: Vec<(String, PathBuf)>,
@@ -1131,7 +1162,7 @@ impl Host {
         let text = rep.text(why);
         // ponytail: a lost INFO is not retried; the report lands in sweep-last.json anyway.
         if rep.info_worthy() {
-            self.tell(crate::event::COORDINATOR.into(), "INFO", text.clone())
+            self.tell(crate::event::COORDINATOR.into(), "INFO", rep.notice(why))
                 .await;
         }
         Some(text)
