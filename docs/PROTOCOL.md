@@ -761,6 +761,10 @@ would flush is never wrapped: that tell rings as itself (#456). A digest never n
 The digest's `closes` lists every tell it represents; the fold moves those tells to `digested`,
 only the digest is rung, and the coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
 set like a hand-over's, so a retry or second writer is the same event.
+A member's `msg.read` written while the tell still waited for the window can land after the
+digest folds (`digested` reads), so every member can end read without the digest ever read.
+Such a digest stands for nothing — it is spent — and never rings, first time or again, nor
+dead-letters (#456).
 
 A scheduler-run `agent-fleet coordinator tick` wakes the coordinator through an ordinary tell:
 the host actor writes `msg.sent` to `coordinator` with kind `TICK` and ref `coordinator.tick`
