@@ -1358,8 +1358,8 @@ spawn, or a spawn nobody answered or that never booted for an hour. A lead with 
 requested or booting, or one the log knows nothing of, is still addressed. An agent that reported
 `MERGED` after it last worked (or every task it owns ended) has a task that ended: the host asks the
 ordinary `retire.requested` itself (`rule: idle.task_ended`, #903), once per idle stretch — only the
-rule's own asks count, so a `retire` asked and refused by hand in the same stretch does not stop it
-(#913) — and with no timer — the same locked retire, which stops on uncommitted work and rings the lead, and once it
+rule's own asks count, so a `retire` asked and refused by hand in the same stretch does not stop it,
+while any ask still open does (#913) — and with no timer — the same locked retire, which stops on uncommitted work and rings the lead, and once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's

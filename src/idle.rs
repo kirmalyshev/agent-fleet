@@ -1125,26 +1125,37 @@ mod tests {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         merged(&mut s);
+        let manual = crate::retire_state::Retire::requested(
+            crate::event::RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/lead".into(),
+            "p".into(),
+            t0() + Duration::minutes(1),
+            None,
+        );
         s.retires.insert(
             "manual".into(),
-            crate::retire_state::Retire::requested(
-                crate::event::RetireRequested {
-                    agent: "agent:h/s/a".into(),
-                    host: "h".into(),
-                    decide: None,
-                    rule: None,
-                    replace_lead: None,
-                },
-                "agent:h/s/lead".into(),
-                "p".into(),
-                t0() + Duration::minutes(1),
-                None,
-            )
-            .answered(crate::event::RetireOutcome::Refused),
+            manual
+                .clone()
+                .answered(crate::event::RetireOutcome::Refused),
         );
         assert_eq!(
             acts(&s, 30, Config::default()),
             [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
+        // An open one is a live request, not a past ask: it still holds the rule.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        s.retires.insert("manual".into(), manual);
+        assert!(
+            acts(&s, 30, Config::default()).is_empty(),
+            "an open ask holds the rule and mutes the ring"
         );
     }
 
