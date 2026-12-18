@@ -50,7 +50,7 @@ pub const HELD_CAP: Duration = Duration::hours(8);
 
 /// The longest an unanswered lead tell is work waiting for the `task.ended` rule (#913):
 /// past it, with the pane idle and every task ended, whatever it asked is not coming.
-const STALE_TELL: Duration = Duration::hours(2);
+pub(crate) const STALE_TELL: Duration = Duration::hours(2);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Act {
@@ -73,15 +73,38 @@ pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
         .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since))
 }
 
+/// An open task assigned to the agent after this idle stretch began.
+fn assigned_in_stretch(s: &State, id: &str, a: &crate::state::Agent) -> bool {
+    s.tasks.values().any(|t| {
+        !t.state().is_terminal()
+            && t.owner() == Some(id)
+            && t.assigned_at().is_some_and(|at| at > a.stretch())
+    })
+}
+
 /// Whether work already waits on the agent in this idle stretch: a lead message it has not
 /// answered, or an open task assigned after the stretch began.
 pub(crate) fn waiting_work(s: &State, id: &str, a: &crate::state::Agent) -> bool {
-    told_unanswered(s, id, a)
-        || s.tasks.values().any(|t| {
-            !t.state().is_terminal()
-                && t.owner() == Some(id)
-                && t.assigned_at().is_some_and(|at| at > a.stretch())
-        })
+    told_unanswered(s, id, a) || assigned_in_stretch(s, id, a)
+}
+
+/// The `task.ended` rule's view of waiting work (#913), judged the same when the ask is
+/// decided (`due`) and when it is re-judged before it runs (`retire::serve::stale`). A
+/// task assigned in the stretch always counts; a lead's unanswered tell stops counting
+/// once left past `STALE_TELL` while the pane is idle and every task it owns ended.
+pub(crate) fn waiting_ended(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    now: DateTime<Utc>,
+) -> bool {
+    let stale_tell = matches!(a.state, AgentState::Idle | AgentState::Done)
+        && !s
+            .tasks
+            .values()
+            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
+        && s.told.get(id).is_some_and(|t| now - *t >= STALE_TELL);
+    (told_unanswered(s, id, a) && !stale_tell) || assigned_in_stretch(s, id, a)
 }
 
 /// What this host owes now, as `(agent, act)`. `cfg` gives an agent's config (its repo's
@@ -175,20 +198,22 @@ pub fn due(
         // task's PR (#903). A DONE alone is not enough either: agents send it for one step of
         // a job (#352). A tell from its lead since then is new work: nothing stands.
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
-        // Only the agent's own next report answers a tell, not its working again: the unfiltered
-        // last report (the agent's last `msg.sent`), else when it came up. #913: a tell is
-        // waiting work only for STALE_TELL — one left unanswered past it, on an idle pane with
-        // every task ended, is not coming due (the lead still gets the after-the-fact INFO).
-        let told =
-            told_unanswered(s, id, a) && s.told.get(id).is_some_and(|t| now - *t < STALE_TELL);
-        let finished = !told && !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
+        let finished = !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
         // #903: a task that ended is itself the retire ask, the way a recorded review is for
         // its reviewer above (#712) — once per idle stretch, with no timer and `auto_retire`
         // as the opt-out: the host's own retire decides on the tree's live state and refuses
-        // on work left behind. Work already waiting for it — a lead's tell still fresh, or a
-        // task assigned in this stretch — is the lead's or the operator's call first; under
-        // `finished` every task it owns is terminal, so the tell is all that can be waiting.
-        if finished && !is_lead && !leads_live && sp.is_some() && pane_idle && c.auto_retire {
+        // on work left behind. Work already waiting for it — a lead's unanswered tell still
+        // fresh, or a task assigned in this stretch — is the lead's or the operator's call
+        // first (#913: a tell stops counting past STALE_TELL; the lead still gets the
+        // after-the-fact INFO).
+        if finished
+            && !is_lead
+            && !leads_live
+            && sp.is_some()
+            && pane_idle
+            && c.auto_retire
+            && !waiting_ended(s, id, a, now)
+        {
             let asks: Vec<_> = s
                 .retires
                 .values()
