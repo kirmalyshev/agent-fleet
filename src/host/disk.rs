@@ -433,6 +433,17 @@ fn remember_told(sent: Vec<String>, done: &mut SweepDone, run_told: &mut HashSet
     run_told.extend(sent);
 }
 
+/// The report the host stores and the floor decision reads: the coordinator's share plus
+/// every lead's full share. The tell selection still uses only the coordinator's share.
+fn full_sweep_report(
+    rep: &crate::sweep::Report,
+    dead_lead_full: &crate::sweep::Report,
+) -> crate::sweep::Report {
+    let mut full = rep.clone();
+    full.absorb(dead_lead_full.clone());
+    full
+}
+
 /// What a sweep task found, applied by the next scan.
 #[derive(Default)]
 struct SweepDone {
@@ -1073,7 +1084,10 @@ impl Host {
                 }
             }
             // The whole report goes to sweep-last.json (an empty one clearing the last) and to
-            // an ask's answer; selection shapes the one-line INFO and its asks (#456).
+            // an ask's answer; selection shapes the one-line INFO and its asks (#456). The
+            // floor decision reads the same full report, so a lead-owned tree is never
+            // invisible to it.
+            let full = full_sweep_report(&rep, &dead_lead_full);
             // Still under the floor with nothing regenerable left (#577): one decision card,
             // never a question per path; once a day per short filesystem.
             if floor {
@@ -1082,7 +1096,7 @@ impl Host {
                     crate::sweep::floor_line(),
                     self.fs,
                 );
-                if let Some(card) = crate::sweep::floor_card(&still, &rep.kept) {
+                if let Some(card) = crate::sweep::floor_card(&still, &full.kept) {
                     let roots: Vec<&str> = still
                         .iter()
                         .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
@@ -1098,8 +1112,6 @@ impl Host {
                     }
                 }
             }
-            let mut full = rep.clone();
-            full.absorb(dead_lead_full);
             done.report = Some(full.text(why));
             let sent = crate::sweep::send_selected(&rep, why, &run_told, |kind, text| {
                 let host = self;
@@ -1250,6 +1262,28 @@ mod tests {
         assert!(
             done.report.is_none(),
             "no due sweep ran, so its stored report is not replaced"
+        );
+    }
+
+    #[test]
+    fn the_floor_card_reads_the_same_full_report_as_the_stored_sweep() {
+        let mut rep = crate::sweep::Report::default();
+        rep.kept.push((
+            "/w/coordinator".into(),
+            2_000_000_000,
+            "2 commits on no remote".into(),
+        ));
+        let mut lead_full = crate::sweep::Report::default();
+        lead_full
+            .kept
+            .push(("/w/lead-owned".into(), 3_000_000_000, "down only 4m".into()));
+        let full = full_sweep_report(&rep, &lead_full);
+        let card = crate::sweep::floor_card(&["/home: 1.2 GB free".into()], &full.kept)
+            .expect("kept trees make a decision card");
+        assert!(card.contains("/w/lead-owned"), "{card}");
+        assert!(
+            !card.contains("nothing the fleet tracks is left"),
+            "a lead-owned tree is still the fleet's leftover: {card}"
         );
     }
 
