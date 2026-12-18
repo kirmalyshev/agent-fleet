@@ -6,6 +6,7 @@ pub(crate) mod ctx;
 pub(crate) mod kill;
 pub(crate) mod merges;
 pub(crate) mod spawns;
+pub(crate) mod tasks;
 pub(crate) mod teardown;
 
 use crate::*;
