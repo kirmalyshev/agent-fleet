@@ -125,7 +125,9 @@ pub struct State {
     pub spawns: BTreeMap<String, Spawn>,
     /// Every `(host, worktree)` a `spawn.requested` was GIVEN: a borrowed tree is never the
     /// fleet's to remove (#903). Spawn records prune after a day; this set does not, so a
-    /// borrowed tree never becomes fleet-made once its record is gone.
+    /// borrowed tree never becomes fleet-made once its record is gone. Entries carry the
+    /// request's spelling plus, once an `ok` answer lands, the answer's canonical one —
+    /// a request written away from its host may name a symlink path.
     #[serde(default)]
     pub given: BTreeSet<(String, String)>,
     /// Answers whose request has not folded yet, by that request's id: replica order is not

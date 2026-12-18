@@ -618,6 +618,14 @@ impl State {
         {
             if d.ok {
                 self.spawned.insert(s.request.agent.clone());
+                // A borrowed tree's canonical spelling too: the request may carry a
+                // symlink path written away from its host, and the answer's worktree
+                // is the host's own canonical name for it (#903).
+                if s.request.worktree.is_some()
+                    && let Some(w) = d.worktree.clone()
+                {
+                    self.given.insert((s.request.host.clone(), w));
+                }
             }
             s.phase = terminal_answer(d.clone(), at);
             return true;

@@ -2716,24 +2716,24 @@ pub(crate) fn attributed(
                 && !given
                 && crate::spawn::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
                     let prefix = format!("{}#", slug.to_ascii_lowercase());
-                    // `gh` answers only when an ended PR sits on this head: a tree with
-                    // none, a detached HEAD's missing branch, or `gh` not answering
-                    // proves nothing (#903).
-                    let ended_at_head = s.prs.iter().any(|(k, p)| {
-                        k.starts_with(&prefix)
-                            && matches!(
-                                p,
-                                crate::pr_lifecycle::PrLifecycle::Ended(e)
-                                    if e.sha == w.state.head
-                            )
-                    });
-                    ended_at_head
-                        && match w.state.branch.as_deref() {
-                            Some(b) if !b.is_empty() => prs(&slug)
-                                .iter()
-                                .any(|pr| pr.tip == w.state.head && pr.branch == b),
-                            _ => false,
+                    // `gh` must name the very PR the log ended on this head — its number,
+                    // branch and tip. A tree with none, a detached HEAD's missing branch,
+                    // another PR's matching branch, or `gh` not answering proves
+                    // nothing (#903).
+                    let ended = s.prs.iter().find_map(|(k, p)| match p {
+                        crate::pr_lifecycle::PrLifecycle::Ended(e)
+                            if k.starts_with(&prefix) && e.sha == w.state.head =>
+                        {
+                            k[prefix.len()..].parse::<u64>().ok()
                         }
+                        _ => None,
+                    });
+                    match (ended, w.state.branch.as_deref()) {
+                        (Some(n), Some(b)) if !b.is_empty() => prs(&slug)
+                            .iter()
+                            .any(|pr| pr.number == n && pr.branch == b && pr.tip == w.state.head),
+                        _ => false,
+                    }
                 })
         })
         .cloned();
@@ -5629,6 +5629,24 @@ profile = "p"
             !attributed(&s, "h", &wt, &|_| vec![]).record.is_some(),
             "gh not answering is no proof"
         );
+        // The original hole as a single case: a detached tree with `gh` silent — two
+        // non-proofs do not add up to one.
+        let mut s = crate::state::State::default();
+        let mut detached = record(&wt, "feat", &head, true);
+        detached.state.branch = None;
+        s.worktrees.insert(key(&wt), detached);
+        s.prs.insert("o/r#7".into(), ended(&head, None));
+        assert!(
+            !attributed(&s, "h", &wt, &|_| vec![]).record.is_some(),
+            "a detached tree with gh silent proves nothing"
+        );
+        // An empty branch string is no branch to match either.
+        let mut s = crate::state::State::default();
+        let mut empty = record(&wt, "feat", &head, true);
+        empty.state.branch = Some(String::new());
+        s.worktrees.insert(key(&wt), empty);
+        s.prs.insert("o/r#7".into(), ended(&head, None));
+        assert!(!att(&s), "an empty branch is no proof");
         // The main checkout itself: the repo's own path is never a tree it made.
         let co = crate::scan::real(&f.co.to_string_lossy());
         let mut s = crate::state::State::default();
@@ -5855,6 +5873,71 @@ profile = "p"
             assert_eq!(*calls.lock().unwrap(), ["pane.close"], "{calls:?}");
             assert!(f.wt.exists(), "the operator's tree is left");
         }
+    }
+
+    /// #903 review: a borrowed reviewer — one spawned into its author's tree — retires
+    /// under a rule's ask with its pane closed even over the author's dirty tree: the
+    /// tree is the author's to answer for, and a dirty author tree mid-fix must not keep
+    /// the reviewer's pane up.
+    #[tokio::test]
+    async fn a_rule_driven_retire_closes_a_borrowed_reviewers_pane_over_a_dirty_author_tree() {
+        let f = fx();
+        let id = "agent:h/s/t-1-review";
+        let mut s = up_in(id, f.wt());
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "t-1-review", "agent": id, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "feat", "profile": "p", "brief": "x",
+            "why": "agent:h/s/t-1 READY o/r#1 at d34db33; has review = review",
+            "worktree": f.wt(),
+        }))
+        .unwrap();
+        let sp = crate::state::Spawn::requested(
+            req,
+            // `serve` writes a reviewer spawn as its host (#383): `borrowed` reads that.
+            "host:h".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
+                agent: id.into(),
+                ok: true,
+                pane: Some("p1".into()),
+                worktree: Some(f.wt().into()),
+                error: None,
+            }),
+            None,
+        );
+        assert!(
+            crate::review::borrowed(&s, &sp),
+            "the spawn reads borrowed for the test to mean anything"
+        );
+        s.spawns.insert("e1".into(), sp.clone());
+        // The author's tree holds uncommitted work — mid-review fixes, say.
+        f.dirty();
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&Here {
+            state: &s,
+            sp: &sp,
+            host: "h",
+            decide: None,
+            rule: true,
+            replace_lead: None,
+            machine: None,
+            cwd_checkout: None,
+            data_dir: f.co.parent().unwrap(),
+            sock: Some(sock),
+            recheck: None,
+        })
+        .await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(
+            d.text.contains("reviewed in its author's tree"),
+            "{}",
+            d.text
+        );
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"], "{calls:?}");
+        assert!(f.wt.exists(), "the author's tree is the author's");
     }
 
     /// #903 review: an agent with no spawn record and no fleet role only the fleet's own may

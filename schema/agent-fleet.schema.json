@@ -9428,7 +9428,7 @@
         },
         "given": {
           "default": [],
-          "description": "Every `(host, worktree)` a `spawn.requested` was GIVEN: a borrowed tree is never the\nfleet's to remove (#903). Spawn records prune after a day; this set does not, so a\nborrowed tree never becomes fleet-made once its record is gone.",
+          "description": "Every `(host, worktree)` a `spawn.requested` was GIVEN: a borrowed tree is never the\nfleet's to remove (#903). Spawn records prune after a day; this set does not, so a\nborrowed tree never becomes fleet-made once its record is gone. Entries carry the\nrequest's spelling plus, once an `ok` answer lands, the answer's canonical one —\na request written away from its host may name a symlink path.",
           "items": {
             "maxItems": 2,
             "minItems": 2,

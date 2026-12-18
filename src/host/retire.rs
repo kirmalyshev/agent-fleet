@@ -1447,6 +1447,18 @@ impl Host {
                 continue;
             }
             let marked = scan::marked_agent(&t);
+            // The marker answers only for this instance's own agents —
+            // `agent:<host>/<session>/`. Another instance's spawn on this machine, or a
+            // mark a reset log forgot, names an owner this log can never prove dead:
+            // the tree is never this sweep's (#903).
+            if marked.as_deref().is_some_and(|a| {
+                !a.starts_with(&crate::spawn::agent_prefix(
+                    &self.cfg.host,
+                    &self.cfg.session,
+                ))
+            }) {
+                continue;
+            }
             let (spawned, mut os) = owned.get(&t).cloned().unwrap_or_default();
             if let Some(a) = &marked
                 && !os.contains(a)
@@ -1534,12 +1546,22 @@ impl Host {
                 t @ crate::tree::Tree::Dead { .. } => t,
                 // With every owner proven dead or forgotten the records' own clock is the
                 // dead-since proof: the state machine's Orphaned step reads it off the
-                // `worktree.state` — else the marker's mtime is the bound (#903).
+                // `worktree.state` — else the marker's mtime is the bound — but never
+                // earlier than a known owner's own down: the tree was lived in until the
+                // latest of the two (#903).
                 crate::tree::Tree::Foreign if os.iter().all(&answered) => att
                     .record
                     .as_ref()
                     .map(|w| w.agentless_since())
                     .or(born)
+                    .into_iter()
+                    .chain(os.iter().filter_map(|o| {
+                        match crate::tree::tree_of(&state, std::slice::from_ref(o), now) {
+                            crate::tree::Tree::Dead { since } => Some(since),
+                            _ => None,
+                        }
+                    }))
+                    .max()
                     .and_then(|at| {
                         crate::tree::next(
                             &crate::tree::Tree::Foreign,
@@ -3373,15 +3395,15 @@ mod tests {
             .collect();
         let mut by_lead = BTreeMap::new();
         // `gh pr list` names each ended PR's head branch — `gh pr checkout` shape: the
-        // local branch is the PR's `headRefName` (#903).
+        // local branch is the PR's `headRefName`, and the PR its own number (#903).
         host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, &|_| {
-            [&wt1, &wt2, &wt3, &wt4, &wt5]
+            [(&wt1, 7), (&wt2, 8), (&wt3, 9), (&wt4, 10)]
                 .iter()
-                .map(|wt| crate::worktree::Pr {
+                .map(|(wt, n)| crate::worktree::Pr {
                     branch: "feat".into(),
                     state: "MERGED".into(),
                     tip: head(wt),
-                    number: 7,
+                    number: *n,
                 })
                 .collect()
         })
@@ -3435,6 +3457,237 @@ mod tests {
                 !wt5.exists() && rep.removed.iter().any(|l| l.contains("forgotten-wt")),
                 "a marked tree whose agent the log forgot is orphaned and swept: {rep:?}"
             );
+        }
+    }
+
+    /// #903 review: one tree's owners split between the forgotten (the marker's agent) and
+    /// the known-but-dead (a reviewer the tree was handed to). `tree_of` reads Foreign for
+    /// the mix, and the orphan clock must still wait for the latest known death: a minute
+    /// dead is not `dead_tree_after` dead, however old the records make the tree.
+    #[tokio::test]
+    async fn a_mixed_owner_tree_waits_for_the_latest_known_death() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let host_actor = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let put = |e: Envelope<Known>| {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        };
+        let (co, wt) = repo_tree(&root, "mixed");
+        let head = {
+            let out = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(&wt)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        for args in [
+            vec!["remote", "add", "origin", "https://github.com/o/r"],
+            vec!["update-ref", "refs/remotes/origin/feat", head.as_str()],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(&co)
+                .args(&args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        // The marked owner is forgotten — down and pruned; the reviewer the tree was
+        // given to came up 7 h ago and went down a minute ago.
+        let gd = scan::worktree_gitdir(&scan::real(&wt.to_string_lossy())).unwrap();
+        std::fs::write(gd.join(scan::SPAWN_MARK), "agent:h/s/old-1").unwrap();
+        let mut req = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnRequested(Box::new(crate::event::SpawnRequested {
+                name: "rev".into(),
+                agent: "agent:h/s/rev".into(),
+                host: "h".into(),
+                session: "s".into(),
+                repo: "o/r".into(),
+                issue: None,
+                branch: "feat".into(),
+                profile: "p".into(),
+                brief: "x".into(),
+                why: "t".into(),
+                level: None,
+                lead: None,
+                worktree: Some(wt.to_string_lossy().into_owned()),
+                in_place: false,
+                replaces: None,
+                handoff: None,
+                expect: None,
+            })),
+        );
+        let born = chrono::Utc::now() - chrono::Duration::hours(7);
+        req.ts = born;
+        let mut result = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(crate::event::SpawnResult {
+                agent: "agent:h/s/rev".into(),
+                ok: true,
+                pane: Some("w:9".into()),
+                worktree: Some(wt.to_string_lossy().into_owned()),
+                error: None,
+            }),
+        )
+        .re(&req.id);
+        result.ts = born;
+        put(req);
+        put(result);
+        let mut up = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/rev".into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Working,
+                pane: Some("w:9".into()),
+            }),
+        );
+        up.ts = born;
+        put(up);
+        let mut down = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: "agent:h/s/rev".into(),
+                reason: Some("done".into()),
+                session: None,
+            }),
+        );
+        down.ts = chrono::Utc::now() - chrono::Duration::minutes(1);
+        put(down);
+        let made: Vec<(PathBuf, String)> = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+        let mut by_lead = BTreeMap::new();
+        // 6 h dead_tree_after against a 7 h record: the known owner died a minute ago —
+        // the tree may not go yet.
+        host.retire_dead(
+            &mut by_lead,
+            &made,
+            Duration::from_secs(6 * 3600),
+            false,
+            &|_| vec![],
+        )
+        .await;
+        let kept: Vec<String> = by_lead
+            .values()
+            .flat_map(|r| r.kept.iter().map(|(_, _, w)| w.clone()))
+            .collect();
+        assert!(
+            wt.exists() && kept.iter().any(|w| w.contains("down only")),
+            "a minute dead is not the dwell: {kept:?}"
+        );
+        // The dwell over, the same mix still goes — forgotten and known-dead are both
+        // answered, and the orphan clock then reads the latest death.
+        host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, &|_| vec![])
+            .await;
+        let procs = scan::Procs::read();
+        let ambient = scan::open_in(&wt)
+            .await
+            .map(|p| p.unseen)
+            .unwrap_or_default();
+        if crate::sweep::unseen_after(&procs, &ambient, born) == 0 {
+            assert!(!wt.exists(), "the dwell over, the tree goes: {by_lead:?}");
+        }
+    }
+
+    /// #903 review: a spawn marker only answers for this instance — `agent:<host>/<session>/`.
+    /// Another session's marker on the same machine names an owner this log can never
+    /// prove dead: its tree is kept, while this session's forgotten marker still orphans.
+    #[tokio::test]
+    async fn another_sessions_marker_never_orphans_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let head = |wt: &Path| -> String {
+            let out = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(wt)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let mark = |wt: &Path, agent: &str| {
+            let gd = scan::worktree_gitdir(&scan::real(&wt.to_string_lossy())).unwrap();
+            std::fs::write(gd.join(scan::SPAWN_MARK), agent).unwrap();
+        };
+        let (co1, wt1) = repo_tree(&root, "foreign");
+        let (co2, wt2) = repo_tree(&root, "own");
+        for co in [&co1, &co2] {
+            let ok = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(co)
+                .args(["remote", "add", "origin", "https://github.com/o/r"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        let ok = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&co1)
+            .args(["update-ref", "refs/remotes/origin/feat", &head(&wt1)])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let ok = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&co2)
+            .args(["update-ref", "refs/remotes/origin/feat", &head(&wt2)])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        // wt1's marker names another session's agent; wt2's names this session's,
+        // forgotten by the log.
+        mark(&wt1, "agent:h/x/dv");
+        mark(&wt2, "agent:h/s/old-1");
+        let born2 = chrono::Utc::now();
+        let made: Vec<(PathBuf, String)> = [
+            (wt1.clone(), co1.to_string_lossy().into_owned()),
+            (wt2.clone(), co2.to_string_lossy().into_owned()),
+        ]
+        .into();
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, &|_| vec![])
+            .await;
+        let mut rep = crate::sweep::Report::default();
+        for r in by_lead.into_values() {
+            rep.removed.extend(r.removed);
+            rep.kept.extend(r.kept);
+        }
+        assert!(
+            wt1.exists() && rep.removed.iter().all(|l| !l.contains("foreign-wt")),
+            "another session's marker keeps its tree: {rep:?}"
+        );
+        let procs = scan::Procs::read();
+        let ambient = scan::open_in(&wt2)
+            .await
+            .map(|p| p.unseen)
+            .unwrap_or_default();
+        if crate::sweep::unseen_after(&procs, &ambient, born2) == 0 {
+            assert!(
+                !wt2.exists() && rep.removed.iter().any(|l| l.contains("own-wt")),
+                "this session's forgotten marker still orphans: {rep:?}"
+            );
+        } else {
+            assert!(wt2.exists(), "{rep:?}");
         }
     }
 

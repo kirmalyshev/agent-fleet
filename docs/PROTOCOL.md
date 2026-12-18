@@ -1506,8 +1506,13 @@ the host re-reads it each minute.
   failed first, so it stops refusing `retire --worktree`. A tree only the records prove
   (nobody the fleet can name an owner) retires on the record's own agentless clock instead,
   and a pane still up in it keeps it silently; a marked tree whose agent the log forgot
-  entirely — down and pruned — moves `Foreign` to `Dead` (`Orphaned`) on the marker's mtime
-  and goes under the same guards (#903); dirty work in a tree nobody owns is nobody's to
+  entirely — down and pruned — moves `Foreign` to `Dead` (`Orphaned`) and goes under the
+  same guards, the marker naming only this instance's own `agent:<host>/<session>/` agent —
+  another instance's mark is nobody's proof and its tree is never touched. The Orphaned
+  clock is the record's agentless-since, else the oldest claiming spawn's landing or the
+  marker's mtime — but with owners the log still knows, never earlier than the latest of
+  that and their own downs (#903); dirty
+  work in a tree nobody owns is nobody's to
   decide, so it stops and is reported with its work written out. The residual the record
   proof accepts, by owner decision: an operator's own herdr tree made with
   `gh pr checkout` of a fleet PR — on the PR's head branch, at the merged head, clean and
