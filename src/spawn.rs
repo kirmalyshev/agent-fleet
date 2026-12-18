@@ -3500,6 +3500,22 @@ profile = "devin"
         assert_eq!(s.retire_target("agent:h/s/a", "other"), None);
         assert_eq!(s.retire_target("agent:h/s/nobody", "h"), None);
     }
+    /// #638: a path string is not unique across hosts.
+    #[test]
+    fn retire_target_ignores_a_same_path_tree_on_another_host() {
+        let mut maker = req(None);
+        maker.host = "h1".into();
+        let mut other = req(Some("/w/a".into()));
+        other.host = "h2".into();
+        let s = state_with(vec![
+            answered(maker, "agent:h1/s/m", "/w/a", 0),
+            answered(other, "agent:h2/s/a", "/w/a", 1),
+        ]);
+        // h2's checkout was not made by the fleet: h1's maker proves nothing there
+        assert_eq!(s.retire_target("agent:h2/s/a", "h2"), None);
+        // and h2's agent holding the same string does not hold h1's tree
+        assert!(s.retire_target("agent:h1/s/m", "h1").is_some());
+    }
     #[test]
     fn retire_target_skips_a_tree_the_fleet_did_not_make() {
         // spawned into an existing directory (a main checkout, say): nobody here made it
