@@ -15,6 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
+pub(crate) use crate::agent_id::{agent_prefix, short};
 use crate::client::Refused;
 use crate::event::*;
 use crate::host::{Busy, Host, herdr_call};
@@ -124,10 +125,6 @@ pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
         (None, None) => Some(title_task_id(&r.repo, &r.name)),
         (None, Some(_)) => None,
     }
-}
-
-pub(crate) fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
 }
 
 /// Who hears about an agent's retire: its spawn's `lead`, else the agent that spawned it, else
@@ -1878,12 +1875,6 @@ pub(crate) fn reached_working(events: &[Event], agent: &str, since: DateTime<Utc
                 || matches!(&e.body,
                 Body::Known(Known::AgentSeen(u)) if u.agent == agent && u.state == AgentState::Working))
     })
-}
-
-/// The id prefix for this host agent's agents: `agent:<host>/<session>/`. Two `agent-fleet
-/// host` processes on one machine serve different sessions; only mine are mine.
-pub(crate) fn agent_prefix(host: &str, session: &str) -> String {
-    format!("agent:{host}/{session}/")
 }
 
 /// `agent`'s current incarnation has a replacement requested or successfully spawned. The

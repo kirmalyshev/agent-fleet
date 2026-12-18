@@ -1,6 +1,7 @@
 //! The context every command runs in: the parsed command line, the data directories, and the
 //! hub client and fleet state reads and writes built on them.
 
+pub(crate) use crate::agent_id::short;
 use crate::*;
 
 impl tui::Fleet for Ctx {
@@ -101,10 +102,6 @@ pub(crate) fn open_board(hub: &str, token: &str) -> Result<()> {
             "could not run {opener}; open {hub}/ yourself and paste the token from the token file"
         ),
     }
-}
-
-pub(crate) fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
 }
 
 pub(crate) fn host_name(cli: &Cli) -> String {

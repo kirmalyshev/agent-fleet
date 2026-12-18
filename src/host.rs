@@ -1,6 +1,7 @@
 //! `agent-fleet host`: one per machine and herdr session. Presence from herdr, disk health, a local replica of the log,
 //! and doorbell delivery into herdr agents (`host/delivery.rs`).
 
+pub(crate) use crate::agent_id::short;
 use crate::presence::older;
 use crate::tell::{Delivery, Key, Mail, Move, next_delivery};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2104,10 +2105,6 @@ fn gone_blockers(s: &State, host: &str, procs: &scan::Procs) -> Vec<(String, u32
             (raiser == host && gone).then(|| (id.clone(), pid))
         })
         .collect()
-}
-
-pub(crate) fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
 }
 
 /// The agy log `spawn` gives the program and `stuck::agy_logs` watches. One file per agent name

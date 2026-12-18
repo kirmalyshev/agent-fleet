@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::agent_id::short;
 use crate::doctor::{Finding, findings, worktree_of};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::state::{State, worktree_key};
@@ -196,10 +197,6 @@ fn home(p: &str) -> String {
         Ok(h) if !h.is_empty() => p.replace(&format!("{h}/"), "~/"),
         _ => p.to_string(),
     }
-}
-
-fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
 }
 
 fn state_name<T: serde::Serialize>(v: T) -> String {
