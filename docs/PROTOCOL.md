@@ -200,6 +200,12 @@ history readers may show, never a claim the sequencer protects.
 
 The sequencer and the fold use one transition table. A task exists from its `task.created`, or
 from the `task.assigned` that first sights it; a state or release write before either is refused.
+One issue is one task: the sequencer refuses a first-sighting `task.created` when another open
+task already tracks the same issue — proven by the record the url names, or the digit slug of a
+project exactly one connected repository names — since a second task would split the ownership,
+the blockers and the digest (#456). A pull request is never proof (serial review rounds share
+one by design), a terminal task is no bar, and the fold never refuses on it: an old log folds
+exactly as written.
 Dependency and handoff writes are not sightings either: they apply only to a task that exists.
 A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished` is an
 explicit reclaim and reopens it as `working`, except that a handoff takeover never reopens a
@@ -2642,7 +2648,10 @@ Required `unset_env` entries are then typed as one idempotent `unset` command en
 attempt-specific arithmetic confirmation whose expansion is valid only while those variables are
 unset. Bytes accepted by herdr are not enough: only the confirmation proves the scrubbed state,
 even if a terminal reply's semicolon split the typed command. On timeout the whole command is ctrl-c'd and retried, up to 5 tries.
-`env` entries follow as one `export` command, after the scrub and before the agent starts. Names
+`env` entries follow as one `export` command, after the scrub and before the agent starts. The
+spawn adds `AGENT_FLEET_PROJECT` naming the repository's project where the profile does not set
+one, so a bare `task add <issue>` in the pane lands next to the spawn's own task instead of
+splitting the issue into a second task under `default` (#456). Names
 obey the same variable-name rule; a name in both lists fails fleet.toml. Values are typed into the
 pane and stay visible there, so `env` is for paths and options, never secrets. Values are shell-quoted
 (NUL is impossible in any environment value and fails fleet.toml),

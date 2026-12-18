@@ -445,7 +445,8 @@ impl Hub {
             )));
         }
         // Assignment, release and every task-state write move through the same ownership table
-        // the fold uses: the sequencer refuses what the table does not list.
+        // the fold uses: the sequencer refuses what the table does not list, and a first
+        // sighting of a task another open task's issue already covers (#456).
         if let Some(why) = self.state.refuses_task_event(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }

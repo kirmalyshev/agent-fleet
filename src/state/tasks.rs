@@ -500,15 +500,7 @@ impl State {
         ) else {
             return false;
         };
-        let connected: BTreeMap<String, std::path::PathBuf> = self
-            .hosts
-            .values()
-            .flat_map(|h| {
-                h.repos
-                    .iter()
-                    .map(|r| (r.clone(), std::path::PathBuf::new()))
-            })
-            .collect();
+        let connected = self.connected_repos();
         crate::state::record_of(task, t.url.as_deref(), &connected)
             .is_some_and(|rec| h.repos.contains(&rec.repo))
     }
@@ -855,8 +847,62 @@ impl State {
     /// Why the sequencer refuses this task event, when it does. The fold uses the same table and
     /// drops the same move instead of re-deciding it differently; only sequencing is stricter
     /// about new takeovers that omit the attempt, so a pre-attempt log still folds as written.
+    /// Sequencing also refuses a duplicate opening (`refuses_duplicate_record`): a refusal the
+    /// fold never makes, so an old log — duplicates and all — folds exactly as written.
     pub fn refuses_task_event(&self, e: &Event) -> Option<String> {
+        if let Some(why) = self.refuses_duplicate_record(e) {
+            return Some(why);
+        }
         self.checked_task_move_mode(e, true)?.err()
+    }
+
+    /// The repositories every host reports, keyed for `record_of`.
+    fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
+        self.hosts
+            .values()
+            .flat_map(|h| {
+                h.repos
+                    .iter()
+                    .map(|r| (r.clone(), std::path::PathBuf::new()))
+            })
+            .collect()
+    }
+
+    /// #456: one issue is one task. A first-sighting `task.created` is refused when another
+    /// open task already tracks the same issue, proven by the record its url or its digit
+    /// slug names; a second task would split the ownership, the blockers and the digest, as
+    /// `task add` in the wrong project did for the issue's example. Only `task.created` is
+    /// checked: it is the deliberate opening act, where a bare assignment is how a spawn
+    /// claims the task its id already names. A pull request is never proof — serial review
+    /// rounds of one PR are several tasks by design — a terminal task is no bar, and without
+    /// proof (no url, no connected repository for the project) there is nothing to refuse on.
+    fn refuses_duplicate_record(&self, e: &Event) -> Option<String> {
+        let Body::Known(Known::TaskCreated(d)) = &e.body else {
+            return None;
+        };
+        let id = e.task.as_deref()?;
+        if self.tasks.contains_key(id) {
+            return None;
+        }
+        let connected = self.connected_repos();
+        let rec = record_of(id, d.url.as_deref(), &connected)?;
+        if rec.kind != RecordKind::Issue {
+            return None;
+        }
+        self.tasks.iter().find_map(|(other_id, t)| {
+            if other_id == id || t.state().is_terminal() {
+                return None;
+            }
+            let other = record_of(other_id, t.url.as_deref(), &connected)?;
+            (other.kind == RecordKind::Issue && other.repo == rec.repo && other.n == rec.n).then(
+                || {
+                    format!(
+                        "{other_id} already tracks {}#{}: one issue is one task — use {other_id}, or `task rm` it first",
+                        rec.repo, rec.n
+                    )
+                },
+            )
+        })
     }
 
     /// Open tasks with no live owner, leaving out a `submitted` task that has no owner: that
@@ -3405,5 +3451,134 @@ mod tests {
                 n: 7,
             })
         );
+    }
+
+    /// A `task.created` envelope for `task` from the generic writer.
+    fn created_ev(task: &str, url: Option<&str>) -> Envelope<Known> {
+        agent_ev(Known::TaskCreated(TaskCreated {
+            title: task.into(),
+            url: url.map(str::to_string),
+        }))
+        .task(task)
+    }
+
+    /// #456: one issue is one task. Opening a second task for a record an open task already
+    /// tracks — the proof its url or its digit slug carries — is refused at creation, so
+    /// `task add` in the wrong project cannot split one issue into two tasks. A closed task
+    /// is no bar: the work may start again. A pull request is never proof: serial review
+    /// rounds of one PR are several tasks by design.
+    #[test]
+    fn a_duplicate_issue_record_is_refused_at_creation() {
+        let url = "https://github.com/o/app/issues/7";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/app"]);
+        // The open task: the digit-slug one a spawn assigns, proven by the connected repo.
+        s.apply(&created_ev("task:app/7", None).into_event());
+        s.apply(
+            &assign_ev("agent:h/s/a", "agent:h/s/a")
+                .task("task:app/7")
+                .into_event(),
+        );
+
+        // The live-example duplicate: `task add` in the wrong project, the same issue url.
+        let dup = created_ev("task:default/7", Some(url)).into_event();
+        let why = s.refuses_task_event(&dup).unwrap_or_default();
+        assert!(
+            why.contains("task:app/7"),
+            "the refusal names the task that already tracks it: {why}"
+        );
+
+        // The other direction: the url-carrying task open first, the digit task second.
+        let mut s2 = State::default();
+        host_serves(&mut s2, "h", &["o/app"]);
+        s2.apply(&created_ev("task:default/7", Some(url)).into_event());
+        assert!(
+            s2.refuses_task_event(&created_ev("task:app/7", None).into_event())
+                .is_some(),
+            "the digit task duplicating a url-proven one is refused too"
+        );
+
+        // A closed task is no bar: the issue may be worked again.
+        let mut s3 = State::default();
+        host_serves(&mut s3, "h", &["o/app"]);
+        s3.apply(&created_ev("task:app/7", None).into_event());
+        s3.apply(
+            &assign_ev("agent:h/s/a", "agent:h/s/a")
+                .task("task:app/7")
+                .into_event(),
+        );
+        s3.apply(
+            &agent_ev(Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }))
+            .task("task:app/7")
+            .into_event(),
+        );
+        assert_eq!(
+            s3.refuses_task_event(&created_ev("task:default/7", Some(url)).into_event()),
+            None,
+            "a terminal task does not bar the record's next round"
+        );
+
+        // A pull request is never proof: serial review rounds share it by design.
+        let mut s4 = State::default();
+        s4.apply(
+            &created_ev("task:app/rv-7", Some("https://github.com/o/app/pull/7")).into_event(),
+        );
+        assert_eq!(
+            s4.refuses_task_event(
+                &created_ev("task:app/rv-7b", Some("https://github.com/o/app/pull/7")).into_event()
+            ),
+            None,
+            "the next review round of one pull request is not a duplicate"
+        );
+
+        // No proof, no refusal: a digit task of an unconnected project with no url.
+        assert_eq!(
+            s.refuses_task_event(&created_ev("task:nowhere/7", None).into_event()),
+            None
+        );
+        // A different number or a different repository is different work.
+        assert_eq!(
+            s.refuses_task_event(
+                &created_ev("task:default/8", Some("https://github.com/o/app/issues/8"))
+                    .into_event()
+            ),
+            None
+        );
+        assert_eq!(
+            s.refuses_task_event(
+                &created_ev(
+                    "task:default/7",
+                    Some("https://github.com/o/other/issues/7")
+                )
+                .into_event()
+            ),
+            None
+        );
+        // Not a first sighting: a `task.created` restating an existing task is no creation.
+        assert_eq!(
+            s.refuses_task_event(&created_ev("task:app/7", Some(url)).into_event()),
+            None,
+            "restating the same task is not opening a second one"
+        );
+    }
+
+    /// #456: the fold never refuses — the duplicate check is the sequencer's, so an old log
+    /// (or a rollback) folds exactly what was written, duplicates and all.
+    #[test]
+    fn the_fold_keeps_a_duplicate_pair_as_written() {
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/app"]);
+        for e in [
+            created_ev("task:app/7", None).into_event(),
+            created_ev("task:default/7", Some("https://github.com/o/app/issues/7")).into_event(),
+        ] {
+            // Applied one at a time, as the fold applies them, with the repository connected:
+            // the proof the sequencer would refuse on is present, and the fold still keeps both.
+            s.apply(&e);
+        }
+        assert!(s.tasks.contains_key("task:app/7"));
+        assert!(s.tasks.contains_key("task:default/7"));
     }
 }

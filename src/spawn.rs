@@ -978,6 +978,12 @@ async fn run_spawn(
         .context("env scrub")?;
     }
     prof.env.extend(pane_identity(&host.cfg.mux, &r.agent));
+    // `task add` in the pane lands in the repo's project by default, so a bare `task add
+    // <issue>` cannot split one issue into a second task under `default` (#456). A profile
+    // that sets its own project keeps it.
+    prof.env
+        .entry("AGENT_FLEET_PROJECT".to_string())
+        .or_insert_with(|| task_project(&r.repo).to_string());
     if !prof.env.is_empty() {
         let home = if cfg!(test) {
             crate::tmpdir::base()
@@ -4606,7 +4612,11 @@ profile = "devin"
                 ("worktree.create", vec![created(wt.to_str().unwrap())]),
                 (
                     "pane.send_input",
-                    vec![json!({"result": {}}), err("agent_pane_busy")],
+                    vec![
+                        json!({"result": {}}),
+                        json!({"result": {}}),
+                        err("agent_pane_busy"),
+                    ],
                 ),
             ],
         )
@@ -4910,6 +4920,8 @@ profile = "devin"
                 "pane.send_keys",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
@@ -5103,6 +5115,8 @@ profile = "devin"
                 "pane.send_keys",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
@@ -5157,6 +5171,8 @@ profile = "devin"
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_input",
@@ -5234,6 +5250,8 @@ profile = "devin"
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
@@ -9243,6 +9261,8 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
@@ -9270,16 +9290,21 @@ profile = "devin"
             "{}",
             texts[0]
         );
+        // texts[1] is the env export carrying AGENT_FLEET_PROJECT (#456); the scratch line
+        // follows it.
+        let tmpdir = texts
+            .iter()
+            .find(|l| l.contains("TMPDIR="))
+            .expect("the TMPDIR export line");
         for v in ["TMPDIR", "TMP", "TEMP"] {
             assert!(
-                texts[1].contains(&format!("{v}='"))
-                    && texts[1].contains(&format!(
+                tmpdir.contains(&format!("{v}='"))
+                    && tmpdir.contains(&format!(
                         "{}/s/s-7'",
                         crate::tmpdir::base().unwrap().display()
                     ))
-                    && !texts[1].contains(wt.to_str().unwrap()),
-                "{}",
-                texts[1]
+                    && !tmpdir.contains(wt.to_str().unwrap()),
+                "{tmpdir}"
             );
         }
         let start = got
@@ -9343,7 +9368,7 @@ profile = "devin"
             .collect();
         let export = lines
             .iter()
-            .find(|l| l.starts_with("export CLAUDE_CONFIG_DIR="))
+            .find(|l| l.starts_with("export ") && l.contains("CLAUDE_CONFIG_DIR="))
             .unwrap();
         let home = crate::tmpdir::base().unwrap();
         assert!(
@@ -9376,8 +9401,8 @@ profile = "devin"
                 .unwrap_or(usize::MAX)
         };
         assert!(
-            pos("unset SCRUB_ME") < pos("export CLAUDE_CONFIG_DIR=")
-                && pos("export CLAUDE_CONFIG_DIR=") < pos("mkdir -p "),
+            pos("unset SCRUB_ME") < pos("export AGENT_FLEET_PROJECT=")
+                && pos("export AGENT_FLEET_PROJECT=") < pos("mkdir -p "),
             "{lines:?}"
         );
         assert!(result(&host).unwrap().ok);
@@ -9418,7 +9443,11 @@ profile = "devin"
                     && p["text"]
                         .as_str()
                         .unwrap_or_default()
-                        .starts_with("export CLAUDE_CONFIG_DIR=")
+                        .starts_with("export ")
+                    && p["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("CLAUDE_CONFIG_DIR=")
             })
             .count();
         assert_eq!(exports, 5, "{got:?}");
@@ -9432,6 +9461,92 @@ profile = "devin"
                 .unwrap_or_default()
                 .contains("env export"),
             "{result:?}"
+        );
+    }
+
+    /// #456: the pane's `agent-fleet` defaults to the repository's project, so an agent's
+    /// bare `task add <issue>` lands next to the task its spawn already opened instead of
+    /// splitting the issue into a second task under `default`.
+    #[tokio::test]
+    async fn a_spawn_exports_the_repos_project_unless_the_profile_sets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        let lines: Vec<String> = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "pane.send_input")
+            .map(|(_, p)| p["text"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let export = lines
+            .iter()
+            .find(|l| l.starts_with("export "))
+            .unwrap_or_else(|| panic!("an export line ran: {lines:?}"));
+        assert!(
+            export.contains("AGENT_FLEET_PROJECT=r"),
+            "repo o/r's project: {export}"
+        );
+        assert!(result(&host).unwrap().ok);
+
+        // A profile that sets its own project keeps it.
+        let dir2 = tempfile::tempdir().unwrap();
+        let co2 = checkout(dir2.path());
+        let fleet = HOST_CFG.replace(
+            "unset_env = [\"SCRUB_ME\"]",
+            "unset_env = [\"SCRUB_ME\"]\nenv = { AGENT_FLEET_PROJECT = \"mine\" }",
+        );
+        std::fs::write(co2.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+        let wt2 = co2.join("wt");
+        std::fs::create_dir(&wt2).unwrap();
+        let (host2, stub2) = run(
+            dir2.path(),
+            &[("worktree.create", vec![created(wt2.to_str().unwrap())])],
+        )
+        .await;
+        let mut r2 = req(None);
+        r2.profile = "sonnet".into();
+        r2.name = "s-7".into();
+        r2.agent = "agent:h/s/s-7".into();
+        execute(
+            &host2,
+            "req1",
+            &spawn_of(r2),
+            &State::default(),
+            busy(&host2),
+        )
+        .await;
+        let lines2: Vec<String> = stub2
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "pane.send_input")
+            .map(|(_, p)| p["text"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let export2 = lines2
+            .iter()
+            .find(|l| l.starts_with("export "))
+            .unwrap_or_else(|| panic!("an export line ran: {lines2:?}"));
+        assert!(
+            export2.contains("AGENT_FLEET_PROJECT=mine")
+                && !export2.contains("AGENT_FLEET_PROJECT=r"),
+            "the profile's own project wins: {export2}"
         );
     }
 
