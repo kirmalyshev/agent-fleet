@@ -506,6 +506,26 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             }
         }
     }
+    // #456: only what held its dwell may wake — a state that settles inside it is noise the
+    // coordinator never hears. The continuity memory advances every tick, woken or quiet, or
+    // no change could ever age into its dwell.
+    let observed_path = tick::observed_path(&dir);
+    let mut continuity = match tick::read_observed(&observed_path) {
+        Ok(o) => o.unwrap_or_default(),
+        Err(e) => {
+            // A cache like the snapshot: a corrupt one must not silence every later wake.
+            eprintln!(
+                "agent-fleet: tick: ignoring the observations at {}: {e:#}",
+                observed_path.display()
+            );
+            tick::Continuity::default()
+        }
+    };
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    tick::damp(&mut snap, &before, &mut continuity, now_secs);
+    if !*dry_run {
+        tick::write_observed(&observed_path, &continuity)?;
+    }
     // The wake first: it never waits on the PR lookups and writes below.
     let woke = async {
         let changes = snap.diff(&before);

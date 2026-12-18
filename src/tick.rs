@@ -274,12 +274,12 @@ pub fn render_changes(changes: &[Change]) -> String {
 /// first: the diff is evidence for the wake, not a complete replacement for the coordinator's
 /// inspection, because later changes can fold into one already pending wake.
 pub fn wake_prompt(changes: &[Change], snap: &Snapshot) -> String {
+    // #456: the instruction is one line — the coordinator re-reads it on every wake, and the
+    // diff is a hint for inspection, not a replacement.
     let mut out = String::from(
-        "coordinator tick: state changed since the last snapshot\n\n\
-         Run `agent-fleet read` first, then inspect live state with `agent-fleet ps` and \
-         `agent-fleet doctor`: this diff is a hint, and a wake already pending may cover later \
-         changes too. Act on what needs you, write any replies, and end the turn if nothing does. \
-         Do not poll in a loop.\n\n\
+        "coordinator tick: state changed since the last snapshot. Run `agent-fleet read` first, \
+         then inspect with `agent-fleet ps` and `agent-fleet doctor`; act on what needs you and \
+         end the turn if nothing does.\n\n\
          Changed entries:\n",
     );
     out.push_str(&render_changes(changes));
@@ -336,6 +336,133 @@ pub fn write_snapshot(path: &Path, snap: &Snapshot) -> Result<()> {
             .context("restrict tick snapshot")?;
     }
     std::fs::rename(&tmp, path).context("replace coordinator tick snapshot")?;
+    Ok(())
+}
+
+/// The machine-local raw-observation file the damping below keeps, next to the snapshot.
+pub fn observed_path(dir: &Path) -> PathBuf {
+    dir.join("coordinator-tick-observed.json")
+}
+
+/// What the last tick observed of one key: the raw value (`None` is "absent") and since when
+/// it has held it without interruption, as unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedEntry {
+    pub value: Option<String>,
+    pub since: u64,
+}
+
+/// The raw observations of every watched key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Continuity {
+    pub entries: BTreeMap<String, ObservedEntry>,
+}
+
+/// How long a change must hold before it may wake the coordinator (#456). A probe watches the
+/// product surface — minutes matter there, and flap means the probe itself flaps — so one tick
+/// is enough; everything else is fleet state the root only backstops (the owner is rung first,
+/// the sweep acts itself), and the measured noise was pairs that settled within the hour.
+pub fn dwell_for(key: &str) -> std::time::Duration {
+    if key.starts_with("probe.") || key.starts_with("probes.") {
+        std::time::Duration::from_secs(300)
+    } else {
+        std::time::Duration::from_secs(1800)
+    }
+}
+
+/// #456: rewrite `snap` so a change younger than its dwell reads as the last reported value —
+/// the wake diff then carries only what held. `observed` is the raw continuity memory across
+/// ticks, updated in place; `before` is the last reported snapshot. A removal damps like an
+/// addition: a value absent since before the dwell leaves, one that flaps in and out never
+/// does. A key with no memory starts its dwell now — the first inventory of a new deployment
+/// is one dwell late, and nothing re-wakes across a binary update.
+/// Entries whose absence itself outlives the dwell are forgotten, so the file does not grow
+/// with every PR the fleet ever saw.
+pub fn damp(snap: &mut Snapshot, before: &Snapshot, observed: &mut Continuity, now: u64) {
+    let keys: std::collections::BTreeSet<String> = snap
+        .entries
+        .keys()
+        .chain(before.entries.keys())
+        .chain(observed.entries.keys())
+        .cloned()
+        .collect();
+    for key in keys {
+        let raw = snap.entries.get(&key).cloned();
+        let dwell = dwell_for(&key).as_secs();
+        let continuity = observed.entries.entry(key.clone()).or_insert_with(|| {
+            // No memory of this key: the dwell starts now. There is no first-run exception —
+            // the one inventory of a new deployment is simply one dwell late, and a binary
+            // update cannot wipe the memory into re-waking what it already reported.
+            ObservedEntry {
+                value: raw.clone(),
+                since: now,
+            }
+        });
+        if continuity.value != raw {
+            continuity.value = raw.clone();
+            continuity.since = now;
+        }
+        if now.saturating_sub(continuity.since) < dwell {
+            // Too young to report: the entry reads as the last reported snapshot did, so the
+            // diff carries nothing of it yet.
+            match before.entries.get(&key) {
+                Some(v) => {
+                    if snap.entries.get(&key) != Some(v) {
+                        snap.entries.insert(key.clone(), v.clone());
+                    }
+                }
+                None => {
+                    snap.entries.remove(&key);
+                }
+            }
+        }
+        // An absence that itself outlives the dwell is reported and done: forget it.
+        if continuity.value.is_none()
+            && !before.entries.contains_key(&key)
+            && !snap.entries.contains_key(&key)
+            && now.saturating_sub(continuity.since) >= dwell
+        {
+            observed.entries.remove(&key);
+        }
+    }
+}
+
+pub fn read_observed(path: &Path) -> Result<Option<Continuity>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .context("parse coordinator tick observations"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("read coordinator tick observations"),
+    }
+}
+
+/// The continuity file is rewritten each tick through the same temporary-file rename as the
+/// snapshot; it is a cache, so a losing race costs one tick's memory, never a wake.
+pub fn write_observed(path: &Path, observed: &Continuity) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("create coordinator tick state directory")?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    // It carries the same PR titles and host state as the snapshot: restrict it the same way.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).context("open temporary observations")?;
+    use std::io::Write;
+    f.write_all(&serde_json::to_vec_pretty(observed)?)
+        .context("write temporary observations")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .context("restrict observations")?;
+    }
+    std::fs::rename(&tmp, path).context("replace coordinator tick observations")?;
     Ok(())
 }
 
@@ -652,6 +779,185 @@ mod tests {
 
     fn at() -> DateTime<Utc> {
         "2026-12-04T12:00:00Z".parse().unwrap()
+    }
+
+    /// A snapshot with the one key/value pair.
+    fn kv(key: &str, value: &str) -> Snapshot {
+        Snapshot {
+            entries: BTreeMap::from([(key.to_string(), value.to_string())]),
+        }
+    }
+
+    /// #456: a change younger than its dwell is invisible to the wake diff; one that held
+    /// across it is carried; a flap never is. The coordinator is the backstop — the owner,
+    /// the sweep and the CHECKS ring all act first — so a state that settles inside half an
+    /// hour is not its to see at all.
+    #[test]
+    fn a_change_wakes_only_once_it_has_held_its_dwell() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let mut observed = Continuity::default();
+
+        // No memory yet: even the first report waits out its dwell, then stands.
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0);
+        assert_eq!(snap.diff(&before), vec![], "the first report waits too");
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0 + 1800);
+        assert_eq!(
+            snap.diff(&before),
+            vec![Change::Added {
+                key: "host.h".into(),
+                new: "pressure=disk".into(),
+            }],
+            "one dwell later it is reported"
+        );
+
+        // The wake fires; the snapshot written is now the baseline.
+        let before = snap.clone();
+        let t1 = t0 + 1800;
+
+        // Pressure lifts and returns inside half an hour: a flap the root never hears.
+        let mut snap2 = kv("host.h", "pressure=-");
+        damp(&mut snap2, &before, &mut observed, t1 + 600);
+        assert_eq!(
+            snap2.diff(&before),
+            vec![],
+            "the lift at ten minutes is too young to report"
+        );
+        let mut snap3 = kv("host.h", "pressure=disk");
+        damp(&mut snap3, &before, &mut observed, t1 + 1200);
+        assert_eq!(
+            snap3.diff(&before),
+            vec![],
+            "and the return restores the baseline: no wake either way"
+        );
+
+        // A lift that outlives its dwell is reported once.
+        let mut snap4 = kv("host.h", "pressure=-");
+        damp(&mut snap4, &before, &mut observed, t1 + 1500);
+        assert_eq!(
+            snap4.diff(&before),
+            vec![],
+            "still young at twenty-five minutes"
+        );
+        let mut snap5 = kv("host.h", "pressure=-");
+        damp(&mut snap5, &before, &mut observed, t1 + 1500 + 1800);
+        assert_eq!(
+            snap5.diff(&before),
+            vec![Change::Changed {
+                key: "host.h".into(),
+                old: "pressure=disk".into(),
+                new: "pressure=-".into(),
+            }],
+            "half an hour of the new value is the change"
+        );
+    }
+
+    /// #456: an addition and a removal damp alike: a PR that enters the snapshot and leaves
+    /// inside the dwell — picked up, merged, or the ownership scan flapping — never wakes the
+    /// coordinator, and a removal that outlives the dwell is reported once.
+    #[test]
+    fn an_in_and_out_pair_inside_the_dwell_never_wakes() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let key = "pr.o/r#7";
+        let v = "branch=b health=unowned title=t";
+
+        // Bootstrap with an empty snapshot, then the PR appears.
+        let mut observed = Continuity::default();
+        let mut snap0 = Snapshot::default();
+        damp(&mut snap0, &before, &mut observed, t0);
+        let before = snap0.clone();
+
+        let mut snap1 = kv(key, v);
+        damp(&mut snap1, &before, &mut observed, t0 + 60);
+        assert_eq!(
+            snap1.diff(&before),
+            vec![],
+            "the addition waits out its dwell"
+        );
+        // It leaves again twenty minutes in: the pair never reaches the coordinator.
+        let mut snap2 = Snapshot::default();
+        damp(&mut snap2, &before, &mut observed, t0 + 60 + 1200);
+        assert_eq!(
+            snap2.diff(&before),
+            vec![],
+            "gone again inside the dwell: silence"
+        );
+
+        // Appearing and staying half an hour is reported once; leaving for good is too.
+        let mut snap3 = kv(key, v);
+        damp(&mut snap3, &before, &mut observed, t0 + 60 + 1200 + 60);
+        let mut snap4 = kv(key, v);
+        damp(
+            &mut snap4,
+            &before,
+            &mut observed,
+            t0 + 60 + 1200 + 60 + 1800,
+        );
+        assert_eq!(
+            snap4.diff(&before),
+            vec![Change::Added {
+                key: key.into(),
+                new: v.into(),
+            }],
+            "half an hour present is news"
+        );
+        let before2 = snap4.clone();
+        let mut snap5 = Snapshot::default();
+        damp(
+            &mut snap5,
+            &before2,
+            &mut observed,
+            t0 + 60 + 1200 + 60 + 1800 + 60,
+        );
+        assert_eq!(
+            snap5.diff(&before2),
+            vec![],
+            "the removal waits out its dwell"
+        );
+        let mut snap6 = Snapshot::default();
+        damp(
+            &mut snap6,
+            &before2,
+            &mut observed,
+            t0 + 60 + 1200 + 60 + 1800 + 60 + 1800,
+        );
+        assert!(
+            matches!(snap6.diff(&before2).as_slice(), [Change::Removed { .. }]),
+            "half an hour gone is news once"
+        );
+    }
+
+    /// #456: a probe watches the product surface, where minutes matter: its dwell is one
+    /// tick, not half an hour — and a probe that flaps inside the tick still never wakes.
+    #[test]
+    fn a_probe_wakes_after_one_tick_not_half_an_hour() {
+        let t0 = 1_000_000u64;
+        let mut observed = Continuity::default();
+        let before = Snapshot::default();
+        let mut snap0 = Snapshot::default();
+        damp(&mut snap0, &before, &mut observed, t0);
+        let before = snap0.clone();
+
+        let mut snap1 = kv("probe.site", "down");
+        damp(&mut snap1, &before, &mut observed, t0 + 60);
+        assert_eq!(
+            snap1.diff(&before),
+            vec![],
+            "even a probe waits for its first tick"
+        );
+        let mut snap2 = kv("probe.site", "down");
+        damp(&mut snap2, &before, &mut observed, t0 + 360);
+        assert_eq!(
+            snap2.diff(&before),
+            vec![Change::Added {
+                key: "probe.site".into(),
+                new: "down".into(),
+            }],
+            "one tick of down is reported: the product surface cannot wait half an hour"
+        );
     }
 
     fn base_state() -> crate::state::State {
