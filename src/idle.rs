@@ -23,9 +23,9 @@ pub struct Config {
     /// Minutes an agent may sit not working before its lead is rung `IDLE`/`HELD`; rung again
     /// (`HELD` with unchanged text is never rung again, #456).
     pub stale_min: u64,
-    /// `false` opts the repo's agents out of the `task.ended` retire (#903); still parsed so
-    /// an old fleet.toml that set it loads, and `RETIRE_AFTER` is the stale bound of an ask
-    /// already open.
+    /// `true` opts the repo's agents in to the `task.ended` retire (#903), asked only once the
+    /// agent sat idle `stale_min`. Off by default: an agent is retired on a person's say, never
+    /// the fleet's own. `RETIRE_AFTER` is the stale bound of an ask already open.
     pub auto_retire: bool,
     /// Agents never rung or retired: a name, or the basename of the worktree they work in.
     pub exempt: Vec<String>,
@@ -35,7 +35,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             stale_min: 20,
-            auto_retire: true,
+            auto_retire: false,
             exempt: Vec::new(),
         }
     }
@@ -198,20 +198,25 @@ pub fn due(
         // task's PR (#903). A DONE alone is not enough either: agents send it for one step of
         // a job (#352). A tell from its lead since then is new work: nothing stands.
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
+        // Only the agent's own next report answers a tell, not its working again: the unfiltered
+        // last report (the agent's last `msg.sent`), else when it came up.
         let finished = !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
-        // #903: a task that ended is itself the retire ask, the way a recorded review is for
-        // its reviewer above (#712) — once per idle stretch, with no timer and `auto_retire`
-        // as the opt-out: the host's own retire decides on the tree's live state and refuses
-        // on work left behind. Work already waiting for it — a lead's unanswered tell still
-        // fresh, or a task assigned in this stretch — is the lead's or the operator's call
-        // first (#913: a tell stops counting past STALE_TELL; the lead still gets the
-        // after-the-fact INFO).
+        // ponytail: 0 would ring every tick; 1 min is the floor.
+        let stale = Duration::minutes(c.stale_min.clamp(1, 1_000_000) as i64);
+        // #903: with `auto_retire` opted in, a task that ended is the retire ask, the way a
+        // recorded review is for its reviewer above (#712) — once per idle stretch, and only
+        // after `stale_min` idle, so a pane someone just talked in is not taken. The host's own
+        // retire decides on the tree's live state and refuses on work left behind. Work already
+        // waiting for it — a lead's unanswered tell still fresh, or a task assigned in this
+        // stretch — is the lead's or the operator's call first (#913: a tell stops counting
+        // past STALE_TELL; the lead still gets the after-the-fact INFO).
         if finished
             && !is_lead
             && !leads_live
             && sp.is_some()
             && pane_idle
             && c.auto_retire
+            && idle >= stale
             && !waiting_ended(s, id, a, now)
         {
             let asks: Vec<_> = s
@@ -233,8 +238,6 @@ pub fn due(
                 continue;
             }
         }
-        // ponytail: 0 would ring every tick; 1 min is the floor.
-        let stale = Duration::minutes(c.stale_min.clamp(1, 1_000_000) as i64);
         let Some(to) = lead else { continue };
         if idle < stale {
             continue;
@@ -356,9 +359,9 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
     }
 }
 
-/// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); one whose task ended, or
-/// whose review was recorded, is asked to retire (#712, #903). The reducer marks each ring,
-/// so a restart does not ring twice.
+/// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); one whose task ended (in a
+/// repo that opted in with `auto_retire`), or whose review was recorded, is asked to retire
+/// (#712, #903). The reducer marks each ring, so a restart does not ring twice.
 pub(crate) async fn idle(host: &Host, state: &State) {
     let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
     let cfgs: BTreeMap<String, crate::idle::Config> = host
@@ -379,6 +382,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
         ..find_spawn(state, id)
             .and_then(|sp| cfgs.get(&sp.request.repo))
             .cloned()
+            // Fails closed: a repo whose fleet.toml did not load gets the default, no retire.
             .unwrap_or_default()
     };
     for (agent, act) in crate::idle::due(state, &host.cfg.host, Utc::now(), &cfg) {
@@ -1001,16 +1005,16 @@ mod tests {
         assert!(got.is_empty(), "the exempt reviewer was retired: {got:?}");
     }
 
-    /// #903: a task that ended (#785) is itself the retire ask, as a recorded review is for
-    /// its reviewer (#712) — once per idle stretch, with no `auto_retire` and no wait; the
-    /// retire's own guards stop on work left in the tree and ask.
+    /// #903: with `auto_retire` opted in, a task that ended (#785) is the retire ask, as a
+    /// recorded review is for its reviewer (#712) — once per idle stretch, after `stale_min`;
+    /// the retire's own guards stop on work left in the tree and ask.
     #[test]
     fn an_implementer_whose_task_ended_is_asked_to_retire() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         merged(&mut s);
         assert_eq!(
-            acts(&s, 1, Config::default()),
+            acts(&s, 20, opted_in()),
             [("agent:h/s/a".into(), Act::RetireEnded)]
         );
         // The same finish without a MERGED report: every task it owns ended.
@@ -1027,7 +1031,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            acts(&s, 1, Config::default()),
+            acts(&s, 20, opted_in()),
             [("agent:h/s/a".into(), Act::RetireEnded)]
         );
     }
@@ -1064,9 +1068,9 @@ mod tests {
             );
             outcome.map_or(r.clone(), |o| r.answered(o))
         };
-        let ended = |s: &State, mins| acts(s, mins, Config::default());
+        let ended = |s: &State, mins| acts(s, mins, opted_in());
         s.retires.insert("open".into(), ask(t0(), None));
-        assert!(ended(&s, 1).is_empty(), "an open ask is not repeated");
+        assert!(ended(&s, 30).is_empty(), "an open ask is not repeated");
         let mut s2 = s.clone();
         s2.retires.clear();
         s2.retires.insert(
@@ -1074,12 +1078,12 @@ mod tests {
             ask(t0(), Some(crate::event::RetireOutcome::Refused)),
         );
         assert!(
-            ended(&s2, 1).is_empty(),
+            !is_retire(&ended(&s2, 30)),
             "the same stretch is not asked twice"
         );
         s2.agents.get_mut("agent:h/s/a").unwrap().worked = Some(t0() + Duration::minutes(2));
         assert_eq!(
-            ended(&s2, 3),
+            ended(&s2, 30),
             [("agent:h/s/a".into(), Act::RetireEnded)],
             "work moved the stretch: the next one asks again"
         );
@@ -1110,7 +1114,7 @@ mod tests {
                     .insert("agent:h/s/a".into(), stretch + Duration::seconds(1));
             }
             assert!(
-                acts(&s, 30, Config::default())
+                acts(&s, 30, opted_in())
                     .iter()
                     .all(|(_, a)| *a != Act::RetireEnded),
                 "assign_task={assign_task}"
@@ -1145,7 +1149,7 @@ mod tests {
                 .answered(crate::event::RetireOutcome::Refused),
         );
         assert_eq!(
-            acts(&s, 30, Config::default()),
+            acts(&s, 30, opted_in()),
             [("agent:h/s/a".into(), Act::RetireEnded)]
         );
         // An open one is a live request, not a past ask: it still holds the rule.
@@ -1154,7 +1158,7 @@ mod tests {
         merged(&mut s);
         s.retires.insert("manual".into(), manual);
         assert!(
-            acts(&s, 30, Config::default()).is_empty(),
+            acts(&s, 30, opted_in()).is_empty(),
             "an open ask holds the rule and mutes the ring"
         );
     }
@@ -1190,20 +1194,16 @@ mod tests {
             s
         };
         assert!(
-            !is_retire(&acts(&with_tell(false, false), within, Config::default())),
+            !is_retire(&acts(&with_tell(false, false), within, opted_in())),
             "unanswered inside the bound still blocks"
         );
         assert_eq!(
-            acts(&with_tell(false, false), past, Config::default()),
+            acts(&with_tell(false, false), past, opted_in()),
             [("agent:h/s/a".into(), Act::RetireEnded)]
         );
         for (blocked, open_task) in [(true, false), (false, true)] {
             assert!(
-                !is_retire(&acts(
-                    &with_tell(blocked, open_task),
-                    past,
-                    Config::default()
-                )),
+                !is_retire(&acts(&with_tell(blocked, open_task), past, opted_in())),
                 "blocked={blocked} open_task={open_task}"
             );
         }
@@ -1211,9 +1211,9 @@ mod tests {
 
     /// #903: the report is not the job — a MERGED one with open work still owned, or with no
     /// task at all, is no finish; a pane a prompt waits on (Blocked) or the host could not
-    /// read (Unknown) is no pane a rule may close; and `auto_retire = false` is the opt-out.
+    /// read (Unknown) is no pane a rule may close; and `auto_retire = false`, the default, asks nothing.
     #[test]
-    fn a_task_ended_retire_needs_terminal_tasks_an_idle_pane_and_no_opt_out() {
+    fn a_task_ended_retire_needs_terminal_tasks_an_idle_pane_and_the_opt_in() {
         // A MERGED report with open work still owned: not finished.
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
@@ -1229,7 +1229,7 @@ mod tests {
             ),
         );
         assert!(
-            acts(&s, 30, Config::default())
+            acts(&s, 30, opted_in())
                 .iter()
                 .all(|(_, a)| *a != Act::RetireEnded),
             "a MERGED report with open work is no finish"
@@ -1247,7 +1247,7 @@ mod tests {
             },
         );
         assert!(
-            acts(&s, 30, Config::default())
+            acts(&s, 30, opted_in())
                 .iter()
                 .all(|(_, a)| *a != Act::RetireEnded),
             "a MERGED report alone is no finish"
@@ -1259,26 +1259,30 @@ mod tests {
             merged(&mut s);
             s.agents.get_mut("agent:h/s/a").unwrap().state = st;
             assert!(
-                acts(&s, 30, Config::default())
+                acts(&s, 30, opted_in())
                     .iter()
                     .all(|(_, a)| *a != Act::RetireEnded),
                 "{st:?}: no retire over a waiting or unread pane"
             );
         }
-        // `auto_retire = false` opts the repo's agents out of the ask; the default asks.
+        // `auto_retire = false`, the default, asks nothing; opted in, it asks.
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         merged(&mut s);
         let no = Config {
             auto_retire: false,
-            ..Config::default()
+            ..opted_in()
         };
         assert!(
             acts(&s, 30, no).iter().all(|(_, a)| *a != Act::RetireEnded),
-            "auto_retire = false is the opt-out"
+            "auto_retire = false asks nothing"
         );
         assert!(
-            is_retire(&acts(&s, 30, Config::default())),
+            !is_retire(&acts(&s, 30, Config::default())),
+            "the default is off"
+        );
+        assert!(
+            is_retire(&acts(&s, 30, opted_in())),
             "control: finished and idle, so asked"
         );
     }
@@ -1301,7 +1305,7 @@ mod tests {
             },
         );
         assert!(
-            acts(&s, 30, Config::default())
+            acts(&s, 30, opted_in())
                 .iter()
                 .all(|(_, a)| *a != Act::RetireEnded)
         );
@@ -1311,7 +1315,7 @@ mod tests {
         merged(&mut s);
         s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Working;
         assert!(
-            acts(&s, 30, Config::default())
+            acts(&s, 30, opted_in())
                 .iter()
                 .all(|(_, a)| *a != Act::RetireEnded)
         );
@@ -1325,7 +1329,7 @@ mod tests {
             merged(&mut s);
             s.roles.get_mut("agent:h/s/a").unwrap().level = level;
             assert!(
-                acts(&s, 30, Config::default())
+                acts(&s, 30, opted_in())
                     .iter()
                     .all(|(_, a)| *a != Act::RetireEnded)
             );
@@ -1346,7 +1350,7 @@ mod tests {
             },
         );
         assert!(
-            acts(&s, 30, Config::default())
+            acts(&s, 30, opted_in())
                 .iter()
                 .all(|(_, a)| *a != Act::RetireEnded)
         );
@@ -1356,7 +1360,7 @@ mod tests {
         merged(&mut s);
         let cfg = Config {
             exempt: vec!["a".into()],
-            ..Config::default()
+            ..opted_in()
         };
         assert!(acts(&s, 30, cfg).is_empty());
     }
@@ -1366,7 +1370,10 @@ mod tests {
     #[tokio::test]
     async fn a_task_ended_retire_request_names_its_rule_once_across_scans() {
         let dir = tempfile::tempdir().unwrap();
-        let _co = checkout(dir.path());
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
@@ -1398,6 +1405,38 @@ mod tests {
         assert_eq!(asks[0].rule.as_deref(), Some(crate::state::TASK_ENDED_RULE));
     }
 
+    /// Fail closed: a spawn repo whose fleet.toml does not load gets the default `[idle]`,
+    /// which asks no task.ended retire, whatever the broken file meant to opt in to.
+    #[tokio::test]
+    async fn an_unloadable_fleet_toml_never_asks_a_task_ended_retire() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        // An unknown key: the file no longer loads.
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nauto_retire = true\nbogus = 1\n"),
+        )
+        .unwrap();
+        assert!(load_in(&co, host.cfg.config_dir.as_deref()).is_err());
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        idle(&host, &s).await;
+        let asks = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(asks, 0);
+    }
+
     /// #712: another sha's recorded review is not the older reviewer's evidence.
     #[test]
     fn an_unrecorded_reviewer_of_an_older_sha_is_not_retired() {
@@ -1416,6 +1455,14 @@ mod tests {
             .filter(|(id, _)| *id == old)
             .collect();
         assert!(got.is_empty(), "the older reviewer never posted: {got:?}");
+    }
+
+    /// A repo that opted in to the task.ended retire.
+    fn opted_in() -> Config {
+        Config {
+            auto_retire: true,
+            ..Config::default()
+        }
     }
 
     fn acts(s: &State, mins: i64, c: Config) -> Vec<(String, Act)> {
@@ -1738,7 +1785,7 @@ mod tests {
 
     #[test]
     fn a_tell_from_the_lead_after_the_merged_cancels_the_retire() {
-        let on = Config::default();
+        let on = opted_in();
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         s.reports.insert(
@@ -1763,7 +1810,7 @@ mod tests {
         );
         s.told
             .insert("agent:h/s/a".into(), t0() - Duration::minutes(1));
-        assert_eq!(acts(&s, 10, on.clone())[0].1, Act::RetireEnded);
+        assert_eq!(acts(&s, 30, on.clone())[0].1, Act::RetireEnded);
         // told after it (new work): not finished, so no retire; the ring still quotes the MERGED
         s.told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(2));
@@ -1789,7 +1836,7 @@ mod tests {
 
     #[test]
     fn working_after_the_leads_tell_does_not_make_the_agent_finished_again() {
-        let on = Config::default();
+        let on = opted_in();
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         s.reports.insert(
@@ -1819,7 +1866,7 @@ mod tests {
 
     #[test]
     fn a_merged_after_the_leads_tell_answers_it() {
-        let on = Config::default();
+        let on = opted_in();
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         // worked, was told, then reported MERGED without being seen working again
@@ -1845,20 +1892,33 @@ mod tests {
                 t0(),
             ),
         );
-        assert_eq!(acts(&s, 10, on)[0].1, Act::RetireEnded);
+        assert_eq!(acts(&s, 30, on)[0].1, Act::RetireEnded);
     }
 
     #[test]
-    fn a_finished_agent_is_asked_to_retire_without_an_opt_in_or_a_wait() {
-        // #903: the task's end is the ask — no `auto_retire`, no `RETIRE_AFTER`.
+    fn a_finished_agent_is_asked_to_retire_only_when_opted_in_and_idle_stale_min() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         merged(&mut s);
-        assert_eq!(acts(&s, 1, Config::default())[0].1, Act::RetireEnded);
+        // Off by default: an agent is retired on a person's say, never the fleet's own.
+        for mins in [1, 20, 600] {
+            assert!(!is_retire(&acts(&s, mins, Config::default())), "{mins}");
+        }
+        // Opted in: not at the start of the idle stretch, only once it sat idle `stale_min`,
+        // so a pane someone just talked in is not taken.
+        assert!(!is_retire(&acts(&s, 1, opted_in())));
+        assert!(!is_retire(&acts(&s, 19, opted_in())));
+        assert_eq!(acts(&s, 20, opted_in())[0].1, Act::RetireEnded);
+        let five = Config {
+            stale_min: 5,
+            ..opted_in()
+        };
+        assert!(!is_retire(&acts(&s, 4, five.clone())));
+        assert_eq!(acts(&s, 5, five)[0].1, Act::RetireEnded);
         // It worked again after its tasks ended: still finished — the stretch moved, so the
         // ask is written for the new one and `stale` voids it on work newer than it (#903).
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(t0() + Duration::minutes(1));
-        assert_eq!(acts(&s, 30, Config::default())[0].1, Act::RetireEnded);
+        assert_eq!(acts(&s, 30, opted_in())[0].1, Act::RetireEnded);
     }
 
     #[test]
@@ -1881,19 +1941,19 @@ mod tests {
             },
         );
         // not retired; its lead is rung IDLE instead
-        let got = acts(&s, 30, Config::default());
+        let got = acts(&s, 30, opted_in());
         assert!(!is_retire(&got));
         assert!(matches!(&got[..], [(_, Act::Ring { kind: "IDLE", .. })]));
         // MERGED finishes it once the merged PR's own task is done with it (#903)
         s.tasks
             .insert("t1".into(), task(crate::event::TaskState::Completed));
         merged(&mut s);
-        assert_eq!(acts(&s, 10, Config::default())[0].1, Act::RetireEnded);
+        assert_eq!(acts(&s, 30, opted_in())[0].1, Act::RetireEnded);
         // so does every task it owns ending, with no report
         s.reports.clear();
         s.tasks
             .insert("t1".into(), task(crate::event::TaskState::Completed));
-        assert_eq!(acts(&s, 10, Config::default())[0].1, Act::RetireEnded);
+        assert_eq!(acts(&s, 30, opted_in())[0].1, Act::RetireEnded);
     }
 
     /// A merged PR means the task ended too: the report and the terminal task it was for
@@ -1934,12 +1994,9 @@ mod tests {
             let mut s = state();
             spawned(&mut s, "agent:h/s/a");
             merged(&mut s);
-            assert!(
-                is_retire(&acts(&s, 30, Config::default())),
-                "control: finished"
-            );
+            assert!(is_retire(&acts(&s, 30, opted_in())), "control: finished");
             s.roles.get_mut("agent:h/s/a").unwrap().level = level;
-            assert!(!is_retire(&acts(&s, 30, Config::default())), "{level:?}");
+            assert!(!is_retire(&acts(&s, 30, opted_in())), "{level:?}");
         }
     }
 
@@ -2052,11 +2109,7 @@ mod tests {
                 crate::event::TaskState::Completed,
                 "{level:?}"
             );
-            assert_eq!(
-                is_retire(&acts(&s, 30, Config::default())),
-                retired,
-                "{level:?}"
-            );
+            assert_eq!(is_retire(&acts(&s, 30, opted_in())), retired, "{level:?}");
         }
     }
 
@@ -2076,7 +2129,7 @@ mod tests {
                 t0(),
             ),
         );
-        assert!(!is_retire(&acts(&s, 600, Config::default())));
+        assert!(!is_retire(&acts(&s, 600, opted_in())));
     }
 
     #[test]
@@ -2090,10 +2143,10 @@ mod tests {
         let mut role = s.roles["agent:h/s/a"].clone();
         role.lead = Some("agent:h/s/a".into());
         s.roles.insert("agent:h/s/b".into(), role);
-        assert!(!is_retire(&acts(&s, 30, Config::default())));
+        assert!(!is_retire(&acts(&s, 30, opted_in())));
         // its report is down (the role stays): the lead may go
         s.agents.remove("agent:h/s/b");
-        assert!(is_retire(&acts(&s, 30, Config::default())));
+        assert!(is_retire(&acts(&s, 30, opted_in())));
     }
 
     #[test]
@@ -2210,7 +2263,7 @@ mod tests {
         spawned(&mut s, "agent:h/s/a");
         let task =
             |state| crate::state::task_for_test("p", "T", state, Some("agent:h/s/a".into()), t0());
-        let on = Config::default();
+        let on = opted_in();
         s.tasks
             .insert("t".into(), task(crate::event::TaskState::Working));
         assert!(
@@ -2305,7 +2358,7 @@ mod tests {
         );
         // idle -> done at +15: a.since moves past the retire, the refusal still stands
         s.agents.get_mut("agent:h/s/a").unwrap().since = t0() + Duration::minutes(15);
-        let on = Config::default();
+        let on = opted_in();
         assert!(!acts(&s, 40, on).iter().any(|(_, a)| *a == Act::RetireEnded));
     }
 
@@ -2359,7 +2412,7 @@ mod tests {
                 None,
             ),
         );
-        let on = Config::default();
+        let on = opted_in();
         assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::RetireEnded));
     }
 
@@ -2376,7 +2429,7 @@ mod tests {
                 since: t0(),
             },
         );
-        let on = Config::default();
+        let on = opted_in();
         let got = acts(&s, 12, on.clone());
         assert_eq!(got.len(), 1, "{got:?}");
         let Act::Ring { kind, text, .. } = &got[0].1 else {
@@ -2543,7 +2596,11 @@ mod tests {
         let co = checkout(dir.path());
         let toml = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml).unwrap();
-        std::fs::write(&toml, format!("{body}\n[idle]\nstale_min = 5\n")).unwrap();
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nstale_min = 5\nauto_retire = true\n"),
+        )
+        .unwrap();
         let (host, _stub) = run(dir.path(), &[]).await;
         let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
         let mut s = State::default();
@@ -2699,7 +2756,10 @@ mod tests {
     #[tokio::test]
     async fn a_finished_agent_with_a_background_shell_running_is_not_retired() {
         let dir = tempfile::tempdir().unwrap();
-        let _co = checkout(dir.path());
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
         let (host, _stub) = run(
             dir.path(),
             &[("agent.read", vec![claude_screen(SHELL_FOOTER); 4])],
@@ -2749,7 +2809,11 @@ mod tests {
         let co = checkout(dir.path());
         let toml = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml).unwrap();
-        std::fs::write(&toml, format!("{body}\n[idle]\nstale_min = 5\n")).unwrap();
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nstale_min = 5\nauto_retire = true\n"),
+        )
+        .unwrap();
         let (host, _stub) = run(dir.path(), &[]).await;
         let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
         let mut s = State::default();

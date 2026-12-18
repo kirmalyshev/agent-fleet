@@ -607,6 +607,7 @@ A tell's state, with the only moves the fold makes (any other event leaves it as
 | `sent` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`at`, `rings` 1) |
 | `sent` | any other `msg.delivered` | `dropped` |
 | `delivered` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`rings` + 1; 1 if rung to another agent) |
+| `delivered` | `msg.delivered` with `attempts` 0 and no `ack`, from the recipient's host of an `FYI` or of a quiet tell that is dead — expired, or tied by its ref to a terminal task (an expired quiet one also from the coordinator's host) | `dropped` |
 | `delivered` | the `agent.down` of the agent rung (not `gone from herdr`), or its `agent.cleared` | `delivered` (`rings` 0: no recipient has had one) |
 | `sent`, `delivered` | a `TELL-DIGEST` naming it | `digested` (`digest`) |
 | `sent`, `delivered`, `digested` | the recipient's `msg.read`, of it or of its digest | `read` (`by`, `at`) |
@@ -826,9 +827,19 @@ derived from the tell's id, so a retry or a second writer is the same event and 
 once. The coordinator redistributes it. A dead letter never expires itself and waits while no
 agent holds the role; the board counts them. The `FYI` kind alone is the exception for a gone
 recipient: its host writes `msg.delivered` with `attempts: 0` and no ack, which drops it without a
-`DEADLETTER` (only that host's drop counts, so an `FYI` to an agent whose host is gone stays
-queued); `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other kind keep the
-dead-letter fallback.
+`DEADLETTER`; `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other
+action kind keep the dead-letter fallback, whatever their reference. A quiet tell — a status
+report (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) or informational (`ACK`, `INFO`, `FYI`),
+nothing for anyone to act on — that is dead anyway never reaches the coordinator at all (#456):
+it is dropped through the same `msg.delivered` with `attempts: 0` and no ack, one log line a
+drop, never a ring. Dead is: expired; or tied by its reference to a task in a terminal state
+once it would otherwise relay (recipient gone, rerouted and unread, or a stale undelivered
+report), since the task it speaks of no longer exists to act on — the coordinator once got
+hundreds of them in one digest. The recipient's host writes the drop; the fold also takes the
+coordinator host's word for an expired one — the recipient's may be gone — and no other
+host's, though no host writes it yet: its writer ships once every hub folds this, and until
+then an expired quiet tell to a gone host's agent keeps the dead-letter fallback. A quiet
+tell in flight to a live reader is none of these: delivered, or digested, as before.
 
 Nothing is closed unrung either, with one exception (#456): a `MERGED` to the root coordinator
 whose `<owner/repo>#<n>` (ref first, then text) the log already ended with `merge.done`, and whose
@@ -838,7 +849,8 @@ ref and text hold nothing but that PR (`<owner/repo>#<n>` or `#<n>`), a sha and 
 `merge.done` is not rung again after it. Any other word (another `#n`, a follow-up) rings it as
 usual. Status reports (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) still
 undelivered 6 h after they were sent are not rung (they waited out a reconnect); each pass, the
-host that would hand them over writes them to the coordinator as **one** `DEADLETTER` digest, ref
+recipient's host writes them to the coordinator as **one** `DEADLETTER` digest — past 24 h they
+are the quiet drop above instead — ref
 `digest`, text `<n> status reports unread over 6 h:` and one line each (`- <age> ago <from> → <to>
 <TYPE> <ref>: <text>`), oldest first. The digest's `closes` lists every report it hands over, and
 that one event takes them all off their queues. Every hand-over's id is a ULID derived from the
@@ -1323,9 +1335,10 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 
 ## Idle agents
 
-A project's fleet.toml `[idle]` sets `stale_min` (default 20); `auto_retire` is still
-parsed, and `false` opts the repo's agents out of the `task.ended` retire — a task's end
-retires the implementer with no opt-in (#903). An agent not `working` for `stale_min` gets its lead one
+A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default
+`false`): `true` opts the repo's agents in to the `task.ended` retire (#903). Off, an agent is
+retired only on a person's or its lead's say. A spawn repo whose fleet.toml does not load gets the
+default, so no rule retire. An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
 comes again only after the agent works or changes state. While the agent is parked on a rate
@@ -1356,10 +1369,12 @@ coordinator. Notices from the watch use the same lookup. A lead
 is down or gone when it is not up and its latest incarnation ended: its `agent.down`, a failed
 spawn, or a spawn nobody answered or that never booted for an hour. A lead with a spawn
 requested or booting, or one the log knows nothing of, is still addressed. An agent that reported
-`MERGED` after it last worked (or every task it owns ended) has a task that ended: the host asks the
-ordinary `retire.requested` itself (`rule: idle.task_ended`, #903), once per idle stretch — only the
-rule's own asks count, so a `retire` asked and refused by hand in the same stretch does not stop it,
-while any ask still open does (#913) — and with no timer — the same locked retire, which stops on uncommitted work and rings the lead, and once it
+`MERGED` after it last worked (or every task it owns ended) has a task that ended: with
+`auto_retire = true` the host asks the ordinary `retire.requested` itself (`rule: idle.task_ended`,
+#903), once per idle stretch and only after the agent sat idle `stale_min` (never at the start of
+the stretch, so a pane someone just talked in is not taken) — only the rule's own asks count, so a
+`retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
+does (#913) — the same locked retire, which stops on uncommitted work and rings the lead, and once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
