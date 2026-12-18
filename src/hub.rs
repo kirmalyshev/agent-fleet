@@ -3871,6 +3871,28 @@ console.log("ok");
         }
     }
 
+    /// #856: a task's `url` becomes an href only for http(s); anything else renders as text.
+    #[test]
+    fn the_board_links_only_http_task_urls() {
+        assert_eq!(
+            super::BOARD.matches("webUrl(").count(),
+            3,
+            "the tree leaf, the kanban card and the tasks table all gate their link"
+        );
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+assert(webUrl("https://github.com/o/r/pull/1"), "https links");
+assert(webUrl("HTTP://example.com"), "http links, any case");
+for (const u of ["javascript:alert(1)", " javascript:alert(1)", "data:text/html,x", "//evil.example", "", null, undefined])
+  assert(!webUrl(u), "not a link: " + u);
+console.log("ok");
+"#;
+        let script = format!("{}\n{}", board_js_const("webUrl"), harness);
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
     /// #849: the click commits to the mode the label offers. While a slow or failing fetch
     /// leaves `dataPath` unchanged, a second click chooses that same target again rather than
     /// flipping back.
