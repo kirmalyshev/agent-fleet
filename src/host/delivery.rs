@@ -200,6 +200,12 @@ impl Host {
                 if dead.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
                     continue;
                 }
+                // A digest whose batched tells all moved on — read, as their acks written
+                // before the window closed land after it — stands for nothing: it never
+                // rings, first time or again (#456).
+                if view.state.digest_spent(id) {
+                    continue;
+                }
                 // Resolved per pass: a message to `coordinator` follows the role to its holder now.
                 let Some(to) = view.state.recipient(&msg.to) else {
                     continue;

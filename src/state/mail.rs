@@ -354,6 +354,15 @@ impl State {
             .collect()
     }
 
+    /// Whether the digest `id` stands for nothing anymore: no tell is batched in it. A
+    /// member's `msg.read` — written while the tell still waited for the digest window —
+    /// lands validly after the digest folds (`digested` reads), so every member can end
+    /// read without the wrapper ever read; its rings then are pure noise (#456). A digest
+    /// never lands with no member moved, so an empty batch means every member moved on.
+    pub fn digest_spent(&self, id: &str) -> bool {
+        self.mail.get(id).is_some_and(|m| m.msg.kind == TELL_DIGEST) && self.batched(id).is_empty()
+    }
+
     /// The last ring of the tell `id`, or of the digest standing for it.
     pub fn delivered_at(&self, id: &str) -> Option<DateTime<Utc>> {
         match self.mail.get(id)?.state() {
@@ -412,6 +421,8 @@ impl State {
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
             .filter(|(_, m)| m.msg.kind != DEADLETTER)
+            // A digest standing for nothing stays unrung and never dead-letters either (#456).
+            .filter(|(id, _)| !self.digest_spent(id))
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
                 // An undelivered stale report goes in the digest (`report_digest`) instead.
@@ -3229,6 +3240,59 @@ mod tests {
             s.outbox("agent:h/s/worker")
                 .iter()
                 .all(|(_, _, _, status)| *status == MailStatus::Read)
+        );
+    }
+
+    /// #456: a member read after it was digested — its `msg.read`, written while the tell
+    /// still waited for the digest window, lands after the digest folds — is a valid move
+    /// (`digested` reads). Every member read that way leaves the wrapper standing for nothing:
+    /// it is spent, and never rings again however its own ring state looks.
+    #[test]
+    fn a_digest_whose_members_are_all_read_is_spent() {
+        let now = Utc::now();
+        let root = "agent:h/s/root";
+        let mut s = digesting_state(now, "working");
+        for (id, text) in [("t1", "first"), ("t2", "second")] {
+            let (id, m) = relay(id, "agent:h/s/worker", "INFO", text, now);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        }
+        let digest = MsgSent {
+            to: COORDINATOR.into(),
+            kind: TELL_DIGEST.into(),
+            reference: "digest".into(),
+            text: "2 relayed tells".into(),
+            closes: vec!["t1".into(), "t2".into()],
+            group: None,
+        };
+        let mut sent = ev(ActorKind::Host, Known::MsgSent(digest)).into_event();
+        sent.id = "d1".into();
+        s.apply(&sent);
+        assert!(!s.digest_spent("d1"), "unread members hold it");
+        let read = |id: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: root.into(),
+                },
+                "p",
+                Known::MsgRead(MsgRead {}),
+            )
+            .re(id)
+            .into_event()
+        };
+        s.apply(&read("t1"));
+        assert_eq!(
+            s.mail_status("t1"),
+            Some(MailStatus::Read),
+            "digested reads"
+        );
+        assert!(!s.digest_spent("d1"), "one member still unread");
+        s.apply(&read("t2"));
+        assert!(s.digest_spent("d1"), "nothing left it stands for");
+        assert!(
+            s.dead_letters("h", now + chrono::Duration::hours(25))
+                .is_empty(),
+            "a spent digest never dead-letters"
         );
     }
 
