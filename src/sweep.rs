@@ -493,8 +493,8 @@ impl Report {
         self.short.extend(other.short);
     }
 
-    /// The sweep's one-line INFO (#456): the space freed, plus the kept items
-    /// `select_told` chose for it. The full report stays in `text` for
+    /// The sweep's one-line INFO (#456): the space freed, plus the kept items and
+    /// stable reasons `select_told` chose for it. The full report stays in `text` for
     /// `sweep-last.json` and sweep answers; the notice never grows a line per item.
     pub fn notice(&self, why: &str) -> String {
         let mut t = format!(
@@ -503,12 +503,16 @@ impl Report {
         );
         if !self.kept.is_empty() {
             t.push_str("; top items: ");
-            for (i, (p, b, _)) in self.kept.iter().take(3).enumerate() {
+            for (i, (p, b, w)) in self.kept.iter().take(3).enumerate() {
                 if i > 0 {
                     t.push_str(", ");
                 }
+                let reason = stable_reason(p, w)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let p = p.replace(['\n', '\r'], " ");
-                t.push_str(&format!("kept {p} ({:.1} GB)", *b as f64 / 1e9));
+                t.push_str(&format!("kept {p} ({:.1} GB): {reason}", *b as f64 / 1e9));
             }
         }
         t
@@ -544,8 +548,7 @@ impl Report {
 
 /// A plain kept line of at most this many bytes is never told (#456): it costs nothing,
 /// it is no decision, and a tree that matters grows past the floor into its first tell.
-/// Work at risk, an unreadable path, an operational problem and a stuck ownership state
-/// are never plain bytes.
+/// Work at risk, an unreadable path and an operational problem are never plain bytes.
 pub const KEPT_TELL_FLOOR: u64 = 100_000_000;
 
 /// Whether a keep reason is expected state rather than news: a live agent holds the
@@ -576,19 +579,6 @@ fn unique_work_keep(why: &str) -> bool {
         || core.starts_with("unproven: its PRs are unreadable")
         || (core.contains("commit") && core.contains("on no branch"))
         || (core.contains("commit") && core.contains("on no remote"))
-}
-
-/// Whether a keep reason is an ownership state that should have moved on: a claim with no
-/// answer, a boot that never finished, or a retire that still owns the tree. Rare enough that
-/// size is no reason to hide it.
-fn transition_keep(why: &str) -> bool {
-    let core = why.split("; its work is in ").next().unwrap_or(why);
-    matches!(
-        core,
-        "its spawn is claimed but unanswered"
-            | "its agent is booting or never came up"
-            | "a retire still owns it"
-    )
 }
 
 /// Whether a zero-size keep is really a sweep problem rather than a sized tree: a
@@ -716,11 +706,7 @@ pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
     for (p, b, w) in &rep.kept {
         let problem = problem_keep(p, w);
         if quiet_keep(w)
-            || (*b <= KEPT_TELL_FLOOR
-                && !unreadable_keep(w)
-                && !problem
-                && !unique_work_keep(w)
-                && !transition_keep(w))
+            || (*b <= KEPT_TELL_FLOOR && !unreadable_keep(w) && !problem && !unique_work_keep(w))
         {
             continue;
         }
@@ -2331,11 +2317,15 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, String)]) -> Option<St
     let mut t = format!(
         "DECIDE disk floor: still short after every regenerable thing was removed ({}). \
          What is left holds work that exists nowhere else, or is in use; raise ONE ask with \
-         these sizes:",
+         these sizes where measured:",
         short.join("; ")
     );
     for (p, b, w) in k {
-        t.push_str(&format!("\n{p} ({:.1} GB): {w}", *b as f64 / 1e9));
+        if *b == 0 {
+            t.push_str(&format!("\n{p} (size not measured): {w}"));
+        } else {
+            t.push_str(&format!("\n{p} ({:.1} GB): {w}", *b as f64 / 1e9));
+        }
     }
     Some(t)
 }
@@ -2900,7 +2890,10 @@ mod tests {
             "a fresh keep rings even when nothing was freed: {sent:?}"
         );
         assert_eq!(sent[0].0, "INFO");
-        assert!(sent[0].1.contains("/t/work"), "{sent:?}");
+        assert!(
+            sent[0].1.contains("kept /t/work (0.0 GB): dirty"),
+            "the notice says why the work is at risk: {sent:?}"
+        );
         assert_eq!(keys.len(), 1, "the named keep is marked once sent");
     }
 
@@ -4935,7 +4928,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_stuck_before_or_inside_a_retire_is_not_a_quiet_live_holder() {
+    fn a_transient_claim_boot_or_retire_keep_does_not_jump_the_size_floor() {
         let now = chrono::Utc::now();
         let states = [
             (
@@ -4977,13 +4970,18 @@ mod tests {
             assert_eq!(&why, want);
             assert!(
                 !quiet_keep(&why),
-                "a stuck state is fleet news, not a live holder: {why}"
+                "a transition is not a live holder: {why}"
             );
             let rep = keptrep(&[("/t/stuck", 0, &why)]);
+            assert!(
+                select_told(&rep, &HashSet::new()).info.kept.is_empty(),
+                "an unaged transition is ordinary kept bytes, not news: {why}"
+            );
+            let big = keptrep(&[("/t/stuck", KEPT_TELL_FLOOR + 1, &why)]);
             assert_eq!(
-                select_told(&rep, &HashSet::new()).info.kept.len(),
+                select_told(&big, &HashSet::new()).info.kept.len(),
                 1,
-                "and the size floor does not hide it: {why}"
+                "its size alone can still make it news: {why}"
             );
         }
     }
@@ -5286,6 +5284,7 @@ mod tests {
                 3_000_000_000,
                 "pid 7 (cargo) in it".to_string(),
             ),
+            ("/w/c".to_string(), 0, "down only 4m".to_string()),
         ];
         assert_eq!(floor_card(&[], &kept), None);
         let none = floor_card(&["/home: 1.2 GB free".into()], &[]).unwrap();
@@ -5296,6 +5295,11 @@ mod tests {
         let b = c.find("/w/b (3.0 GB)").unwrap();
         let a = c.find("/w/a (1.0 GB): 2 commits on no remote").unwrap();
         assert!(b < a, "{c}");
+        assert!(
+            c.contains("/w/c (size not measured): down only 4m"),
+            "an unmeasured quiet keep is not a false 0.0 GB: {c}"
+        );
+        assert!(!c.contains("/w/c (0.0 GB)"), "{c}");
     }
 
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses

@@ -949,7 +949,8 @@ impl Host {
     }
 
     /// Record one kept tree, its work stashed first when the claim asks for that; the size
-    /// walk stays off the async executor.
+    /// walk stays off the async executor. An always-quiet keep skips it except under the
+    /// floor, where the decision card needs the real size.
     async fn keep_retired_tree(
         &self,
         rep: &mut crate::sweep::Report,
@@ -964,7 +965,7 @@ impl Host {
         {
             why = format!("{why}; its work is in {notes}");
         }
-        let b = if crate::sweep::quiet_keep(&why) {
+        let b = if crate::sweep::quiet_keep(&why) && !claim.floor {
             0
         } else {
             crate::sweep::measured_size(tree).await
@@ -3760,6 +3761,55 @@ mod tests {
         if crate::sweep::unseen_after(&procs, &ambient, born) == 0 {
             assert!(!wt.exists(), "the dwell over, the tree goes: {by_lead:?}");
         }
+    }
+
+    /// Under the floor the decision card needs a real size even for a keep time alone
+    /// will retire; elsewhere the always-quiet keep skips the walk.
+    #[tokio::test]
+    async fn a_quiet_keep_is_measured_only_under_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("blob"), vec![0u8; 10_000]).unwrap();
+        let claim = |floor| Candidacy {
+            os: vec![],
+            marked: None,
+            tree: crate::tree::Tree::Dead {
+                since: chrono::Utc::now(),
+            },
+            after: Duration::ZERO,
+            born: None,
+            siblings: false,
+            stash_kept: false,
+            decide: None,
+            floor,
+        };
+        let mut usual = crate::sweep::Report::default();
+        host.keep_retired_tree(
+            &mut usual,
+            &tree,
+            "repo",
+            &claim(false),
+            None,
+            "down only 4m".into(),
+        )
+        .await;
+        assert_eq!(usual.kept[0].1, 0, "usual scans skip the walk");
+        let mut under_floor = crate::sweep::Report::default();
+        host.keep_retired_tree(
+            &mut under_floor,
+            &tree,
+            "repo",
+            &claim(true),
+            None,
+            "down only 4m".into(),
+        )
+        .await;
+        assert!(
+            under_floor.kept[0].1 >= 10_000,
+            "the floor card gets the tree's real size: {under_floor:?}"
+        );
     }
 
     /// #903 review: a spawn marker only answers for this instance — `agent:<host>/<session>/`.

@@ -1609,9 +1609,10 @@ the host re-reads it each minute.
   <after> GB (+<gain>)` line per filesystem the fleet writes to. Every removal is proved either
   way; the interval's cost is the walks and one GitHub lookup per proved detached tree no remote
   branch holds. A recipient's INFO tell is one line: `freed X GB` plus at most the three
-  largest fresh kept items selected for a tell. Plain kept bytes of at most 0.1 GB are never
-  selected; uncommitted or unpushed work, a stopped rebase, commits no branch or remote
-  protects, and a tree stuck in a claim, boot or retire are selected whatever their size. A
+  largest fresh kept items selected for a tell, each with the stable reason it stayed. Plain
+  kept bytes of at most 0.1 GB are never
+  selected; uncommitted or unpushed work, a stopped rebase and commits no branch or remote
+  protects are selected whatever their size. A
   tree kept because a live agent holds it, or only because its dead-tree dwell has not passed
   yet, is never in it. The INFO goes out when the sweep freed at least 0.1 GB or it has such
   a keep to name. A broken sweep or retire configuration, a failed repo clean or cache prune,
