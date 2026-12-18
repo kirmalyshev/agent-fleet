@@ -1,0 +1,599 @@
+//! Tells: `tell` (ring an agent's doorbell), `broadcast` (tell an audience), `read` (read and
+//! ack your own tells) and `sent` (where each of your tells is).
+
+use crate::*;
+
+/// The text of a report-kind tell `me` sends. With unread tells it is refused (`Err` holds them,
+/// one per line) unless `force`, which records them in the text so the lead sees it.
+fn report_text(
+    s: &State,
+    me: &str,
+    kind: &str,
+    text: String,
+    force: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<String, String> {
+    let mail = s.unread_for(me, now);
+    if !TellKind::parse(&kind.trim().to_ascii_uppercase()).is_report() || mail.is_empty() {
+        return Ok(text);
+    }
+    if !force {
+        let lines: Vec<String> = mail.iter().map(|(id, m)| ui::mail_line(id, m)).collect();
+        return Err(lines.join("\n"));
+    }
+    let tells: Vec<String> = mail
+        .iter()
+        .map(|(_, m)| format!("{} {} from {}", m.kind, m.reference, short(&m.from)))
+        .collect();
+    let plural = if tells.len() == 1 { "" } else { "s" };
+    Ok(format!(
+        "{text} [forced past {} unread tell{plural}: {}]",
+        tells.len(),
+        tells.join(", ")
+    ))
+}
+
+/// `agent-fleet read`'s acks: one `msg.read` from `me` per tell `unread_for` shows it.
+pub(crate) fn read_acks(
+    s: &State,
+    me: &Actor,
+    project: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Envelope<Known>> {
+    s.unread_for(&me.id, now)
+        .into_iter()
+        .map(|(id, _)| Envelope::new(me.clone(), project, Known::MsgRead(MsgRead {})).re(id))
+        .collect()
+}
+
+/// The `msg.sent.to` of `tell <agent>`: `coordinator` while an up agent holds the role, else an
+/// up agent. A message to anyone else would sit undelivered, so it is refused here instead.
+fn tell_to(s: &State, agent: &str) -> Result<String> {
+    if agent == COORDINATOR {
+        if s.coordinator().is_none() {
+            bail!(
+                "nobody holds the coordinator role: no agent that is up declared root-coordinator (`agent-fleet role me root-coordinator`)"
+            );
+        }
+        return Ok(COORDINATOR.into());
+    }
+    if !agent.starts_with("agent:") {
+        return up_named(s, agent);
+    }
+    if let Some(now) = s.renamed_to(agent).filter(|id| s.agents.contains_key(id)) {
+        return Ok(now.clone());
+    }
+    if !s.agents.contains_key(agent) {
+        bail!("{agent} is not up; nothing would deliver the message (see `agent-fleet ps`)");
+    }
+    Ok(agent.into())
+}
+
+pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
+    let Cmd::Read = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    let me = ctx.me().await?;
+    let state = ctx.state().await?;
+    let now = chrono::Utc::now();
+    let mail = state.unread_for(&me.id, now);
+    if mail.is_empty() {
+        println!("no unread tells");
+    }
+    for (id, m) in &mail {
+        println!("{}", ui::mail_line(id, m));
+    }
+    for ack in read_acks(&state, &me, &ctx.cli.project, now) {
+        ctx.write(ack).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn sent(ctx: &Ctx) -> Result<()> {
+    let Cmd::Sent = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    let me = ctx.me().await?;
+    let state = ctx.state().await?;
+    print!("{}", ui::outbox(&state, &me.id, chrono::Utc::now()));
+    Ok(())
+}
+
+pub(crate) async fn broadcast(ctx: &Ctx) -> Result<()> {
+    let Cmd::Broadcast {
+        all,
+        repo,
+        holders,
+        host,
+        leads,
+        kind,
+        reference,
+        text,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    let kind = &TellKind::named(kind)
+        .map_err(anyhow::Error::msg)?
+        .to_string();
+    let audience = match (all, repo, holders, host, leads) {
+        (true, None, None, None, false) => broadcast::Audience::All,
+        (false, Some(r), None, None, false) => broadcast::Audience::Repo(r.clone()),
+        (false, None, Some(h), host, false) => broadcast::Audience::Holders {
+            resource: h.clone(),
+            host: host.clone(),
+        },
+        (false, None, None, Some(h), false) => broadcast::Audience::Host(h.clone()),
+        (false, None, None, None, true) => broadcast::Audience::Leads,
+        _ => {
+            bail!("name exactly one audience: --all, --repo, --holders [--host], --host or --leads")
+        }
+    };
+    let (state, replica) = ctx.snapshot_state().await?;
+    if let Some(note) = &replica {
+        eprintln!("agent-fleet: {note}");
+    }
+    let me = ctx.me().await?;
+    let checkouts = match spawn::machine_dir(&ctx.cli.instance) {
+        Some(d) => setup::registered(&d)?,
+        None => Default::default(),
+    };
+    let out = broadcast::resolve(&state, &audience, &me.id, &checkouts);
+    if out.to.is_empty() {
+        bail!(
+            "nobody to tell: no agent that is up matches {}{}",
+            audience.via(),
+            if out.skipped > 0 {
+                format!(" (skipped {} outside the tree)", out.skipped)
+            } else {
+                String::new()
+            }
+        );
+    }
+    let said = text.join(" ");
+    let via = audience.via();
+    if me.kind == event::ActorKind::Agent && !broadcast::may_broadcast(&state, &me.id) {
+        let Some(ask) =
+            broadcast::forward(&state, &me.id, &via, out.to.len(), kind, reference, &said)
+        else {
+            bail!("no lead or coordinator to forward the proposed broadcast to");
+        };
+        let lead = ask.to.clone();
+        ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(ask)))
+            .await?;
+        println!(
+            "not sent: only the coordinator and domain leads broadcast; proposed to {} as an ASK ({} agents, {via})",
+            short(&lead),
+            out.to.len()
+        );
+        return Ok(());
+    }
+    let group = ulid::Ulid::new().to_string();
+    let letters = broadcast::letters(&out.to, &via, &me.id, kind, reference, &said, &group);
+    let total = letters.len();
+    let mut failed = Vec::new();
+    for m in letters {
+        let to = m.to.clone();
+        if let Err(e) = ctx
+            .write(Envelope::new(
+                me.clone(),
+                &ctx.cli.project,
+                Known::MsgSent(m),
+            ))
+            .await
+        {
+            failed.push(format!("{} ({e:#})", short(&to)));
+        }
+    }
+    if !failed.is_empty() {
+        bail!(
+            "broadcast {group}: {}/{total} written; failed: {}",
+            total - failed.len(),
+            failed.join(", ")
+        );
+    }
+    let names = out
+        .to
+        .iter()
+        .map(|a| short(a))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let skipped = if out.skipped == 0 {
+        String::new()
+    } else {
+        format!("; skipped {} outside the tree", out.skipped)
+    };
+    println!("broadcast {group}: {total} agents ({via}): {names}{skipped}");
+    Ok(())
+}
+
+pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
+    let Cmd::Tell {
+        agent,
+        kind,
+        reference,
+        text,
+        force,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    // #456 point 8: only a listed kind goes out, in its wire spelling the fold compares.
+    let kind = &TellKind::named(kind)
+        .map_err(anyhow::Error::msg)?
+        .to_string();
+    let (state, replica) = ctx.snapshot_state().await?;
+    if let Some(note) = &replica {
+        eprintln!("agent-fleet: {note}");
+    }
+    let mut to = tell_to(&state, agent)?;
+    let said = text.join(" ");
+    let mut rerouted = false;
+    {
+        // An agent under a domain lead reports to it, not to the root (#803).
+        let me = ctx.me().await?;
+        if let Some(lead) = state.lead_route(&me.id, &to, kind, reference, chrono::Utc::now()) {
+            rerouted = true;
+            eprintln!(
+                "agent-fleet: {kind} goes to your lead {}, not the root (a reply to the root, BLOCKED, ASK, QUESTION and ANSWER still go to the root)",
+                short(&lead)
+            );
+            to = lead;
+        }
+    }
+    {
+        let me = ctx.me().await?;
+        if me.kind == event::ActorKind::Agent
+            && broadcast::is_loop(
+                &state,
+                &me.id,
+                &to,
+                kind,
+                reference,
+                &said,
+                chrono::Utc::now(),
+            )
+        {
+            let n = broadcast::LOOP_LIMIT;
+            match broadcast::loop_forward(
+                &state,
+                &me.id,
+                kind,
+                reference,
+                &said,
+                chrono::Utc::now(),
+            ) {
+                Some(ask) => {
+                    let lead = ask.to.clone();
+                    ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(ask)))
+                        .await?;
+                    println!(
+                        "not sent: the same {kind} already went to {n} other agents; forwarded to {} as an ASK",
+                        short(&lead)
+                    );
+                }
+                None => println!(
+                    "not sent: the same {kind} already went to {n} other agents and your lead was told; a broadcast is for them to send"
+                ),
+            }
+            return Ok(());
+        }
+    }
+    let busy = state
+        .recipient(&to)
+        .and_then(|r| state.agents.get(r))
+        .is_some_and(|a| !matches!(a.state, AgentState::Idle | AgentState::Done));
+    let recipient_queues = state
+        .recipient(&to)
+        .and_then(|r| state.agents.get(r))
+        .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
+    let waiting = state.pending_for(&to).0 + 1;
+    let me = ctx.me().await?;
+    // The replica never sees the acks `read` spooled, so it cannot gate: let it through.
+    let gated = if replica.is_some() {
+        eprintln!("agent-fleet: unread tells not checked (hub unreachable)");
+        Ok(said.clone())
+    } else {
+        report_text(
+            &state,
+            &me.id,
+            kind,
+            said.clone(),
+            *force,
+            chrono::Utc::now(),
+        )
+    };
+    let text = match gated {
+        Ok(t) => t,
+        Err(unread) => {
+            eprintln!("{unread}");
+            eprintln!(
+                "agent-fleet: {kind} refused, you have unread tells above; act on them, run `agent-fleet read`, then tell again (emergency: `agent-fleet tell --force <agent> {kind} <ref> <text>`, flag before the text)"
+            );
+            std::process::exit(1);
+        }
+    };
+    if text != said {
+        eprintln!("agent-fleet: sent past unread tells (--force)");
+    }
+    // #456: an ASK or BLOCKED tell to the root or a lead also raises the ask or blocker on
+    // its task, before the tell goes out: a failed raise sends nothing, so a retry is safe,
+    // and the ask's id goes in the tell for whoever answers it to withdraw.
+    let tell_kind = TellKind::parse(&kind.trim().to_ascii_uppercase());
+    let mut text = text;
+    if matches!(tell_kind, TellKind::Ask | TellKind::Blocked) {
+        let ask = tell_kind == TellKind::Ask;
+        let raised = match state.tell_raise(&me.id, &to, ask, &ctx.task_id(reference), &said) {
+            state::TellRaise::NotRaised => None,
+            state::TellRaise::NoTask => {
+                eprintln!(
+                    "agent-fleet: {kind} raised nothing: you own no single open task and `{reference}` names none of yours; `agent-fleet ask` or `block` raises it on one"
+                );
+                None
+            }
+            state::TellRaise::Reuse { task, id } => {
+                println!("already open on {task}: {id}; none raised");
+                Some(id)
+            }
+            state::TellRaise::Raise { task } => {
+                let context = Some(format!(
+                    "{} tell to {} on {reference}",
+                    if ask { "ASK" } else { "BLOCKED" },
+                    short(&to)
+                ));
+                let event = if ask {
+                    Known::AskRaised(AskRaised {
+                        question: said.clone(),
+                        options: Vec::new(),
+                        recommendation: None,
+                        context,
+                        cause: None,
+                    })
+                } else {
+                    Known::BlockerRaised(BlockerRaised {
+                        what: said.clone(),
+                        owner: Some(to.clone()),
+                        unblocks_when: None,
+                        pid: None,
+                        started: None,
+                    })
+                };
+                let raised = ctx.task_event(&task, event).await.map_err(|e| {
+                    e.context(format!(
+                        "{kind} not sent: raising it on {task} failed; tell again"
+                    ))
+                })?;
+                let close = if ask {
+                    format!("agent-fleet ask withdraw {raised} --reason <why>")
+                } else {
+                    format!("agent-fleet unblock {raised}")
+                };
+                println!("raised on {task}; `{close}` once it clears");
+                Some(raised)
+            }
+        };
+        if let Some(id) = raised.filter(|_| ask) {
+            text = format!("{text} {}", state::ask_note(&id));
+        }
+    }
+    let text = if rerouted {
+        format!("{text} {}", state::REROUTED)
+    } else {
+        text
+    };
+    let body = MsgSent {
+        to: to.clone(),
+        kind: kind.clone(),
+        reference: reference.clone(),
+        text,
+        closes: Vec::new(),
+        group: None,
+    };
+    ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(body)))
+        .await?;
+    if busy {
+        let how = if recipient_queues {
+            "queued, read at its next tool call (`hook unread`) or turn boundary"
+        } else {
+            "delivers at its next tool call (`hook mail`) or when idle"
+        };
+        println!("queued: {} busy, {how} ({waiting} pending)", short(agent));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
+    /// acks it, so it is read and never rung again; one left unacked is due for a retransmit.
+    #[test]
+    fn a_tell_read_at_the_next_turn_is_acked_and_an_unacked_one_comes_due() {
+        let now = chrono::Utc::now();
+        let ev = |id: &str, actor: Actor, re: Option<&str>, mins: i64, body| {
+            let mut e = Envelope::new(actor, "p", body);
+            e.id = id.into();
+            e.re = re.map(str::to_string);
+            let mut e = e.into_event();
+            e.ts = now - chrono::Duration::minutes(mins);
+            e
+        };
+        let agent = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let b = "agent:h/s/b";
+        let tell = |id: &str, mins| {
+            ev(
+                id,
+                agent("agent:h/s/a"),
+                None,
+                mins,
+                Known::MsgSent(MsgSent {
+                    to: b.into(),
+                    kind: "ASK".into(),
+                    reference: "r".into(),
+                    text: id.into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+        };
+        // Queued into b's busy pane: delivered, with an ack asked for.
+        let delivered = |id: &str, re: &str, mins| {
+            ev(
+                id,
+                host.clone(),
+                Some(re),
+                mins,
+                Known::MsgDelivered(MsgDelivered {
+                    to: b.into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: Some(1),
+                    ack: true,
+                    session: None,
+                }),
+            )
+        };
+        let mut s = State::fold(&[tell("t1", 20), delivered("d1", "t1", 19)]);
+        let acks = read_acks(&s, &agent(b), "p", now);
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].re.as_deref(), Some("t1"));
+        assert_eq!(acks[0].actor.id, b);
+        for a in acks {
+            s.apply(&a.into_event());
+        }
+        assert!(s.unread().is_empty() && s.mail["t1"].ended().is_some());
+        assert!(read_acks(&s, &agent(b), "p", now).is_empty(), "read once");
+        // Never read: due for a retransmit once its backoff is up.
+        s.apply(&tell("t2", 10));
+        s.apply(&delivered("d2", "t2", 6));
+        let u = &s.unread()["t2"];
+        assert!(now - u.delivered >= host::retransmit_after(u.rings));
+        // Another agent's read acks nothing of b's.
+        assert!(read_acks(&s, &agent("agent:h/s/c"), "p", now).is_empty());
+    }
+
+    #[test]
+    fn tell_refuses_a_dead_agent_and_an_unheld_coordinator_role() {
+        let mut s = State::default();
+        let up = |s: &mut State, id: &str| {
+            s.agents.insert(
+                id.into(),
+                state::Agent {
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Idle,
+                    since: Utc::now(),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+        };
+        let err = |r: Result<String>| r.unwrap_err().to_string();
+        assert!(err(tell_to(&s, "agent:h/s/w9:p1")).contains("is not up"));
+        assert!(err(tell_to(&s, "w9:p1")).contains("no agent named"));
+        assert!(err(tell_to(&s, COORDINATOR)).contains("nobody holds the coordinator role"));
+        up(&mut s, "agent:h/s/w1:p1");
+        assert_eq!(tell_to(&s, "agent:h/s/w1:p1").unwrap(), "agent:h/s/w1:p1");
+        assert_eq!(tell_to(&s, "w1:p1").unwrap(), "agent:h/s/w1:p1");
+        s.roles.insert(
+            "agent:h/s/w1:p1".into(),
+            state::Role {
+                level: Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/w1:p1".into(),
+                since: Utc::now(),
+            },
+        );
+        // The role name stays in the message, so delivery follows the role to its holder.
+        assert_eq!(tell_to(&s, COORDINATOR).unwrap(), COORDINATOR);
+    }
+
+    #[test]
+    fn a_tell_to_a_name_a_rename_replaced_goes_to_the_agent_under_its_new_name() {
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/new-1".into(),
+            state::Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: Some("w1:p1".into()),
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.renamed
+            .insert("agent:h/s/old-1".into(), "agent:h/s/new-1".into());
+        for old in ["old-1", "agent:h/s/old-1", "new-1"] {
+            assert_eq!(tell_to(&s, old).unwrap(), "agent:h/s/new-1", "{old}");
+        }
+    }
+
+    #[test]
+    fn a_report_with_unread_tells_is_refused_unless_forced() {
+        let mut s = State::default();
+        let me = "agent:h/s/dv-1";
+        let now = Utc::now();
+        let send =
+            |s: &State, kind: &str, force| report_text(s, me, kind, "shipped".into(), force, now);
+        let mut reports: Vec<&str> = TellKind::NAMED
+            .iter()
+            .filter(|(k, _)| k.is_report())
+            .map(|(_, name)| *name)
+            .collect();
+        reports.sort_unstable();
+        assert_eq!(reports, ["DONE", "MERGED", "READY", "REPORT"]);
+        // Clean path: no unread tells.
+        for &k in &reports {
+            assert_eq!(send(&s, k, false).unwrap(), "shipped");
+        }
+        s.mail.insert(
+            "01A".into(),
+            crate::tell::Mail::sent(state::Msg {
+                from: "agent:h/s/lead".into(),
+                to: me.into(),
+                kind: "ASK".into(),
+                reference: "o/r#1".into(),
+                text: "rebase first".into(),
+                since: Utc::now(),
+            }),
+        );
+        for &k in &reports {
+            let err = send(&s, k, false).unwrap_err();
+            assert!(
+                err.contains("rebase first"),
+                "{k} lists the unread tell: {err}"
+            );
+        }
+        assert!(
+            send(&s, "done", false).is_err(),
+            "kind case does not matter"
+        );
+        assert_eq!(
+            send(&s, "OPEN", false).unwrap(),
+            "shipped",
+            "other kinds pass"
+        );
+        assert_eq!(
+            send(&s, "DONE", true).unwrap(),
+            "shipped [forced past 1 unread tell: ASK o/r#1 from lead]"
+        );
+    }
+}
