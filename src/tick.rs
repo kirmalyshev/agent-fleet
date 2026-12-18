@@ -274,12 +274,12 @@ pub fn render_changes(changes: &[Change]) -> String {
 /// first: the diff is evidence for the wake, not a complete replacement for the coordinator's
 /// inspection, because later changes can fold into one already pending wake.
 pub fn wake_prompt(changes: &[Change], snap: &Snapshot) -> String {
+    // #456: the instruction is one line — the coordinator re-reads it on every wake, and the
+    // diff is a hint for inspection, not a replacement.
     let mut out = String::from(
-        "coordinator tick: state changed since the last snapshot\n\n\
-         Run `agent-fleet read` first, then inspect live state with `agent-fleet ps` and \
-         `agent-fleet doctor`: this diff is a hint, and a wake already pending may cover later \
-         changes too. Act on what needs you, write any replies, and end the turn if nothing does. \
-         Do not poll in a loop.\n\n\
+        "coordinator tick: state changed since the last snapshot. Run `agent-fleet read` first, \
+         then inspect with `agent-fleet ps` and `agent-fleet doctor`; act on what needs you and \
+         end the turn if nothing does.\n\n\
          Changed entries:\n",
     );
     out.push_str(&render_changes(changes));
@@ -336,6 +336,165 @@ pub fn write_snapshot(path: &Path, snap: &Snapshot) -> Result<()> {
             .context("restrict tick snapshot")?;
     }
     std::fs::rename(&tmp, path).context("replace coordinator tick snapshot")?;
+    Ok(())
+}
+
+/// The machine-local raw-observation file the damping below keeps, next to the snapshot.
+pub fn observed_path(dir: &Path) -> PathBuf {
+    dir.join("coordinator-tick-observed.json")
+}
+
+/// One divergence in flight: when the raw value first differed from the baseline, as unix
+/// seconds, and the baseline value it diverged from. The baseline rotates with every written
+/// snapshot, and an episode measured against the old one says nothing about the new: a key
+/// whose stored baseline is not the current one starts a fresh divergence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Divergence {
+    pub since: u64,
+    pub baseline: Option<String>,
+    /// When the value returned to the baseline, as unix seconds, if it since has. The episode
+    /// ends only once that return has held a full dwell; a new divergence before then is the
+    /// same episode and keeps the original `since` (#456). The file is a machine-local cache,
+    /// not wire state; the default reads a memory written before this field existed.
+    #[serde(default)]
+    pub back_since: Option<u64>,
+}
+
+/// The raw-observation memory the damping below keeps, next to the snapshot: per key, its
+/// divergence in flight. A key that matches its baseline has no entry, so the file stays as
+/// small as the divergences in flight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Continuity {
+    pub entries: BTreeMap<String, Divergence>,
+}
+
+/// How long a key must differ from the reported baseline before it may wake the coordinator
+/// (#456). A probe watches the product surface — minutes matter there, and flap means the probe
+/// itself flaps — so a short dwell is enough; everything else is fleet state the root only
+/// backstops (the owner is rung first, the sweep acts itself), and the measured noise was pairs
+/// that settled within the hour.
+pub fn dwell_for(key: &str) -> std::time::Duration {
+    if key.starts_with("probe.") || key.starts_with("probes.") {
+        std::time::Duration::from_secs(240)
+    } else {
+        std::time::Duration::from_secs(1800)
+    }
+}
+
+/// #456: rewrite `snap` so a key whose divergence from the baseline is younger than its dwell
+/// reads as the last reported value — the wake diff then carries only what outlived it. The
+/// clock starts at the first tick that differs from the baseline and restarts only when the
+/// value returns to it: a value that keeps changing still reports once its divergence has
+/// outlived the dwell, and a steady flap wakes about once per dwell instead of hiding forever.
+/// `observed` is the raw memory across ticks, updated in place; `before` is the last reported
+/// snapshot. A removal damps like an addition: a key absent in both is at its baseline. A key
+/// with no memory starts its divergence now — the first inventory of a new deployment is one
+/// dwell late, and nothing re-wakes across a binary update.
+pub fn damp(snap: &mut Snapshot, before: &Snapshot, observed: &mut Continuity, now: u64) {
+    let keys: std::collections::BTreeSet<String> = snap
+        .entries
+        .keys()
+        .chain(before.entries.keys())
+        .chain(observed.entries.keys())
+        .cloned()
+        .collect();
+    for key in keys {
+        let raw = snap.entries.get(&key).cloned();
+        let base = before.entries.get(&key).cloned();
+        let dwell = dwell_for(&key).as_secs();
+        if raw == base {
+            // At the baseline there is nothing to report. The episode is not over yet, though:
+            // only a return that holds a full dwell ends it. A shorter one — one tick of a
+            // looping divergence, a carried-forward probe timeout or a `gh` blip — must not
+            // reset the clock, or the loop hides forever (#456).
+            if let Some(d) = observed.entries.get_mut(&key) {
+                let back = d.back_since.get_or_insert(now);
+                if now.saturating_sub(*back) >= dwell {
+                    observed.entries.remove(&key);
+                }
+            }
+            continue;
+        }
+        // The episode counts only while it is measured against the baseline it still diverges
+        // from: a wake or a `--baseline` in between rotates that baseline, and the clock of the
+        // old divergence must not report the new one early.
+        let fresh = observed
+            .entries
+            .get(&key)
+            .is_none_or(|d| d.baseline != base);
+        if fresh {
+            observed.entries.insert(
+                key.clone(),
+                Divergence {
+                    since: now,
+                    baseline: base.clone(),
+                    back_since: None,
+                },
+            );
+        } else {
+            // Diverged again before the return held: the same episode, its original clock.
+            observed.entries.get_mut(&key).unwrap().back_since = None;
+        }
+        let since = observed.entries[&key].since;
+        if now.saturating_sub(since) < dwell_for(&key).as_secs() {
+            // Too young to report: the entry reads as the last reported snapshot did, so the
+            // diff carries nothing of it yet.
+            match base {
+                Some(v) => {
+                    snap.entries.insert(key.clone(), v);
+                }
+                None => {
+                    snap.entries.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// The fail-open half of the damping (#456): the memory broken on either side — unreadable
+/// but not absent, or unwritable — every tick would restart every episode and nothing would
+/// ever outlive its dwell, a full disk hiding its own report. Then the raw observation is
+/// what the diff sees, noisy rather than silent.
+pub fn reported_or_raw(reported: Snapshot, raw: &Snapshot, memory_broken: bool) -> Snapshot {
+    if memory_broken { raw.clone() } else { reported }
+}
+
+pub fn read_observed(path: &Path) -> Result<Option<Continuity>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .context("parse coordinator tick observations"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("read coordinator tick observations"),
+    }
+}
+
+/// The continuity file is rewritten each tick through the same temporary-file rename as the
+/// snapshot; it is a cache, so a losing race costs one tick's memory, never a wake.
+pub fn write_observed(path: &Path, observed: &Continuity) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("create coordinator tick state directory")?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    // It carries the same PR titles and host state as the snapshot: restrict it the same way.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).context("open temporary observations")?;
+    use std::io::Write;
+    f.write_all(&serde_json::to_vec_pretty(observed)?)
+        .context("write temporary observations")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .context("restrict observations")?;
+    }
+    std::fs::rename(&tmp, path).context("replace coordinator tick observations")?;
     Ok(())
 }
 
@@ -652,6 +811,471 @@ mod tests {
 
     fn at() -> DateTime<Utc> {
         "2026-12-04T12:00:00Z".parse().unwrap()
+    }
+
+    /// A snapshot with the one key/value pair.
+    fn kv(key: &str, value: &str) -> Snapshot {
+        Snapshot {
+            entries: BTreeMap::from([(key.to_string(), value.to_string())]),
+        }
+    }
+
+    /// #456: a change younger than its dwell is invisible to the wake diff; one that held
+    /// across it is carried; a flap never is. The coordinator is the backstop — the owner,
+    /// the sweep and the CHECKS ring all act first — so a state that settles inside half an
+    /// hour is not its to see at all.
+    #[test]
+    fn a_change_wakes_only_once_it_has_held_its_dwell() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let mut observed = Continuity::default();
+
+        // No memory yet: even the first report waits out its dwell, then stands.
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0);
+        assert_eq!(snap.diff(&before), vec![], "the first report waits too");
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0 + 1800);
+        assert_eq!(
+            snap.diff(&before),
+            vec![Change::Added {
+                key: "host.h".into(),
+                new: "pressure=disk".into(),
+            }],
+            "one dwell later it is reported"
+        );
+
+        // The wake fires; the snapshot written is now the baseline.
+        let before = snap.clone();
+        let t1 = t0 + 1800;
+
+        // Pressure lifts and returns inside half an hour: a flap the root never hears.
+        let mut snap2 = kv("host.h", "pressure=-");
+        damp(&mut snap2, &before, &mut observed, t1 + 600);
+        assert_eq!(
+            snap2.diff(&before),
+            vec![],
+            "the lift at ten minutes is too young to report"
+        );
+        let mut snap3 = kv("host.h", "pressure=disk");
+        damp(&mut snap3, &before, &mut observed, t1 + 1200);
+        assert_eq!(
+            snap3.diff(&before),
+            vec![],
+            "and the return restores the baseline: no wake either way"
+        );
+
+        // A lift that outlives its dwell is reported once.
+        let mut snap4 = kv("host.h", "pressure=-");
+        damp(&mut snap4, &before, &mut observed, t1 + 1500);
+        assert_eq!(
+            snap4.diff(&before),
+            vec![],
+            "still young at twenty-five minutes"
+        );
+        let mut snap5 = kv("host.h", "pressure=-");
+        damp(&mut snap5, &before, &mut observed, t1 + 1500 + 1800);
+        assert_eq!(
+            snap5.diff(&before),
+            vec![Change::Changed {
+                key: "host.h".into(),
+                old: "pressure=disk".into(),
+                new: "pressure=-".into(),
+            }],
+            "half an hour of the new value is the change"
+        );
+    }
+
+    /// #456 (must-fix 1): one tick back at the baseline does not reset the clock. A divergence
+    /// looping in and out — or a probe alternating DOWN with a timeout, whose carry-forward
+    /// reads as the baseline — reports one dwell after its first divergence, not never.
+    #[test]
+    fn a_looped_divergence_keeps_its_first_clock() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let mut observed = Continuity::default();
+
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0);
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0 + 1700);
+        assert_eq!(snap.diff(&before), vec![], "still young before the return");
+        // One tick back at the baseline: the episode holds, it does not end.
+        let mut snap = Snapshot::default();
+        damp(&mut snap, &before, &mut observed, t0 + 1760);
+        assert!(
+            observed.entries.contains_key("host.h"),
+            "the clock survives"
+        );
+        // And out again: the same episode, its original clock — 1800 from t0 is news,
+        // not a fresh divergence with another full dwell to wait out.
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0 + 1820);
+        assert_eq!(
+            snap.diff(&before),
+            vec![Change::Added {
+                key: "host.h".into(),
+                new: "pressure=disk".into(),
+            }],
+            "the loop cannot hide past one dwell from the first divergence"
+        );
+    }
+
+    /// #456 (must-fix 1): the episode ends only when the return itself has held a full dwell.
+    /// Then — and only then — a new divergence starts a fresh clock.
+    #[test]
+    fn a_return_held_a_full_dwell_ends_the_episode() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let mut observed = Continuity::default();
+
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0);
+        let mut snap = Snapshot::default();
+        damp(&mut snap, &before, &mut observed, t0 + 600);
+        assert!(
+            observed.entries.contains_key("host.h"),
+            "a young return keeps the episode"
+        );
+        let mut snap = Snapshot::default();
+        damp(&mut snap, &before, &mut observed, t0 + 600 + 1800);
+        assert!(
+            !observed.entries.contains_key("host.h"),
+            "a return that held the full dwell ends it"
+        );
+        // A new divergence now is a new episode: young again, silent again.
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0 + 600 + 1800 + 60);
+        assert_eq!(snap.diff(&before), vec![], "a fresh clock waits its dwell");
+    }
+
+    /// #456 (must-fix 1): a probe alternating DOWN with a timeout. The timeout carries the
+    /// baseline forward, so it reads as a return — and must not reset the clock either.
+    #[test]
+    fn a_probe_alternating_down_and_timeout_still_reports() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let mut observed = Continuity::default();
+
+        let mut snap = kv("probe.site", "down");
+        damp(&mut snap, &before, &mut observed, t0);
+        // The timeout tick: the probe's entry is absent, indistinguishable from healthy.
+        let mut snap = Snapshot::default();
+        damp(&mut snap, &before, &mut observed, t0 + 60);
+        assert!(
+            observed.entries.contains_key("probe.site"),
+            "the clock survives"
+        );
+        // Down again at the next tick: 240 seconds of divergence, so it reports.
+        let mut snap = kv("probe.site", "down");
+        damp(&mut snap, &before, &mut observed, t0 + 240);
+        assert_eq!(
+            snap.diff(&before),
+            vec![Change::Added {
+                key: "probe.site".into(),
+                new: "down".into(),
+            }],
+            "the flap with the timeout cannot hide the probe past its dwell"
+        );
+    }
+
+    /// #456 (must-fix 1): a snapshot rotation resets the episode, purely. The wake writes the
+    /// reported snapshot as the new baseline; the old divergence's clock, measured against the
+    /// baseline before it, must not report a new divergence early.
+    #[test]
+    fn a_snapshot_rotation_restarts_the_episode_clock() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let mut observed = Continuity::default();
+
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0);
+        let mut snap = kv("host.h", "pressure=disk");
+        damp(&mut snap, &before, &mut observed, t0 + 1800);
+        assert!(!snap.diff(&before).is_empty(), "the first wake");
+        // The wake: the reported snapshot becomes the baseline.
+        let before = snap.clone();
+        // The pressure lifts at once: a young divergence from the new baseline, silent.
+        let mut snap = kv("host.h", "pressure=-");
+        damp(&mut snap, &before, &mut observed, t0 + 1800 + 60);
+        assert_eq!(snap.diff(&before), vec![], "the clock restarted");
+    }
+
+    /// #456 (must-fix 2): the memory broken — unreadable but not absent, or unwritable — the
+    /// tick reports the raw observation: noisy rather than hiding every damped wake.
+    #[test]
+    fn a_broken_memory_reports_the_raw_observation() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let mut observed = Continuity::default();
+
+        let raw = kv("host.h", "pressure=disk");
+        let mut reported = raw.clone();
+        damp(&mut reported, &before, &mut observed, t0);
+        assert_eq!(
+            reported.diff(&before),
+            vec![],
+            "damped, the young change hides"
+        );
+        let out = reported_or_raw(reported.clone(), &raw, true);
+        assert_eq!(
+            out.diff(&before),
+            vec![Change::Added {
+                key: "host.h".into(),
+                new: "pressure=disk".into(),
+            }],
+            "broken memory fails open"
+        );
+        let out = reported_or_raw(reported, &raw, false);
+        assert_eq!(out.diff(&before), vec![], "whole memory damps as before");
+    }
+
+    /// #456: an addition and a removal damp alike: a PR that enters the snapshot and leaves
+    /// inside the dwell — picked up, merged, or the ownership scan flapping — never wakes the
+    /// coordinator, and a removal that outlives the dwell is reported once.
+    #[test]
+    fn an_in_and_out_pair_inside_the_dwell_never_wakes() {
+        let t0 = 1_000_000u64;
+        let before = Snapshot::default();
+        let key = "pr.o/r#7";
+        let v = "branch=b health=unowned title=t";
+
+        // Bootstrap with an empty snapshot, then the PR appears.
+        let mut observed = Continuity::default();
+        let mut snap0 = Snapshot::default();
+        damp(&mut snap0, &before, &mut observed, t0);
+        let before = snap0.clone();
+
+        let mut snap1 = kv(key, v);
+        damp(&mut snap1, &before, &mut observed, t0 + 60);
+        assert_eq!(
+            snap1.diff(&before),
+            vec![],
+            "the addition waits out its dwell"
+        );
+        // It leaves again twenty minutes in: the pair never reaches the coordinator.
+        let mut snap2 = Snapshot::default();
+        damp(&mut snap2, &before, &mut observed, t0 + 60 + 1200);
+        assert_eq!(
+            snap2.diff(&before),
+            vec![],
+            "gone again inside the dwell: silence"
+        );
+
+        // Appearing and staying half an hour is reported once; leaving for good is too.
+        let mut snap3 = kv(key, v);
+        damp(&mut snap3, &before, &mut observed, t0 + 60 + 1200 + 60);
+        let mut snap4 = kv(key, v);
+        damp(
+            &mut snap4,
+            &before,
+            &mut observed,
+            t0 + 60 + 1200 + 60 + 1800,
+        );
+        assert_eq!(
+            snap4.diff(&before),
+            vec![Change::Added {
+                key: key.into(),
+                new: v.into(),
+            }],
+            "half an hour present is news"
+        );
+        let before2 = snap4.clone();
+        let mut snap5 = Snapshot::default();
+        damp(
+            &mut snap5,
+            &before2,
+            &mut observed,
+            t0 + 60 + 1200 + 60 + 1800 + 60,
+        );
+        assert_eq!(
+            snap5.diff(&before2),
+            vec![],
+            "the removal waits out its dwell"
+        );
+        let mut snap6 = Snapshot::default();
+        damp(
+            &mut snap6,
+            &before2,
+            &mut observed,
+            t0 + 60 + 1200 + 60 + 1800 + 60 + 1800,
+        );
+        assert!(
+            matches!(snap6.diff(&before2).as_slice(), [Change::Removed { .. }]),
+            "half an hour gone is news once"
+        );
+    }
+
+    /// #456: a probe watches the product surface, where minutes matter: its dwell is one
+    /// tick, not half an hour — and a probe that flaps inside the tick still never wakes.
+    #[test]
+    fn a_probe_wakes_after_one_tick_not_half_an_hour() {
+        let t0 = 1_000_000u64;
+        let mut observed = Continuity::default();
+        let before = Snapshot::default();
+        let mut snap0 = Snapshot::default();
+        damp(&mut snap0, &before, &mut observed, t0);
+        let before = snap0.clone();
+
+        let mut snap1 = kv("probe.site", "down");
+        damp(&mut snap1, &before, &mut observed, t0 + 60);
+        assert_eq!(
+            snap1.diff(&before),
+            vec![],
+            "even a probe waits for its first tick"
+        );
+        let mut snap2 = kv("probe.site", "down");
+        damp(&mut snap2, &before, &mut observed, t0 + 360);
+        assert_eq!(
+            snap2.diff(&before),
+            vec![Change::Added {
+                key: "probe.site".into(),
+                new: "down".into(),
+            }],
+            "one tick of down is reported: the product surface cannot wait half an hour"
+        );
+    }
+
+    /// #456 (must-fix 2): the dwell counts from the first tick that differs from the baseline,
+    /// not from the last change. A value that keeps moving — a probe counting open decisions —
+    /// is reported once its divergence has outlived the dwell, not never.
+    #[test]
+    fn a_value_that_keeps_changing_is_reported_once_its_divergence_outlives_the_dwell() {
+        let t0 = 1_000_000u64;
+        let mut observed = Continuity::default();
+        let before = kv("probe.decisions", "0");
+        // Bootstrap: the baseline value itself is no divergence.
+        let mut snap0 = kv("probe.decisions", "0");
+        damp(&mut snap0, &before, &mut observed, t0);
+        assert!(observed.entries.is_empty(), "at the baseline: no clock");
+
+        // One new value per tick, none of them ever the baseline again.
+        let mut last = Snapshot::default();
+        for i in 1..=4u32 {
+            let mut snap = kv("probe.decisions", &i.to_string());
+            damp(&mut snap, &before, &mut observed, t0 + 60 * i as u64);
+            last = snap;
+        }
+        assert_eq!(
+            last.diff(&before),
+            vec![],
+            "younger than the dwell, however often it moved"
+        );
+        let mut snap = kv("probe.decisions", "5");
+        damp(&mut snap, &before, &mut observed, t0 + 60 + 240);
+        assert_eq!(
+            snap.diff(&before),
+            vec![Change::Changed {
+                key: "probe.decisions".into(),
+                old: "0".into(),
+                new: "5".into(),
+            }],
+            "the divergence outlived the dwell: the current value reports"
+        );
+    }
+
+    /// #456 (must-fix 3): a steady flap between two values that are both outside the baseline
+    /// is one continuous divergence: it wakes about once per dwell instead of hiding forever.
+    #[test]
+    fn a_steady_flap_off_the_baseline_wakes_once_its_divergence_outlives_the_dwell() {
+        let t0 = 1_000_000u64;
+        let mut observed = Continuity::default();
+        let before = kv("host.h", "pressure=-");
+        // Pressure flaps between disk and quota every other tick, never returning to `-`.
+        let mut hidden = true;
+        for i in 1..=31u64 {
+            let v = if i % 2 == 0 {
+                "pressure=disk"
+            } else {
+                "pressure=quota"
+            };
+            let mut snap = kv("host.h", v);
+            damp(&mut snap, &before, &mut observed, t0 + 60 * i);
+            if !snap.diff(&before).is_empty() {
+                hidden = false;
+                assert!(
+                    t0 + 60 * i >= t0 + 60 + 1800,
+                    "not before the dwell (first divergence at t0+60, reported at {})",
+                    t0 + 60 * i
+                );
+                break;
+            }
+        }
+        assert!(
+            !hidden,
+            "the flap is reported once its divergence outlives the dwell"
+        );
+    }
+
+    /// #456 (must-fix 1): a flap that keeps returning to the baseline does not hide either —
+    /// each return is one tick, never a full dwell, so the episode is one continuous
+    /// divergence and rings about once per dwell, like the flap that never returns. A return
+    /// that does hold the full dwell ends it for good.
+    #[test]
+    fn a_flap_through_the_baseline_wakes_once_its_divergence_outlives_the_dwell() {
+        let t0 = 1_000_000u64;
+        let mut observed = Continuity::default();
+        let before = kv("host.h", "pressure=-");
+        let mut woke_at = None;
+        for i in 1..=41u64 {
+            let v = if i % 2 == 0 {
+                "pressure=disk"
+            } else {
+                "pressure=-"
+            };
+            let mut snap = kv("host.h", v);
+            damp(&mut snap, &before, &mut observed, t0 + 60 * i);
+            if snap.diff(&before).is_empty() {
+                continue;
+            }
+            assert_eq!(v, "pressure=disk", "a tick at the baseline never wakes");
+            assert!(
+                t0 + 60 * i >= t0 + 120 + 1800,
+                "not before one dwell from the first divergence (t0+120), woke at {}",
+                t0 + 60 * i
+            );
+            woke_at = Some(i);
+            break;
+        }
+        assert!(
+            woke_at.is_some(),
+            "the flap rings once its divergence outlives the dwell"
+        );
+    }
+
+    #[test]
+    fn continuity_round_trips_through_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = observed_path(dir.path());
+        assert_eq!(path.file_name().unwrap(), "coordinator-tick-observed.json");
+        assert!(read_observed(&path).unwrap().is_none());
+        let mut c = Continuity::default();
+        c.entries.insert(
+            "host.h".into(),
+            Divergence {
+                since: 1_000_000,
+                baseline: None,
+                back_since: None,
+            },
+        );
+        write_observed(&path, &c).unwrap();
+        assert_eq!(read_observed(&path).unwrap(), Some(c.clone()));
+        // A memory written before `back_since` existed still reads (#456: the file is a cache,
+        // but a parse failure must not cost it either).
+        std::fs::write(
+            &path,
+            r#"{"entries":{"host.h":{"since":1000000,"baseline":null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_observed(&path).unwrap(), Some(c));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     fn base_state() -> crate::state::State {

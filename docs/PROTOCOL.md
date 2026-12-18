@@ -762,6 +762,10 @@ would flush is never wrapped: that tell rings as itself (#456). A digest never n
 The digest's `closes` lists every tell it represents; the fold moves those tells to `digested`,
 only the digest is rung, and the coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
 set like a hand-over's, so a retry or second writer is the same event.
+A member's `msg.read` written while the tell still waited for the window can land after the
+digest folds (`digested` reads), so every member can end read without the digest ever read.
+Such a digest stands for nothing — it is spent — and never rings, first time or again, nor
+dead-letters (#456).
 
 A scheduler-run `agent-fleet coordinator tick` wakes the coordinator through an ordinary tell:
 the host actor writes `msg.sent` to `coordinator` with kind `TICK` and ref `coordinator.tick`
@@ -778,7 +782,21 @@ whoever's PR it is, since a lead has no tick of its own. A green PR's new heads,
 its merge are its agent's to report and are not in the snapshot, unless no live agent of this
 fleet works on its branch (an agent of another fleet, or one that retired): then nobody here would
 report it, and a PR that is not red stays in as `health=unowned`. While some agent's branch cannot
-be named, no PR counts as unowned.
+be named, no PR counts as unowned. Before the diff, each entry is damped against a continuity
+memory kept next to the snapshot (#456): a host-pressure, quota, PR or failed-lookup entry may
+wake only once it has differed from the reported baseline for half an hour, a probe for one
+tick (seen on two consecutive ticks), counting from the first differing tick. The clock ends
+only when the value has been back at the baseline for a full dwell — a shorter return, one tick
+of a loop or a carried-forward probe timeout or `gh` blip, does not reset it — so a value that
+keeps moving still reports once its divergence outlives the dwell, and a loop or steady flap
+rings about once per dwell instead of hiding or storming. What settles back inside its dwell
+and stays never wakes the coordinator. The memory is rewritten every run, woken or
+quiet, or no divergence could age into its dwell. A write that fails, or a read that fails
+beyond the file's absence, breaks the damping itself — every tick would restart every episode —
+so the tick fails open instead: it reports the raw observation, noisy rather than hiding, above
+all on the full disk whose report must never be hidden. The snapshot written after a wake is the damped copy (a young
+divergence was no part of the wake and must not become the baseline), while `--baseline`
+records the raw observation.
 
 The same tick wakes a PR's own agent when its checks end (#848). For each open PR whose checks at
 its head all passed or one failed, it writes `msg.sent` (as its host) with kind `CHECKS` and ref
