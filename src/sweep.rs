@@ -25,6 +25,9 @@ const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
 const TARGET_IDLE: Duration = Duration::from_secs(3600);
 const UV_LIMIT: Duration = Duration::from_secs(120);
 const TARGET_PREFIX: &str = "agent-fleet-target-";
+/// How long a sent sweep key suppresses its repeat. The cap keeps the store finite and lets a
+/// fixed problem that later returns be heard as a new episode.
+const TOLD_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// Finds who has something under a path open. A plain `fn` so the host's scan future stays
 /// `Send` (a generic async closure there is not).
@@ -289,6 +292,18 @@ pub struct Schedule {
     /// The last repo-clean pass's report, kept beside `report` (#430).
     #[serde(default)]
     clean_report: Option<String>,
+    /// The last retired-agent reap's detail, kept beside the due sweep's report rather
+    /// than replacing it when no due sweep ran (#456).
+    #[serde(default)]
+    reap_report: Option<String>,
+    /// Kept trees and sweep problems already told, so a host restart is not a reason
+    /// to tell the same path and reason again (#456).
+    #[serde(default)]
+    told: BTreeSet<String>,
+    /// When each told key was last sent. Beside `told`, not inside it, so a sweep file
+    /// written before keys carried times still loads (#456).
+    #[serde(default)]
+    told_at: BTreeMap<String, i64>,
 }
 
 impl Schedule {
@@ -310,10 +325,74 @@ impl Schedule {
         }
     }
 
+    /// The kept-tree and problem keys already told.
+    pub fn told(&self) -> &BTreeSet<String> {
+        &self.told
+    }
+
+    /// Drop told keys older than their retry interval, and stamp legacy keys that predate
+    /// `told_at` as of this pass. Returns whether the file changed.
+    fn prune_told_at(&mut self, now: i64) -> bool {
+        let mut changed = false;
+        for key in self.told.iter().cloned().collect::<Vec<_>>() {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.told_at.entry(key) {
+                e.insert(now);
+                changed = true;
+            }
+        }
+        let cutoff = now.saturating_sub(TOLD_TTL.as_secs() as i64);
+        let expired: Vec<String> = self
+            .told
+            .iter()
+            .filter(|k| self.told_at.get(*k).copied().unwrap_or(now) < cutoff)
+            .cloned()
+            .collect();
+        for key in expired {
+            self.told.remove(&key);
+            self.told_at.remove(&key);
+            changed = true;
+        }
+        let before = self.told_at.len();
+        self.told_at.retain(|k, _| self.told.contains(k));
+        changed || before != self.told_at.len()
+    }
+
+    /// Prune expired told keys at `now` (epoch seconds), saving the smaller set.
+    pub fn prune_told(&mut self, now: i64, dir: &Path) {
+        if self.prune_told_at(now) {
+            self.save(dir);
+        }
+    }
+
+    /// Remember keys whose tells were sent, beside the sweep times so a restarting host
+    /// keeps them too.
+    pub fn note_told(&mut self, keys: &[String], dir: &Path) {
+        self.note_told_at(keys, chrono::Utc::now().timestamp(), dir);
+    }
+
+    fn note_told_at(&mut self, keys: &[String], now: i64, dir: &Path) {
+        let mut changed = self.prune_told_at(now);
+        for key in keys {
+            changed |= self.told.insert(key.clone());
+            self.told_at.insert(key.clone(), now);
+        }
+        if changed {
+            self.save(dir);
+        }
+    }
+
     /// Keep the last sweep's report in the file.
     pub fn note(&mut self, report: String, dir: &Path) {
         self.report = Some(report);
         self.save(dir);
+    }
+
+    /// Keep retired-agent reap detail beside the sweep and clean reports.
+    pub fn note_reap(&mut self, report: String, dir: &Path) {
+        if self.reap_report.as_ref() != Some(&report) {
+            self.reap_report = Some(report);
+            self.save(dir);
+        }
     }
 
     /// Keep the last repo-clean pass's report beside it.
@@ -374,7 +453,7 @@ impl Schedule {
 }
 
 /// What a reap or sweep did, for the log and the tell.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Report {
     pub freed: u64,
     pub removed: Vec<String>,
@@ -389,11 +468,11 @@ pub struct Report {
 }
 
 impl Report {
-    /// Keep a full sweep report on disk, but wake the coordinator only when space was freed.
-    /// Worth an INFO only when the text says something was freed: under 0.1 GB it reads
-    /// "freed 0.0 GB".
+    /// Keep a full sweep report on disk, but ring its recipient only when enough space
+    /// was freed or a selected kept item is fresh news. A removal-only sweep under 0.1 GB
+    /// still reads "freed 0.0 GB" and stays quiet.
     pub fn info_worthy(&self) -> bool {
-        self.freed >= 100_000_000
+        self.freed >= 100_000_000 || !self.kept.is_empty()
     }
 
     pub fn empty(&self) -> bool {
@@ -403,27 +482,40 @@ impl Report {
             && self.transcripts.count == 0
     }
 
-    /// This report for a tell: each `kept` line only once per path and reason (`told` holds
-    /// the keys already said), so a sweep every few hours does not repeat an unchanged one;
-    /// removals and the rest stay. Also returns the keys of the kept lines it says.
-    pub fn untold(&self, told: &HashSet<String>) -> (Report, Vec<String>) {
-        let key = |p: &str, w: &str| format!("kept {p} {w}");
-        let kept: Vec<_> = self
-            .kept
-            .iter()
-            .filter(|(p, _, w)| !told.contains(&key(p, w)))
-            .cloned()
-            .collect();
-        let fresh = kept.iter().map(|(p, _, w)| key(p, w)).collect();
-        let r = Report {
-            freed: self.freed,
-            removed: self.removed.clone(),
-            kept,
-            ran: self.ran.clone(),
-            transcripts: self.transcripts.clone(),
-            short: self.short.clone(),
-        };
-        (r, fresh)
+    /// Fold another sweep part into this report, for the full record kept on disk.
+    pub fn absorb(&mut self, other: Report) {
+        self.freed += other.freed;
+        self.removed.extend(other.removed);
+        self.kept.extend(other.kept);
+        self.ran.extend(other.ran);
+        self.transcripts.count += other.transcripts.count;
+        self.transcripts.bytes += other.transcripts.bytes;
+        self.short.extend(other.short);
+    }
+
+    /// The sweep's one-line INFO (#456): the space freed, plus the kept items and
+    /// stable reasons `select_told` chose for it. The full report stays in `text` for
+    /// `sweep-last.json` and sweep answers; the notice never grows a line per item.
+    pub fn notice(&self, why: &str) -> String {
+        let mut t = format!(
+            "disk sweep ({why}): freed {:.1} GB",
+            self.freed as f64 / 1e9
+        );
+        if !self.kept.is_empty() {
+            t.push_str("; top items: ");
+            for (i, (p, b, w)) in self.kept.iter().take(3).enumerate() {
+                if i > 0 {
+                    t.push_str(", ");
+                }
+                let reason = stable_reason(p, w)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let p = p.replace(['\n', '\r'], " ");
+                t.push_str(&format!("kept {p} ({:.1} GB): {reason}", *b as f64 / 1e9));
+            }
+        }
+        t
     }
 
     pub fn text(&self, why: &str) -> String {
@@ -452,6 +544,230 @@ impl Report {
         }
         t
     }
+}
+
+/// A plain kept line of at most this many bytes is never told (#456): it costs nothing,
+/// it is no decision, and a tree that matters grows past the floor into its first tell.
+/// Work at risk, an unreadable path and an operational problem are never plain bytes.
+pub const KEPT_TELL_FLOOR: u64 = 100_000_000;
+
+/// Whether a keep reason is expected state rather than news: a live agent holds the
+/// tree, or time alone — the dead-tree dwell — will retire it. Nobody can act on either.
+pub fn quiet_keep(why: &str) -> bool {
+    why.starts_with("its agent is up or unproven")
+        || why.starts_with("down only ")
+        || why.starts_with("a live agent uses it too")
+        || why
+            .split("; its work is in ")
+            .next()
+            .unwrap_or(why)
+            .ends_with(" is up in it")
+}
+
+/// Whether a keep reason means unprotected work may exist there: uncommitted or unpushed
+/// changes, a stopped rebase or bisect, or commits no branch or merged PR protects. The byte
+/// floor is for plain kept bytes; work at risk is news however small the tree is.
+fn unique_work_keep(why: &str) -> bool {
+    let core = why.split("; its work is in ").next().unwrap_or(why);
+    let core = core.strip_prefix("remove failed: ").unwrap_or(core);
+    core == "dirty"
+        || core.contains("uncommitted change")
+        || core == "a rebase or bisect in progress"
+        || core.contains("unpushed")
+        || core.contains("only a reflog holds")
+        || core.contains("patch cannot carry")
+        || core.starts_with("unproven: its PRs are unreadable")
+        || (core.contains("commit") && core.contains("on no branch"))
+        || (core.contains("commit") && core.contains("on no remote"))
+}
+
+/// Whether a zero-size keep is really a sweep problem rather than a sized tree: a
+/// broken machine or repo sweep configuration, a failed repo clean or cache prune, or a
+/// filesystem whose free space cannot be read. Size tells nothing about those, so the
+/// floor must not silence them.
+fn problem_keep(path: &str, why: &str) -> bool {
+    matches!(
+        path,
+        "docker" | "uv cache" | "target caches" | "dead worktrees" | "transcripts"
+    ) || path.starts_with("clean ")
+        || why.starts_with("target caches skipped:")
+        || why.starts_with("scratch targets skipped:")
+        || why == "unproven: free space unreadable"
+}
+
+/// The one BLOCKED tell a sweep problem becomes: small only because it has no tree
+/// size, never because it costs nothing to leave broken.
+fn problem_tell(path: &str, why: &str) -> String {
+    format!("disk sweep problem at {path}: {why}")
+}
+
+/// Whether a keep reason is an unreadable path inside the tree (`repos_pushed` marks
+/// its io failures "unreadable"): the one keep a person can act on, so it becomes an
+/// ask rather than a repeated notice.
+pub fn unreadable_keep(why: &str) -> bool {
+    unreadable_detail(why).is_some()
+}
+
+/// The unreadable-path proof inside a keep reason, without the removal or patch text
+/// around it: one path is one ask however the sweep reached it.
+fn unreadable_detail(why: &str) -> Option<&str> {
+    let at = why.find("unproven: unreadable ")?;
+    let detail = &why[at..];
+    Some(detail.split("; its work is in ").next().unwrap_or(detail))
+}
+
+/// What of a sweep report is told, and how, given the keys already told (#456):
+/// quiet keeps (a live holder) and small plain ones never enter a tell; an unreadable-path
+/// keep becomes one ask and a zero-size sweep problem one BLOCKED tell, never a
+/// repeated notice; the rest are the report's kept
+/// lines, once per path and reason. `keys` marks what to remember once its tell or
+/// ask actually publishes — each ask carries its own key.
+#[derive(Default, Debug)]
+pub struct Told {
+    pub info: Report,
+    /// `(key, text)`: one per unreadable-path keep or zero-size sweep problem.
+    pub asks: Vec<(String, String)>,
+    /// Keys of the info report's kept lines; the asks' keys ride on the asks.
+    pub keys: Vec<String>,
+}
+
+/// The stable reason a kept path's dedupe key names: proof text around it (the patch a
+/// stash wrote, the pid that happened to hold it, one command's stderr tail) is evidence,
+/// not a new episode. The text itself keeps that evidence; only the key drops it.
+fn stable_reason(path: &str, why: &str) -> String {
+    let core = why.split("; its work is in ").next().unwrap_or(why);
+    if core.starts_with("in use by pid ") {
+        return "in use by pid".into();
+    }
+    if core.starts_with("in use; leaked pids ") {
+        return "in use; leaked pids not stopped".into();
+    }
+    if let Some(rest) = core.strip_prefix("pid ")
+        && let Some((pid, rest)) = rest.split_once(' ')
+        && !pid.is_empty()
+        && pid.chars().all(|c| c.is_ascii_digit())
+        && rest.ends_with(" in it is no idle shell")
+    {
+        return format!("pid <pid> {rest}");
+    }
+    for prefix in [
+        "unpushed; PR lookup failed",
+        "unproven: its PRs are unreadable",
+    ] {
+        if core.starts_with(prefix) {
+            return prefix.into();
+        }
+    }
+    if path.starts_with("clean ") && core.starts_with("skipped: modified/untracked: ") {
+        return "skipped: modified/untracked".into();
+    }
+    if let Some(rest) = core.strip_prefix("remove failed: git ")
+        && let Some((head, _)) = rest.split_once(": ")
+    {
+        return format!("remove failed: git {head}");
+    }
+    if path.starts_with("clean ") {
+        if core.starts_with("timed out after ") {
+            return "timed out".into();
+        }
+        if core.starts_with("spawn") {
+            return "spawn error".into();
+        }
+    }
+    let command_output = path == "docker"
+        || (path == "uv cache" && core.starts_with("prune "))
+        || (path.starts_with("clean ")
+            && (core.starts_with("exit ") || core.starts_with("killed")));
+    if command_output && let Some((head, _)) = core.split_once(": ") {
+        return head.into();
+    }
+    core.into()
+}
+
+fn kept_key(path: &str, why: &str) -> String {
+    let reason = unreadable_detail(why).map_or_else(|| stable_reason(path, why), str::to_string);
+    format!("kept {path} {reason}")
+}
+
+pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
+    let mut out = Told {
+        info: Report {
+            freed: rep.freed,
+            removed: rep.removed.clone(),
+            ran: rep.ran.clone(),
+            transcripts: rep.transcripts.clone(),
+            short: rep.short.clone(),
+            ..Report::default()
+        },
+        ..Told::default()
+    };
+    let mut fresh = Vec::new();
+    let mut selected = HashSet::new();
+    for (p, b, w) in &rep.kept {
+        let problem = problem_keep(p, w);
+        if quiet_keep(w)
+            || (*b <= KEPT_TELL_FLOOR && !unreadable_keep(w) && !problem && !unique_work_keep(w))
+        {
+            continue;
+        }
+        let k = kept_key(p, w);
+        if told.contains(&k) || !selected.insert(k.clone()) {
+            continue;
+        }
+        if unreadable_keep(w) {
+            out.asks.push((k, unreadable_ask(p, w)));
+        } else if problem {
+            out.asks.push((k, problem_tell(p, w)));
+        } else {
+            fresh.push((p.clone(), *b, w.clone(), k));
+        }
+    }
+    // A notice names at most the three largest fresh keeps; only a keep it names is
+    // marked told, so one crowded out by larger news can still surface in a later sweep.
+    fresh.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (p, b, w, k) in fresh.into_iter().take(3) {
+        out.info.kept.push((p, b, w));
+        out.keys.push(k);
+    }
+    out
+}
+
+/// Select `rep` against the keys already told, send its asks and — when enough space was
+/// freed or a keep is fresh — its one-line INFO through `send(kind, text)`, and return the
+/// keys of what actually went out. Sending lives here so every sweep report follows the same floor,
+/// top-three and once-per-key rules.
+pub(crate) async fn send_selected<F, Fut>(
+    rep: &Report,
+    why: &str,
+    told: &HashSet<String>,
+    mut send: F,
+) -> Vec<String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let t = select_told(rep, told);
+    let mut sent = Vec::new();
+    for (key, ask) in t.asks {
+        if send("BLOCKED".into(), ask).await {
+            sent.push(key);
+        }
+    }
+    if !t.info.empty() && t.info.info_worthy() && send("INFO".into(), t.info.notice(why)).await {
+        sent.extend(t.keys);
+    }
+    sent
+}
+
+/// The one ask an unreadable-path keep becomes (#456): the tree, the path and its
+/// owner as the reason names them, and the actions that can work — the repo's retire
+/// hook (which can stop and remove its containers and volumes first), or removal of
+/// the path by its owner — where `retire --worktree`, run again, decides the tree.
+pub(crate) fn unreadable_ask(tree: &str, why: &str) -> String {
+    format!(
+        "{tree} cannot be swept: {why}. A retire hook in the repo's `.agent-fleet/fleet.toml` that tears down what owns it (containers and volumes), or the path's owner removing it, lets the fleet take the tree; `agent-fleet retire --worktree {}` then decides it.",
+        crate::rotate::sh_quote(tree)
+    )
 }
 
 /// `git -C dir`, pinned like retire's: no fsmonitor command, no hooks, no inherited index —
@@ -648,7 +964,7 @@ async fn reap_tree(
     pr_head: PrHead,
     rep: &mut Report,
 ) {
-    let bytes = crate::tmpdir::size(tree);
+    let bytes = measured_size(tree).await;
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
         Ok(tip) => remove_tree(tree, &tip)
@@ -669,10 +985,17 @@ async fn reap_tree(
     }
 }
 
+/// A directory's size off the async executor, for the rare keep lines that need it.
+pub(crate) async fn measured_size(dir: &Path) -> u64 {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::tmpdir::size(&dir))
+        .await
+        .unwrap_or(0)
+}
+
 /// Remove a cargo target dir when nothing is inside (and, with `idle`, it is old enough).
 async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mut Report) {
     let path = dir.display().to_string();
-    let bytes = 0;
     if let Some(idle) = idle {
         let new = std::fs::metadata(dir)
             .and_then(|m| m.modified())
@@ -688,8 +1011,14 @@ async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mu
             rep.removed
                 .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
         }
-        Ok(None) => rep.kept.push((path, bytes, "in use".into())),
-        Err(e) => rep.kept.push((path, bytes, format!("unproven: {e}"))),
+        Ok(None) => {
+            let bytes = measured_size(dir).await;
+            rep.kept.push((path, bytes, "in use".into()));
+        }
+        Err(e) => {
+            let bytes = measured_size(dir).await;
+            rep.kept.push((path, bytes, format!("unproven: {e}")));
+        }
     }
 }
 
@@ -1186,8 +1515,9 @@ async fn sweep_target_caches_with(
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
         let Some(age) = newest.ok().and_then(|t| t.elapsed().ok()) else {
+            let bytes = measured_size(&d).await;
             rep.kept
-                .push((d.display().to_string(), 0, "age unproven".into()));
+                .push((d.display().to_string(), bytes, "age unproven".into()));
             continue;
         };
         // In use is proven by the reap itself (the same probe as the orphan sweep).
@@ -1311,9 +1641,11 @@ async fn sweep_scratch_targets_with(
         match newest {
             Some(n) if n <= fresh => reap_target(&t, probe, None, rep).await,
             Some(_) => {}
-            None => rep
-                .kept
-                .push((t.display().to_string(), 0, "age unproven".into())),
+            None => rep.kept.push((
+                t.display().to_string(),
+                measured_size(&t).await,
+                "age unproven".into(),
+            )),
         }
     }
 }
@@ -1424,8 +1756,8 @@ async fn run_repo_clean_with(
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
-    let what = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
-        Ok(o) if o.status.success() => "exit 0".to_string(),
+    let (what, failed) = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
+        Ok(o) if o.status.success() => ("exit 0".to_string(), false),
         Ok(o) => {
             let status = o
                 .status
@@ -1440,9 +1772,9 @@ async fn run_repo_clean_with(
                 .chars()
                 .take(CLEAN_TAIL)
                 .collect::<String>();
-            format!("{status}: {tail}")
+            (format!("{status}: {tail}"), true)
         }
-        Err(e) => format!("{e:#}"),
+        Err(e) => (format!("{e:#}"), true),
     };
     let (freed, delta) = match before.and_then(|b| free(dir).ok().map(|a| a - b)) {
         Some(d) if d >= 0.0 => ((d * 1e9) as u64, format!("freed {d:.1} GB")),
@@ -1450,7 +1782,12 @@ async fn run_repo_clean_with(
         None => (0, "delta unproven".to_string()),
     };
     rep.freed += freed;
-    rep.ran.push(format!("{repo}: {what}, {delta}"));
+    if failed {
+        rep.kept
+            .push((format!("clean {repo}"), 0, format!("{what}, {delta}")));
+    } else {
+        rep.ran.push(format!("{repo}: {what}, {delta}"));
+    }
 }
 
 async fn uv_prune(rep: &mut Report) {
@@ -1600,6 +1937,9 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
                 "down only {}",
                 crate::ui::dur((d.now - *since).num_milliseconds().max(0) as u64)
             ),
+            crate::tree::Tree::Claimed { .. } => "its spawn is claimed but unanswered".into(),
+            crate::tree::Tree::Booting { .. } => "its agent is booting or never came up".into(),
+            crate::tree::Tree::Retiring { .. } => "a retire still owns it".into(),
             _ => "its agent is up or unproven".into(),
         });
     }
@@ -1977,11 +2317,15 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, String)]) -> Option<St
     let mut t = format!(
         "DECIDE disk floor: still short after every regenerable thing was removed ({}). \
          What is left holds work that exists nowhere else, or is in use; raise ONE ask with \
-         these sizes:",
+         these sizes where measured:",
         short.join("; ")
     );
     for (p, b, w) in k {
-        t.push_str(&format!("\n{p} ({:.1} GB): {w}", *b as f64 / 1e9));
+        if *b == 0 {
+            t.push_str(&format!("\n{p} (size not measured): {w}"));
+        } else {
+            t.push_str(&format!("\n{p} ({:.1} GB): {w}", *b as f64 / 1e9));
+        }
     }
     Some(t)
 }
@@ -2444,30 +2788,464 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    #[test]
-    fn a_tell_repeats_no_kept_line_but_says_every_removal() {
+    fn keptrep(lines: &[(&str, u64, &str)]) -> Report {
         let mut rep = Report::default();
-        rep.removed.push("/t/a (1.0 GB)".into());
-        rep.kept.push(("/t/b".into(), 5, "dirty".into()));
-        rep.kept.push(("/t/c".into(), 5, "in use".into()));
-        let (tell, fresh) = rep.untold(&HashSet::new());
-        assert_eq!(tell.kept.len(), 2);
-        let told: HashSet<String> = fresh.into_iter().collect();
-        let mut again = Report::default();
-        again.kept.push(("/t/b".into(), 5, "dirty".into()));
-        again.kept.push(("/t/c".into(), 5, "held by pid 7".into()));
-        let (tell, fresh) = again.untold(&told);
-        assert_eq!(
-            tell.kept,
-            [("/t/c".to_string(), 5, "held by pid 7".to_string())],
-            "a new reason is news"
-        );
-        assert_eq!(fresh.len(), 1);
-        let (tell, _) = rep.untold(&told);
+        for (p, b, w) in lines {
+            rep.kept.push((p.to_string(), *b, w.to_string()));
+        }
+        rep
+    }
+
+    #[test]
+    fn a_live_holder_keep_is_never_news_and_a_sweep_of_only_them_sends_nothing() {
+        // The live example of #456: the coordinator's own tree kept because an agent
+        // is up in it, in a sweep that freed nothing, must not ring.
+        let rep = keptrep(&[
+            ("/t/up", 0, "its agent is up or unproven"),
+            ("/t/shared", 5_000_000_000, "a live agent uses it too"),
+            ("/t/pane", 2_000_000_000, "agent:h/s/a is up in it"),
+        ]);
+        let told = select_told(&rep, &HashSet::new());
+        assert!(told.info.kept.is_empty(), "live-holder keeps stay out");
+        assert!(told.asks.is_empty());
+        assert!(told.info.empty(), "nothing else: the sweep sends nothing");
+        assert!(told.keys.is_empty(), "never told, never marked");
+    }
+
+    #[test]
+    fn a_process_holder_keep_is_not_a_live_agent_and_can_be_news() {
+        for why in [
+            "in use",
+            "in use; its work is in patch-a",
+            "in use by pid 42; its work is in patch-a",
+            "pid 26313 (zsh) in it is no idle shell; its work is in patch-a",
+        ] {
+            let rep = keptrep(&[("/t/held", KEPT_TELL_FLOOR + 1, why)]);
+            let told = select_told(&rep, &HashSet::new());
+            assert_eq!(
+                told.info.kept.len(),
+                1,
+                "a process holder is news once, not a live agent: {why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_keep_is_silent_until_it_grows_past_the_floor() {
+        let small = keptrep(&[("/t/b", 5, "age unproven")]);
+        let told = select_told(&small, &HashSet::new());
+        assert!(told.info.kept.is_empty(), "under the floor: silent");
+        assert!(told.keys.is_empty());
+        let big = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "age unproven")]);
+        let told = select_told(&big, &HashSet::new());
+        assert_eq!(told.info.kept.len(), 1, "grown past the floor: news");
+    }
+
+    #[test]
+    fn a_keep_at_the_floor_is_still_silent() {
+        let rep = keptrep(&[("/t/exact", KEPT_TELL_FLOOR, "age unproven")]);
+        let told = select_told(&rep, &HashSet::new());
         assert!(
-            !tell.empty() && tell.kept.is_empty(),
-            "the removal is still said"
+            told.info.kept.is_empty(),
+            "only growth past the floor is news"
         );
+        assert!(told.keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unique_work_is_news_under_the_floor_and_goes_out_without_freed_bytes() {
+        for why in [
+            "dirty",
+            "unpushed",
+            "unpushed; PR lookup failed: gh: offline",
+            "a rebase or bisect in progress",
+            "2 commits on no branch",
+            "1 commit on no remote and no merged or closed PR",
+            "a submodule with uncommitted or unpushed work",
+            "uncommitted changes",
+            "/w has 2 uncommitted changes; nothing removed.\n  M src/x.rs — edited\ndecide: agent-fleet retire --worktree /w --decide=delete|keep|stash",
+            "/w has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
+            "2 commits of /w only a reflog holds (made on a detached HEAD, or reset away): abc work; check them",
+        ] {
+            let rep = keptrep(&[("/t/work", 5, why)]);
+            let told = select_told(&rep, &HashSet::new());
+            assert_eq!(
+                told.info.kept.len(),
+                1,
+                "unique work is never hidden by the size floor: {why}"
+            );
+        }
+
+        let rep = keptrep(&[("/t/work", 5, "dirty")]);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let keys = send_selected(&rep, "test", &HashSet::new(), |kind, text| {
+            sent.borrow_mut().push((kind, text));
+            async move { true }
+        })
+        .await;
+        let sent = sent.into_inner();
+        assert_eq!(
+            sent.len(),
+            1,
+            "a fresh keep rings even when nothing was freed: {sent:?}"
+        );
+        assert_eq!(sent[0].0, "INFO");
+        assert!(
+            sent[0].1.contains("kept /t/work (0.0 GB): dirty"),
+            "the notice says why the work is at risk: {sent:?}"
+        );
+        assert_eq!(keys.len(), 1, "the named keep is marked once sent");
+    }
+
+    #[test]
+    fn a_zero_byte_sweep_problem_is_one_block_despite_the_size_floor() {
+        let rep = keptrep(&[
+            ("target caches", 0, "skipped, [sweep] config: broken"),
+            ("docker", 0, "container prune failed: disk error"),
+            ("/t/root", 0, "unproven: free space unreadable"),
+        ]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.asks.len(), 3, "each failure is told once: {told:?}");
+        assert!(told.info.kept.is_empty(), "no 0.0 GB top items");
+        assert!(
+            told.asks.iter().all(|(_, a)| a.contains("disk sweep")),
+            "each says what it is: {:?}",
+            told.asks
+        );
+        let marked: HashSet<String> = told.asks.iter().map(|(k, _)| k.clone()).collect();
+        let again = select_told(&rep, &marked);
+        assert!(again.asks.is_empty(), "the same failure is not repeated");
+    }
+
+    #[test]
+    fn a_repo_clean_failure_is_one_block_despite_the_size_floor() {
+        let rep = keptrep(&[(
+            "clean owner/repo",
+            0,
+            "exit 3: fixture failed, delta unproven",
+        )]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(
+            told.asks.len(),
+            1,
+            "a clean the sweep cannot run is operational news: {told:?}"
+        );
+        assert!(told.asks[0].1.contains("clean owner/repo"));
+    }
+
+    #[test]
+    fn a_holder_key_does_not_change_with_only_the_holder_pid() {
+        let key = |why: &str| {
+            let rep = keptrep(&[("/t/held", KEPT_TELL_FLOOR + 1, why)]);
+            select_told(&rep, &HashSet::new()).keys[0].clone()
+        };
+        assert_eq!(
+            key("pid 42 (zsh) in it is no idle shell"),
+            key("pid 43 (zsh) in it is no idle shell"),
+            "the same shell episode is one key"
+        );
+        assert_ne!(
+            key("pid 42 (zsh) in it is no idle shell"),
+            key("pid 42 (cargo) in it is no idle shell"),
+            "a different holder kind is a different reason"
+        );
+        assert_eq!(
+            key("in use by pid 42 43"),
+            key("in use by pid 44"),
+            "retire's pid list is evidence, not the episode"
+        );
+        assert_eq!(
+            key("in use; leaked pids [42] not stopped (host log says why)"),
+            key("in use; leaked pids [43, 44] not stopped (host log says why)"),
+            "a leaked-holder episode does not rekey as pids come and go"
+        );
+        assert_eq!(
+            key("unpushed; PR lookup failed: gh: one network error"),
+            key("unpushed; PR lookup failed: gh: another network error"),
+            "one unproven-PR episode does not rekey on network noise"
+        );
+        assert_eq!(
+            key("unproven: its PRs are unreadable: gh: one network error"),
+            key("unproven: its PRs are unreadable: gh: another network error"),
+            "one PR-read failure does not rekey on network noise"
+        );
+    }
+
+    #[test]
+    fn a_problem_key_does_not_change_with_only_stderr_noise() {
+        let key = |why: &str| {
+            let rep = keptrep(&[("docker", 0, why)]);
+            select_told(&rep, &HashSet::new()).asks[0].0.clone()
+        };
+        assert_eq!(
+            key("container prune failed: first stderr"),
+            key("container prune failed: second stderr"),
+            "the same prune failure is one key"
+        );
+        let clean_key = |why: &str| {
+            let rep = keptrep(&[("clean owner/repo", 0, why)]);
+            select_told(&rep, &HashSet::new()).asks[0].0.clone()
+        };
+        assert_eq!(
+            clean_key("exit 3: first stderr, delta unproven"),
+            clean_key("exit 3: second stderr, delta unproven"),
+            "the same clean failure is one key"
+        );
+        assert_ne!(
+            clean_key("exit 3: stderr, delta unproven"),
+            clean_key("exit 4: stderr, delta unproven"),
+            "a different exit is a different reason"
+        );
+        assert_eq!(
+            clean_key("skipped: modified/untracked: clean.sh"),
+            clean_key("skipped: modified/untracked: clean.sh, .agent-fleet/fleet.toml"),
+            "the files proving one uncommitted-edit skip are evidence"
+        );
+        assert_eq!(
+            clean_key("timed out after 0s, its process group killed, freed 0.0 GB"),
+            clean_key("timed out after 0s, its process group killed, used 2.0 GB"),
+            "one hanging clean is one key however the delta changes"
+        );
+        assert_eq!(
+            clean_key("spawn: No such file or directory (os error 2), freed 0.0 GB"),
+            clean_key("spawn: Permission denied (os error 13), used 1.0 GB"),
+            "one clean that cannot start keys on its failure class"
+        );
+        let tree_key = |why: &str| kept_key("/t/a", why);
+        assert_eq!(
+            tree_key("remove failed: git worktree remove /t/a: fatal: '/t/a' is locked"),
+            tree_key("remove failed: git worktree remove /t/a: fatal: a different stderr tail"),
+            "one worktree removal failure's stderr is evidence, not a new episode"
+        );
+    }
+
+    #[test]
+    fn a_keep_waiting_for_the_dead_tree_dwell_is_quiet() {
+        let rep = keptrep(&[("/t/dead", KEPT_TELL_FLOOR + 1, "down only 37m")]);
+        let told = select_told(&rep, &HashSet::new());
+        assert!(
+            told.info.kept.is_empty() && told.asks.is_empty(),
+            "time alone retires it; there is nothing to act on: {told:?}"
+        );
+    }
+
+    #[test]
+    fn a_keep_whose_leaked_pids_could_not_stop_is_not_quiet() {
+        let rep = keptrep(&[(
+            "/t/retired",
+            KEPT_TELL_FLOOR + 1,
+            "in use; leaked pids [42] not stopped (host log says why)",
+        )]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(
+            told.info.kept.len(),
+            1,
+            "a failed stop is actionable, not a live holder: {told:?}"
+        );
+    }
+
+    #[test]
+    fn a_zero_freed_selection_is_info_worthy_only_through_a_fresh_keep() {
+        let mut rep = keptrep(&[]);
+        rep.removed.push("/t/gone (0.0 GB)".into());
+        let told = select_told(&rep, &HashSet::new());
+        assert!(!told.info.info_worthy(), "0.0 GB freed alone rings no one");
+        rep.kept
+            .push(("/t/big".into(), KEPT_TELL_FLOOR + 1, "age unproven".into()));
+        let told = select_told(&rep, &HashSet::new());
+        assert!(
+            told.info.info_worthy(),
+            "a fresh keep is news even at 0.0 GB"
+        );
+        rep.kept.clear();
+        rep.freed = 100_000_000;
+        let told = select_told(&rep, &HashSet::new());
+        assert!(told.info.info_worthy(), "0.1 GB freed is worth one INFO");
+    }
+
+    #[test]
+    fn a_notice_is_one_line_with_the_top_three_items_over_the_floor() {
+        let mut rep = Report {
+            freed: 2_100_000_000,
+            removed: vec!["/t/r-big (1.0 GB)".into(), "/t/r-small (0.0 GB)".into()],
+            ..Report::default()
+        };
+        rep.kept
+            .push(("/t/k-high".into(), 800_000_000, "dirty".into()));
+        rep.kept
+            .push(("/t/k-mid".into(), 500_000_000, "dirty".into()));
+        rep.kept
+            .push(("/t/k-low".into(), 200_000_000, "dirty".into()));
+        rep.kept
+            .push(("/t/k-fourth".into(), 150_000_000, "dirty".into()));
+        rep.kept
+            .push(("/t/k-tiny".into(), 99_000_000, "dirty".into()));
+        rep.kept.push((
+            "/t/k-live".into(),
+            900_000_000,
+            "agent:h/s/a is up in it".into(),
+        ));
+        rep.kept.push((
+            "/t/k-db".into(),
+            900_000_000,
+            "unproven: unreadable /t/k-db/data (owner uid 999): Permission denied".into(),
+        ));
+        let notice = select_told(&rep, &HashSet::new())
+            .info
+            .notice("disk pressure");
+        assert_eq!(notice.lines().count(), 1, "{notice}");
+        assert!(notice.contains("freed 2.1 GB"), "{notice}");
+        for item in ["/t/k-high", "/t/k-mid", "/t/k-low"] {
+            assert!(notice.contains(item), "{item} missing: {notice}");
+        }
+        for item in [
+            "/t/k-fourth",
+            "/t/k-tiny",
+            "/t/k-live",
+            "/t/k-db",
+            "/t/r-big",
+            "/t/r-small",
+        ] {
+            assert!(
+                !notice.contains(item),
+                "{item} is outside the notice's top three: {notice}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_notice_stays_one_line_when_a_path_has_a_newline() {
+        let mut rep = keptrep(&[("/t/broken\npath", KEPT_TELL_FLOOR + 1, "dirty")]);
+        rep.freed = 100_000_000;
+        let notice = select_told(&rep, &HashSet::new()).info.notice("test");
+        assert_eq!(notice.lines().count(), 1, "{notice:?}");
+        assert!(notice.contains("/t/broken path"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn a_sent_notice_never_names_a_keep_already_told() {
+        let mut rep = keptrep(&[("/t/old", KEPT_TELL_FLOOR + 1, "dirty")]);
+        rep.freed = 200_000_000;
+        rep.removed.push("/t/gone (0.2 GB)".into());
+        let prior = HashSet::from(["kept /t/old dirty".to_string()]);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let keys = send_selected(&rep, "test", &prior, |kind, text| {
+            sent.borrow_mut().push((kind, text));
+            async move { true }
+        })
+        .await;
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 1, "the removal still earns one INFO: {sent:?}");
+        assert_eq!(sent[0].0, "INFO");
+        assert!(!sent[0].1.contains("/t/old"), "not told again: {sent:?}");
+        assert!(keys.is_empty(), "nothing fresh was named");
+    }
+
+    #[test]
+    fn select_told_marks_only_the_three_keeps_a_notice_can_name() {
+        let rep = keptrep(&[
+            ("/t/a", 500_000_000, "dirty"),
+            ("/t/b", 400_000_000, "dirty"),
+            ("/t/c", 300_000_000, "dirty"),
+            ("/t/d", 200_000_000, "dirty"),
+        ]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.info.kept.len(), 3);
+        assert_eq!(told.keys.len(), 3);
+        assert!(
+            told.info.kept.iter().all(|(p, ..)| p != "/t/d"),
+            "the fourth-largest keep is not named: {:?}",
+            told.info.kept
+        );
+    }
+
+    #[test]
+    fn a_duplicated_keep_in_one_report_is_selected_once() {
+        let rep = keptrep(&[
+            ("/t/b", KEPT_TELL_FLOOR + 1, "dirty"),
+            ("/t/b", KEPT_TELL_FLOOR + 1, "dirty"),
+        ]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.info.kept.len(), 1, "{:?}", told.info.kept);
+        assert_eq!(told.keys.len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_keep_has_one_key_whatever_proof_or_patch_text_wraps_it() {
+        let bare = keptrep(&[(
+            "/t/db",
+            0,
+            "unproven: unreadable /t/db/data (owner uid 999): Permission denied",
+        )]);
+        let wrapped = keptrep(&[(
+            "/t/db",
+            0,
+            "remove failed: unproven: unreadable /t/db/data (owner uid 999): Permission denied; its work is in patch-a",
+        )]);
+        let bare_key = select_told(&bare, &HashSet::new()).asks[0].0.clone();
+        let wrapped_key = select_told(&wrapped, &HashSet::new()).asks[0].0.clone();
+        assert_eq!(
+            bare_key, wrapped_key,
+            "the same unreadable path is one ask, however removal reached it"
+        );
+    }
+
+    #[test]
+    fn a_big_keep_is_told_once_per_path_and_reason() {
+        let rep = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "dirty")]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.keys.len(), 1);
+        let marked: HashSet<String> = told.keys.iter().cloned().collect();
+        let again = select_told(&rep, &marked);
+        assert!(again.info.kept.is_empty(), "same tree, same reason: once");
+        let changed = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "unpushed")]);
+        let told = select_told(&changed, &marked);
+        assert_eq!(told.info.kept.len(), 1, "a new reason is news");
+    }
+
+    #[test]
+    fn an_unreadable_keep_becomes_one_ask_naming_path_owner_and_the_way_out() {
+        let rep = keptrep(&[(
+            "/t/db-tree",
+            0,
+            "unproven: unreadable /t/db-tree/pgdata (owner uid 999): Permission denied",
+        )]);
+        let told = select_told(&rep, &HashSet::new());
+        assert!(told.info.kept.is_empty(), "an ask instead of a kept line");
+        assert_eq!(told.asks.len(), 1);
+        let ask = &told.asks[0].1;
+        assert!(ask.contains("/t/db-tree"), "the tree: {ask}");
+        assert!(ask.contains("pgdata"), "the unreadable path: {ask}");
+        assert!(ask.contains("uid 999"), "the owner: {ask}");
+        assert!(ask.contains("retire"), "a way out: {ask}");
+        assert!(
+            ask.contains(".agent-fleet/fleet.toml"),
+            "the hook's home: {ask}"
+        );
+        assert!(
+            unreadable_ask(
+                "/t/db tree",
+                "unproven: unreadable /t/db tree/data (owner uid 999): x"
+            )
+            .contains("--worktree '/t/db tree'"),
+            "the command stays one shell word when the path has a space"
+        );
+        assert!(!told.asks[0].0.is_empty(), "the ask carries its told key");
+        let marked: HashSet<String> = told.asks.iter().map(|(k, _)| k.clone()).collect();
+        let again = select_told(&rep, &marked);
+        assert!(again.asks.is_empty(), "the one ask is never repeated");
+    }
+
+    #[test]
+    fn removals_and_clean_keeps_still_tell_together() {
+        let mut rep = keptrep(&[
+            ("/t/up", 0, "in use"),
+            ("/t/c", KEPT_TELL_FLOOR + 1, "dirty"),
+        ]);
+        rep.removed.push("/t/a (1.0 GB)".into());
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(told.info.removed.len(), 1);
+        assert_eq!(told.info.kept.len(), 1, "the real keep stays");
     }
 
     #[test]
@@ -3480,6 +4258,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn told_keys_are_kept_beside_the_schedule_and_an_old_file_still_loads() {
+        let d = tmp("t28told");
+        let keys = vec!["kept /t/a dirty".to_string()];
+        let mut s = Schedule::default();
+        s.note_told(&keys, &d);
+        assert!(s.told().contains("kept /t/a dirty"));
+        let again = Schedule::load(&d);
+        assert!(
+            again.told().contains("kept /t/a dirty"),
+            "a restart does not tell the same keep again"
+        );
+        std::fs::write(d.join(LAST), r#"{"pressure":1000,"daily":1000}"#).unwrap();
+        let old = Schedule::load(&d);
+        assert!(old.told().is_empty(), "a file without `told` still loads");
+        std::fs::write(
+            d.join(LAST),
+            r#"{"pressure":1000,"daily":1000,"told":["kept /t/a dirty"]}"#,
+        )
+        .unwrap();
+        let old = Schedule::load(&d);
+        assert!(
+            old.told().contains("kept /t/a dirty"),
+            "a file written before keys carried times still loads"
+        );
+    }
+
+    #[test]
+    fn a_told_key_expires_and_a_recurrence_is_told_once_more() {
+        let d = tmp("t28toldttl");
+        let keys = vec!["kept /t/a dirty".to_string()];
+        let mut s = Schedule::default();
+        s.note_told_at(&keys, 1_000, &d);
+        assert!(s.told().contains("kept /t/a dirty"));
+        let rep = keptrep(&[("/t/a", 5, "dirty")]);
+        let first: HashSet<String> = s.told().iter().cloned().collect();
+        assert!(
+            select_told(&rep, &first).info.kept.is_empty(),
+            "the first episode is not told again"
+        );
+        // The tree is fixed and its report no longer holds the key; the time cap is what
+        // lets the same key mean a later episode rather than suppressing it forever.
+        s.note_told_at(&[], 1_000 + TOLD_TTL.as_secs() as i64 + 1, &d);
+        let later: HashSet<String> = s.told().iter().cloned().collect();
+        assert_eq!(
+            select_told(&rep, &later).info.kept.len(),
+            1,
+            "a recurrence after the cap is fresh news"
+        );
+        assert!(
+            !s.told().contains("kept /t/a dirty"),
+            "an expired key cannot silence a recurrence"
+        );
+        assert_eq!(
+            select_told(&rep, &later).keys.len(),
+            1,
+            "the recurrence is news once more"
+        );
+    }
+
     #[tokio::test]
     async fn the_report_names_each_target_cache_removed_and_the_gb_freed() {
         let root = tmp("t28text");
@@ -3962,14 +4800,18 @@ mod tests {
             free,
         )
         .await;
+        assert_eq!(rep.kept.len(), 3, "failures are sweep problems: {rep:?}");
         assert!(
-            rep.ran[0].contains("exit 3") && rep.ran[0].contains("why"),
+            rep.kept[0].0 == "clean owner/repo"
+                && rep.kept[0].2.contains("exit 3")
+                && rep.kept[0].2.contains("why"),
             "{rep:?}"
         );
-        assert!(rep.ran[1].contains("timed out"), "{rep:?}");
+        assert!(rep.kept[1].2.contains("timed out"), "{rep:?}");
         // The stderr tail is what a report line may carry — capped, not the whole stream.
         assert!(
-            rep.ran[2].contains("exit 3") && !rep.ran[2].contains(&"x".repeat(CLEAN_TAIL + 1)),
+            rep.kept[2].2.contains("exit 3")
+                && !rep.kept[2].2.contains(&"x".repeat(CLEAN_TAIL + 1)),
             "{rep:?}"
         );
     }
@@ -4083,6 +4925,65 @@ mod tests {
             },
         );
         assert_eq!(dead_for(&s, a, now), None);
+    }
+
+    #[test]
+    fn a_transient_claim_boot_or_retire_keep_does_not_jump_the_size_floor() {
+        let now = chrono::Utc::now();
+        let states = [
+            (
+                crate::tree::Tree::Claimed { spawn: "s".into() },
+                "its spawn is claimed but unanswered",
+            ),
+            (
+                crate::tree::Tree::Booting { spawn: "s".into() },
+                "its agent is booting or never came up",
+            ),
+            (
+                crate::tree::Tree::Retiring {
+                    by: "agent:h/s/r".into(),
+                    since: now,
+                    started: now,
+                },
+                "a retire still owns it",
+            ),
+        ];
+        let procs = procs_of(&[]);
+        let panes = BTreeSet::new();
+        for (tree, want) in &states {
+            let why = dead_tree(
+                &Dead {
+                    tree,
+                    now,
+                    branch: Some("feat"),
+                    tip: "t1",
+                    prs: &[],
+                    ahead: 0,
+                    holders: &[],
+                    shell_panes: &panes,
+                    unseen: 0,
+                },
+                &procs,
+                Duration::from_secs(0),
+            )
+            .unwrap_err();
+            assert_eq!(&why, want);
+            assert!(
+                !quiet_keep(&why),
+                "a transition is not a live holder: {why}"
+            );
+            let rep = keptrep(&[("/t/stuck", 0, &why)]);
+            assert!(
+                select_told(&rep, &HashSet::new()).info.kept.is_empty(),
+                "an unaged transition is ordinary kept bytes, not news: {why}"
+            );
+            let big = keptrep(&[("/t/stuck", KEPT_TELL_FLOOR + 1, &why)]);
+            assert_eq!(
+                select_told(&big, &HashSet::new()).info.kept.len(),
+                1,
+                "its size alone can still make it news: {why}"
+            );
+        }
     }
 
     #[test]
@@ -4383,6 +5284,7 @@ mod tests {
                 3_000_000_000,
                 "pid 7 (cargo) in it".to_string(),
             ),
+            ("/w/c".to_string(), 0, "down only 4m".to_string()),
         ];
         assert_eq!(floor_card(&[], &kept), None);
         let none = floor_card(&["/home: 1.2 GB free".into()], &[]).unwrap();
@@ -4393,6 +5295,11 @@ mod tests {
         let b = c.find("/w/b (3.0 GB)").unwrap();
         let a = c.find("/w/a (1.0 GB): 2 commits on no remote").unwrap();
         assert!(b < a, "{c}");
+        assert!(
+            c.contains("/w/c (size not measured): down only 4m"),
+            "an unmeasured quiet keep is not a false 0.0 GB: {c}"
+        );
+        assert!(!c.contains("/w/c (0.0 GB)"), "{c}");
     }
 
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses

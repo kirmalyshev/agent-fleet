@@ -265,7 +265,27 @@ pub(crate) fn submodules_pushed(wt: &Path, reviewer: bool) -> Option<bool> {
 /// files shown. For a `reviewer`, a checkout's HEAD its remote advertises counts as on it, as in
 /// `pushed_clean`. `Err` says what keeps it and the way out; anything unreadable keeps it.
 pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
-    let unproven = |p: &Path, e: std::io::Error| format!("unproven: {}: {e}", p.display());
+    // "unreadable" marks what the sweep's ask keys on (#456), and the owner's uid
+    // names who can remove it — a container's dir is often another uid's.
+    let unproven = |p: &Path, e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return format!("unproven: {}: {e}", p.display());
+        }
+        let owner = std::fs::metadata(p)
+            .map(|m| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    format!(" (owner uid {})", m.uid())
+                }
+                #[cfg(not(unix))]
+                {
+                    String::new()
+                }
+            })
+            .unwrap_or_else(|_| " (owner unproven)".to_string());
+        format!("unproven: unreadable {}{owner}: {e}", p.display())
+    };
     let at = [
         "rev-parse",
         "--path-format=absolute",
@@ -3292,6 +3312,25 @@ mod tests {
     use super::*;
     use crate::event::{Envelope, RetireResult};
     use crate::retire_state::Retire;
+
+    /// #456: a path the sweep cannot read is marked unreadable and carries its owner's
+    /// uid, the two facts its one ask names.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_path_in_repos_pushed_names_the_path_and_owner() {
+        let d = tempfile::tempdir().unwrap();
+        sh(d.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(d.path().join("a"), "a").unwrap();
+        sh(d.path(), &["add", "a"]);
+        sh(d.path(), &["commit", "-q", "-m", "a"]);
+        // A regular file where a directory must be read is unreadable as that directory,
+        // independent of the test user's privileges.
+        std::fs::write(d.path().join(".git/modules"), "not a directory").unwrap();
+        let err = repos_pushed(d.path(), false).unwrap_err();
+        assert!(err.contains("unproven: unreadable "), "{err}");
+        assert!(err.contains(".git/modules"), "{err}");
+        assert!(err.contains("(owner uid "), "{err}");
+    }
 
     pub(super) fn sh(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")

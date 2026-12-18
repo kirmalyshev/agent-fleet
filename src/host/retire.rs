@@ -546,54 +546,58 @@ struct Candidacy {
     floor: bool,
 }
 
-/// One recipient's share of the dead-tree sweep: its lines, and the keys that mark its kept
-/// ones told once sent.
-#[derive(Debug, Default)]
-pub(super) struct DeadShare {
-    pub(super) report: crate::sweep::Report,
-    pub(super) told: Vec<String>,
+/// The dead-tree report per lead (#456). The coordinator's share (trees with no lead)
+/// joins the host-wide report raw; each other lead's full share is its own tell through
+/// `select_told`, while every full share stays in the report kept on disk.
+pub(super) struct DeadSplit {
+    pub(super) own: crate::sweep::Report,
+    pub(super) leads: Vec<(String, crate::sweep::Report)>,
+    /// Every lead-owned share, whether its tell has anything to say: the stored report
+    /// loses no line, though the coordinator hears only its own share.
+    pub(super) lead_full: crate::sweep::Report,
 }
 
-/// The dead-tree report per lead (#456), less what `told` already holds: the coordinator's share
-/// (trees with no lead) joins the host-wide report, each other lead's non-empty share is its own
-/// `INFO`.
-pub(super) fn split_dead(
-    by_lead: BTreeMap<String, crate::sweep::Report>,
-    told: &HashSet<String>,
-) -> (DeadShare, Vec<(String, DeadShare)>) {
-    let key = |p: &str, w: &str| format!("dead-tree {p} {w}");
-    let mut own = DeadShare::default();
-    let mut leads = Vec::new();
-    for (lead, mut report) in by_lead {
-        report.kept.retain(|(p, _, w)| !told.contains(&key(p, w)));
-        let keys = report.kept.iter().map(|(p, _, w)| key(p, w)).collect();
+pub(super) fn split_dead(by_lead: BTreeMap<String, crate::sweep::Report>) -> DeadSplit {
+    let mut out = DeadSplit {
+        own: crate::sweep::Report::default(),
+        leads: Vec::new(),
+        lead_full: crate::sweep::Report::default(),
+    };
+    for (lead, report) in by_lead {
         if lead == crate::event::COORDINATOR {
-            own = DeadShare { report, told: keys };
-        } else if !report.empty() {
-            leads.push((lead, DeadShare { report, told: keys }));
+            out.own = report;
+        } else {
+            out.lead_full.absorb(report.clone());
+            out.leads.push((lead, report));
         }
     }
-    (own, leads)
+    out
 }
 
-/// Each lead's dead-tree share as its own `INFO` through `send(lead, text)`; the told keys of
-/// the shares that went out, so a lead whose tell failed hears its kept trees next time.
+/// Each lead's dead-tree share through the same selection and send rules as every sweep
+/// report; the told keys of what went out, so a lead whose tell failed hears its kept
+/// trees next time.
 pub(super) async fn tell_leads<F, Fut>(
-    leads: Vec<(String, DeadShare)>,
+    leads: Vec<(String, crate::sweep::Report)>,
     why: &str,
+    told: &HashSet<String>,
     mut send: F,
 ) -> Vec<String>
 where
-    F: FnMut(String, String) -> Fut,
+    F: FnMut(String, String, String) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let mut told = Vec::new();
-    for (lead, d) in leads {
-        if send(lead, d.report.text(why)).await {
-            told.extend(d.told);
-        }
+    let mut sent = Vec::new();
+    for (lead, report) in leads {
+        sent.extend(
+            crate::sweep::send_selected(&report, why, told, |kind, text| {
+                let lead = lead.clone();
+                send(lead, kind, text)
+            })
+            .await,
+        );
     }
-    told
+    sent
 }
 
 /// Whether `tree` is herdr's own (under its worktree directory) or some spawn's worktree.
@@ -944,6 +948,32 @@ impl Host {
         }
     }
 
+    /// Record one kept tree, its work stashed first when the claim asks for that; the size
+    /// walk stays off the async executor. An always-quiet keep skips it except under the
+    /// floor, where the decision card needs the real size.
+    async fn keep_retired_tree(
+        &self,
+        rep: &mut crate::sweep::Report,
+        tree: &Path,
+        repo: &str,
+        claim: &Candidacy,
+        ahead: Option<u64>,
+        mut why: String,
+    ) {
+        if claim.stash_kept
+            && let Some(notes) = self.kept_patches(tree, repo, ahead)
+        {
+            why = format!("{why}; its work is in {notes}");
+        }
+        let b = if crate::sweep::quiet_keep(&why) && !claim.floor {
+            0
+        } else {
+            crate::sweep::measured_size(tree).await
+        };
+        rep.kept
+            .push((crate::scan::real(&tree.to_string_lossy()), b, why));
+    }
+
     /// One claimed tree's guarded retire (#438, #442): `claim` proves it dead-owned, then
     /// commits must sit on a remote or a merged or closed PR's tip, `open_in` may find only
     /// idle shells of panes tied to an owner — closed first — and the same `assess`/`finish`
@@ -960,16 +990,7 @@ impl Host {
         claim: &Candidacy,
     ) {
         // A kept extra tree's work leaves as patches before its reason lands (#442): every
-        // refusal goes through `keep`, so the tree is never the only copy.
-        let keep = |rep: &mut crate::sweep::Report, ahead: Option<u64>, why: String| {
-            let mut why = why;
-            if claim.stash_kept
-                && let Some(notes) = self.kept_patches(tree, repo, ahead)
-            {
-                why = format!("{why}; its work is in {notes}");
-            }
-            rep.kept.push((t.into(), 0, why));
-        };
+        // refusal goes through `keep_retired_tree`, so the tree is never the only copy.
         let tip = crate::worktree::git(tree, &["rev-parse", "HEAD"]);
         let ahead =
             crate::worktree::git(tree, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
@@ -977,7 +998,15 @@ impl Host {
         let (tip, ahead) = match (tip, ahead) {
             (Some(t), Some(a)) => (t, a),
             _ => {
-                keep(rep, None, "unproven: its HEAD is unreadable".into());
+                self.keep_retired_tree(
+                    rep,
+                    tree,
+                    repo,
+                    claim,
+                    None,
+                    "unproven: its HEAD is unreadable".into(),
+                )
+                .await;
                 return;
             }
         };
@@ -986,11 +1015,15 @@ impl Host {
         let mut list: &[crate::worktree::Pr] = &[];
         if ahead > 0 {
             let Some(slug) = crate::spawn::slug_of(Path::new(repo)) else {
-                keep(
+                self.keep_retired_tree(
                     rep,
+                    tree,
+                    repo,
+                    claim,
                     Some(ahead),
                     "unproven: commits on no remote and its repo's slug is unknown".into(),
-                );
+                )
+                .await;
                 return;
             };
             match cx
@@ -1000,11 +1033,15 @@ impl Host {
             {
                 Ok(l) => list = l,
                 Err(e) => {
-                    keep(
+                    self.keep_retired_tree(
                         rep,
+                        tree,
+                        repo,
+                        claim,
                         Some(ahead),
                         format!("unproven: its PRs are unreadable: {e}"),
-                    );
+                    )
+                    .await;
                     return;
                 }
             }
@@ -1012,7 +1049,15 @@ impl Host {
         let probe = match scan::open_in(tree).await {
             Ok(p) => p,
             Err(e) => {
-                keep(rep, Some(ahead), format!("unproven: {e}"));
+                self.keep_retired_tree(
+                    rep,
+                    tree,
+                    repo,
+                    claim,
+                    Some(ahead),
+                    format!("unproven: {e}"),
+                )
+                .await;
                 return;
             }
         };
@@ -1091,17 +1136,8 @@ impl Host {
             &cx.procs,
             claim.after,
         ) {
-            let mut why = why;
-            if claim.stash_kept
-                && let Some(notes) = self.kept_patches(tree, repo, Some(ahead))
-            {
-                why = format!("{why}; its work is in {notes}");
-            }
-            let dir = tree.to_path_buf();
-            let b = tokio::task::spawn_blocking(move || crate::tmpdir::size(&dir))
-                .await
-                .unwrap_or(0);
-            rep.kept.push((t.into(), b, why));
+            self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
+                .await;
             return;
         }
         // The plan `retire --worktree` builds: a repo with no fleet.toml retires with the
@@ -1117,7 +1153,15 @@ impl Host {
             match crate::spawn::load_in(Path::new(repo), self.cfg.config_dir.as_deref()) {
                 Ok((c, _)) => Some(c),
                 Err(e) => {
-                    keep(rep, Some(ahead), format!("unproven: its fleet.toml: {e:#}"));
+                    self.keep_retired_tree(
+                        rep,
+                        tree,
+                        repo,
+                        claim,
+                        Some(ahead),
+                        format!("unproven: its fleet.toml: {e:#}"),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -1140,7 +1184,15 @@ impl Host {
         ) {
             Ok(p) => p,
             Err(e) => {
-                keep(rep, Some(ahead), format!("unproven: {e:#}"));
+                self.keep_retired_tree(
+                    rep,
+                    tree,
+                    repo,
+                    claim,
+                    Some(ahead),
+                    format!("unproven: {e:#}"),
+                )
+                .await;
                 return;
             }
         };
@@ -1208,7 +1260,8 @@ impl Host {
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, claim.decide) {
             crate::retire::Ready::Refused(why) => {
-                keep(rep, Some(ahead), why);
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
+                    .await;
                 return;
             }
             crate::retire::Ready::Go => {}
@@ -1226,13 +1279,17 @@ impl Host {
             at: cx.now,
             after: chrono::Duration::from_std(claim.after).unwrap_or(chrono::Duration::MAX),
         };
-        let tree = crate::tree::owned(cx.state, &self.cfg.host, t, claim.tree.clone());
-        let Some(retiring) = crate::tree::next(&tree, &start) else {
-            keep(
+        let tree_state = crate::tree::owned(cx.state, &self.cfg.host, t, claim.tree.clone());
+        let Some(retiring) = crate::tree::next(&tree_state, &start) else {
+            self.keep_retired_tree(
                 rep,
+                tree,
+                repo,
+                claim,
                 Some(ahead),
                 "its owner is not dead, or a retire owns it".into(),
-            );
+            )
+            .await;
             return;
         };
         // Nothing below runs unless this retire owns the tree: the claim is published and the
@@ -1247,7 +1304,8 @@ impl Host {
         {
             Ok(live) => live,
             Err(why) => {
-                keep(rep, Some(ahead), why.into());
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why.into())
+                    .await;
                 return;
             }
         };
@@ -1313,10 +1371,14 @@ impl Host {
                 );
             }
             Ok((crate::retire::Outcome::Refused(why), _)) => {
-                keep(rep, Some(ahead), why);
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
+                    .await;
             }
             Ok((crate::retire::Outcome::Kept | crate::retire::Outcome::Gone, _)) => {}
-            Err(e) => keep(rep, Some(ahead), format!("{e:#}")),
+            Err(e) => {
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), format!("{e:#}"))
+                    .await;
+            }
         }
     }
 
@@ -1690,7 +1752,8 @@ impl Host {
                 } else {
                     "unproven: outside the scratch roots and unmarked"
                 };
-                rep.kept.push((t, 0, why.into()));
+                rep.kept
+                    .push((t, crate::sweep::measured_size(&tree).await, why.into()));
                 continue;
             }
             let born = crate::sweep::made_at(&t).map(chrono::DateTime::<chrono::Utc>::from);
@@ -2913,14 +2976,21 @@ mod tests {
     }
 
     /// #456: the dead-tree sweep's lines go per lead; the coordinator keeps only what has no
-    /// lead, and a kept line already told is not told again.
+    /// lead, and every lead's full share stays whole for selection when it is sent.
     #[test]
     fn the_dead_tree_report_is_split_per_lead() {
         let report = |removed: &[&str], kept: &[&str]| crate::sweep::Report {
+            freed: 200_000_000,
             removed: removed.iter().map(|r| r.to_string()).collect(),
             kept: kept
                 .iter()
-                .map(|k| (k.to_string(), 0, "w".to_string()))
+                .map(|k| {
+                    (
+                        k.to_string(),
+                        crate::sweep::KEPT_TELL_FLOOR + 1,
+                        "w".to_string(),
+                    )
+                })
                 .collect(),
             ..Default::default()
         };
@@ -2929,40 +2999,74 @@ mod tests {
             ("agent:h/s/l1".to_string(), report(&["/w/a"], &["/w/ak"])),
             ("agent:h/s/l2".to_string(), report(&[], &["/w/told"])),
         ]);
-        let told = HashSet::from(["dead-tree /w/told w".to_string()]);
-        let (own, leads) = split_dead(by_lead, &told);
-        assert_eq!(own.report.removed, ["/w/c"]);
-        assert_eq!(own.told, ["dead-tree /w/ck w"]);
+        let split = split_dead(by_lead);
+        let (own, leads) = (split.own, split.leads);
+        assert_eq!(own.removed, ["/w/c"]);
         assert_eq!(
-            leads.len(),
+            own.kept.len(),
             1,
-            "l2's only line was told: nothing to send, {leads:?}"
+            "the raw coordinator share is selected later"
         );
+        assert_eq!(leads.len(), 2, "both lead shares stay whole: {leads:?}");
         let (lead, d) = &leads[0];
         assert_eq!(lead, "agent:h/s/l1");
-        assert_eq!(d.report.removed, ["/w/a"]);
-        assert_eq!(d.told, ["dead-tree /w/ak w"]);
+        assert_eq!(d.removed, ["/w/a"]);
+        assert_eq!(d.kept.len(), 1);
+        assert_eq!(
+            split.lead_full.removed,
+            ["/w/a"],
+            "the stored report keeps it"
+        );
+        assert!(
+            !split.lead_full.removed.contains(&"/w/c".to_string()),
+            "the coordinator's own share is already in the host report"
+        );
+    }
+
+    /// #456: selection shapes only the tell; the full share keeps every line for
+    /// `sweep-last.json` and an ask's answer.
+    #[test]
+    fn the_dead_tree_full_share_keeps_what_its_info_filters() {
+        let report = crate::sweep::Report {
+            kept: vec![
+                ("/w/live".into(), 0, "in use".into()),
+                ("/w/small".into(), 5, "dirty".into()),
+                (
+                    "/w/db".into(),
+                    0,
+                    "unproven: unreadable /w/db/data (owner uid 999): Permission denied".into(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let by_lead = BTreeMap::from([(crate::event::COORDINATOR.to_string(), report)]);
+        let split = split_dead(by_lead);
+        let (own, leads) = (split.own, split.leads);
+        assert!(leads.is_empty());
+        assert_eq!(own.kept.len(), 3, "the report on disk loses nothing");
     }
 
     /// #476: each lead's share goes out as its own tell, and only a share whose tell went out
     /// counts its kept trees as told; a failed one is told again next time.
     #[tokio::test]
     async fn only_a_dead_tree_share_that_was_sent_counts_as_told() {
-        let share = |kept: &str| DeadShare {
-            report: crate::sweep::Report {
-                kept: vec![(kept.to_string(), 0, "w".to_string())],
-                ..Default::default()
-            },
-            told: vec![format!("dead-tree {kept} w")],
+        let share = |kept: &str| crate::sweep::Report {
+            freed: 200_000_000,
+            kept: vec![(
+                kept.to_string(),
+                crate::sweep::KEPT_TELL_FLOOR + 1,
+                "w".to_string(),
+            )],
+            ..Default::default()
         };
         let leads = vec![
             ("agent:h/s/l1".to_string(), share("/w/a")),
             ("agent:h/s/l2".to_string(), share("/w/b")),
         ];
         let sent = std::cell::RefCell::new(Vec::new());
-        let told = tell_leads(leads, "sweep", |lead, text| {
+        let told = tell_leads(leads, "sweep", &HashSet::new(), |lead, kind, text| {
             let ok = lead != "agent:h/s/l2";
-            sent.borrow_mut().push((lead, text));
+            sent.borrow_mut().push((lead, kind, text));
             async move { ok }
         })
         .await;
@@ -2970,15 +3074,53 @@ mod tests {
         assert_eq!(sent.len(), 2, "one tell per lead");
         assert_eq!(sent[0].0, "agent:h/s/l1");
         assert!(
-            sent[0].1.contains("/w/a") && !sent[0].1.contains("/w/b"),
+            sent[0].2.contains("/w/a") && !sent[0].2.contains("/w/b"),
             "{sent:?}"
         );
-        assert!(sent[1].1.contains("/w/b"), "{sent:?}");
+        assert!(sent[1].2.contains("/w/b"), "{sent:?}");
+        assert_eq!(told, ["kept /w/a w"], "l2's tell failed: told again later");
+    }
+
+    /// #456: a share that freed 0.0 GB still sends the INFO its fresh kept work earns;
+    /// an unreadable-path keep leaves as its one BLOCKED ask beside it.
+    #[tokio::test]
+    async fn a_zero_freed_dead_share_sends_fresh_work_info_and_its_unreadable_ask() {
+        let unreadable = "unproven: unreadable /w/db/data (owner uid 999): Permission denied";
+        let share = crate::sweep::Report {
+            kept: vec![
+                (
+                    "/w/big".into(),
+                    crate::sweep::KEPT_TELL_FLOOR + 1,
+                    "dirty".into(),
+                ),
+                ("/w/db".into(), 0, unreadable.into()),
+            ],
+            ..Default::default()
+        };
+        let sent = std::cell::RefCell::new(Vec::new());
+        let told = tell_leads(
+            vec![("agent:h/s/l1".into(), share)],
+            "sweep",
+            &HashSet::new(),
+            |lead, kind, text| {
+                sent.borrow_mut().push((lead, kind, text));
+                async move { true }
+            },
+        )
+        .await;
+        let sent = sent.into_inner();
         assert_eq!(
-            told,
-            ["dead-tree /w/a w"],
-            "l2's tell failed: told again later"
+            sent.len(),
+            2,
+            "the ask and the fresh-work INFO go out: {sent:?}"
         );
+        assert_eq!(sent[0].1, "BLOCKED");
+        assert!(sent[0].2.contains("/w/db"), "{sent:?}");
+        assert_eq!(sent[1].1, "INFO");
+        assert!(sent[1].2.contains("/w/big"), "{sent:?}");
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told.contains(&format!("kept /w/db {unreadable}")));
+        assert!(told.contains(&"kept /w/big dirty".to_string()));
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
@@ -3572,7 +3714,14 @@ mod tests {
         );
         down.ts = chrono::Utc::now() - chrono::Duration::minutes(1);
         put(down);
-        let made: Vec<(PathBuf, String)> = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+        // `git worktree list` can hand the sweep a symlinked spelling; the report and
+        // its dedupe keys still use the canonical tree.
+        let alias = root.join("mixed-wt-alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&wt, &alias).unwrap();
+        #[cfg(not(unix))]
+        let alias = wt.clone();
+        let made: Vec<(PathBuf, String)> = vec![(alias, co.to_string_lossy().into_owned())];
         let mut by_lead = BTreeMap::new();
         // 6 h dead_tree_after against a 7 h record: the known owner died a minute ago —
         // the tree may not go yet.
@@ -3588,6 +3737,14 @@ mod tests {
             .values()
             .flat_map(|r| r.kept.iter().map(|(_, _, w)| w.clone()))
             .collect();
+        let real_wt = scan::real(&wt.to_string_lossy());
+        assert!(
+            by_lead
+                .values()
+                .flat_map(|r| r.kept.iter().map(|(p, ..)| p.as_str()))
+                .any(|p| p == real_wt),
+            "the kept line names the canonical tree: {by_lead:?}"
+        );
         assert!(
             wt.exists() && kept.iter().any(|w| w.contains("down only")),
             "a minute dead is not the dwell: {kept:?}"
@@ -3604,6 +3761,55 @@ mod tests {
         if crate::sweep::unseen_after(&procs, &ambient, born) == 0 {
             assert!(!wt.exists(), "the dwell over, the tree goes: {by_lead:?}");
         }
+    }
+
+    /// Under the floor the decision card needs a real size even for a keep time alone
+    /// will retire; elsewhere the always-quiet keep skips the walk.
+    #[tokio::test]
+    async fn a_quiet_keep_is_measured_only_under_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("blob"), vec![0u8; 10_000]).unwrap();
+        let claim = |floor| Candidacy {
+            os: vec![],
+            marked: None,
+            tree: crate::tree::Tree::Dead {
+                since: chrono::Utc::now(),
+            },
+            after: Duration::ZERO,
+            born: None,
+            siblings: false,
+            stash_kept: false,
+            decide: None,
+            floor,
+        };
+        let mut usual = crate::sweep::Report::default();
+        host.keep_retired_tree(
+            &mut usual,
+            &tree,
+            "repo",
+            &claim(false),
+            None,
+            "down only 4m".into(),
+        )
+        .await;
+        assert_eq!(usual.kept[0].1, 0, "usual scans skip the walk");
+        let mut under_floor = crate::sweep::Report::default();
+        host.keep_retired_tree(
+            &mut under_floor,
+            &tree,
+            "repo",
+            &claim(true),
+            None,
+            "down only 4m".into(),
+        )
+        .await;
+        assert!(
+            under_floor.kept[0].1 >= 10_000,
+            "the floor card gets the tree's real size: {under_floor:?}"
+        );
     }
 
     /// #903 review: a spawn marker only answers for this instance — `agent:<host>/<session>/`.

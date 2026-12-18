@@ -212,8 +212,9 @@ A connected repository can also hand the host its own cleanup: `[sweep] clean = 
 "clean", "--yes"]` in the `.agent-fleet/fleet.toml` committed on its default branch (never the
 machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is skipped). On a
 disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
-argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in the
-sweep's notice and `sweep-last.json`. A failing or hanging command is reported, not retried.
+argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
+`sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
+command is one deduplicated BLOCKED tell, not retried inside the sweep.
 
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
@@ -223,7 +224,15 @@ The pane is closed, uncommitted changes are stashed as a patch under the data di
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
 `retire --worktree`, and a stale spawn record of the gone agent is resolved failed so it no
 longer blocks a retire of the path. Every removal and every kept tree — with the reason — is
-a line in the sweep's notice and `sweep-last.json`.
+a line in `sweep-last.json`. The sweep's INFO is one line: the GB freed plus at most the
+three largest fresh kept items selected for a tell, each with the stable reason it stayed,
+and it is sent when the sweep freed at least 0.1 GB or it has such a keep to name. Plain kept bytes of at most 0.1 GB are never
+news; uncommitted or unpushed work, a stopped rebase and commits no branch or remote
+protects are news whatever their size. A tree kept
+because a live agent holds it, or only because its dead-tree dwell has not passed yet, is
+never in it. A broken sweep configuration, a failed repo clean or cache prune is one
+BLOCKED tell per episode; an unreadable path inside a tree instead raises one ask naming
+the path, its owner uid when proven and the repo retire hook that can make it removable.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or

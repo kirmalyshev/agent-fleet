@@ -377,14 +377,15 @@ pub(super) async fn dust_breakdown(
 pub(super) struct Sweeps {
     attr: crate::sweep::Attribution,
     schedule: crate::sweep::Schedule,
-    /// Kept trees already told to a lead, so a dirty one is not told every scan.
+    /// Kept trees and sweep problems already told, so one is not told every scan
+    /// or again after a host restart.
     told: HashSet<String>,
     /// `attr` changed and is not saved yet.
     dirty: bool,
     /// The running removal task, at most one.
     job: Job<SweepDone>,
     /// The running repo-clean task, at most one and never inside `job` (#430).
-    clean_job: Job<Option<String>>,
+    clean_job: Job<CleanDone>,
     /// `sweep.requested` ids this process answered, ahead of the hub's state (#226).
     sent: HashSet<String>,
 }
@@ -426,26 +427,58 @@ struct SweepJob {
     free_before: Vec<(PathBuf, u64, u64)>,
 }
 
+/// Persist a sent key once and suppress it for the rest of this sweep run too.
+fn remember_told(sent: Vec<String>, done: &mut SweepDone, run_told: &mut HashSet<String>) {
+    done.told.extend(sent.iter().cloned());
+    run_told.extend(sent);
+}
+
+/// The report the host stores and the floor decision reads: the coordinator's share plus
+/// every lead's full share. The tell selection still uses only the coordinator's share.
+fn full_sweep_report(
+    rep: &crate::sweep::Report,
+    dead_lead_full: &crate::sweep::Report,
+) -> crate::sweep::Report {
+    let mut full = rep.clone();
+    full.absorb(dead_lead_full.clone());
+    full
+}
+
 /// What a sweep task found, applied by the next scan.
 #[derive(Default)]
 struct SweepDone {
     /// Per reaped agent, the trees still kept.
     reaped: Vec<(String, BTreeSet<String>)>,
-    /// `<agent> <path>` keys of BLOCKED tells that were sent.
+    /// Keys of kept lines and asks whose tells were sent.
     told: Vec<String>,
-    /// The orphan and target-cache sweep's report, kept in `sweep-last.json`.
+    /// The retired agents' full reap reports, joined into `reap_report` when the task ends.
+    reap_reports: Vec<String>,
+    /// Retired-agent reap detail, kept beside the due sweep report in `sweep-last.json`.
+    reap_report: Option<String>,
+    /// The sweep's full report, kept in `sweep-last.json`.
     report: Option<String>,
     /// The asks it answers and their answer: the report and the free space per filesystem.
     asked: Vec<String>,
     answer: String,
 }
 
+/// What a repo-clean task found, applied by the next scan.
+#[derive(Default, Debug)]
+struct CleanDone {
+    /// The full clean report, kept in `sweep-last.json`.
+    report: Option<String>,
+    /// Keys of clean failures whose BLOCKED tells were sent.
+    told: Vec<String>,
+}
+
 impl Sweeps {
     pub(super) fn load(dir: &Path) -> Self {
+        let schedule = crate::sweep::Schedule::load(dir);
+        let told = schedule.told().iter().cloned().collect();
         Self {
             attr: crate::sweep::load(dir),
-            schedule: crate::sweep::Schedule::load(dir),
-            told: HashSet::new(),
+            schedule,
+            told,
             dirty: false,
             job: Job::default(),
             clean_job: Job::default(),
@@ -455,7 +488,11 @@ impl Sweeps {
 
     /// Drop what a reap took from the attribution and remember what was told.
     fn apply(&mut self, done: SweepDone, dir: &Path) {
-        self.told.extend(done.told);
+        self.schedule.note_told(&done.told, dir);
+        self.told = self.schedule.told().iter().cloned().collect();
+        if let Some(r) = done.reap_report {
+            self.schedule.note_reap(r, dir);
+        }
         if let Some(r) = done.report {
             self.schedule.note(r, dir);
         }
@@ -509,8 +546,13 @@ impl Host {
         }
         if let Some(res) = sw.clean_job.take_finished().await {
             match res {
-                Ok(Some(r)) => sw.schedule.note_clean(r, &self.cfg.data_dir),
-                Ok(None) => {}
+                Ok(done) => {
+                    sw.schedule.note_told(&done.told, &self.cfg.data_dir);
+                    sw.told.extend(done.told);
+                    if let Some(r) = done.report {
+                        sw.schedule.note_clean(r, &self.cfg.data_dir)
+                    }
+                }
                 Err(e) => eprintln!("agent-fleet host: repo clean task: {e}"),
             }
         }
@@ -645,6 +687,8 @@ impl Host {
             crate::sweep::short_filesystems(&fleet_roots, crate::sweep::floor_line(), self.fs);
         let disk = disk || !short.is_empty() || !floor_short.is_empty();
         let now = Utc::now().timestamp();
+        sw.schedule.prune_told(now, &self.cfg.data_dir);
+        sw.told = sw.schedule.told().iter().cloned().collect();
         // The newest retire this host answered: its leftovers are swept soon, not next day.
         let retired = state
             .retires
@@ -694,15 +738,16 @@ impl Host {
             && sw.schedule.clean_due(home_disk, now, &self.cfg.data_dir);
         if clean && let Some(w) = why {
             let dirs = checkouts.clone();
+            let told = sw.told.clone();
             let host = self.clone();
             sw.clean_job.start(async move {
                 let Some(_busy) = host.busy_guard("repo cleans") else {
                     eprintln!(
                         "agent-fleet host: draining: repo cleans left for the restarted host"
                     );
-                    return None;
+                    return CleanDone::default();
                 };
-                host.run_repo_cleans(dirs, w).await
+                host.run_repo_cleans(dirs, w, told).await
             });
         }
         // SAFETY: getuid only reads the process's real user id.
@@ -812,6 +857,11 @@ impl Host {
         let cache = crate::cache::root();
         let probe: crate::sweep::Prober = crate::sweep::real_probe;
         let mut done = SweepDone::default();
+        // A tree can surface in more than one part of one sweep — first as a retired
+        // agent's attributed extra, then among the orphans or dead worktrees. What this
+        // run already told suppresses the second tell at once, not only from the next
+        // sweep on (#456).
+        let mut run_told = job.told.clone();
         for agent in &job.gone {
             // Its attributed extra trees retire under its own tree's guards (#442), its
             // cargo target as before; both land in the one report.
@@ -827,42 +877,19 @@ impl Host {
                 agent.clone(),
                 rep.kept.iter().map(|(p, ..)| p.clone()).collect(),
             ));
-            let fresh: Vec<_> = rep
-                .kept
-                .iter()
-                .filter(|(p, ..)| !job.told.contains(&format!("{agent} {p}")))
-                .collect();
-            let news = !fresh.is_empty() || !rep.removed.is_empty();
-            if !fresh.is_empty() {
-                let mut lines = Vec::new();
-                for (p, _, w) in &fresh {
-                    let dir = PathBuf::from(p);
-                    let b = tokio::task::spawn_blocking(move || crate::tmpdir::size(&dir))
-                        .await
-                        .unwrap_or(0);
-                    lines.push(format!(
-                        "{agent} left {p} ({:.1} GB): {w}; not removed",
-                        b as f64 / 1e9
-                    ));
-                }
-                // Marked told only once sent: a lost tell is tried again next scan.
-                if self
-                    .tell(job.leads[agent].clone(), "BLOCKED", lines.join("\n"))
-                    .await
-                {
-                    done.told
-                        .extend(fresh.iter().map(|(p, ..)| format!("{agent} {p}")));
-                }
-            }
-            if news {
-                // ponytail: a lost INFO is not retried; the removal is in the host log.
-                // The agent's own lead hears of its sweep, the coordinator only without one (#456).
-                self.tell(
-                    job.leads[agent].clone(),
-                    "INFO",
-                    rep.text(&format!("{agent} retired")),
-                )
-                .await;
+            let why_retired = format!("{agent} retired");
+            let to = job.leads[agent].clone();
+            // ponytail: a lost INFO is not retried; the removal is in the host log.
+            // The agent's own lead hears of its sweep, the coordinator only without one (#456).
+            let sent = crate::sweep::send_selected(&rep, &why_retired, &run_told, |kind, text| {
+                let host = self;
+                let to = to.clone();
+                async move { host.tell(to, &kind, text).await }
+            })
+            .await;
+            remember_told(sent, &mut done, &mut run_told);
+            if !rep.empty() {
+                done.reap_reports.push(rep.text(&why_retired));
             }
         }
         if let Some(why) = job.why {
@@ -984,10 +1011,10 @@ impl Host {
                 )
                 .await;
             }
-            let mut fresh = Vec::new();
             rep.freed += trep.freed;
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
+            let mut dead_lead_full = crate::sweep::Report::default();
             // Dead agents' own worktrees the fleet made (#438): the same due sweep retires
             // each one proved safe, a `removed`/`kept` line apiece in this report — a kept
             // one once, like the target caches'. A broken `[sweep]` is said by the "target
@@ -1000,13 +1027,17 @@ impl Host {
                         let mut by_lead = BTreeMap::new();
                         self.retire_dead(&mut by_lead, &made, after, floor, &crate::retire::gh_prs)
                             .await;
-                        let (own, leads) = split_dead(by_lead, &job.told);
-                        fresh.extend(own.told);
-                        rep.freed += own.report.freed;
-                        rep.removed.extend(own.report.removed);
-                        rep.kept.extend(own.report.kept);
-                        done.told
-                            .extend(tell_leads(leads, why, |l, t| self.tell(l, "INFO", t)).await);
+                        let split = split_dead(by_lead);
+                        rep.absorb(split.own);
+                        // Every lead's full lines stay in the stored report, though only
+                        // the coordinator's share shapes the coordinator's own notice.
+                        dead_lead_full = split.lead_full;
+                        let sent = tell_leads(split.leads, why, &run_told, |l, k, t| {
+                            let host = self;
+                            async move { host.tell(l, &k, t).await }
+                        })
+                        .await;
+                        remember_told(sent, &mut done, &mut run_told);
                     }
                     Err(e) => rep.kept.push((
                         "dead worktrees".into(),
@@ -1053,8 +1084,10 @@ impl Host {
                 }
             }
             // The whole report goes to sweep-last.json (an empty one clearing the last) and to
-            // an ask's answer; the tell says each kept line once (#226: a sweep every few hours
-            // must not repeat them).
+            // an ask's answer; selection shapes the one-line INFO and its asks (#456). The
+            // floor decision reads the same full report, so a lead-owned tree is never
+            // invisible to it.
+            let full = full_sweep_report(&rep, &dead_lead_full);
             // Still under the floor with nothing regenerable left (#577): one decision card,
             // never a question per path; once a day per short filesystem.
             if floor {
@@ -1063,37 +1096,46 @@ impl Host {
                     crate::sweep::floor_line(),
                     self.fs,
                 );
-                if let Some(card) = crate::sweep::floor_card(&still, &rep.kept) {
+                if let Some(card) = crate::sweep::floor_card(&still, &full.kept) {
                     let roots: Vec<&str> = still
                         .iter()
                         .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
                         .collect();
                     let day = Utc::now().format("%Y-%m-%d");
                     let key = format!("floor card {day} {}", roots.join(" "));
-                    if !job.told.contains(&key)
+                    if !run_told.contains(&key)
                         && self
                             .tell(crate::event::COORDINATOR.into(), "BLOCKED", card)
                             .await
                     {
-                        done.told.push(key);
+                        remember_told(vec![key], &mut done, &mut run_told);
                     }
                 }
             }
-            done.report = Some(rep.text(why));
-            let (tell, kept_keys) = rep.untold(&job.told);
-            fresh.extend(kept_keys);
-            if !tell.empty()
-                && tell.info_worthy()
-                && self
-                    .tell(crate::event::COORDINATOR.into(), "INFO", tell.text(why))
-                    .await
-            {
-                done.told.extend(fresh);
-            }
+            done.report = Some(full.text(why));
+            let sent = crate::sweep::send_selected(&rep, why, &run_told, |kind, text| {
+                let host = self;
+                async move {
+                    host.tell(crate::event::COORDINATOR.into(), &kind, text)
+                        .await
+                }
+            })
+            .await;
+            remember_told(sent, &mut done, &mut run_told);
+        }
+        let reap_reports = std::mem::take(&mut done.reap_reports);
+        if !reap_reports.is_empty() {
+            done.reap_report = Some(reap_reports.join("\n"));
         }
         if !job.asked.is_empty() {
             let after = crate::sweep::free_by_fs(&job.roots, self.fs);
-            let mut answer = done.report.clone().unwrap_or_default();
+            let mut answer = done.reap_report.clone().unwrap_or_default();
+            if let Some(due) = &done.report {
+                if !answer.is_empty() {
+                    answer.push('\n');
+                }
+                answer.push_str(due);
+            }
             for l in crate::sweep::free_lines(&job.free_before, &after) {
                 answer.push('\n');
                 answer.push_str(&l);
@@ -1105,13 +1147,14 @@ impl Host {
     }
 
     /// The connected repos' own `[sweep] clean` commands (#430), on their own task so a long
-    /// one never holds the sweep job. Returns the `disk sweep` report text — the INFO tell —
-    /// for `sweep-last.json`; `None` when nothing ran.
+    /// one never holds the sweep job. Returns the full report for `sweep-last.json` and the
+    /// failure keys whose tells went out; empty when nothing ran.
     async fn run_repo_cleans(
         &self,
         checkouts: Vec<(String, PathBuf)>,
         why: &'static str,
-    ) -> Option<String> {
+        told: HashSet<String>,
+    ) -> CleanDone {
         let mut rep = crate::sweep::Report::default();
         let mut seen = BTreeSet::new();
         for (repo, dir) in &checkouts {
@@ -1122,19 +1165,28 @@ impl Host {
             match crate::sweep::repo_clean(dir).await {
                 Ok(Some(argv)) => crate::sweep::run_repo_clean(repo, dir, &argv, &mut rep).await,
                 Ok(None) => {}
-                Err(e) => rep.ran.push(format!("{repo}: skipped: {e}")),
+                Err(e) => rep
+                    .kept
+                    .push((format!("clean {repo}"), 0, format!("skipped: {e}"))),
             }
         }
         if rep.empty() {
-            return None;
+            return CleanDone::default();
         }
         let text = rep.text(why);
-        // ponytail: a lost INFO is not retried; the report lands in sweep-last.json anyway.
-        if rep.info_worthy() {
-            self.tell(crate::event::COORDINATOR.into(), "INFO", text.clone())
-                .await;
+        // ponytail: a lost tell is not retried; the report lands in sweep-last.json anyway.
+        let sent = crate::sweep::send_selected(&rep, why, &told, |kind, text| {
+            let host = self;
+            async move {
+                host.tell(crate::event::COORDINATOR.into(), &kind, text)
+                    .await
+            }
+        })
+        .await;
+        CleanDone {
+            report: Some(text),
+            told: sent,
         }
-        Some(text)
     }
 }
 
@@ -1142,6 +1194,179 @@ impl Host {
 mod tests {
     use super::*;
     use crate::host::tests::{fake_host_cfg, host_on_fake, repo_tree};
+
+    #[test]
+    fn a_told_key_is_remembered_across_a_host_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sw = Sweeps::load(dir.path());
+        sw.apply(
+            SweepDone {
+                told: vec!["kept /t/a dirty".to_string()],
+                ..SweepDone::default()
+            },
+            dir.path(),
+        );
+        assert!(sw.told.contains("kept /t/a dirty"));
+        let sw = Sweeps::load(dir.path());
+        assert!(
+            sw.told.contains("kept /t/a dirty"),
+            "the restarted host does not tell it again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_agents_reap_report_is_kept_even_without_a_due_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let extra = dir.path().join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        let agent = "agent:h/s/old";
+        let mut attr = crate::sweep::Attribution::new();
+        attr.insert(
+            agent.into(),
+            BTreeSet::from([extra.to_string_lossy().into_owned()]),
+        );
+        let job = SweepJob {
+            attr,
+            told: HashSet::new(),
+            gone: BTreeSet::from([agent.into()]),
+            leads: BTreeMap::from([(agent.into(), crate::event::COORDINATOR.into())]),
+            live: BTreeSet::new(),
+            live_names: BTreeSet::new(),
+            repos: Vec::new(),
+            scratch: dir.path().join("scratch"),
+            why: None,
+            target_cfg: Err("unused".into()),
+            transcript_dirs: Vec::new(),
+            transcript_roots: Vec::new(),
+            transcript_claimed: HashSet::new(),
+            short: Vec::new(),
+            floor_short: Vec::new(),
+            retired_tmp: Vec::new(),
+            not_orphans: None,
+            spawn_trees: HashSet::new(),
+            asked: Vec::new(),
+            roots: Vec::new(),
+            free_before: Vec::new(),
+        };
+        let done = host.run_sweep(job).await;
+        let report = done
+            .reap_report
+            .expect("the reap's detail is kept beside the sweep report");
+        assert!(
+            report.contains("disk sweep (agent:h/s/old retired)")
+                && report.contains("extra")
+                && report.contains("unproven:"),
+            "{report}"
+        );
+        assert!(
+            done.report.is_none(),
+            "no due sweep ran, so its stored report is not replaced"
+        );
+    }
+
+    #[test]
+    fn the_floor_card_reads_the_same_full_report_as_the_stored_sweep() {
+        let mut rep = crate::sweep::Report::default();
+        rep.kept.push((
+            "/w/coordinator".into(),
+            2_000_000_000,
+            "2 commits on no remote".into(),
+        ));
+        let mut lead_full = crate::sweep::Report::default();
+        lead_full
+            .kept
+            .push(("/w/lead-owned".into(), 3_000_000_000, "down only 4m".into()));
+        let full = full_sweep_report(&rep, &lead_full);
+        let card = crate::sweep::floor_card(&["/home: 1.2 GB free".into()], &full.kept)
+            .expect("kept trees make a decision card");
+        assert!(card.contains("/w/lead-owned"), "{card}");
+        assert!(
+            !card.contains("nothing the fleet tracks is left"),
+            "a lead-owned tree is still the fleet's leftover: {card}"
+        );
+    }
+
+    #[test]
+    fn a_reap_report_does_not_replace_the_due_sweep_report_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sw = Sweeps::load(dir.path());
+        sw.schedule.note("due report".into(), dir.path());
+        sw.apply(
+            SweepDone {
+                reap_report: Some("reap report".into()),
+                ..SweepDone::default()
+            },
+            dir.path(),
+        );
+        let stored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("sweep-last.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["report"], "due report");
+        assert_eq!(stored["reap_report"], "reap report");
+    }
+
+    #[tokio::test]
+    async fn a_repo_clean_failure_is_told_once_by_the_clean_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        let script = repo.join("clean.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 3\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            repo.join(".agent-fleet/fleet.toml"),
+            "[sweep]\nclean = [\"./clean.sh\"]\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "c"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+
+        let checkouts = vec![("owner/repo".to_string(), repo)];
+        let first = host
+            .run_repo_cleans(checkouts.clone(), "daily", HashSet::new())
+            .await;
+        assert_eq!(first.told.len(), 1, "one failure tell: {first:?}");
+        assert!(
+            first
+                .report
+                .as_deref()
+                .is_some_and(|r| r.contains("clean owner/repo") && r.contains("exit 3")),
+            "{:?}",
+            first.report
+        );
+        let again = host
+            .run_repo_cleans(
+                checkouts,
+                "daily",
+                first.told.iter().cloned().collect::<HashSet<_>>(),
+            )
+            .await;
+        assert!(
+            again.told.is_empty(),
+            "the same failure is not told again: {again:?}"
+        );
+    }
 
     #[test]
     fn the_breakdown_opens_only_worktrees_and_declared_caches() {
