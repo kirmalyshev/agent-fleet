@@ -47,7 +47,21 @@ impl std::fmt::Display for NotTaken {
 
 impl std::error::Error for NotTaken {}
 
+/// How long herdr may take to answer one request. A herdr that accepts and never replies would
+/// otherwise hang every caller past its own deadline (#420). The failure is not `NotTaken`: the
+/// request may have been acted on.
+const REPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> {
+    send_within(sock, method, params, REPLY_WITHIN).await
+}
+
+async fn send_within(
+    sock: &Path,
+    method: &str,
+    params: Value,
+    within: std::time::Duration,
+) -> Result<(Value, Sub)> {
     let stream = UnixStream::connect(sock)
         .await
         .map_err(|e| NotTaken(format!("connect herdr at {}: {e}", sock.display())))?;
@@ -55,9 +69,9 @@ async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> 
     let req = json!({ "id": "fleet", "method": method, "params": params });
     wr.write_all(format!("{req}\n").as_bytes()).await?;
     let mut lines = BufReader::new(rd).lines();
-    let line = lines
-        .next_line()
-        .await?
+    let line = tokio::time::timeout(within, lines.next_line())
+        .await
+        .with_context(|| format!("herdr did not reply to {method} within {within:?}"))??
         .with_context(|| format!("herdr closed the connection on {method}"))?;
     let mut res: Value = serde_json::from_str(&line)?;
     if let Some(err) = res.get("error") {
@@ -104,5 +118,28 @@ pub(crate) async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<S
         .1),
         Mux::Orca(o) => Ok(Sub::Polled(o.subscribe(&subscriptions).await?)),
         Mux::Tmux(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_herdr_that_never_replies_ends_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h.sock");
+        let _l = tokio::net::UnixListener::bind(&sock).unwrap();
+        let e = send_within(
+            &sock,
+            "agent.get",
+            json!({}),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("did not reply to agent.get"), "{e}");
+        assert!(!mux_gone(&e, &[""]), "a stalled call is not a refusal");
     }
 }
