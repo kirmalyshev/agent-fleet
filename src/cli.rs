@@ -1,6 +1,7 @@
 //! The command line: the clap definitions of every command and subcommand, and the parsers of
 //! their argument values.
 
+pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod kill;
 pub(crate) mod teardown;
