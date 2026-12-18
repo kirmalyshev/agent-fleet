@@ -514,23 +514,27 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // quiet, or no divergence could ever age into its dwell; a failed write is one tick's memory
     // lost, never the tick itself — above all on a full disk, the very run that must report it.
     let observed_path = tick::observed_path(&dir);
+    let mut read_failed = false;
     let mut continuity = match tick::read_observed(&observed_path) {
         Ok(o) => o.unwrap_or_default(),
         Err(e) => {
-            // A cache like the snapshot: a corrupt one must not silence every later wake.
             eprintln!(
                 "agent-fleet: tick: ignoring the observations at {}: {e:#}",
                 observed_path.display()
             );
+            read_failed = true;
             tick::Continuity::default()
         }
     };
     let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
     let mut reported = snap.clone();
     tick::damp(&mut reported, &before, &mut continuity, now_secs);
+    let mut write_failed = false;
     if !*dry_run && let Err(e) = tick::write_observed(&observed_path, &continuity) {
         eprintln!("agent-fleet: tick: observations not written: {e:#}");
+        write_failed = true;
     }
+    reported = tick::reported_or_raw(reported, &snap, read_failed || write_failed);
     // The wake first: it never waits on the PR lookups and writes below.
     let woke = async {
         let changes = reported.diff(&before);

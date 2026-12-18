@@ -454,8 +454,8 @@ one line and no model turn. An agent that ended its turn waiting on CI gets one 
 when its PR's checks at that head end, green or red, unless it already sent READY there.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
-the first differing tick and restarting only when the value returns to the baseline — what
-settles inside its dwell never rings.
+the first differing tick and ending only when the value has been back at the baseline for a
+full dwell — what settles inside its dwell and stays never rings.
 `--baseline` stores the first snapshot without waking it, and
 `--dry-run` prints what would change. A probe command's trimmed output is the state being
 watched, so make it deterministic and exclude timings or other noise. Its output is stored in
