@@ -209,8 +209,10 @@ impl State {
             spellings.extend(prev_spellings);
             at = prev;
         }
+        // A path string is only unique on one host: other hosts' spawns prove nothing here.
         let made = self.spawns.values().any(|s| {
-            s.request.worktree.is_none()
+            s.request.host == host
+                && s.request.worktree.is_none()
                 && !s.request.in_place
                 && ok(s).as_deref().is_some_and(|w| spellings.contains(w))
         });
@@ -220,7 +222,7 @@ impl State {
         // This is a pure path comparison of what the spawns recorded, not a filesystem lookup;
         // `tree_holder` also treats a reviewer whose spawn says it borrowed this agent's
         // tree as inside it, since canonical and recorded path spellings can differ.
-        let holder = self.tree_holder(agent, mine.since, |w| {
+        let holder = self.tree_holder(agent, host, mine.since, |w| {
             let claimed = std::path::Path::new(w);
             spellings
                 .iter()
@@ -240,11 +242,12 @@ impl State {
     fn tree_holder(
         &self,
         agent: &str,
+        host: &str,
         since: DateTime<Utc>,
         names: impl Fn(&str) -> bool,
     ) -> Option<TreeHolder> {
         let mut best: Option<(&Spawn, TreeHolder)> = None;
-        for s in self.spawns.values() {
+        for s in self.spawns.values().filter(|s| s.request.host == host) {
             let Some(holder) = self.hold_in_tree(s, agent, since, &names) else {
                 continue;
             };
