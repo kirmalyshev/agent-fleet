@@ -1083,14 +1083,15 @@ async fn followable_with(
         })
 }
 
-/// Serves the hub on every address in `listen`. Once bound, writes one URL to `hub_file`, where
-/// this instance's clients look: the loopback one when given, so a client on this host does not
+/// Serves the hub on every address in `listen`. Once bound, writes one URL to `hub_file` when
+/// given (#809: not for a hub on a db that is not the instance's), where this instance's clients
+/// look: the loopback one when given, so a client on this host does not
 /// depend on the network the other addresses ride (3 Nov: a Tailscale blip cut the hub off from
 /// its own host).
 pub async fn serve(
     listen: &[SocketAddr],
     db: &Path,
-    hub_file: &Path,
+    hub_file: Option<&Path>,
     tokens: Tokens,
     open_asks: bool,
 ) -> Result<()> {
@@ -1144,7 +1145,9 @@ pub async fn serve(
         db.display(),
         shown.join(", ")
     );
-    std::fs::write(hub_file, format!("http://{}\n", hub_file_addr(&bound)?))?;
+    if let Some(f) = hub_file {
+        std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
+    }
     let shared: Shared = Arc::new(Mutex::new(hub));
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
@@ -4673,10 +4676,9 @@ console.log("ok");
             .map(|a| a.parse().unwrap())
             .collect();
         let (db, hf) = (dir.path().join("h.db"), hub_file.clone());
-        let task =
-            tokio::spawn(
-                async move { serve(&addrs, &db, &hf, Tokens::new("t".into()), false).await },
-            );
+        let task = tokio::spawn(async move {
+            serve(&addrs, &db, Some(&hf), Tokens::new("t".into()), false).await
+        });
         for _ in 0..100 {
             if std::fs::read_to_string(&hub_file).is_ok_and(|s| s.ends_with('\n')) {
                 break;
@@ -4687,6 +4689,26 @@ console.log("ok");
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
         assert!(!task.is_finished(), "hub exited: {:?}", task.await);
         task.abort();
+    }
+
+    /// #809: a hub on a db of its own leaves the instance's pointer alone.
+    #[tokio::test]
+    async fn a_hub_given_no_hub_file_writes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:0".parse().unwrap()];
+        let db = dir.path().join("h.db");
+        let task =
+            tokio::spawn(
+                async move { serve(&addrs, &db, None, Tokens::new("t".into()), false).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "hub exited: {:?}", task.await);
+        task.abort();
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .all(|e| e.unwrap().file_name() != "hub")
+        );
     }
 
     #[test]
@@ -4710,7 +4732,7 @@ console.log("ok");
             let err = serve(
                 &addrs,
                 &dir.path().join("h.db"),
-                &dir.path().join("hub"),
+                Some(&dir.path().join("hub")),
                 Tokens::new("t".into()),
                 false,
             )

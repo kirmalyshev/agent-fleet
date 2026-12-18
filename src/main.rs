@@ -300,6 +300,12 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| ctx.paths.token());
             let token = client::read_or_create_token(&token_file)?;
             let tokens = hub::Tokens::load(token, &ctx.paths.hub_tokens())?;
+            // A db other than the instance's is a test or a copy: it must not repoint the
+            // instance's clients (#809).
+            let hub_file = db
+                .as_ref()
+                .is_none_or(|d| *d == ctx.paths.hub_db())
+                .then(|| ctx.paths.hub_file());
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let open_asks = match spawn::machine_dir(&ctx.cli.instance)
@@ -312,7 +318,7 @@ async fn main() -> Result<()> {
                     false
                 }
             };
-            hub::serve(listen, &db, &ctx.paths.hub_file(), tokens, open_asks).await?;
+            hub::serve(listen, &db, hub_file.as_deref(), tokens, open_asks).await?;
         }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
