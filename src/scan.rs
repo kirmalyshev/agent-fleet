@@ -2160,7 +2160,6 @@ pub(crate) mod tests {
         assert!(t.under(99, "herdr"), "the ancestor walk works off it");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_parent_cycle_ends_the_tree_walk() {
         let p = procs(&[
@@ -2174,6 +2173,7 @@ pub(crate) mod tests {
         assert_eq!(t, vec![1, 2, 3, 4]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn this_process_has_a_tree() {
         let procs = Procs::read();
