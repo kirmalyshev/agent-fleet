@@ -386,7 +386,7 @@ function treeTab(s) {
   const placed = new Set(Object.keys(data.worktree_of));
   const taskLeaf = ([id, t]) => {
     const bs = ix.blockers[id] || [];
-    const title = t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.title)}</a>` : esc(t.title);
+    const title = webUrl(t.url) ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.title)}</a>` : esc(t.title);
     return `<div class="row leaf task">${st(taskState(t))}<span class="mono">${esc(id.replace(/^task:/, ""))}</span><span class="title">${title}</span>
       <span class="right">${bs.map(b => badge("b-bad", "blocked", b.what + (b.unblocks_when ? " · until " + b.unblocks_when : ""))).join("")}<span class="meta num">${ago(t.since)}</span></span></div>`;
   };
@@ -522,7 +522,7 @@ function kanbanCard(c) {
   }
   const a = s.agents[c.who], lead = c.t?.lead || s.roles?.[c.who]?.lead;
   const name = c.t ? c.id.replace(/^task:/, "") : short(c.agent);
-  const head = c.t?.url ? `<a class="mono" href="${esc(c.t.url)}" target="_blank" rel="noopener">${esc(name)}</a>` : `<span class="mono">${esc(name)}</span>`;
+  const head = webUrl(c.t?.url) ? `<a class="mono" href="${esc(c.t.url)}" target="_blank" rel="noopener">${esc(name)}</a>` : `<span class="mono">${esc(name)}</span>`;
   const title = !c.t ? `<span class="dim">no task</span>` : c.t.title !== c.id ? esc(c.t.title) : "";
   const who = c.t ? (c.who ? esc(short(c.who)) + (a ? " · " + esc(a.host) : " · gone") : "no owner") : esc(a.host);
   const meta = [who, lead ? "lead " + esc(short(lead)) : ""].filter(Boolean).join(" · ");
@@ -549,6 +549,8 @@ const optParts = o => {
 // "Open <label>" link. Anything else — a javascript: or data: "URL" too — stays text.
 const TRAIL = /[.,;:!?\]}]+$/;
 const URLS = /https?:\/\/(?:[^\s<>"'()]|\([^\s<>"'()]*\))+/g;
+// Task links come from task writers: only http(s) becomes an href, so a javascript: or data: URL stays text.
+const webUrl = u => /^https?:\/\//i.test(u || "");
 const hostOf = u => { try { return new URL(u).host; } catch { return u; } };
 const link = (url, label, cls) => `<a${cls ? ` class="${cls}"` : ""} href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(hostOf(url))}">${esc(label || url)}</a>`;
 const openLabel = l => /^[A-Z][a-z]/.test(l) ? l[0].toLowerCase() + l.slice(1) : l;
@@ -770,7 +772,7 @@ function tasksTab(s) {
     : "";
   const shown = rows.length ? table([["Task"], ["State"], ["Owner"], ["Blockers", "r"], ["For", "r"], ["Title"]], rows.map(([id, t]) => {
     const bs = ix.blockers[id] || [];
-    const title = t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.title)}</a>` : esc(t.title);
+    const title = webUrl(t.url) ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.title)}</a>` : esc(t.title);
     return `<tr><td class="mono">${esc(id.replace(/^task:/, ""))}</td><td>${st(taskState(t))}</td><td class="mono">${esc(short(taskOwnerOrFinisher(t) || "")) || `<span class="zero">–</span>`}</td>
       <td class="r num" title="${esc(bs.map(b => b.what).join("\n"))}">${n0(bs.length, "count-bad")}</td><td class="r num">${ago(t.since)}</td><td class="wrap">${title}</td></tr>`;
   }), ["", ""])
