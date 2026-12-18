@@ -177,6 +177,13 @@ A shell's `${VAR}` is left as is, so `run = "serve --port ${PORT}"` with
 
 `<data dir>` is `AGENT_FLEET_HOME`, else the default instance's data directory.
 
+**Rollback.** An older binary cannot read these files in their current shape (`slots.json` values
+are claim objects, `running` in `state.json` is a phase object). Before you run an older binary
+against the same data dir, run `dev down` in each worktree to stop its services, then delete
+`<data dir>/dev/slots.json`, `<data dir>/dev/dbs.json`, each `<data dir>/dev/<slot>-<id>/state.json`,
+and `<shared dir>/<uid>.json` and `<shared dir>/<uid>.dbs.json`. The older binary claims slots
+again on first use.
+
 ## This repository's own `dev.toml`
 
 `.agent-fleet/dev.toml` in this repository gives each worktree a throwaway fleet, so a contributor
