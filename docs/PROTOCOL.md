@@ -1357,13 +1357,15 @@ is down or gone when it is not up and its latest incarnation ended: its `agent.d
 spawn, or a spawn nobody answered or that never booted for an hour. A lead with a spawn
 requested or booting, or one the log knows nothing of, is still addressed. An agent that reported
 `MERGED` after it last worked (or every task it owns ended) has a task that ended: the host asks the
-ordinary `retire.requested` itself (`rule: idle.task_ended`, #903), once per idle stretch and with no
-timer — the same locked retire, which stops on uncommitted work and rings the lead, and once it
+ordinary `retire.requested` itself (`rule: idle.task_ended`, #903), once per idle stretch — only the
+rule's own asks count, so a `retire` asked and refused by hand in the same stretch does not stop it
+(#913) — and with no timer — the same locked retire, which stops on uncommitted work and rings the lead, and once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
-lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand)
+lead is still rung `IDLE` and can retire it by hand) — a tell left unanswered for 2 h while the pane sat
+idle and every task ended stops counting, and no longer holds it (#913). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand)
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
 chain (its role's lead, else its spawn record's) reaches the root: its lead gets one `UNMANAGED`
 ring and `doctor` lists it
