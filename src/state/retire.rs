@@ -167,7 +167,7 @@ impl State {
             .filter_map(|s| ok(s).map(|t| (s, t)))
             .max_by_key(|(s, _)| s.since)?;
         // A READY reviewer works in its author's tree (#569): never its own to retire.
-        if crate::review::borrowed(self, mine) {
+        if crate::state::borrowed(self, mine) {
             return None;
         }
         // A handoff answers the canonical spelling of the tree its request names; an older
@@ -277,9 +277,9 @@ impl State {
         // (#652), not a holder: the chain's last agent owns the tree and retires it.
         let up = self.agents.contains_key(&s.request.agent)
             && self.superseded(&s.request.agent).is_none();
-        let borrowed_root = crate::review::borrowed_root(self, s);
+        let borrowed_root = crate::state::borrowed_root(self, s);
         let borrows_agent = borrowed_root
-            .and_then(|sp| crate::review::made_parts(&sp.request.why))
+            .and_then(|sp| crate::state::made_parts(&sp.request.why))
             .is_some_and(|(worker, ..)| worker == agent);
         let id = s.request.agent.clone();
         if borrowed_root.is_some() {
