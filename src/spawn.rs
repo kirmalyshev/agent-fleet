@@ -889,13 +889,59 @@ async fn run_spawn(
     {
         let _ = std::fs::write(gd.join(crate::scan::SPAWN_MARK), &r.agent);
     }
+    // A host-made reviewer's fresh tree is light (#713): positioned at the PR's commit with a
+    // detached HEAD — the reviewer only reads the diff there — and the ready hook is skipped
+    // unless the review profile opts in with `review_ready` for a review that must build. The
+    // pull ref is fetched only when the ordinary fetch did not bring the commit (a fork's, or
+    // one force-pushed away on the PR's branch).
+    let review_at = if made.fresh {
+        crate::state::made_parts(&r.why)
+    } else {
+        None
+    };
+    if let Some((_, slug, pr, sha)) = &review_at {
+        let object = format!("{sha}^{{commit}}");
+        if git(&checkout, &["rev-parse", "--verify", "-q", &object])
+            .await
+            .is_err()
+        {
+            let remote = if slug.eq_ignore_ascii_case(&r.repo) {
+                "origin".to_string()
+            } else {
+                format!("https://github.com/{slug}.git")
+            };
+            git(
+                &checkout,
+                &["fetch", "-q", &remote, &format!("pull/{pr}/head")],
+            )
+            .await
+            .with_context(|| format!("fetching pull/{pr}/head of {slug}"))?;
+        }
+        if git(&checkout, &["rev-parse", "--verify", "-q", &object])
+            .await
+            .is_err()
+        {
+            bail!("{sha}, the commit under review, is not in {}", r.repo);
+        }
+        git(Path::new(&wt), &["checkout", "-q", "--detach", sha])
+            .await
+            .with_context(|| format!("detaching the review tree at {sha}"))?;
+        // The tree was made at the branch tip: a submodule pointer the reviewed commit moves
+        // is stale under the detached HEAD. No-op where the commit moves none.
+        git(Path::new(&wt), &["submodule", "update", "-q", "--init"])
+            .await
+            .with_context(|| format!("updating submodules of the review tree at {sha}"))?;
+    }
     if made.fresh {
-        match &cfg.ready {
-            Some(r) => run_ready(&checkout, &wt, r).await?,
-            None if repo_ready(Path::new(&wt)).await => {
-                run_ready(Path::new(&wt), &wt, REPO_READY).await?
+        let light = review_at.is_some() && !prof.review_ready;
+        if !light {
+            match &cfg.ready {
+                Some(r) => run_ready(&checkout, &wt, r).await?,
+                None if repo_ready(Path::new(&wt)).await => {
+                    run_ready(Path::new(&wt), &wt, REPO_READY).await?
+                }
+                None => {}
             }
-            None => {}
         }
     }
     pane_ready(
@@ -9682,6 +9728,164 @@ profile = "devin"
         .await;
         assert!(result(&host).unwrap().ok);
         assert!(wt.join("ready-ran").exists(), "the checkout's ready ran");
+    }
+
+    /// A host-made reviewer's fresh tree: the checkout is positioned at the PR's commit with a
+    /// detached HEAD, and the repository's ready hook does not run — the reviewer only reads
+    /// the PR (#713). `git` helper: run in `dir`, panic on failure.
+    fn tgit(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {:?}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A checkout whose second commit is a PR head `origin/main` does not have, the ready hook
+    /// wired in fleet.toml, and a real worktree of the base commit at `wt` — what the herdr
+    /// stub claims `worktree.create` made. Returns (checkout, worktree, pr head sha).
+    fn review_checkout(dir: &Path) -> (PathBuf, PathBuf, String) {
+        let co = checkout(dir);
+        tgit(&co, &["commit", "--allow-empty", "-m", "pr head"]);
+        let sha = tgit(&co, &["rev-parse", "HEAD"]);
+        let d = co.join(".agent-fleet");
+        std::fs::write(
+            d.join("fleet.toml"),
+            HOST_CFG.replacen("brief = \"b.md\"", "brief = \"b.md\"\nready = \"r.sh\"", 1),
+        )
+        .unwrap();
+        crate::write_script(&co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n");
+        let wt = dir.join("wt");
+        tgit(
+            &co,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt.to_str().unwrap(),
+                "-b",
+                "rv-test",
+                "origin/main",
+            ],
+        );
+        (co, wt, sha)
+    }
+
+    fn review_req(sha: &str) -> SpawnRequested {
+        let mut r = req(None);
+        r.name = "rv12-aaaa".into();
+        r.agent = "agent:h/s/rv12-aaaa".into();
+        r.branch = "rv12-aaaa".into();
+        r.why =
+            format!("agent:h/s/dv-7 READY o/r#12 at {sha}; profile devin has review = \"sonnet\"");
+        r
+    }
+
+    #[tokio::test]
+    async fn a_reviewers_fresh_tree_is_detached_at_the_pr_sha_and_skips_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, wt, sha) = review_checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(review_req(&sha)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        assert_eq!(
+            tgit(&wt, &["rev-parse", "HEAD"]),
+            sha,
+            "the light tree sits at the PR's commit"
+        );
+        assert!(
+            !std::process::Command::new("git")
+                .arg("-C")
+                .arg(&wt)
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .env_remove("GIT_DIR")
+                .status()
+                .unwrap()
+                .success(),
+            "the light tree is detached"
+        );
+        assert!(
+            !wt.join("ready-ran").exists(),
+            "a reviewer only reads the PR: the ready hook does not run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_review_profile_opting_into_ready_gets_it_in_its_light_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt, sha) = review_checkout(dir.path());
+        let d = co.join(".agent-fleet");
+        let cfg = std::fs::read_to_string(d.join("fleet.toml")).unwrap();
+        std::fs::write(
+            d.join("fleet.toml"),
+            cfg.replacen(
+                "[profiles.devin]",
+                "[profiles.devin]\nreview_ready = true",
+                1,
+            ),
+        )
+        .unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(review_req(&sha)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        assert!(
+            wt.join("ready-ran").exists(),
+            "review_ready = true: the review must build, so the hook runs"
+        );
+        assert_eq!(tgit(&wt, &["rev-parse", "HEAD"]), sha);
+    }
+
+    #[tokio::test]
+    async fn an_implementers_fresh_tree_still_runs_ready_and_keeps_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, wt, _sha) = review_checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        assert!(
+            wt.join("ready-ran").exists(),
+            "an implementer's tree is provisioned as before"
+        );
     }
 
     /// #590: with no `ready` in fleet.toml, the new tree's `.agent-fleet/ready.sh`, as committed

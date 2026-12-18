@@ -795,6 +795,7 @@ mod tests {
             host: None,
             browser: false,
             review: None,
+            review_ready: false,
         };
         agy_log_arg(&host, "ag-7", &mut prof).unwrap();
         assert_eq!(prof.args[0], "--log-file");
@@ -815,6 +816,7 @@ mod tests {
             host: None,
             browser: false,
             review: None,
+            review_ready: false,
         };
         agy_log_arg(&host, "ag-7", &mut next).unwrap();
         assert_eq!(

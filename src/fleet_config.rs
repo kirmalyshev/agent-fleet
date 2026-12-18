@@ -274,6 +274,11 @@ pub struct Profile {
     /// host spawns one reviewer of this profile for that PR and sha (`review::due`).
     #[serde(default)]
     pub review: Option<String>,
+    /// A reviewer of this profile normally gets a light tree at the PR's commit with no
+    /// provisioning: it only reads the diff. `true` runs the repository's ready hook in that
+    /// tree anyway, for a repository whose review must build or run the gates (#713).
+    #[serde(default)]
+    pub review_ready: bool,
 }
 
 /// Whether a hand-written spawn presents itself as review work: an `rv` agent-name prefix, or

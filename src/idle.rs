@@ -108,9 +108,11 @@ pub fn due(
         // idle policy and waits for no timer or `auto_retire`: ask once for the ordinary
         // retire, and ring nobody while that ask is still open (#712). Work already waiting
         // for the reviewer, however new, is the operator's or lead's call first.
-        if let Some(recorded) = crate::review::recorded_at(s, id)
-            && sp.is_some()
-        {
+        // A mismatch-stopped reviewer's job ended as surely as a posted one: its tree moved,
+        // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
+        let recorded = crate::review::recorded_at(s, id);
+        let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
+        if finished && sp.is_some() {
             let asks: Vec<_> = s
                 .retires
                 .values()
@@ -119,7 +121,7 @@ pub fn due(
             let open = asks.iter().any(|r| r.open());
             // Once in this idle stretch: work since an earlier ask moves the stretch, and the
             // reviewer may be asked again after that work ends.
-            let since = recorded.max(a.stretch());
+            let since = recorded.unwrap_or_else(|| a.stretch()).max(a.stretch());
             let asked = asks.iter().any(|r| r.since >= since);
             let waiting = waiting_work(s, id, a);
             if !waiting && !open && !asked {
@@ -644,6 +646,93 @@ mod tests {
             .collect();
         assert_eq!(asks.len(), 1, "exactly one retire across scans");
         assert_eq!(asks[0].rule.as_deref(), Some("review.recorded"));
+    }
+
+    /// #713: the reviewer that stopped on its borrowed tree's HEAD mismatch never posts, but
+    /// its job ended just the same: once the review is due again the idle scan asks its retire.
+    #[test]
+    fn a_mismatch_ended_reviewer_is_retired_like_a_posted_one() {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let reviewer = running_reviewer(&mut s, REVIEW_SHA);
+        fold(
+            &mut s,
+            ev(
+                &reviewer,
+                Known::MsgSent(crate::event::MsgSent {
+                    to: "agent:h/s/lead".into(),
+                    kind: "BLOCKED".into(),
+                    reference: "o/r#7".into(),
+                    text: format!(
+                        "HEAD is 0123456789abcdef, not {}: not reviewed",
+                        &REVIEW_SHA[..8]
+                    ),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            crate::pr_lifecycle::ReviewState::Due { .. }
+        ));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            matches!(got.as_slice(), [(_, Act::RetireReviewed)]),
+            "the mismatch-ended reviewer is not retired: {got:?}"
+        );
+    }
+
+    /// The live attempt's reviewer is never mismatch-ended: the retry at the same sha runs
+    /// with the mismatch already in the list, and must not be retired out from under itself.
+    #[test]
+    fn the_retry_reviewer_is_not_mismatch_ended() {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let first = running_reviewer(&mut s, REVIEW_SHA);
+        fold(
+            &mut s,
+            ev(
+                &first,
+                Known::MsgSent(crate::event::MsgSent {
+                    to: "agent:h/s/lead".into(),
+                    kind: "BLOCKED".into(),
+                    reference: "o/r#7".into(),
+                    text: format!(
+                        "HEAD is 0123456789abcdef, not {}: not reviewed",
+                        &REVIEW_SHA[..8]
+                    ),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ),
+        );
+        assert!(
+            crate::review::mismatch_ended(&s, &first),
+            "the first is done"
+        );
+        let short = &REVIEW_SHA[..8];
+        let name = format!("s-rv7-{short}-r2");
+        let retry = format!("agent:h/s/{name}");
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": retry, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{REVIEW_WORKER} READY o/r#7 at {REVIEW_SHA}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        fold(
+            &mut s,
+            ev("host:h", Known::SpawnRequested(Box::new(request))),
+        );
+        assert!(
+            !crate::review::mismatch_ended(&s, &retry),
+            "the retry is the live attempt, not mismatch-ended"
+        );
     }
 
     /// #712: the merge may end the PR lifecycle before this host's next scan. The recorded
