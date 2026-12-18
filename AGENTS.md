@@ -5,6 +5,9 @@
 - A new event type = a variant in `src/event.rs` (`Known`, `type_name`, `writers`) + a case in
   `State::apply` (`src/state.rs`) + a row in `docs/PROTOCOL.md` + `agent-fleet api schema >
   schema/agent-fleet.schema.json`. The schema test fails until the last step is done.
+  An event only one context reads gets its case in that context's `fold_<context>`
+  (`src/state/<context>.rs`) and its variant in the dispatch arm `fold_one` sends there; a test
+  fails while the two lists differ.
 - The reducer is pure: no I/O, no clock. Test it by folding events.
 - The wire rule. Event types refuse unknown fields (`#[serde(deny_unknown_fields)]`); `State`
   does not. The hub and the hosts update at different times, in either order, and every host

@@ -6365,4 +6365,86 @@ mod tests {
             matches!(&s.spawns[first].handoff, Handoff::Replaced { by, .. } if by == "agent:h/s/a-2")
         );
     }
+
+    /// Every variant `fold_one` hands to a `fold_<context>` has an arm of its own there. A variant
+    /// added to a dispatch arm but not to its method would reach the method's `_ => {}` and fold
+    /// to nothing, silently. A check of the source, since the compiler cannot see it.
+    #[test]
+    fn every_variant_fold_one_dispatches_has_an_arm_in_its_fold() {
+        use std::collections::{BTreeMap, BTreeSet};
+        // The lines of the fn that starts at `head`, up to its closing brace.
+        let body = |src: &'static str, head: &str| -> Vec<&'static str> {
+            let lines: Vec<&str> = src[src.find(head).unwrap()..].lines().collect();
+            let end = lines.iter().position(|l| *l == "    }").unwrap();
+            lines[..end].to_vec()
+        };
+        // An arm's pattern line (`Known::X(..)`, or `| Known::X(..)` continuing one): the part
+        // before `=>` and the part after.
+        let arm = |l: &'static str| {
+            let pat = l.strip_prefix("            ")?;
+            (pat.starts_with("Known::") || pat.starts_with("| Known::"))
+                .then(|| pat.split_once("=>").unwrap_or((pat, "")))
+        };
+        let variants = |pat: &str| -> Vec<String> {
+            pat.split('|')
+                .filter_map(|p| p.trim().strip_prefix("Known::"))
+                .map(|p| p[..p.find('(').unwrap()].to_string())
+                .collect()
+        };
+        let fold = |code: &str| {
+            let m = code.trim().strip_prefix("self.fold_")?;
+            Some(m[..m.find('(')?].to_string())
+        };
+        // fold_one: the variants of each arm whose body is `self.fold_<context>(e, k)`.
+        let mut sent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut run: Vec<String> = vec![];
+        let mut braced = false;
+        for l in body(include_str!("state.rs"), "    fn fold_one(") {
+            if braced {
+                braced = false;
+                if let Some(m) = fold(l) {
+                    sent.entry(m).or_default().extend(run.drain(..));
+                    continue;
+                }
+            }
+            let Some((pat, tail)) = arm(l) else {
+                continue;
+            };
+            if !pat.starts_with('|') {
+                run.clear();
+            }
+            run.extend(variants(pat));
+            if let Some(m) = fold(tail) {
+                sent.entry(m).or_default().extend(run.drain(..));
+            } else if tail.trim() == "{" {
+                braced = true;
+            }
+        }
+        let files = [
+            include_str!("state/asks.rs"),
+            include_str!("state/episodes.rs"),
+            include_str!("state/org.rs"),
+            include_str!("state/proofs.rs"),
+            include_str!("state/spawns.rs"),
+            include_str!("state/tasks.rs"),
+        ];
+        assert_eq!(
+            sent.len(),
+            files.len(),
+            "the methods fold_one dispatches to: {sent:?}"
+        );
+        for (method, want) in &sent {
+            let head = format!("    pub(super) fn fold_{method}(");
+            let src = files.iter().find(|f| f.contains(&head)).unwrap();
+            let got: BTreeSet<String> = body(src, &head)
+                .into_iter()
+                .filter_map(arm)
+                .flat_map(|(pat, _)| variants(pat))
+                .collect();
+            assert_eq!(
+                &got, want,
+                "fold_{method}'s arms against its dispatch arm in fold_one"
+            );
+        }
+    }
 }

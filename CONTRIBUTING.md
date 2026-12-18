@@ -170,6 +170,10 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
   in `State::apply` (`src/state.rs`), a row in `docs/PROTOCOL.md`, and a regenerated schema:
   `cargo run -q -- api schema > schema/agent-fleet.schema.json`. The schema test fails until the
   last step is done.
+  An event only one context reads gets its case in that context's `fold_<context>`
+  (`src/state/<context>.rs`), and its variant joins the dispatch arm in `fold_one` that calls
+  that method. `every_variant_fold_one_dispatches_has_an_arm_in_its_fold` fails while the two
+  lists differ: a variant only in the dispatch arm would fold to nothing.
 - **The reducer is pure**: no I/O, no clock. Test it by folding events.
 - **Tests live next to the code** they cover, in a `#[cfg(test)]` module. Tests that need the
   built binary, and standalone examples, go in `tests/`. Use temp directories, never a real data or config directory.
