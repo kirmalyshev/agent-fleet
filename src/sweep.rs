@@ -292,8 +292,8 @@ pub struct Schedule {
     /// The last repo-clean pass's report, kept beside `report` (#430).
     #[serde(default)]
     clean_report: Option<String>,
-    /// Retired-agent reap detail, kept beside the due sweep's report rather than
-    /// replacing it when no due sweep ran (#456).
+    /// The last retired-agent reap's detail, kept beside the due sweep's report rather
+    /// than replacing it when no due sweep ran (#456).
     #[serde(default)]
     reap_report: Option<String>,
     /// Kept trees and sweep problems already told, so a host restart is not a reason
@@ -670,6 +670,11 @@ fn stable_reason(path: &str, why: &str) -> String {
     }
     if path.starts_with("clean ") && core.starts_with("skipped: modified/untracked: ") {
         return "skipped: modified/untracked".into();
+    }
+    if let Some(rest) = core.strip_prefix("remove failed: git ")
+        && let Some((head, _)) = rest.split_once(": ")
+    {
+        return format!("remove failed: git {head}");
     }
     if path.starts_with("clean ") {
         if core.starts_with("timed out after ") {
@@ -3012,6 +3017,12 @@ mod tests {
             clean_key("spawn: No such file or directory (os error 2), freed 0.0 GB"),
             clean_key("spawn: Permission denied (os error 13), used 1.0 GB"),
             "one clean that cannot start keys on its failure class"
+        );
+        let tree_key = |why: &str| kept_key("/t/a", why);
+        assert_eq!(
+            tree_key("remove failed: git worktree remove /t/a: fatal: '/t/a' is locked"),
+            tree_key("remove failed: git worktree remove /t/a: fatal: a different stderr tail"),
+            "one worktree removal failure's stderr is evidence, not a new episode"
         );
     }
 

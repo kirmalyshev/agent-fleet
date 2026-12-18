@@ -1574,8 +1574,8 @@ the host re-reads it each minute.
   `git worktree add` lands in, and only when the tree was made while the agent was up). A
   kept extra tree is never the only copy of its work: unpushed commits and uncommitted
   changes leave first as two fixed-name patches under `retired-patches`, and the kept line
-  names them. The reap's full report is `reap_report` in `sweep-last.json`, beside rather
-  than in place of the due sweep's `report`; a sweep answer joins them with the reaps first.
+  names them. The last reap's full report is `reap_report` in `sweep-last.json`, beside
+  rather than in place of the due sweep's `report`; a sweep answer joins them with the reaps first.
 - Orphan trees (#424, #226): a due sweep removes a linked worktree of a connected repo that
   sits under the Claude scratch root, or, outside it, one with a **detached** HEAD and fleet
   evidence: it sits under a temp root (`/tmp`, `/var/tmp`, the temp dir, the cache root), or
