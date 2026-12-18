@@ -1111,6 +1111,160 @@ impl State {
     }
 }
 
+impl State {
+    /// The fold of the events only the episodes read: a stuck record, hot and hung process
+    /// reports, and the coordinator rotation's facts.
+    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
+    /// variants only.
+    pub(super) fn fold_episodes(&mut self, e: &Event, k: &Known) {
+        let ts = e.ts;
+        match k {
+            // A stuck record of an agent that is not up names no live episode (#455), nor does
+            // one of a stretch the agent has since left.
+            Known::AgentStuck(d)
+                if !self.agents.contains_key(&d.agent)
+                    || !self.same_session(&d.agent, d.session.as_deref())
+                    // Written before the agent last started working: a spooled record of a
+                    // stop it has left.
+                    || (d.cause.is_some()
+                        && self
+                            .agents
+                            .get(&d.agent)
+                            .and_then(|a| a.worked)
+                            .is_some_and(|w| ts < w)) => {}
+            Known::AgentStuck(d) => {
+                let session = self
+                    .agents
+                    .get(&d.agent)
+                    .map(|a| a.session.clone())
+                    .unwrap_or_default();
+                match &d.cause {
+                    Some(cause) => {
+                        self.episode_move(
+                            &d.agent,
+                            EpisodeInput::Stuck {
+                                cause: EpisodeCause::of(*cause, d.until),
+                                detail: d.detail.clone(),
+                                session: session.clone(),
+                                at: ts,
+                            },
+                        );
+                        self.stall_move(
+                            &d.agent,
+                            crate::stall::LadderInput::Classify {
+                                session,
+                                cause: *cause,
+                                at: ts,
+                            },
+                        );
+                    }
+                    None => {
+                        self.episode_move(&d.agent, EpisodeInput::Unstuck { at: ts });
+                        self.stall_move(
+                            &d.agent,
+                            crate::stall::LadderInput::Clear {
+                                session: d.session.clone(),
+                                at: ts,
+                            },
+                        );
+                    }
+                }
+            }
+            // A hot group's kill proof comes from the orphan reports; only its own host may
+            // report or clear it.
+            Known::ProcessHog(d)
+                if e.actor.kind != crate::event::ActorKind::Host
+                    || e.actor.id != format!("host:{}", d.host) => {}
+            Known::ProcessHog(d) => {
+                let key = format!("{}:{}", d.host, d.pgid);
+                match hog_next(self.hogs.get(&key), d, ts) {
+                    Some(HogMove::Store(h)) => {
+                        self.hogs.insert(key, *h);
+                    }
+                    Some(HogMove::Clear) => {
+                        self.hogs.remove(&key);
+                    }
+                    None => {}
+                }
+            }
+            // Kill proof: only the host it names may report or clear it.
+            Known::ProcessHung(d)
+                if e.actor.kind != crate::event::ActorKind::Host
+                    || e.actor.id != format!("host:{}", d.host) => {}
+            Known::ProcessHung(d) => {
+                let key = format!("{}:{}", d.host, d.pid);
+                match hang_next(self.hung.get(&key), d, ts) {
+                    Some(HangMove::Store(r)) => {
+                        self.hung.insert(key, r);
+                    }
+                    Some(HangMove::Clear) => {
+                        self.hung.remove(&key);
+                    }
+                    None => {}
+                }
+            }
+            Known::RotateNudged(d) => {
+                if agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"))
+                    && self.root_coordinator_holder() == Some(d.agent.as_str())
+                {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::Nudge {
+                            session: d.session.clone(),
+                            at: ts,
+                        },
+                    );
+                }
+            }
+            // Only the rotating root coordinator's own start counts.
+            Known::RotateStarted(d) => {
+                if e.actor.id == d.agent && self.root_coordinator_holder() == Some(d.agent.as_str())
+                {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::Start {
+                            session: d.session.clone(),
+                            attempt: d.attempt,
+                            at: ts,
+                        },
+                    );
+                }
+            }
+            Known::RotateFailed(d) => {
+                let host_report =
+                    agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"));
+                if (e.actor.id == d.agent || host_report)
+                    && let (Some(session), Some(attempt)) = (&d.session, d.attempt)
+                {
+                    // A start already accepted while the agent held the role remains the proof
+                    // of this attempt when the role moved before the failure report landed.
+                    let rotating_proof = matches!(
+                        self.rotations.get(&d.agent),
+                        Some(Rotation::Rotating {
+                            session: current_session,
+                            attempt: current_attempt,
+                            ..
+                        }) if current_session == session && *current_attempt == attempt
+                    );
+                    if self.root_coordinator_holder() == Some(d.agent.as_str()) || rotating_proof {
+                        self.rotation_move(
+                            &d.agent,
+                            RotationInput::Fail {
+                                session: session.clone(),
+                                attempt,
+                                reason: d.reason.clone(),
+                                at: ts,
+                                at_shell: d.at_shell.unwrap_or(false),
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

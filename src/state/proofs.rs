@@ -330,6 +330,99 @@ impl State {
     }
 }
 
+impl State {
+    /// The fold of the events only proofs read: service claims and keeps.
+    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
+    /// variants only.
+    pub(super) fn fold_proofs(&mut self, e: &Event, k: &Known) {
+        let ts = e.ts;
+        match k {
+            // Only its own host may report or clear a service's ownership.
+            Known::ProcessService(d)
+                if e.actor.kind != crate::event::ActorKind::Host
+                    || e.actor.id != format!("host:{}", d.host) => {}
+            Known::ProcessService(d) => {
+                if d.unit.is_some() {
+                    self.end_expired_keep_for_proof(&d.host, d.pid, d.started, ts);
+                }
+                let record = match (&d.unit, d.started) {
+                    (Some(unit), Some(started)) => {
+                        let since = self
+                            .proof(&d.host, d.pid)
+                            .and_then(ProcProof::service)
+                            .filter(|s| s.started == started)
+                            .map_or(ts, |s| s.since);
+                        Some(Service {
+                            host: d.host.clone(),
+                            pid: d.pid,
+                            unit: unit.clone(),
+                            started,
+                            since,
+                        })
+                    }
+                    (Some(_), None) => None,
+                    (None, _) => None,
+                };
+                if d.unit.is_none() || record.is_some() {
+                    self.write_proof(
+                        &d.host,
+                        d.pid,
+                        ProofWrite::Service {
+                            record,
+                            clear_started: d.started,
+                            at: ts,
+                        },
+                    );
+                }
+            }
+            // Only its own host may end a keep from the process table: it proves the attempt
+            // the keep named is gone or a zombie.
+            Known::ProcessUnkept(d)
+                if e.actor.kind != crate::event::ActorKind::Host
+                    || e.actor.id != format!("host:{}", d.host) => {}
+            Known::ProcessUnkept(d) => {
+                self.write_proof(
+                    &d.host,
+                    d.pid,
+                    ProofWrite::EndKeep {
+                        started: Some(d.started),
+                        at: ts,
+                    },
+                );
+            }
+            // A keep is written by an agent. Wherever the writer's pane is, the fold checks
+            // the standing `keep_owner` asks because a host's token must not silence processes
+            // in another agent's name: keeper and owner are up, and the writer is the owner, in
+            // the owner's lead chain, or a domain-lead or the root-coordinator.
+            Known::ProcessKept(d)
+                if e.actor.kind != crate::event::ActorKind::Agent
+                    || d.until.is_some_and(|until| until <= ts)
+                    || !self.may_keep(&e.actor.id, &d.agent) => {}
+            Known::ProcessKept(d) => {
+                self.write_proof(
+                    &d.host,
+                    d.pid,
+                    ProofWrite::Keep {
+                        record: Kept {
+                            host: d.host.clone(),
+                            pid: d.pid,
+                            agent: d.agent.clone(),
+                            by: e.actor.id.clone(),
+                            why: d.why.clone(),
+                            until: d.until,
+                            started: d.started,
+                            cwd: d.cwd.clone(),
+                            since: ts,
+                        },
+                        at: ts,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

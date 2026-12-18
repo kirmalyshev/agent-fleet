@@ -1709,32 +1709,7 @@ impl State {
             Known::AgentSeen(d) => {
                 self.agent_state(&d.agent, Some(&d.session), d.state, ts);
             }
-            // `agent-fleet rename`: the live agent and everything that names it move to the new
-            // id, in its incarnation (#711).
-            Known::AgentRenamed(d) if d.rule == RENAME => {
-                if self.refuses_rename(e).is_none()
-                    && let Some(from) = &d.from
-                {
-                    self.rename(from, &d.agent);
-                }
-            }
-            // The `agent.up` after a rename carries the new id; the role, and every role that
-            // names the old id as its lead, move with it (#268).
-            Known::AgentRenamed(d) => {
-                if let Some(from) = d.from.as_deref().filter(|f| *f != d.agent) {
-                    // The newer of the two roles wins.
-                    if let Some(r) = self.roles.remove(from)
-                        && self.roles.get(&d.agent).is_none_or(|n| n.since <= r.since)
-                    {
-                        self.roles.insert(d.agent.clone(), r);
-                    }
-                    for r in self.roles.values_mut() {
-                        if r.lead.as_deref() == Some(from) {
-                            r.lead = Some(d.agent.clone());
-                        }
-                    }
-                }
-            }
+            Known::AgentRenamed(_) | Known::AgentRole(_) => self.fold_org(e, k),
             Known::AgentCleared(d) => {
                 // A `/clear` keeps the life but starts a new program session.
                 self.drop_context(&d.agent, ts);
@@ -1844,77 +1819,16 @@ impl State {
                     );
                 }
             }
-            // A stuck record of an agent that is not up names no live episode (#455), nor does
-            // one of a stretch the agent has since left.
-            Known::AgentStuck(d)
-                if !self.agents.contains_key(&d.agent)
-                    || !self.same_session(&d.agent, d.session.as_deref())
-                    // Written before the agent last started working: a spooled record of a
-                    // stop it has left.
-                    || (d.cause.is_some()
-                        && self
-                            .agents
-                            .get(&d.agent)
-                            .and_then(|a| a.worked)
-                            .is_some_and(|w| ts < w)) => {}
-            Known::AgentStuck(d) => {
-                let session = self
-                    .agents
-                    .get(&d.agent)
-                    .map(|a| a.session.clone())
-                    .unwrap_or_default();
-                match &d.cause {
-                    Some(cause) => {
-                        self.episode_move(
-                            &d.agent,
-                            EpisodeInput::Stuck {
-                                cause: EpisodeCause::of(*cause, d.until),
-                                detail: d.detail.clone(),
-                                session: session.clone(),
-                                at: ts,
-                            },
-                        );
-                        self.stall_move(
-                            &d.agent,
-                            crate::stall::LadderInput::Classify {
-                                session,
-                                cause: *cause,
-                                at: ts,
-                            },
-                        );
-                    }
-                    None => {
-                        self.episode_move(&d.agent, EpisodeInput::Unstuck { at: ts });
-                        self.stall_move(
-                            &d.agent,
-                            crate::stall::LadderInput::Clear {
-                                session: d.session.clone(),
-                                at: ts,
-                            },
-                        );
-                    }
-                }
-            }
+            Known::AgentStuck(_)
+            | Known::ProcessHog(_)
+            | Known::ProcessHung(_)
+            | Known::RotateNudged(_)
+            | Known::RotateStarted(_)
+            | Known::RotateFailed(_) => self.fold_episodes(e, k),
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
                 if let Some(q) = Quota::next(self.quotas.get(&key), d, ts) {
                     self.quotas.insert(key, q);
-                }
-            }
-            Known::AgentRole(d) => {
-                if let Some(level) = d.level {
-                    self.roles.insert(
-                        d.agent.clone(),
-                        Role {
-                            level,
-                            lead: d.lead.clone(),
-                            domain: d.domain.clone(),
-                            by: e.actor.id.clone(),
-                            since: ts,
-                        },
-                    );
-                } else {
-                    self.roles.remove(&d.agent);
                 }
             }
             // The record is the newest heartbeat only: one folded late rewinds nothing.
@@ -1955,128 +1869,17 @@ impl State {
                     }
                 }
             }
-            Known::TaskCreated(d) => {
-                // A task still titled with its id takes the title from the next `task.created`;
-                // once it has another title, a racing duplicate does not rename it.
-                if let Some(id) = &e.task {
-                    let t = self.task_mut(id, &e.project, ts);
-                    if t.title == *id {
-                        t.title = d.title.clone();
-                    }
-                    t.url = t.url.take().or(d.url.clone());
-                }
-            }
-            Known::TaskAssigned(d) => {
-                let id = e.task.as_deref();
-                let before = id.and_then(|id| self.tasks.get(id).map(|t| t.phase.clone()));
-                if let Some(id) = id {
-                    let existed = before.is_some();
-                    let current = before.unwrap_or(TaskPhase::Queued);
-                    if let Ok(next) = self.next_task(&current, TaskMove::Event(e))
-                        && (next != current || existed)
-                    {
-                        let t = self.task_mut(id, &e.project, ts);
-                        let before_state = t.state();
-                        if next != t.phase {
-                            t.phase = next;
-                            if t.state() != before_state {
-                                t.since = ts;
-                            }
-                        }
-                        if d.expect.is_some() {
-                            t.expect = d.expect;
-                        }
-                        if d.lead.is_some() {
-                            t.lead = d.lead.clone();
-                        }
-                    }
-                }
-            }
-            Known::TaskUnassigned(_) | Known::TaskState(_) => {
-                let id = e.task.as_deref();
-                let before = id.and_then(|id| self.tasks.get(id).map(|t| t.phase.clone()));
-                if let Some(id) = id {
-                    let existed = before.is_some();
-                    let current = before.unwrap_or(TaskPhase::Queued);
-                    if let Some(Ok(next)) = self.checked_task_move(e)
-                        && (next != current || existed)
-                    {
-                        let t = self.task_mut(id, &e.project, ts);
-                        let before_state = t.state();
-                        if next != t.phase {
-                            t.phase = next;
-                            if t.state() != before_state {
-                                t.since = ts;
-                            }
-                        }
-                    }
-                }
-            }
-            Known::DepAdded(d) => {
-                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
-                    t.blocked_by.insert(d.on.clone());
-                }
-            }
-            Known::DepRemoved(d) => {
-                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
-                    t.blocked_by.remove(&d.on);
-                }
-            }
-            Known::BlockerRaised(d) => {
-                self.blockers.insert(
-                    e.id.clone(),
-                    Blocker {
-                        task: e.task.clone(),
-                        what: d.what.clone(),
-                        owner: d.owner.clone(),
-                        unblocks_when: d.unblocks_when.clone(),
-                        pid: d.pid,
-                        started: d.started,
-                        by: e.actor.id.clone(),
-                        since: ts,
-                    },
-                );
-            }
-            Known::BlockerResolved(_) => {
-                if let Some(re) = &e.re {
-                    self.blockers.remove(re);
-                }
-            }
-            Known::AskRaised(d) => {
-                self.asks.insert(
-                    e.id.clone(),
-                    AskState::Open(Ask {
-                        project: e.project.clone(),
-                        task: e.task.clone(),
-                        by: e.actor.id.clone(),
-                        question: d.question.clone(),
-                        options: d.options.clone(),
-                        recommendation: d.recommendation.clone(),
-                        context: d.context.clone(),
-                        cause: d.cause.clone(),
-                        since: ts,
-                    }),
-                );
-            }
-            Known::AskAnswered(d) => {
-                if let Some(re) = &e.re
-                    && let Some(ask) = self.asks.get_mut(re)
-                    && let Some(next) = ask.next(&AskMove::Answered { d, at: ts })
-                {
-                    *ask = next;
-                }
-            }
-            Known::AskWithdrawn(d) => {
-                if let Some(re) = &e.re
-                    && let Some(ask) = self.asks.get_mut(re)
-                    && let Some(next) = ask.next(&AskMove::Withdrawn {
-                        reason: &d.reason,
-                        by: &e.actor.id,
-                        at: ts,
-                    })
-                {
-                    *ask = next;
-                }
+            Known::TaskCreated(_)
+            | Known::TaskAssigned(_)
+            | Known::TaskUnassigned(_)
+            | Known::TaskState(_)
+            | Known::DepAdded(_)
+            | Known::DepRemoved(_)
+            | Known::BlockerRaised(_)
+            | Known::BlockerResolved(_)
+            | Known::Handoff(_) => self.fold_tasks(e, k),
+            Known::AskRaised(_) | Known::AskAnswered(_) | Known::AskWithdrawn(_) => {
+                self.fold_asks(e, k)
             }
             Known::MsgSent(d) => {
                 if d.kind == "HANDOFF?"
@@ -2361,100 +2164,12 @@ impl State {
                     }
                 }
             }
-            Known::Handoff(_) => {
-                let event_id = e.id.clone();
-                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
-                    t.handoffs.push(event_id);
-                }
-            }
-            Known::SpawnRequested(d) => {
-                match &e.re {
-                    // The retry's request names its `spawn.queued`: while that entry has not
-                    // folded the request waits — a merge is not causal, and it exists only
-                    // through the entry.
-                    Some(re) if !self.queued.contains_key(re) => {
-                        self.early_queue_events.entry(re.clone()).or_default().push(
-                            EarlyQueueEvent {
-                                at: ts,
-                                actor: e.actor.id.clone(),
-                                kind: EarlyQueueKind::Requested {
-                                    id: e.id.clone(),
-                                    request: d.clone(),
-                                    project: e.project.clone(),
-                                },
-                            },
-                        );
-                    }
-                    Some(re) => {
-                        if self.queue_request(re, &e.id, &e.actor.id, ts) {
-                            self.insert_spawn(
-                                &e.id,
-                                (**d).clone(),
-                                e.actor.id.clone(),
-                                e.project.clone(),
-                                ts,
-                            );
-                        }
-                    }
-                    None => {
-                        self.insert_spawn(
-                            &e.id,
-                            (**d).clone(),
-                            e.actor.id.clone(),
-                            e.project.clone(),
-                            ts,
-                        );
-                    }
-                }
-            }
-            Known::SpawnQueued(d) => {
-                self.queued.insert(
-                    e.id.clone(),
-                    crate::queued::Queued {
-                        request: d.clone(),
-                        by: e.actor.id.clone(),
-                        project: e.project.clone(),
-                        since: ts,
-                        phase: crate::queued::Phase::default(),
-                        tell_sent: false,
-                    },
-                );
-                // What named it in `re` before it folded replays now, in time order.
-                let mut early = self.early_queue_events.remove(&e.id).unwrap_or_default();
-                early.sort_by_key(|ev| ev.at);
-                for ev in early {
-                    self.apply_queue_event(&e.id, ev);
-                }
-            }
-            // The requester drops its own; every other outcome is the retrying host's.
-            Known::SpawnUnqueued(d) => {
-                if let Some(re) = &e.re {
-                    self.queue_event(
-                        re,
-                        EarlyQueueEvent {
-                            at: ts,
-                            actor: e.actor.id.clone(),
-                            kind: EarlyQueueKind::Unqueued {
-                                outcome: d.outcome,
-                                detail: d.detail.clone(),
-                            },
-                        },
-                    );
-                }
-            }
-            // The retry claim of the entry's host: a `spawn.retry` names the attempt it runs.
-            Known::SpawnRetry(d) => {
-                if let Some(re) = &e.re {
-                    self.queue_event(
-                        re,
-                        EarlyQueueEvent {
-                            at: ts,
-                            actor: e.actor.id.clone(),
-                            kind: EarlyQueueKind::Retry { attempt: d.attempt },
-                        },
-                    );
-                }
-            }
+            Known::SpawnRequested(_)
+            | Known::SpawnQueued(_)
+            | Known::SpawnUnqueued(_)
+            | Known::SpawnRetry(_)
+            | Known::SpawnStarted(_)
+            | Known::SpawnResult(_) => self.fold_spawns(e, k),
             // Only its own host may report or clear these: they are kill proof (#506).
             Known::AgentUnmanaged(crate::event::AgentUnmanaged { host, .. })
             | Known::ProcessOrphaned(crate::event::ProcessOrphaned { host, .. })
@@ -2518,86 +2233,8 @@ impl State {
                     },
                 );
             }
-            // Only its own host may report or clear a service's ownership.
-            Known::ProcessService(d)
-                if e.actor.kind != crate::event::ActorKind::Host
-                    || e.actor.id != format!("host:{}", d.host) => {}
-            Known::ProcessService(d) => {
-                if d.unit.is_some() {
-                    self.end_expired_keep_for_proof(&d.host, d.pid, d.started, ts);
-                }
-                let record = match (&d.unit, d.started) {
-                    (Some(unit), Some(started)) => {
-                        let since = self
-                            .proof(&d.host, d.pid)
-                            .and_then(ProcProof::service)
-                            .filter(|s| s.started == started)
-                            .map_or(ts, |s| s.since);
-                        Some(Service {
-                            host: d.host.clone(),
-                            pid: d.pid,
-                            unit: unit.clone(),
-                            started,
-                            since,
-                        })
-                    }
-                    (Some(_), None) => None,
-                    (None, _) => None,
-                };
-                if d.unit.is_none() || record.is_some() {
-                    self.write_proof(
-                        &d.host,
-                        d.pid,
-                        ProofWrite::Service {
-                            record,
-                            clear_started: d.started,
-                            at: ts,
-                        },
-                    );
-                }
-            }
-            // Only its own host may end a keep from the process table: it proves the attempt
-            // the keep named is gone or a zombie.
-            Known::ProcessUnkept(d)
-                if e.actor.kind != crate::event::ActorKind::Host
-                    || e.actor.id != format!("host:{}", d.host) => {}
-            Known::ProcessUnkept(d) => {
-                self.write_proof(
-                    &d.host,
-                    d.pid,
-                    ProofWrite::EndKeep {
-                        started: Some(d.started),
-                        at: ts,
-                    },
-                );
-            }
-            // A keep is written by an agent. Wherever the writer's pane is, the fold checks
-            // the standing `keep_owner` asks because a host's token must not silence processes
-            // in another agent's name: keeper and owner are up, and the writer is the owner, in
-            // the owner's lead chain, or a domain-lead or the root-coordinator.
-            Known::ProcessKept(d)
-                if e.actor.kind != crate::event::ActorKind::Agent
-                    || d.until.is_some_and(|until| until <= ts)
-                    || !self.may_keep(&e.actor.id, &d.agent) => {}
-            Known::ProcessKept(d) => {
-                self.write_proof(
-                    &d.host,
-                    d.pid,
-                    ProofWrite::Keep {
-                        record: Kept {
-                            host: d.host.clone(),
-                            pid: d.pid,
-                            agent: d.agent.clone(),
-                            by: e.actor.id.clone(),
-                            why: d.why.clone(),
-                            until: d.until,
-                            started: d.started,
-                            cwd: d.cwd.clone(),
-                            since: ts,
-                        },
-                        at: ts,
-                    },
-                );
+            Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
+                self.fold_proofs(e, k)
             }
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
@@ -2685,80 +2322,6 @@ impl State {
                         }
                     }
                     _ => {}
-                }
-            }
-            // A hot group's kill proof comes from the orphan reports; only its own host may
-            // report or clear it.
-            Known::ProcessHog(d)
-                if e.actor.kind != crate::event::ActorKind::Host
-                    || e.actor.id != format!("host:{}", d.host) => {}
-            Known::ProcessHog(d) => {
-                let key = format!("{}:{}", d.host, d.pgid);
-                match hog_next(self.hogs.get(&key), d, ts) {
-                    Some(HogMove::Store(h)) => {
-                        self.hogs.insert(key, *h);
-                    }
-                    Some(HogMove::Clear) => {
-                        self.hogs.remove(&key);
-                    }
-                    None => {}
-                }
-            }
-            // Kill proof: only the host it names may report or clear it.
-            Known::ProcessHung(d)
-                if e.actor.kind != crate::event::ActorKind::Host
-                    || e.actor.id != format!("host:{}", d.host) => {}
-            Known::ProcessHung(d) => {
-                let key = format!("{}:{}", d.host, d.pid);
-                match hang_next(self.hung.get(&key), d, ts) {
-                    Some(HangMove::Store(r)) => {
-                        self.hung.insert(key, r);
-                    }
-                    Some(HangMove::Clear) => {
-                        self.hung.remove(&key);
-                    }
-                    None => {}
-                }
-            }
-            // Only the host it names may start its spawn, for the agent it asked for, before
-            // an answer (#503).
-            Known::SpawnStarted(d) => {
-                let legal = e.re.as_ref().is_some_and(|re| {
-                    self.spawns.get(re).is_some_and(|s| {
-                        e.actor.id == format!("host:{}", s.request.host)
-                            && d.agent == s.request.agent
-                    }) && spawn_next(self.spawn_phase(re), SpawnStep::Start).is_some()
-                });
-                if legal && let Some(re) = &e.re {
-                    let start = SpawnStart {
-                        run: d.run.clone(),
-                        at: ts,
-                    };
-                    if let Some(s) = self.spawns.get_mut(re) {
-                        self.spawn_started.insert(re.clone(), start.clone());
-                        s.phase = SpawnPhase::Running { start };
-                    }
-                }
-            }
-            // Only the host it names may answer, for the agent it asked for, and only where the
-            // spawn table lists the move (#503). When the answer folds first, keep it: the
-            // request's own fold applies the valid ones in order.
-            Known::SpawnResult(d) => {
-                if let Some(re) = &e.re {
-                    if self.spawns.contains_key(re) {
-                        if self.answer_spawn(re, &e.actor.id, d, ts) {
-                            self.apply_handoff_result(re, d, ts);
-                        }
-                    } else {
-                        self.early_spawn_results
-                            .entry(re.clone())
-                            .or_default()
-                            .push(EarlySpawnResult {
-                                result: d.clone(),
-                                by: e.actor.id.clone(),
-                                at: ts,
-                            });
-                    }
                 }
             }
             Known::RetireRequested(d) => 'ask: {
@@ -2901,33 +2464,6 @@ impl State {
             }
             // The lifecycle fold carries review reports; no flat state keeps one.
             Known::ReviewPosted(_) => {}
-            Known::RotateNudged(d) => {
-                if agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"))
-                    && self.root_coordinator_holder() == Some(d.agent.as_str())
-                {
-                    self.rotation_move(
-                        &d.agent,
-                        RotationInput::Nudge {
-                            session: d.session.clone(),
-                            at: ts,
-                        },
-                    );
-                }
-            }
-            // Only the rotating root coordinator's own start counts.
-            Known::RotateStarted(d) => {
-                if e.actor.id == d.agent && self.root_coordinator_holder() == Some(d.agent.as_str())
-                {
-                    self.rotation_move(
-                        &d.agent,
-                        RotationInput::Start {
-                            session: d.session.clone(),
-                            attempt: d.attempt,
-                            at: ts,
-                        },
-                    );
-                }
-            }
             // Only the rotating coordinator's own session-and-attempt report, or its host's,
             // counts. A legacy report without either is ambiguous by design — it can be the late
             // report of an old incarnation — so the fold leaves it in the log but changes no
@@ -2948,36 +2484,6 @@ impl State {
                             at: ts,
                         },
                     );
-                }
-            }
-            Known::RotateFailed(d) => {
-                let host_report =
-                    agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"));
-                if (e.actor.id == d.agent || host_report)
-                    && let (Some(session), Some(attempt)) = (&d.session, d.attempt)
-                {
-                    // A start already accepted while the agent held the role remains the proof
-                    // of this attempt when the role moved before the failure report landed.
-                    let rotating_proof = matches!(
-                        self.rotations.get(&d.agent),
-                        Some(Rotation::Rotating {
-                            session: current_session,
-                            attempt: current_attempt,
-                            ..
-                        }) if current_session == session && *current_attempt == attempt
-                    );
-                    if self.root_coordinator_holder() == Some(d.agent.as_str()) || rotating_proof {
-                        self.rotation_move(
-                            &d.agent,
-                            RotationInput::Fail {
-                                session: session.clone(),
-                                attempt,
-                                reason: d.reason.clone(),
-                                at: ts,
-                                at_shell: d.at_shell.unwrap_or(false),
-                            },
-                        );
-                    }
                 }
             }
         }

@@ -948,6 +948,147 @@ impl State {
     }
 }
 
+impl State {
+    /// The fold of the events only spawns read: a spawn's request, queue moves, start and result.
+    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
+    /// variants only.
+    pub(super) fn fold_spawns(&mut self, e: &Event, k: &Known) {
+        let ts = e.ts;
+        match k {
+            Known::SpawnRequested(d) => {
+                match &e.re {
+                    // The retry's request names its `spawn.queued`: while that entry has not
+                    // folded the request waits — a merge is not causal, and it exists only
+                    // through the entry.
+                    Some(re) if !self.queued.contains_key(re) => {
+                        self.early_queue_events.entry(re.clone()).or_default().push(
+                            EarlyQueueEvent {
+                                at: ts,
+                                actor: e.actor.id.clone(),
+                                kind: EarlyQueueKind::Requested {
+                                    id: e.id.clone(),
+                                    request: d.clone(),
+                                    project: e.project.clone(),
+                                },
+                            },
+                        );
+                    }
+                    Some(re) => {
+                        if self.queue_request(re, &e.id, &e.actor.id, ts) {
+                            self.insert_spawn(
+                                &e.id,
+                                (**d).clone(),
+                                e.actor.id.clone(),
+                                e.project.clone(),
+                                ts,
+                            );
+                        }
+                    }
+                    None => {
+                        self.insert_spawn(
+                            &e.id,
+                            (**d).clone(),
+                            e.actor.id.clone(),
+                            e.project.clone(),
+                            ts,
+                        );
+                    }
+                }
+            }
+            Known::SpawnQueued(d) => {
+                self.queued.insert(
+                    e.id.clone(),
+                    crate::queued::Queued {
+                        request: d.clone(),
+                        by: e.actor.id.clone(),
+                        project: e.project.clone(),
+                        since: ts,
+                        phase: crate::queued::Phase::default(),
+                        tell_sent: false,
+                    },
+                );
+                // What named it in `re` before it folded replays now, in time order.
+                let mut early = self.early_queue_events.remove(&e.id).unwrap_or_default();
+                early.sort_by_key(|ev| ev.at);
+                for ev in early {
+                    self.apply_queue_event(&e.id, ev);
+                }
+            }
+            // The requester drops its own; every other outcome is the retrying host's.
+            Known::SpawnUnqueued(d) => {
+                if let Some(re) = &e.re {
+                    self.queue_event(
+                        re,
+                        EarlyQueueEvent {
+                            at: ts,
+                            actor: e.actor.id.clone(),
+                            kind: EarlyQueueKind::Unqueued {
+                                outcome: d.outcome,
+                                detail: d.detail.clone(),
+                            },
+                        },
+                    );
+                }
+            }
+            // The retry claim of the entry's host: a `spawn.retry` names the attempt it runs.
+            Known::SpawnRetry(d) => {
+                if let Some(re) = &e.re {
+                    self.queue_event(
+                        re,
+                        EarlyQueueEvent {
+                            at: ts,
+                            actor: e.actor.id.clone(),
+                            kind: EarlyQueueKind::Retry { attempt: d.attempt },
+                        },
+                    );
+                }
+            }
+            // Only the host it names may start its spawn, for the agent it asked for, before
+            // an answer (#503).
+            Known::SpawnStarted(d) => {
+                let legal = e.re.as_ref().is_some_and(|re| {
+                    self.spawns.get(re).is_some_and(|s| {
+                        e.actor.id == format!("host:{}", s.request.host)
+                            && d.agent == s.request.agent
+                    }) && spawn_next(self.spawn_phase(re), SpawnStep::Start).is_some()
+                });
+                if legal && let Some(re) = &e.re {
+                    let start = SpawnStart {
+                        run: d.run.clone(),
+                        at: ts,
+                    };
+                    if let Some(s) = self.spawns.get_mut(re) {
+                        self.spawn_started.insert(re.clone(), start.clone());
+                        s.phase = SpawnPhase::Running { start };
+                    }
+                }
+            }
+            // Only the host it names may answer, for the agent it asked for, and only where the
+            // spawn table lists the move (#503). When the answer folds first, keep it: the
+            // request's own fold applies the valid ones in order.
+            Known::SpawnResult(d) => {
+                if let Some(re) = &e.re {
+                    if self.spawns.contains_key(re) {
+                        if self.answer_spawn(re, &e.actor.id, d, ts) {
+                            self.apply_handoff_result(re, d, ts);
+                        }
+                    } else {
+                        self.early_spawn_results
+                            .entry(re.clone())
+                            .or_default()
+                            .push(EarlySpawnResult {
+                                result: d.clone(),
+                                by: e.actor.id.clone(),
+                                at: ts,
+                            });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
