@@ -202,26 +202,21 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     let review_rule = r.request.rule.as_deref() == Some(crate::review::RECORDED_RETIRE_RULE);
     // Judged over the whole idle stretch the rule relied on, not from `r.since`: work can
     // arrive between the decision and the request.
+    let waiting = up.is_some_and(|a| crate::idle::waiting_work(state, agent, a));
     let new_work = up.is_some_and(|a| {
-        let stretch = a.worked.unwrap_or(a.since);
         a.state == crate::event::AgentState::Working
             || a.worked
                 .is_some_and(|t| t > r.since - crate::idle::RETIRE_AFTER)
-            || crate::idle::told_unanswered(state, agent, a)
-            || state.tasks.values().any(|t| {
-                !t.state().is_terminal()
-                    && t.owner() == Some(agent.as_str())
-                    && t.assigned_at().is_some_and(|at| at > stretch)
-            })
-    });
+    }) || waiting;
     if idle_rule && new_work {
         return Some(format!("{agent} has new work since it was idle"));
     }
     // The review rule's decision point is the request itself: a reviewer working since is not
-    // the idle pane the host chose to retire.
+    // the idle pane the host chose to retire, and work already waiting for it is the lead's or
+    // operator's call first.
     let review_new_work = up.is_some_and(|a| {
         a.state == crate::event::AgentState::Working || a.worked.is_some_and(|t| t > r.since)
-    });
+    }) || waiting;
     (review_rule && review_new_work)
         .then(|| format!("{agent} has new work since its review was recorded"))
 }
@@ -668,6 +663,26 @@ mod tests {
     use crate::retire::{WAIT, locks};
     use crate::retire_state::Retire;
 
+    fn review_rule_ask(
+        id: &str,
+        since: chrono::DateTime<chrono::Utc>,
+        life: Option<&str>,
+    ) -> Retire {
+        Retire::requested(
+            crate::event::RetireRequested {
+                agent: id.into(),
+                host: "h".into(),
+                decide: None,
+                rule: Some(crate::review::RECORDED_RETIRE_RULE.into()),
+                replace_lead: None,
+            },
+            "host:h".into(),
+            "p".into(),
+            since,
+            life.map(Into::into),
+        )
+    }
+
     #[test]
     fn due_sweeps_owes_only_live_requests_and_none_of_a_retire_that_kept_the_agent() {
         use crate::event::{RetireOutcome, RetireRequested, TreesRequested};
@@ -872,11 +887,47 @@ mod tests {
             )
             .is_some()
         );
-        // A tell from after the request voids only the idle rule's ask.
+        // A tell from after the request voids a rule's ask.
         s.told.insert(id.into(), now + chrono::Duration::seconds(1));
         assert!(stale(&s, &asked(None, Some("up-1"))).is_none());
         let idle = Some(crate::idle::AUTO_RETIRE_RULE);
         assert!(stale(&s, &asked(idle, Some("up-1"))).is_some());
+    }
+
+    /// #712: a lead question that arrived after the review-rule ask voids that ask, even when
+    /// the pane has not worked yet.
+    #[test]
+    fn a_review_retire_is_stale_on_an_unanswered_lead_message() {
+        let now = chrono::Utc::now();
+        let id = "agent:h/s/a";
+        let mut s = up_in(id, "/");
+        s.agents.get_mut(id).unwrap().life = "up-1".into();
+        let stretch = s.agents[id].stretch();
+        s.told
+            .insert(id.into(), stretch + chrono::Duration::seconds(1));
+        assert!(stale(&s, &review_rule_ask(id, now, Some("up-1"))).is_some());
+    }
+
+    /// #712: an open task assigned in the idle stretch voids the review-rule ask before it can
+    /// close the pane.
+    #[test]
+    fn a_review_retire_is_stale_on_a_new_open_task() {
+        let now = chrono::Utc::now();
+        let id = "agent:h/s/a";
+        let mut s = up_in(id, "/");
+        s.agents.get_mut(id).unwrap().life = "up-1".into();
+        let stretch = s.agents[id].stretch();
+        s.tasks.insert(
+            "task:p/follow-up".into(),
+            crate::state::task_for_test(
+                "p",
+                "follow-up",
+                crate::event::TaskState::Working,
+                Some(id.into()),
+                stretch + chrono::Duration::seconds(1),
+            ),
+        );
+        assert!(stale(&s, &review_rule_ask(id, now, Some("up-1"))).is_some());
     }
 
     #[tokio::test]

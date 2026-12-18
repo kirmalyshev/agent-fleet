@@ -66,6 +66,17 @@ pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
         .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since))
 }
 
+/// Whether work already waits on the agent in this idle stretch: a lead message it has not
+/// answered, or an open task assigned after the stretch began.
+pub(crate) fn waiting_work(s: &State, id: &str, a: &crate::state::Agent) -> bool {
+    told_unanswered(s, id, a)
+        || s.tasks.values().any(|t| {
+            !t.state().is_terminal()
+                && t.owner() == Some(id)
+                && t.assigned_at().is_some_and(|at| at > a.stretch())
+        })
+}
+
 /// What this host owes now, as `(agent, act)`. `cfg` gives an agent's config (its repo's
 /// `[idle]`, else the default).
 pub fn due(
@@ -80,9 +91,23 @@ pub fn due(
             continue;
         }
         let sp = crate::spawn::find_spawn(s, id);
+        let c = cfg(id);
+        let wt = worktree_of(s, a)
+            .map(|(_, w)| w.state.path.clone())
+            .or_else(|| s.first_cwd.get(id).cloned());
+        let base = wt
+            .as_deref()
+            .and_then(|p| p.trim_end_matches('/').rsplit('/').next());
+        if c.exempt
+            .iter()
+            .any(|e| e == short(id) || Some(e.as_str()) == base)
+        {
+            continue;
+        }
         // A host-spawned reviewer's job ends when its review is recorded. This is not the
         // idle policy and waits for no timer or `auto_retire`: ask once for the ordinary
-        // retire, and ring nobody while that ask is still open (#712).
+        // retire, and ring nobody while that ask is still open (#712). Work already waiting
+        // for the reviewer, however new, is the operator's or lead's call first.
         if let Some(recorded) = crate::review::recorded_at(s, id)
             && sp.is_some()
         {
@@ -96,25 +121,13 @@ pub fn due(
             // reviewer may be asked again after that work ends.
             let since = recorded.max(a.stretch());
             let asked = asks.iter().any(|r| r.since >= since);
-            if !open && !asked {
+            let waiting = waiting_work(s, id, a);
+            if !waiting && !open && !asked {
                 out.push((id.clone(), Act::RetireReviewed));
             }
-            if open || !asked {
+            if open || (!waiting && !asked) {
                 continue;
             }
-        }
-        let c = cfg(id);
-        let wt = worktree_of(s, a)
-            .map(|(_, w)| w.state.path.clone())
-            .or_else(|| s.first_cwd.get(id).cloned());
-        let base = wt
-            .as_deref()
-            .and_then(|p| p.trim_end_matches('/').rsplit('/').next());
-        if c.exempt
-            .iter()
-            .any(|e| e == short(id) || Some(e.as_str()) == base)
-        {
-            continue;
         }
         let lead = escalate(s, id).map(str::to_string);
         if sp.is_none()
@@ -797,6 +810,66 @@ mod tests {
             "the newer idle stretch is due: {:?}",
             acts(&s, &reviewer)
         );
+    }
+
+    /// #712: a lead question the reviewer has not answered is work already waiting for it, so
+    /// its recorded review does not close the pane from under that conversation.
+    #[test]
+    fn a_reviewed_reviewer_with_an_unanswered_lead_message_is_not_retired() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let stretch = s.agents[&reviewer].stretch();
+        s.told
+            .insert(reviewer.clone(), stretch + Duration::seconds(1));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            got.is_empty(),
+            "the unanswered lead message still retired the reviewer: {got:?}"
+        );
+    }
+
+    /// #712: an open task assigned in this idle stretch is new work even before the reviewer
+    /// has acted on it, so the review rule leaves the pane up.
+    #[test]
+    fn a_reviewed_reviewer_with_a_new_open_task_is_not_retired() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let stretch = s.agents[&reviewer].stretch();
+        s.tasks.insert(
+            "task:p/follow-up".into(),
+            crate::state::task_for_test(
+                "p",
+                "follow-up",
+                crate::event::TaskState::Working,
+                Some(reviewer.clone()),
+                stretch + Duration::seconds(1),
+            ),
+        );
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            got.is_empty(),
+            "the newly assigned task still retired the reviewer: {got:?}"
+        );
+    }
+
+    /// `[idle] exempt` is the operator's explicit keep and wins over the review rule.
+    #[test]
+    fn an_exempt_reviewed_reviewer_is_not_retired() {
+        let (s, reviewer) = reviewed_reviewer();
+        let name = crate::spawn::short(&reviewer).to_string();
+        let cfg = |_: &str| Config {
+            exempt: vec![name.clone()],
+            ..Config::default()
+        };
+        let got: Vec<_> = due(&s, "h", Utc::now(), &cfg)
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(got.is_empty(), "the exempt reviewer was retired: {got:?}");
     }
 
     /// #712: another sha's recorded review is not the older reviewer's evidence.
