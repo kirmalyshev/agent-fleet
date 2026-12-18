@@ -85,6 +85,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/state/org.rs` | The reducer's org chart and renames: lead chains, the root and the coordinator role, where a report or an outcome goes, the fleet tree, and `agent.renamed` with its aliases. |
 | `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), and the implementer, reviewer and verdict checks. |
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
+| `src/state/retire.rs` | The reducer's worktrees: who works in a tree (`workers`), who holds it (`held_by_another`, `TreeHolder`), and which tree a closed pane retires (`retire_target`, `retire_block`). |
 | `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns. |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, and the release of a gone owner's tasks. |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |

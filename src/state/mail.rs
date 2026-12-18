@@ -1,6 +1,7 @@
 //! Tells and mail: the doorbells, their read model and the queries the host's delivery loop asks.
 
 use super::*;
+use chrono::Duration;
 
 /// One agent's `msg.sent`, kept for `broadcast::LOOP_WINDOW`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -841,6 +842,10 @@ impl State {
         })
     }
 }
+
+/// The window and the head-count of the loop guard: the same sender+type+text to this many other
+/// agents within this long is forwarded to the sender's lead instead of rung.
+pub const LOOP_WINDOW: Duration = Duration::minutes(10);
 
 #[cfg(test)]
 mod tests {
