@@ -667,6 +667,12 @@ impl State {
         let due = |id: &String, m: &Mail| match m.state() {
             MailState::Sent => true,
             MailState::Delivered { .. } => unread.get(id).is_some_and(|u| {
+                // A HELD is news once: the same wait re-rung in digest after digest is
+                // noise a person, not the coordinator, is the one to clear (#456). Its
+                // source re-sends on its own backoff when it is still news.
+                if m.msg.kind == "HELD" && u.rings >= 1 {
+                    return false;
+                }
                 u.rings < m.msg.max_rings()
                     && (u.rings == 0 || now - u.delivered >= crate::host::retransmit_after(u.rings))
             }),
@@ -2514,6 +2520,48 @@ mod tests {
         );
         let (ids, _) = plan.digest.expect("all three");
         assert_eq!(ids, vec!["n1", "u0", "u1"]);
+    }
+
+    /// #456: a HELD is news once — the same text re-rung in digest after digest is noise a
+    /// person, not the coordinator, is the one to clear. Rung once, it is never retransmitted;
+    /// an actionable relay still is.
+    #[test]
+    fn a_held_tell_is_never_retransmitted_in_a_digest() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        // h1 rung once, plus two actionable relays rung once and due their retransmit, so
+        // the batch is big enough to wrap at all.
+        for (id, kind) in [("h1", "HELD"), ("r1", "INFO"), ("r2", "INFO")] {
+            let (id, m) = relay(
+                id,
+                "agent:h/s/worker",
+                kind,
+                "same text",
+                now - chrono::Duration::minutes(10),
+            );
+            s.mail.insert(
+                id,
+                crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(9), 1),
+            );
+        }
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(
+            !plan.held.contains("h1"),
+            "a HELD already rung is news no more: {plan:?}"
+        );
+        let (ids, _) = plan.digest.expect("the two relays still wrap");
+        assert_eq!(ids, vec!["r1", "r2"], "actionable relays still retransmit");
+        // Never rung at all, a HELD still gets its one ring.
+        let (id, m) = relay(
+            "h2",
+            "agent:h/s/worker",
+            "HELD",
+            "fresh",
+            now - chrono::Duration::minutes(1),
+        );
+        s.mail.insert(id, crate::tell::Mail::sent(m));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(plan.held.contains("h2"), "{plan:?}");
     }
 
     /// #803: an agent under a domain lead reports to it; the root keeps a BLOCKED, and an

@@ -550,6 +550,12 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
         ) {
             continue;
         }
+        // Work that waits on a person — its blocker, its ask, its lead's input, its
+        // review — is not slow work however old, and barely-over work is not worth the
+        // coordinator's ring either (#456).
+        if waiting_on(s, owner, id, t).is_some() {
+            continue;
+        }
         let expect = t
             .expect
             .map_or(cfg(&t.project).default_expect.saturating_mul(60), |e| {
@@ -557,11 +563,15 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
             })
             .max(1);
         let age = (now - at).num_seconds().max(0);
+        let ratio = age as f64 / expect as f64;
+        if ratio < 1.5 {
+            continue;
+        }
         let lead = lead_of(s, owner, t).map_or("(no lead)".to_string(), |l| {
             crate::spawn::short(l).to_string()
         });
         per.entry(lead).or_default().push((
-            age as f64 / expect as f64,
+            ratio,
             format!(
                 "{} {} of {} expected ({}): {}",
                 task_name(id),
@@ -572,10 +582,11 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
             ),
         ));
     }
+    // Empty sections print nothing: a line the coordinator cannot act on is noise, and a
+    // digest of only empty sections is never sent at all (#456).
     let mut o = String::new();
-    let _ = writeln!(o, "Slow work, by lead (top 5 by age / expected):");
-    if per.is_empty() {
-        let _ = writeln!(o, "  none open");
+    if !per.is_empty() {
+        let _ = writeln!(o, "Slow work, by lead (top 5 by age / expected):");
     }
     for (lead, mut rows) in per {
         rows.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -585,11 +596,9 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
         }
     }
     let chains = chain_lines(s, now, Duration::zero());
-    let _ = writeln!(
-        o,
-        "Blocked chains:{}",
-        if chains.is_empty() { " none" } else { "" }
-    );
+    if !chains.is_empty() {
+        let _ = writeln!(o, "Blocked chains:");
+    }
     for (_, _, line) in chains {
         let _ = writeln!(o, "  {line}");
     }
@@ -608,19 +617,15 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     }
     open_asks.sort_by_key(|(_, a)| a.since);
     moot_asks.sort_by_key(|(_, a, _)| a.since);
-    let _ = writeln!(
-        o,
-        "Open asks:{}",
-        if open_asks.is_empty() { " none" } else { "" }
-    );
+    if !open_asks.is_empty() {
+        let _ = writeln!(o, "Open asks:");
+    }
     for (id, a) in open_asks {
         let _ = writeln!(o, "  {}", ask_line(s, id, a, now));
     }
-    let _ = writeln!(
-        o,
-        "Likely moot asks:{}",
-        if moot_asks.is_empty() { " none" } else { "" }
-    );
+    if !moot_asks.is_empty() {
+        let _ = writeln!(o, "Likely moot asks:");
+    }
     for (id, a, why) in moot_asks {
         let _ = writeln!(
             o,
@@ -659,11 +664,17 @@ pub fn digest_due(
     {
         return None;
     }
+    let text = digest(s, now, project);
+    // Nothing slow, blocked or asked: the coordinator cannot act on an empty digest, so
+    // none is sent — the reference stays unsent and the check reruns tomorrow (#456).
+    if text.is_empty() {
+        return None;
+    }
     Some(Notice {
         to: root.to_string(),
         kind: "DIGEST",
         reference,
-        text: digest(s, now, project),
+        text,
     })
 }
 
@@ -1990,8 +2001,8 @@ mod tests {
             n.text
         );
         assert!(
-            n.text.contains("Blocked chains: none") && n.text.contains("Open asks: none"),
-            "{}",
+            !n.text.contains("Blocked chains") && !n.text.contains("Open asks"),
+            "empty sections print nothing (#456): {}",
             n.text
         );
         let mut sent = log.clone();
@@ -2027,6 +2038,64 @@ mod tests {
                 &|_| Config::default()
             )
             .is_some()
+        );
+    }
+
+    /// #456: the digest rings the coordinator only for what it can act on. Work that waits
+    /// on a person — a blocker, an open ask, input its lead owes, a review — is not slow
+    /// work however old, and barely-over work is not worth a ring either.
+    #[test]
+    fn the_digest_lists_neither_waiting_work_nor_barely_over_work() {
+        let mut log = fixture();
+        // The fixture task at 1.5x but waiting on its owner's open ask: not listed.
+        log.push(ask(WORKER, 5, Some(TASK)));
+        let s = fold(&log);
+        let d = digest(&s, at(90), &|_| Config::default());
+        assert!(
+            !d.contains("expected (worker)"),
+            "a task waiting on its ask is not slow work: {d}"
+        );
+
+        // Not waiting, but only 1.02x over: not worth the coordinator's ring.
+        let log2 = fixture();
+        let s2 = fold(&log2);
+        let d2 = digest(&s2, at(61), &|_| Config::default());
+        assert!(
+            !d2.contains("r/1"),
+            "1.02x is not slow work worth a ring: {d2}"
+        );
+        // Past 1.5x it is.
+        let d3 = digest(&s2, at(95), &|_| Config::default());
+        assert!(d3.contains("r/1"), "1.5x and over is listed: {d3}");
+    }
+
+    /// #456: an empty section prints nothing — no "Blocked chains: none" — and a digest
+    /// with nothing to act on in any section is not sent at all.
+    #[test]
+    fn the_digest_omits_empty_sections_and_an_empty_digest_is_never_sent() {
+        let log = fixture();
+        let s = fold(&log);
+        let d = digest(&s, at(90), &|_| Config::default());
+        assert!(!d.contains("none"), "no 'none' filler lines: {d}");
+        assert!(
+            !d.contains("Blocked chains") && !d.contains("Open asks") && !d.contains("Likely moot"),
+            "empty sections are absent, not empty: {d}"
+        );
+        assert!(
+            d.contains("Slow work"),
+            "the one non-empty section stands: {d}"
+        );
+
+        // Nothing slow, nothing blocked, no asks: digest_due finds nothing to send.
+        let day: NaiveDate = "2026-12-03".parse().unwrap();
+        let t = |hm: &str| NaiveTime::parse_from_str(hm, "%H:%M").unwrap();
+        let c = Config::default();
+        assert!(
+            digest_due(&s, &log, "h", at(30), day, t("08:00"), &c, &|_| {
+                Config::default()
+            })
+            .is_none(),
+            "a digest with nothing to act on is not sent"
         );
     }
 

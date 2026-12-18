@@ -742,7 +742,10 @@ Only `BLOCKED`, `ASK` and a human's tell (`human:` sender) go direct at once. Ev
 including `TICK`, `READY`, `HANDOFF`, `SPAWN-FAILED`, `ROTATE` and a forced tell, waits in the
 same digest.
 A tell already rung on its own joins a digest only once its retransmit is due (see Read and
-retransmit), which the digest then carries in place of a ring of its own. A batch waits until
+retransmit), which the digest then carries in place of a ring of its own — except a `HELD`:
+the same wait re-rung in digest after digest is noise a person, not the coordinator, is the
+one to clear, so it is news once and never retransmitted (#456); its source re-sends on its
+own backoff while the wait still holds. A batch waits until
 `[tells] digest_sec` (the machine's fleet.toml; default 300 seconds) has passed since the later of
 its oldest tell and the previous digest, so after a quiet spell a lone tell still waits a window
 from its own send. The host writes one `msg.sent` to `coordinator` with
@@ -1414,11 +1417,17 @@ coordinator, so a check is sent once, and it takes the most sensitive `chain_min
   trusted, a fallback runs, a failed spawn ages out) the host writes `ask.withdrawn`.
 - **`DIGEST`** (`ref`: `digest:<local date>`). Once a day at or after `digest_at` (default
   `08:00`, the host's local time), the root gets the text `agent-fleet digest` prints:
-  - per lead, the five open tasks with the highest age / expected;
+  - per lead, the five open tasks with the highest age / expected — only work at least half
+    again past its expected time, and never work that waits on a person (its owner's blocker
+    or open ask on the task, input its lead owes, or its owner's READY review): a held or
+    barely-over task is nothing the coordinator can act on (#456);
   - the blocked chains;
   - the open asks — an ask whose task is completed, failed or canceled, or whose question or
     context names a PR a `merge.done` ended, is not an open ask but listed under *likely
     moot*, with the `agent-fleet ask withdraw` line that closes it.
+
+  An empty section prints nothing, and a day whose digest would be all empty sections is not
+  sent at all (#456).
 
 `agent-fleet task add <task> --queued` records a task with no owner, as planned work that has not
 started; the orphan sweep leaves it alone. `--after <task>` (repeatable) writes `task.dep.added`,
