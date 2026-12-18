@@ -965,7 +965,8 @@ impl Host {
             why = format!("{why}; its work is in {notes}");
         }
         let b = crate::sweep::measured_size(tree).await;
-        rep.kept.push((tree.to_string_lossy().into_owned(), b, why));
+        rep.kept
+            .push((crate::scan::real(&tree.to_string_lossy()), b, why));
     }
 
     /// One claimed tree's guarded retire (#438, #442): `claim` proves it dead-owned, then
@@ -3704,7 +3705,14 @@ mod tests {
         );
         down.ts = chrono::Utc::now() - chrono::Duration::minutes(1);
         put(down);
-        let made: Vec<(PathBuf, String)> = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+        // `git worktree list` can hand the sweep a symlinked spelling; the report and
+        // its dedupe keys still use the canonical tree.
+        let alias = root.join("mixed-wt-alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&wt, &alias).unwrap();
+        #[cfg(not(unix))]
+        let alias = wt.clone();
+        let made: Vec<(PathBuf, String)> = vec![(alias, co.to_string_lossy().into_owned())];
         let mut by_lead = BTreeMap::new();
         // 6 h dead_tree_after against a 7 h record: the known owner died a minute ago —
         // the tree may not go yet.
@@ -3720,6 +3728,14 @@ mod tests {
             .values()
             .flat_map(|r| r.kept.iter().map(|(_, _, w)| w.clone()))
             .collect();
+        let real_wt = scan::real(&wt.to_string_lossy());
+        assert!(
+            by_lead
+                .values()
+                .flat_map(|r| r.kept.iter().map(|(p, ..)| p.as_str()))
+                .any(|p| p == real_wt),
+            "the kept line names the canonical tree: {by_lead:?}"
+        );
         assert!(
             wt.exists() && kept.iter().any(|w| w.contains("down only")),
             "a minute dead is not the dwell: {kept:?}"

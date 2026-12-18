@@ -1574,7 +1574,8 @@ the host re-reads it each minute.
   `git worktree add` lands in, and only when the tree was made while the agent was up). A
   kept extra tree is never the only copy of its work: unpushed commits and uncommitted
   changes leave first as two fixed-name patches under `retired-patches`, and the kept line
-  names them.
+  names them. The reap's full report joins `sweep-last.json` even when no due sweep runs;
+  one that runs with it follows the reaps in the same file.
 - Orphan trees (#424, #226): a due sweep removes a linked worktree of a connected repo that
   sits under the Claude scratch root, or, outside it, one with a **detached** HEAD and fleet
   evidence: it sits under a temp root (`/tmp`, `/var/tmp`, the temp dir, the cache root), or
@@ -2326,11 +2327,10 @@ that owns the agent, not to the coordinator too: host notices are the owning lea
 coordinator keeps decisions, blockers and READY PRs (#456). The root coordinator hears only when
 there is no lead in the fleet tree (no agent, no lead, or a lead outside the tree). The disk
 sweep's one-line `INFO` about the space it freed for a retired agent goes to that agent's lead
-when it freed at least 0.1 GB, as
-its `BLOCKED` about what it kept already did, and so do a dead agent's worktree lines
-(`dead_tree_after`): one `INFO` per lead, the coordinator keeping only what has no lead. When the
-agent is down or unknown, that escalation is immediate. Each recipient is told once per episode,
-and a hung tell waits until its report is in the log. An episode is the process itself: it
+when it freed at least 0.1 GB; its `BLOCKED` asks go there too, and so do a dead agent's
+worktree lines (`dead_tree_after`): one `INFO` per lead, the coordinator keeping only what
+has no lead. When the agent is down or unknown, that escalation is immediate. Each recipient
+is told once per episode, and a hung tell waits until its report is in the log. An episode is the process itself: it
 dates from the process's start, not from its `process.hung` or `proc.orphaned` record, so a
 report that drops out for one scan and comes back is not told again (#307, #456); for an
 orphan, only a new `why` for the same process is. Its `kill:` line names only the

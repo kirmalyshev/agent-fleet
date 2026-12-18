@@ -486,17 +486,13 @@ impl Report {
 /// no decision, and a tree that matters grows past the floor into its first tell.
 pub const KEPT_TELL_FLOOR: u64 = 100_000_000;
 
-/// Whether a keep reason is expected state rather than news: something live holds the
+/// Whether a keep reason is expected state rather than news: a live agent holds the
 /// tree, or time alone — the dead-tree dwell — will retire it. Nobody can act on either.
 pub fn quiet_keep(why: &str) -> bool {
-    why == "in use"
-        || why.starts_with("in use; its work is in ")
-        || why.starts_with("in use by pid ")
-        || why.starts_with("its agent is up or unproven")
+    why.starts_with("its agent is up or unproven")
         || why.starts_with("down only ")
         || why.starts_with("a live agent uses it too")
         || why.contains(" is up in it")
-        || why.contains(" in it is no idle shell")
 }
 
 /// Whether a zero-size keep is really a sweep problem rather than a sized tree: a
@@ -2650,22 +2646,6 @@ mod tests {
         // is up in it, in a sweep that freed nothing, must not ring.
         let rep = keptrep(&[
             ("/t/up", 0, "its agent is up or unproven"),
-            (
-                "/t/shell",
-                2_300_000_000,
-                "pid 26313 (zsh) in it is no idle shell; its work is in patch-a",
-            ),
-            ("/t/used", 5_000_000_000, "in use"),
-            (
-                "/t/patched",
-                5_000_000_000,
-                "in use; its work is in patch-a",
-            ),
-            (
-                "/t/pid",
-                5_000_000_000,
-                "in use by pid 42; its work is in patch-a",
-            ),
             ("/t/shared", 5_000_000_000, "a live agent uses it too"),
             ("/t/pane", 2_000_000_000, "agent:h/s/a is up in it"),
         ]);
@@ -2674,6 +2654,24 @@ mod tests {
         assert!(told.asks.is_empty());
         assert!(told.info.empty(), "nothing else: the sweep sends nothing");
         assert!(told.keys.is_empty(), "never told, never marked");
+    }
+
+    #[test]
+    fn a_process_holder_keep_is_not_a_live_agent_and_can_be_news() {
+        for why in [
+            "in use",
+            "in use; its work is in patch-a",
+            "in use by pid 42; its work is in patch-a",
+            "pid 26313 (zsh) in it is no idle shell; its work is in patch-a",
+        ] {
+            let rep = keptrep(&[("/t/held", KEPT_TELL_FLOOR + 1, why)]);
+            let told = select_told(&rep, &HashSet::new());
+            assert_eq!(
+                told.info.kept.len(),
+                1,
+                "a process holder is news once, not a live agent: {why}"
+            );
+        }
     }
 
     #[test]

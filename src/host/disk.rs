@@ -440,7 +440,9 @@ struct SweepDone {
     reaped: Vec<(String, BTreeSet<String>)>,
     /// Keys of kept lines and asks whose tells were sent.
     told: Vec<String>,
-    /// The orphan and target-cache sweep's report, kept in `sweep-last.json`.
+    /// The retired agents' full reap reports, joined into `report` when the task ends.
+    reap_reports: Vec<String>,
+    /// The sweep's full report, kept in `sweep-last.json`.
     report: Option<String>,
     /// The asks it answers and their answer: the report and the free space per filesystem.
     asked: Vec<String>,
@@ -853,6 +855,9 @@ impl Host {
             })
             .await;
             remember_told(sent, &mut done, &mut run_told);
+            if !rep.empty() {
+                done.reap_reports.push(rep.text(&why_retired));
+            }
         }
         if let Some(why) = job.why {
             let mut trees = Vec::new();
@@ -1084,6 +1089,15 @@ impl Host {
             .await;
             remember_told(sent, &mut done, &mut run_told);
         }
+        let reap_reports = std::mem::take(&mut done.reap_reports);
+        if !reap_reports.is_empty() {
+            let mut report = reap_reports.join("\n");
+            if let Some(due) = done.report.take() {
+                report.push('\n');
+                report.push_str(&due);
+            }
+            done.report = Some(report);
+        }
         if !job.asked.is_empty() {
             let after = crate::sweep::free_by_fs(&job.roots, self.fs);
             let mut answer = done.report.clone().unwrap_or_default();
@@ -1152,6 +1166,51 @@ mod tests {
         assert!(
             sw.told.contains("kept /t/a dirty"),
             "the restarted host does not tell it again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_agents_reap_report_is_kept_even_without_a_due_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let extra = dir.path().join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        let agent = "agent:h/s/old";
+        let mut attr = crate::sweep::Attribution::new();
+        attr.insert(
+            agent.into(),
+            BTreeSet::from([extra.to_string_lossy().into_owned()]),
+        );
+        let job = SweepJob {
+            attr,
+            told: HashSet::new(),
+            gone: BTreeSet::from([agent.into()]),
+            leads: BTreeMap::from([(agent.into(), crate::event::COORDINATOR.into())]),
+            live: BTreeSet::new(),
+            live_names: BTreeSet::new(),
+            repos: Vec::new(),
+            scratch: dir.path().join("scratch"),
+            why: None,
+            target_cfg: Err("unused".into()),
+            transcript_dirs: Vec::new(),
+            transcript_roots: Vec::new(),
+            transcript_claimed: HashSet::new(),
+            short: Vec::new(),
+            floor_short: Vec::new(),
+            retired_tmp: Vec::new(),
+            not_orphans: None,
+            spawn_trees: HashSet::new(),
+            asked: Vec::new(),
+            roots: Vec::new(),
+            free_before: Vec::new(),
+        };
+        let done = host.run_sweep(job).await;
+        let report = done.report.expect("the reap's detail is kept on disk");
+        assert!(
+            report.contains("disk sweep (agent:h/s/old retired)")
+                && report.contains("extra")
+                && report.contains("unproven:"),
+            "{report}"
         );
     }
 
