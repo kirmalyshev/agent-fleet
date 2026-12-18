@@ -289,6 +289,29 @@ async fn live_devices() -> Option<HashSet<String>> {
     )
 }
 
+/// What `Host::scan_worktrees` hands on: the repo list, the ground, the linked trees' names,
+/// the repos that did not answer, and herdr's worktree root.
+type ScannedTrees = (
+    Vec<String>,
+    Vec<(String, bool)>,
+    BTreeMap<String, Option<String>>,
+    HashSet<String>,
+    Option<PathBuf>,
+);
+
+/// What `Host::dead_trees` hands on: the assigned trees, the agents up, each tree's spawned
+/// agents, herdr's root, and the retired, gone, live and unheld trees.
+type DeadTrees = (
+    Vec<String>,
+    HashSet<String>,
+    HashMap<String, Vec<String>>,
+    Option<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+);
+
 /// How one publish ended, beyond the boolean most writers need.
 pub(crate) enum PublishOutcome {
     /// Accepted by the hub or safe in the spool, and appended to the replica.
@@ -814,6 +837,217 @@ impl Host {
             );
         }
         let gap = t0.elapsed().as_millis() as u64;
+        let (repos, agent_pids, tops) = self
+            .scan_agents(&list, &panes, &procs, &before, gap, prev)
+            .await;
+        // Hogs are judged by ownership, never command names: every descendant of a herdr pane
+        // shell is an agent's work; a merge/build gate is the tree of the lock holder. An
+        // `agent-fleet` process itself holds the merge gate lock, so its tree is owned too.
+        let lock_holders: Vec<u32> = self
+            .cfg
+            .locks
+            .iter()
+            .filter_map(|(_, dir)| scan::read_lock(dir).holder)
+            .map(|h| h.pid())
+            .collect();
+        let mut hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
+        let view = self.scan_view().await?;
+        let state = &view.state;
+        let known = &state.worktrees;
+        let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
+        let (repo_list, all, named, unanswered, herdr) =
+            self.scan_worktrees(repos, state, known, mine, clones).await;
+        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
+            Path::new(d).try_exists().ok()
+        });
+        let own = self.scan_unmanaged(&procs, state).await;
+        let all = self.own_ground(all, &herdr, state, known, mine);
+        let mut proved = self.host_proofs(&procs).await;
+        let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
+            self.dead_trees(state, known, mine, &all, &herdr, &unanswered);
+        let in_deleted: HashSet<u32> = groups
+            .values()
+            .filter(|g| g.orphaned)
+            .flat_map(|g| g.pids.iter().copied())
+            .collect();
+        let mut exclude = agent_pids.clone();
+        exclude.extend(&own);
+        // Attribution (#449): the env markers a detached process inherited, a `run --detach`
+        // group record, or a cwd inside the agent's own linked tree still name its owner.
+        // While the owner is up that vetoes every orphan proof below; once it is gone the
+        // attribution is itself the proof. Only linked trees attribute by cwd — a shared
+        // main checkout is nobody's, so an in-place agent's unattributed leftovers stay
+        // "unattributed, kept", never orphans.
+        let mut attrib_trees: Vec<(String, String)> = Vec::new();
+        // The trees a live agent holds: their `worktree.procs` records keep their counts,
+        // while a forgotten or orphaned tree's published pids drop anything a live owner
+        // still claims — `doctor::killable` offers a forgotten tree's record too (#449).
+        let mut held: HashSet<String> = HashSet::new();
+        {
+            let mut add = |path: &str, agent: &str| {
+                if up.contains(agent) {
+                    held.insert(path.to_string());
+                }
+                if !attrib_trees.iter().any(|(p, _)| p == path) {
+                    attrib_trees.push((path.to_string(), agent.to_string()));
+                }
+            };
+            for (path, agents) in &owners {
+                // A spawn's worktree names the shared main checkout for an in-place agent:
+                // only linked trees attribute by cwd (#449).
+                if !all.iter().any(|(p, l)| *l && crate::scan::inside(path, p)) {
+                    continue;
+                }
+                for a in agents {
+                    add(path, a);
+                }
+            }
+            for (agent, t) in state.assigned_worktrees(&self.cfg.host) {
+                if let Some(t) = t {
+                    let t = crate::scan::real(&t);
+                    if all.iter().any(|(p, l)| *l && crate::scan::inside(&t, p)) {
+                        add(&t, &agent);
+                    }
+                }
+            }
+            // A scratch tree a live agent here named for itself is its own too (#317).
+            let names: Vec<(&str, &str)> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| a.host == self.cfg.host)
+                .map(|(id, _)| (short(id), id.as_str()))
+                .collect();
+            for (path, linked) in &all {
+                if !linked {
+                    continue;
+                }
+                if let Some(a) = scan::marked_agent(path) {
+                    add(path, &a);
+                }
+                if let Some(root) = &herdr_root
+                    && crate::scan::inside(path, root)
+                    && path != root
+                    && let Some(n) = Path::new(path)
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .and_then(|d| scan::owner_name(d, names.iter().map(|(s, _)| *s)))
+                    && let Some((_, id)) = names.iter().find(|(s, _)| *s == n)
+                {
+                    add(path, id);
+                }
+            }
+        }
+        let attrib = scan::Attrib::of(state, &self.cfg.host, &procs, attrib_trees, scan::env_mark);
+        // The published `worktree.procs` record is also the kill line's source — every
+        // consumer (doctor's findings and `killable`, the hub's json, the tui, `kill`'s
+        // `still_orphaned` proof) reads it as "the pids the fleet may act on". A pid
+        // attribution still gives to a live agent — its own detached job, however it
+        // leaked into a deleted worktree — is nobody's to signal (#449).
+        let group_now = chrono::Utc::now();
+        // A keep's cover is kill evidence too: in a deleted-worktree group, a descendant
+        // never joins the kill line merely because the keep was written after the group's
+        // scan proof, whatever cwd that descendant moved to.
+        for g in groups.values_mut().filter(|g| g.orphaned) {
+            g.pids.retain(|pid| {
+                !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, group_now)
+            });
+        }
+        scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
+        self.publish_worktree_procs(groups, state, &procs, &before, gap, read_at)
+            .await;
+        self.prove_orphans(
+            &mut proved,
+            &mut hog_owned,
+            &procs,
+            &before,
+            &attrib,
+            &up,
+            &exclude,
+            &retired,
+            &gone,
+            &live,
+            &in_deleted,
+            &unheld,
+            &assigned,
+            &all,
+        );
+        let now = chrono::Utc::now();
+        // Proof descends before the keep cover is applied: a kept process can carry proof
+        // down to a descendant its own cover does not prove. What a live keep covers is no
+        // orphan, whatever its cwd; a stale record clears below.
+        let serviced =
+            scan::finalize_orphan_proofs(state, &procs, &self.cfg.host, &mut proved, now);
+        // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
+        // tree, its own or any attributed ancestor's — is never an orphan, whatever the
+        // scans above proved (#449).
+        scan::spare_live(&mut proved, &procs, &attrib, &up);
+        let mut seen_strays = HashSet::new();
+        for (&pid, why) in &proved {
+            let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());
+            let started = procs.0.get(&pid).and_then(|p| p.started);
+            seen_strays.insert(pid);
+            let known = state.orphan(&self.cfg.host, pid);
+            if known
+                .is_none_or(|o| o.why != why.as_str() || o.cwd != cwd || Some(o.started) != started)
+            {
+                self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
+                    host: self.cfg.host.clone(),
+                    pid,
+                    cwd,
+                    why: Some(why.clone()),
+                    since: Some(Self::orphan_since(known, started, now)),
+                    started,
+                })))
+                .await;
+            }
+        }
+        for o in state.orphans() {
+            if o.host == self.cfg.host && !seen_strays.contains(&o.pid) {
+                self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
+                    host: self.cfg.host.clone(),
+                    pid: o.pid,
+                    cwd: None,
+                    why: None,
+                    since: None,
+                    started: Some(o.started),
+                })))
+                .await;
+            }
+        }
+        self.publish_services(serviced, &procs, state).await;
+        self.clear_ended(state, &procs, read_at).await;
+        self.judge_hogs(
+            &procs, &before, gap, hog_owned, hogwatch, now, &proved, state,
+        )
+        .await;
+        for (id, pid) in gone_blockers(state, &self.cfg.host, &procs) {
+            let note = Some(format!("pid {pid} is gone"));
+            self.publish(
+                self.presence(Known::BlockerResolved(BlockerResolved { note }))
+                    .re(id),
+            )
+            .await;
+        }
+        self.sweep_once(sweeps, &tops, &repo_list, &named, state)
+            .await;
+        Ok(())
+    }
+
+    /// `scan_once`, in order: Each herdr pane's agent: its process tree sampled and published, the repos its cwd names, its trees' git toplevels.
+    #[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+    async fn scan_agents(
+        self: &Arc<Self>,
+        list: &Value,
+        panes: &HashMap<String, Local>,
+        procs: &scan::Procs,
+        before: &scan::Procs,
+        gap: u64,
+        prev: &mut HashMap<String, (u64, Instant)>,
+    ) -> (
+        BTreeSet<String>,
+        HashSet<u32>,
+        BTreeMap<String, BTreeSet<String>>,
+    ) {
         let mut repos: BTreeSet<String> = self.cfg.repos.iter().cloned().collect();
         match self.cfg.checkouts_now() {
             Ok(c) => repos.extend(c.values().map(|d| d.to_string_lossy().into_owned())),
@@ -918,21 +1152,18 @@ impl Host {
             .await;
         }
         prev.retain(|a, _| sampled.contains(a));
-        // Hogs are judged by ownership, never command names: every descendant of a herdr pane
-        // shell is an agent's work; a merge/build gate is the tree of the lock holder. An
-        // `agent-fleet` process itself holds the merge gate lock, so its tree is owned too.
-        let lock_holders: Vec<u32> = self
-            .cfg
-            .locks
-            .iter()
-            .filter_map(|(_, dir)| scan::read_lock(dir).holder)
-            .map(|h| h.pid())
-            .collect();
-        let mut hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
-        let view = self.scan_view().await?;
-        let state = &view.state;
-        let known = &state.worktrees;
-        let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
+        (repos, agent_pids, tops)
+    }
+
+    /// `scan_once`, in order: Every served repo's worktrees: the gone and the changed published, and the ground and names the proofs below use.
+    async fn scan_worktrees(
+        self: &Arc<Self>,
+        mut repos: BTreeSet<String>,
+        state: &State,
+        known: &BTreeMap<String, crate::state::Worktree>,
+        mine: impl Fn(&&crate::state::Worktree) -> bool + Copy,
+        clones: &mut CloneScan,
+    ) -> ScannedTrees {
         repos.extend(known.values().filter(mine).map(|w| w.state.repo.clone()));
         // A gate run here over ssh leaves an agent-named linked tree of a second clone under
         // /tmp or the cache root: its clone joins, so doctor and a retire's sweep see the tree.
@@ -981,9 +1212,12 @@ impl Host {
                 }
             }
         }
-        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
-            Path::new(d).try_exists().ok()
-        });
+        (repo_list, all, named, unanswered, herdr)
+    }
+
+    /// `scan_once`, in order: Agent programs outside every herdr pane tree, published and cleared. Returns the host's own tree.
+    #[allow(clippy::needless_borrow)]
+    async fn scan_unmanaged(self: &Arc<Self>, procs: &scan::Procs, state: &State) -> HashSet<u32> {
         // Agent programs outside every herdr pane tree: every agent runs in herdr. Managed =
         // any ancestor is `herdr`; the host's own tree (its `devin auth status` refresh) is
         // out, and so is a program's own infrastructure — an `app-server`/`daemon`
@@ -1035,6 +1269,19 @@ impl Host {
                 .await;
             }
         }
+        own
+    }
+
+    /// `scan_once`, in order: The scanned ground plus the linked trees this instance's spawn made under herdr's root.
+    #[allow(clippy::let_and_return)]
+    fn own_ground(
+        &self,
+        all: Vec<(String, bool)>,
+        herdr: &Option<PathBuf>,
+        state: &State,
+        known: &BTreeMap<String, crate::state::Worktree>,
+        mine: impl Fn(&&crate::state::Worktree) -> bool + Copy,
+    ) -> Vec<(String, bool)> {
         // A linked tree under herdr's worktree directory that this instance's spawn made is
         // orphan ground even when its repository is not served any more, and one another
         // instance's spawn made never is (#721). It joins only here, after `worktree.procs`:
@@ -1056,6 +1303,12 @@ impl Host {
             &|a| instance_agent(state, &prefix, a),
             &recorded_here,
         );
+        all
+    }
+
+    /// `scan_once`, in order: The orphans only this host can prove: device tools and lock holders.
+    #[allow(clippy::needless_borrow)]
+    async fn host_proofs(&self, procs: &scan::Procs) -> HashMap<u32, String> {
         // Orphans only this host can prove: a reparented device/test tool whose group
         // leader is dead (or, the older proof, whose device is gone), a lock's recorded
         // holder alive under init after its owner died, and every member of the dead
@@ -1082,6 +1335,20 @@ impl Host {
                     .or_insert_with(|| format!("{name} lock owner dead"));
             }
         }
+        proved
+    }
+
+    /// `scan_once`, in order: Who holds which tree, and the retired, gone, live and unheld trees the orphan proofs stand on.
+    #[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+    fn dead_trees(
+        &self,
+        state: &State,
+        known: &BTreeMap<String, crate::state::Worktree>,
+        mine: impl Fn(&&crate::state::Worktree) -> bool + Copy,
+        all: &[(String, bool)],
+        herdr: &Option<PathBuf>,
+        unanswered: &HashSet<String>,
+    ) -> DeadTrees {
         // A worktree its agent retired, or that is gone from disk, can no longer stop what it
         // left: a reparented (or leader-dead) process rooted there, idle or ORPHAN_MIN old, is
         // an orphan the coordinator can kill. Below, the same proof in a linked worktree no
@@ -1154,94 +1421,22 @@ impl Host {
                 unheld_worktrees(&ground, herdr_root.as_deref()),
             )
         };
-        let in_deleted: HashSet<u32> = groups
-            .values()
-            .filter(|g| g.orphaned)
-            .flat_map(|g| g.pids.iter().copied())
-            .collect();
-        let mut exclude = agent_pids.clone();
-        exclude.extend(&own);
-        // Attribution (#449): the env markers a detached process inherited, a `run --detach`
-        // group record, or a cwd inside the agent's own linked tree still name its owner.
-        // While the owner is up that vetoes every orphan proof below; once it is gone the
-        // attribution is itself the proof. Only linked trees attribute by cwd — a shared
-        // main checkout is nobody's, so an in-place agent's unattributed leftovers stay
-        // "unattributed, kept", never orphans.
-        let mut attrib_trees: Vec<(String, String)> = Vec::new();
-        // The trees a live agent holds: their `worktree.procs` records keep their counts,
-        // while a forgotten or orphaned tree's published pids drop anything a live owner
-        // still claims — `doctor::killable` offers a forgotten tree's record too (#449).
-        let mut held: HashSet<String> = HashSet::new();
-        {
-            let mut add = |path: &str, agent: &str| {
-                if up.contains(agent) {
-                    held.insert(path.to_string());
-                }
-                if !attrib_trees.iter().any(|(p, _)| p == path) {
-                    attrib_trees.push((path.to_string(), agent.to_string()));
-                }
-            };
-            for (path, agents) in &owners {
-                // A spawn's worktree names the shared main checkout for an in-place agent:
-                // only linked trees attribute by cwd (#449).
-                if !all.iter().any(|(p, l)| *l && crate::scan::inside(path, p)) {
-                    continue;
-                }
-                for a in agents {
-                    add(path, a);
-                }
-            }
-            for (agent, t) in state.assigned_worktrees(&self.cfg.host) {
-                if let Some(t) = t {
-                    let t = crate::scan::real(&t);
-                    if all.iter().any(|(p, l)| *l && crate::scan::inside(&t, p)) {
-                        add(&t, &agent);
-                    }
-                }
-            }
-            // A scratch tree a live agent here named for itself is its own too (#317).
-            let names: Vec<(&str, &str)> = state
-                .agents
-                .iter()
-                .filter(|(_, a)| a.host == self.cfg.host)
-                .map(|(id, _)| (short(id), id.as_str()))
-                .collect();
-            for (path, linked) in &all {
-                if !linked {
-                    continue;
-                }
-                if let Some(a) = scan::marked_agent(path) {
-                    add(path, &a);
-                }
-                if let Some(root) = &herdr_root
-                    && crate::scan::inside(path, root)
-                    && path != root
-                    && let Some(n) = Path::new(path)
-                        .file_name()
-                        .and_then(|f| f.to_str())
-                        .and_then(|d| scan::owner_name(d, names.iter().map(|(s, _)| *s)))
-                    && let Some((_, id)) = names.iter().find(|(s, _)| *s == n)
-                {
-                    add(path, id);
-                }
-            }
-        }
-        let attrib = scan::Attrib::of(state, &self.cfg.host, &procs, attrib_trees, scan::env_mark);
-        // The published `worktree.procs` record is also the kill line's source — every
-        // consumer (doctor's findings and `killable`, the hub's json, the tui, `kill`'s
-        // `still_orphaned` proof) reads it as "the pids the fleet may act on". A pid
-        // attribution still gives to a live agent — its own detached job, however it
-        // leaked into a deleted worktree — is nobody's to signal (#449).
-        let group_now = chrono::Utc::now();
-        // A keep's cover is kill evidence too: in a deleted-worktree group, a descendant
-        // never joins the kill line merely because the keep was written after the group's
-        // scan proof, whatever cwd that descendant moved to.
-        for g in groups.values_mut().filter(|g| g.orphaned) {
-            g.pids.retain(|pid| {
-                !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, group_now)
-            });
-        }
-        scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
+        (
+            assigned, up, owners, herdr_root, retired, gone, live, unheld,
+        )
+    }
+
+    /// `scan_once`, in order: Each worktree's process group published; a group gone is cleared.
+    #[allow(clippy::needless_borrow)]
+    async fn publish_worktree_procs(
+        self: &Arc<Self>,
+        groups: BTreeMap<String, scan::Group>,
+        state: &State,
+        procs: &scan::Procs,
+        before: &scan::Procs,
+        gap: u64,
+        read_at: DateTime<Utc>,
+    ) {
         for (path, g) in &groups {
             let (rss_kb, _) = procs.sum(&g.pids);
             let names: BTreeSet<&str> = g
@@ -1275,6 +1470,27 @@ impl Host {
                 .await;
             }
         }
+    }
+
+    /// `scan_once`, in order: The attributed, dead-tree, unheld and live-tree orphan proofs, added to `proved`.
+    #[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+    fn prove_orphans(
+        &self,
+        proved: &mut HashMap<u32, String>,
+        hog_owned: &mut HashSet<u32>,
+        procs: &scan::Procs,
+        before: &scan::Procs,
+        attrib: &scan::Attrib<'_>,
+        up: &HashSet<String>,
+        exclude: &HashSet<u32>,
+        retired: &[String],
+        gone: &[String],
+        live: &[String],
+        in_deleted: &HashSet<u32>,
+        unheld: &[String],
+        assigned: &[String],
+        all: &[(String, bool)],
+    ) {
         // The dead-owner half of attribution: a reparented process a marker, a `run
         // --detach` group or an own-tree cwd still names a retired agent's is proved
         // like a dead worktree's — "its agent <name> gone". Runs before `descendants`
@@ -1344,49 +1560,15 @@ impl Host {
         ) {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
-        let now = chrono::Utc::now();
-        // Proof descends before the keep cover is applied: a kept process can carry proof
-        // down to a descendant its own cover does not prove. What a live keep covers is no
-        // orphan, whatever its cwd; a stale record clears below.
-        let serviced =
-            scan::finalize_orphan_proofs(state, &procs, &self.cfg.host, &mut proved, now);
-        // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
-        // tree, its own or any attributed ancestor's — is never an orphan, whatever the
-        // scans above proved (#449).
-        scan::spare_live(&mut proved, &procs, &attrib, &up);
-        let mut seen_strays = HashSet::new();
-        for (&pid, why) in &proved {
-            let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());
-            let started = procs.0.get(&pid).and_then(|p| p.started);
-            seen_strays.insert(pid);
-            let known = state.orphan(&self.cfg.host, pid);
-            if known
-                .is_none_or(|o| o.why != why.as_str() || o.cwd != cwd || Some(o.started) != started)
-            {
-                self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
-                    host: self.cfg.host.clone(),
-                    pid,
-                    cwd,
-                    why: Some(why.clone()),
-                    since: Some(Self::orphan_since(known, started, now)),
-                    started,
-                })))
-                .await;
-            }
-        }
-        for o in state.orphans() {
-            if o.host == self.cfg.host && !seen_strays.contains(&o.pid) {
-                self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
-                    host: self.cfg.host.clone(),
-                    pid: o.pid,
-                    cwd: None,
-                    why: None,
-                    since: None,
-                    started: Some(o.started),
-                })))
-                .await;
-            }
-        }
+    }
+
+    /// `scan_once`, in order: The processes a service manager runs, published and cleared.
+    async fn publish_services(
+        self: &Arc<Self>,
+        serviced: HashMap<u32, String>,
+        procs: &scan::Procs,
+        state: &State,
+    ) {
         let mut seen_services = HashSet::new();
         for (&pid, unit) in &serviced {
             let started = procs.0.get(&pid).and_then(|p| p.started);
@@ -1419,6 +1601,16 @@ impl Host {
                 .await;
             }
         }
+    }
+
+    /// `scan_once`, in order: Keeps, `run --detach` records and detached sessions whose process ended, cleared.
+    #[allow(clippy::needless_borrow)]
+    async fn clear_ended(
+        self: &Arc<Self>,
+        state: &State,
+        procs: &scan::Procs,
+        read_at: DateTime<Utc>,
+    ) {
         // A keep ends when its process is gone or a zombie. Another start on its pid is
         // not proof of an end: on Linux the start is boot time plus ticks, and a stepped
         // wall clock moves boot time, so the kept process itself reads another start. A
@@ -1471,6 +1663,21 @@ impl Host {
             })))
             .await;
         }
+    }
+
+    /// `scan_once`, in order: Hot groups judged, reported, and stopped when every member carries a proof; a group gone is cleared.
+    #[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+    async fn judge_hogs(
+        self: &Arc<Self>,
+        procs: &scan::Procs,
+        before: &scan::Procs,
+        gap: u64,
+        hog_owned: HashSet<u32>,
+        hogwatch: &mut crate::hog::Watch,
+        now: DateTime<Utc>,
+        proved: &HashMap<u32, String>,
+        state: &State,
+    ) {
         // Only now, with the orphan proofs in hand, judge hot groups. Three scans and fifteen
         // minutes make a report; automatic stopping stays narrower than the report — every
         // member must carry a proof, then the same identity-checked TERM/KILL path as a
@@ -1566,17 +1773,6 @@ impl Host {
                 .await;
             }
         }
-        for (id, pid) in gone_blockers(state, &self.cfg.host, &procs) {
-            let note = Some(format!("pid {pid} is gone"));
-            self.publish(
-                self.presence(Known::BlockerResolved(BlockerResolved { note }))
-                    .re(id),
-            )
-            .await;
-        }
-        self.sweep_once(sweeps, &tops, &repo_list, &named, state)
-            .await;
-        Ok(())
     }
 
     /// Keeps the replica current: pull from the cursor, then follow the SSE feed. Reconnects forever.
