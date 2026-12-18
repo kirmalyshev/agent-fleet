@@ -128,27 +128,6 @@ fn review_post_outcome(
     ))
 }
 
-const VERDICT_LOOKS: usize = 5;
-const VERDICT_LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(400);
-
-/// Reads until `done` holds or `looks` reads are spent, and returns the last read.
-async fn settle<S, Fut: std::future::Future<Output = Result<S>>>(
-    mut read: impl FnMut() -> Fut,
-    done: impl Fn(&S) -> bool,
-    looks: usize,
-    every: std::time::Duration,
-) -> Result<S> {
-    let mut s = read().await?;
-    for _ in 1..looks {
-        if done(&s) {
-            break;
-        }
-        tokio::time::sleep(every).await;
-        s = read().await?;
-    }
-    Ok(s)
-}
-
 pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     let Cmd::Verdict {
         target,
@@ -170,7 +149,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
     let me = ctx.pane_pinned_me().await?;
-    ctx.write(Envelope::new(
+    ctx.write_unspooled(&Envelope::new(
         me.clone(),
         &ctx.cli.project,
         Known::ReviewVerdict(event::ReviewVerdict {
@@ -182,30 +161,14 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
         }),
     ))
     .await?;
-    // The fold judges the writer, so a verdict is only a verdict when the fold keeps
+    // Written unspooled (#871): the fold has it before the read below. The fold judges the
+    // writer, so a verdict is only a verdict when the fold keeps
     // it — a refused one's comment is never posted, and a kept refused record names
     // its reason.
     let key = state::State::verdict_key(&repo, pr);
-    // The fold may not have the event yet (a spooled write, a replica behind the hub): look
-    // again a few times before judging a different kept verdict, or none, to be the answer (#871).
-    let kept_mine = |s: &state::State| {
-        use crate::pr_lifecycle::VerdictState;
-        matches!(s.verdict_of(&repo, pr), Some(VerdictState::Ready { sha: at, by, .. })
-            if v == event::Verdict::Ready && by == &me.id && at.eq_ignore_ascii_case(sha))
-            || matches!(s.verdict_of(&repo, pr), Some(VerdictState::Changes { sha: at, by, .. })
-                if v == event::Verdict::Changes && by == &me.id && at.eq_ignore_ascii_case(sha))
-    };
-    let s = settle(
-        || async {
-            ctx.state().await.with_context(|| {
-                format!("wrote the verdict but cannot confirm the fold keeps it: {key}")
-            })
-        },
-        kept_mine,
-        VERDICT_LOOKS,
-        VERDICT_LOOK_EVERY,
-    )
-    .await?;
+    let s = ctx.state().await.with_context(|| {
+        format!("wrote the verdict but cannot confirm the fold keeps it: {key}")
+    })?;
     let refusal_cfg = || {
         let config_repo = s
             .open_pr(&repo, pr)
@@ -641,41 +604,5 @@ mod tests {
         assert!(e.contains("the sha moved"), "{e}");
         assert!(e.contains(&current[..8]), "{e}");
         assert!(!e.contains("not the reviewer"), "{e}");
-    }
-}
-
-#[cfg(test)]
-mod settle_tests {
-    use super::settle;
-
-    #[tokio::test]
-    async fn settle_looks_again_until_the_read_is_done() {
-        let n = std::cell::Cell::new(0);
-        let got = settle(
-            || async {
-                n.set(n.get() + 1);
-                Ok(n.get())
-            },
-            |n| *n == 3,
-            5,
-            std::time::Duration::ZERO,
-        )
-        .await
-        .unwrap();
-        assert_eq!(got, 3);
-        // Never done: it stops after the looks it has.
-        let m = std::cell::Cell::new(0);
-        let last = settle(
-            || async {
-                m.set(m.get() + 1);
-                Ok(m.get())
-            },
-            |_| false,
-            4,
-            std::time::Duration::ZERO,
-        )
-        .await
-        .unwrap();
-        assert_eq!(last, 4);
     }
 }

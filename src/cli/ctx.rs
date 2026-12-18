@@ -350,8 +350,14 @@ impl Ctx {
         if let Some(attempt) = attempt {
             e = e.re(attempt);
         }
+        self.write_unspooled(&e).await
+    }
+
+    /// A write decided against the hub's present: sent or refused, never spooled, so a read
+    /// right after it sees it folded.
+    pub(crate) async fn write_unspooled(&self, e: &Envelope<Known>) -> Result<String> {
         let (ty, id) = (e.body.type_name(), e.id.clone());
-        self.client()?.write_unspooled(&e).await?;
+        self.client()?.write_unspooled(e).await?;
         println!("{ty} {id}");
         Ok(id)
     }
@@ -460,6 +466,48 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not spooled"), "{err:#}");
         assert!(!data.join("spool.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn a_verdict_is_refused_not_spooled_when_the_hub_is_down() {
+        // #871: a spooled verdict is not on the hub yet, so the read after it showed the older one.
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            "http://127.0.0.1:1".into(),
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "task".into(),
+            "done".into(),
+            "task:p/1".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths {
+                dir: dir.path().to_path_buf(),
+            },
+        };
+        let e = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            },
+            "p",
+            Known::ReviewVerdict(crate::event::ReviewVerdict {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                verdict: crate::event::Verdict::Ready,
+                at_head: None,
+            }),
+        );
+        let err = ctx.write_unspooled(&e).await.unwrap_err();
+        assert!(err.to_string().contains("not spooled"), "{err:#}");
+        assert!(!dir.path().join("spool.jsonl").exists());
     }
 
     #[tokio::test]
