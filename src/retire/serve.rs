@@ -202,8 +202,16 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     let review_rule = r.request.rule.as_deref() == Some(crate::review::RECORDED_RETIRE_RULE);
     let ended_rule = r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE);
     // Judged over the whole idle stretch the rule relied on, not from `r.since`: work can
-    // arrive between the decision and the request.
-    let waiting = up.is_some_and(|a| crate::idle::waiting_work(state, agent, a));
+    // arrive between the decision and the request. The task.ended ask is re-judged on the
+    // bound it was decided by — a lead tell unanswered past `idle::STALE_TELL` is not
+    // waiting work for it (#913); the other rules keep the tell unbounded.
+    let waiting = up.is_some_and(|a| {
+        if ended_rule {
+            crate::idle::waiting_ended(state, agent, a, chrono::Utc::now())
+        } else {
+            crate::idle::waiting_work(state, agent, a)
+        }
+    });
     let new_work = up.is_some_and(|a| {
         a.state == crate::event::AgentState::Working
             || a.worked
@@ -223,7 +231,7 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
             "{agent} has new work since its review was recorded"
         ));
     }
-    // The task.ended rule is judged on the same new work, at the same point (#903).
+    // The task.ended rule is judged on the same new work, at the same point (#903, #913).
     (ended_rule && review_new_work).then(|| format!("{agent} has new work since its task ended"))
 }
 
@@ -992,6 +1000,57 @@ mod tests {
         s.told
             .insert(id.into(), stretch + chrono::Duration::seconds(1));
         assert!(stale(&s, &asked(Some("up-1"))).is_some());
+    }
+
+    /// #913: a tell left unanswered past `idle::STALE_TELL` on the idle pane with its tasks
+    /// ended is not waiting work — the ask runs. On a waiting pane or with open work it
+    /// still voids.
+    #[test]
+    fn a_task_ended_retire_runs_past_an_old_unanswered_tell() {
+        let now = chrono::Utc::now();
+        let ago = |m| now - chrono::Duration::minutes(m);
+        let id = "agent:h/s/a";
+        let asked = |life: Option<&str>| {
+            Retire::requested(
+                crate::event::RetireRequested {
+                    agent: id.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                    replace_lead: None,
+                },
+                "host:h".into(),
+                "p".into(),
+                now,
+                life.map(Into::into),
+            )
+        };
+        let mut s = up_in(id, "/");
+        let a = s.agents.get_mut(id).unwrap();
+        (a.life, a.since) = ("up-1".into(), ago(180));
+        s.told.insert(id.into(), ago(150));
+        assert!(stale(&s, &asked(Some("up-1"))).is_none());
+        // A fresh unanswered tell still voids it.
+        let mut t = s.clone();
+        t.told.insert(id.into(), ago(30));
+        assert!(stale(&t, &asked(Some("up-1"))).is_some());
+        // A pane a prompt waits on holds the ask however old the tell.
+        let mut t = s.clone();
+        t.agents.get_mut(id).unwrap().state = crate::event::AgentState::Blocked;
+        assert!(stale(&t, &asked(Some("up-1"))).is_some());
+        // So does open work it still owns.
+        let mut t = s.clone();
+        t.tasks.insert(
+            "task:p/follow-up".into(),
+            crate::state::task_for_test(
+                "p",
+                "follow-up",
+                crate::event::TaskState::Working,
+                Some(id.into()),
+                ago(60),
+            ),
+        );
+        assert!(stale(&t, &asked(Some("up-1"))).is_some());
     }
 
     /// #903: a task-ended retire is the host's own call — once it removed the agent the lead

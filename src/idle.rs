@@ -48,6 +48,10 @@ pub const RETIRE_AFTER: Duration = Duration::minutes(10);
 /// The longest gap between two identical `HELD` rings (never below the plain `2 x stale_min`).
 pub const HELD_CAP: Duration = Duration::hours(8);
 
+/// The longest an unanswered lead tell is work waiting for the `task.ended` rule (#913):
+/// past it, with the pane idle and every task ended, whatever it asked is not coming.
+pub(crate) const STALE_TELL: Duration = Duration::hours(2);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Act {
     /// A tell to `to`: `IDLE`, `HELD` or `UNMANAGED`.
@@ -69,15 +73,38 @@ pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
         .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since))
 }
 
+/// An open task assigned to the agent after this idle stretch began.
+fn assigned_in_stretch(s: &State, id: &str, a: &crate::state::Agent) -> bool {
+    s.tasks.values().any(|t| {
+        !t.state().is_terminal()
+            && t.owner() == Some(id)
+            && t.assigned_at().is_some_and(|at| at > a.stretch())
+    })
+}
+
 /// Whether work already waits on the agent in this idle stretch: a lead message it has not
 /// answered, or an open task assigned after the stretch began.
 pub(crate) fn waiting_work(s: &State, id: &str, a: &crate::state::Agent) -> bool {
-    told_unanswered(s, id, a)
-        || s.tasks.values().any(|t| {
-            !t.state().is_terminal()
-                && t.owner() == Some(id)
-                && t.assigned_at().is_some_and(|at| at > a.stretch())
-        })
+    told_unanswered(s, id, a) || assigned_in_stretch(s, id, a)
+}
+
+/// The `task.ended` rule's view of waiting work (#913), judged the same when the ask is
+/// decided (`due`) and when it is re-judged before it runs (`retire::serve::stale`). A
+/// task assigned in the stretch always counts; a lead's unanswered tell stops counting
+/// once left past `STALE_TELL` while the pane is idle and every task it owns ended.
+pub(crate) fn waiting_ended(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    now: DateTime<Utc>,
+) -> bool {
+    let stale_tell = matches!(a.state, AgentState::Idle | AgentState::Done)
+        && !s
+            .tasks
+            .values()
+            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
+        && s.told.get(id).is_some_and(|t| now - *t >= STALE_TELL);
+    (told_unanswered(s, id, a) && !stale_tell) || assigned_in_stretch(s, id, a)
 }
 
 /// What this host owes now, as `(agent, act)`. `cfg` gives an agent's config (its repo's
@@ -173,16 +200,16 @@ pub fn due(
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
-        let told = told_unanswered(s, id, a);
-        let finished = !told && !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
+        let finished = !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
         // ponytail: 0 would ring every tick; 1 min is the floor.
         let stale = Duration::minutes(c.stale_min.clamp(1, 1_000_000) as i64);
         // #903: with `auto_retire` opted in, a task that ended is the retire ask, the way a
         // recorded review is for its reviewer above (#712) — once per idle stretch, and only
         // after `stale_min` idle, so a pane someone just talked in is not taken. The host's own
         // retire decides on the tree's live state and refuses on work left behind. Work already
-        // waiting for it — a lead's unanswered tell or a task assigned in this stretch — is the
-        // lead's or the operator's call first.
+        // waiting for it — a lead's unanswered tell still fresh, or a task assigned in this
+        // stretch — is the lead's or the operator's call first (#913: a tell stops counting
+        // past STALE_TELL; the lead still gets the after-the-fact INFO).
         if finished
             && !is_lead
             && !leads_live
@@ -190,18 +217,24 @@ pub fn due(
             && pane_idle
             && c.auto_retire
             && idle >= stale
-            && !waiting_work(s, id, a)
+            && !waiting_ended(s, id, a, now)
         {
-            let asked: Vec<_> = s
+            let asks: Vec<_> = s
                 .retires
                 .values()
-                .filter(|r| r.request.agent == *id && r.since >= since)
+                .filter(|r| r.request.agent == *id)
                 .collect();
-            // Asked once per idle stretch; while it still runs, ring nobody either.
-            if asked.is_empty() {
+            // #913: only this rule's own asks count — a manual `retire` refused in the same
+            // stretch is not the rule having asked.
+            let asked = asks.iter().any(|r| {
+                r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE) && r.since >= since
+            });
+            let open = asks.iter().any(|r| r.open());
+            // Asked once per idle stretch; while an ask for it still runs, ring nobody either.
+            if !open && !asked {
                 out.push((id.clone(), Act::RetireEnded));
             }
-            if asked.is_empty() || asked.iter().any(|r| r.open()) {
+            if !asked || open {
                 continue;
             }
         }
@@ -1085,6 +1118,93 @@ mod tests {
                     .iter()
                     .all(|(_, a)| *a != Act::RetireEnded),
                 "assign_task={assign_task}"
+            );
+        }
+    }
+
+    /// #913: only this rule's own asks count — a manual `retire` asked and refused in the
+    /// same idle stretch is not the rule having asked.
+    #[test]
+    fn a_refused_manual_retire_does_not_stop_the_task_ended_rule() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let manual = crate::retire_state::Retire::requested(
+            crate::event::RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/lead".into(),
+            "p".into(),
+            t0() + Duration::minutes(1),
+            None,
+        );
+        s.retires.insert(
+            "manual".into(),
+            manual
+                .clone()
+                .answered(crate::event::RetireOutcome::Refused),
+        );
+        assert_eq!(
+            acts(&s, 30, opted_in()),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
+        // An open one is a live request, not a past ask: it still holds the rule.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        s.retires.insert("manual".into(), manual);
+        assert!(
+            acts(&s, 30, opted_in()).is_empty(),
+            "an open ask holds the rule and mutes the ring"
+        );
+    }
+
+    /// #913: an unanswered lead tell is waiting work only for `STALE_TELL` — fresher it
+    /// holds the rule, past it on an idle pane with every task ended it does not. The
+    /// bound is no licence over a waiting pane or open work.
+    #[test]
+    fn an_old_unanswered_lead_tell_does_not_hold_the_task_ended_rule() {
+        let within = STALE_TELL.num_minutes() - 1;
+        let past = STALE_TELL.num_minutes() + 1;
+        let with_tell = |blocked, open_task| {
+            let mut s = state();
+            spawned(&mut s, "agent:h/s/a");
+            merged(&mut s);
+            s.told
+                .insert("agent:h/s/a".into(), t0() + Duration::seconds(1));
+            if blocked {
+                s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Blocked;
+            }
+            if open_task {
+                s.tasks.insert(
+                    "task:p/open".into(),
+                    crate::state::task_for_test(
+                        "p",
+                        "open",
+                        crate::event::TaskState::Working,
+                        Some("agent:h/s/a".into()),
+                        t0() + Duration::minutes(1),
+                    ),
+                );
+            }
+            s
+        };
+        assert!(
+            !is_retire(&acts(&with_tell(false, false), within, opted_in())),
+            "unanswered inside the bound still blocks"
+        );
+        assert_eq!(
+            acts(&with_tell(false, false), past, opted_in()),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
+        for (blocked, open_task) in [(true, false), (false, true)] {
+            assert!(
+                !is_retire(&acts(&with_tell(blocked, open_task), past, opted_in())),
+                "blocked={blocked} open_task={open_task}"
             );
         }
     }
