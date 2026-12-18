@@ -1034,8 +1034,8 @@ impl Host {
         Ok(())
     }
 
-    /// `scan_once`, in order: Each herdr pane's agent: its process tree sampled and published, the repos its cwd names, its trees' git toplevels.
-    #[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+    /// `scan_once`, in order: each herdr pane's agent: its process tree sampled and published, the
+    /// repos its cwd names, its trees' git toplevels.
     async fn scan_agents(
         self: &Arc<Self>,
         list: &Value,
@@ -1137,7 +1137,7 @@ impl Host {
                         / now.duration_since(at).as_millis().max(1) as u64)
                         as u32
                 }
-                None => procs.cpu_pct(&before, &tree, gap),
+                None => procs.cpu_pct(before, &tree, gap),
             };
             sampled.insert(agent.clone());
             self.publish(self.presence(Known::AgentUsage(AgentUsage {
@@ -1156,7 +1156,8 @@ impl Host {
         (repos, agent_pids, tops)
     }
 
-    /// `scan_once`, in order: Every served repo's worktrees: the gone and the changed published, and the ground and names the proofs below use.
+    /// `scan_once`, in order: every served repo's worktrees: the gone and the changed published,
+    /// and the ground and names the proofs below use.
     async fn scan_worktrees(
         self: &Arc<Self>,
         mut repos: BTreeSet<String>,
@@ -1216,8 +1217,8 @@ impl Host {
         (repo_list, all, named, unanswered, herdr)
     }
 
-    /// `scan_once`, in order: Agent programs outside every herdr pane tree, published and cleared. Returns the host's own tree.
-    #[allow(clippy::needless_borrow)]
+    /// `scan_once`, in order: agent programs outside every herdr pane tree, published and cleared.
+    /// Returns the host's own tree.
     async fn scan_unmanaged(self: &Arc<Self>, procs: &scan::Procs, state: &State) -> HashSet<u32> {
         // Agent programs outside every herdr pane tree: every agent runs in herdr. Managed =
         // any ancestor is `herdr`; the host's own tree (its `devin auth status` refresh) is
@@ -1236,7 +1237,7 @@ impl Host {
             if !crate::kill::AGENTS.contains(&p.name.as_str())
                 || own.contains(&pid)
                 || procs.under(pid, "herdr")
-                || self.cfg.mux.holds(&procs, pid)
+                || self.cfg.mux.holds(procs, pid)
                 || procs.under_any(pid, &infra)
             {
                 continue;
@@ -1273,8 +1274,8 @@ impl Host {
         own
     }
 
-    /// `scan_once`, in order: The scanned ground plus the linked trees this instance's spawn made under herdr's root.
-    #[allow(clippy::let_and_return)]
+    /// `scan_once`, in order: the scanned ground plus the linked trees this instance's spawn made
+    /// under herdr's root.
     fn own_ground(
         &self,
         all: Vec<(String, bool)>,
@@ -1297,18 +1298,16 @@ impl Host {
             .map(|k| crate::scan::real(&k.state.path))
             .collect();
         let prefix = format!("agent:{}/{}/", self.cfg.host, self.cfg.session);
-        let all = instance_ground(
+        instance_ground(
             all,
             &under_root,
             &scan::marked_agent,
             &|a| instance_agent(state, &prefix, a),
             &recorded_here,
-        );
-        all
+        )
     }
 
-    /// `scan_once`, in order: The orphans only this host can prove: device tools and lock holders.
-    #[allow(clippy::needless_borrow)]
+    /// `scan_once`, in order: the orphans only this host can prove: device tools and lock holders.
     async fn host_proofs(&self, procs: &scan::Procs) -> HashMap<u32, String> {
         // Orphans only this host can prove: a reparented device/test tool whose group
         // leader is dead (or, the older proof, whose device is gone), a lock's recorded
@@ -1324,13 +1323,13 @@ impl Host {
                 None
             };
             for &pid in procs.0.keys() {
-                if let Some(why) = scan::stray(&procs, pid, live.as_ref(), chrono::Utc::now()) {
+                if let Some(why) = scan::stray(procs, pid, live.as_ref(), chrono::Utc::now()) {
                     proved.insert(pid, why.to_string());
                 }
             }
         }
         for (name, dir) in &self.cfg.locks {
-            for pid in scan::lock_orphan(dir, &procs) {
+            for pid in scan::lock_orphan(dir, procs) {
                 proved
                     .entry(pid)
                     .or_insert_with(|| format!("{name} lock owner dead"));
@@ -1339,8 +1338,8 @@ impl Host {
         proved
     }
 
-    /// `scan_once`, in order: Who holds which tree, and the retired, gone, live and unheld trees the orphan proofs stand on.
-    #[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+    /// `scan_once`, in order: who holds which tree, and the retired, gone, live and unheld trees
+    /// the orphan proofs stand on.
     fn dead_trees(
         &self,
         state: &State,
@@ -1364,7 +1363,7 @@ impl Host {
         let up: HashSet<String> = state.agents.keys().cloned().collect();
         let now = Utc::now();
         let (owners, mut claimed) =
-            spawn_claims(state, &self.cfg.host, &up, &all, now, &scan::marked_agent);
+            spawn_claims(state, &self.cfg.host, &up, all, now, &scan::marked_agent);
         let recorded: Vec<(String, String)> = known
             .values()
             .filter(mine)
@@ -1385,33 +1384,33 @@ impl Host {
                 .map(|(id, _)| short(id))
                 .collect();
             claimed.extend(named_claims(
-                &all,
+                all,
                 root,
                 &names,
                 &owners,
                 &scan::fleet_marked,
             ));
             claimed.extend(up_named_claims(
-                &all,
+                all,
                 root,
                 state,
                 &owners,
                 &scan::fleet_marked,
             ));
         }
-        let trees = ground_trees(state, &self.cfg.host, &all, now);
+        let trees = ground_trees(state, &self.cfg.host, all, now);
         let (retired, gone, live, unheld) = {
             let ground = Ground {
                 trees: &trees,
                 now,
-                all: &all,
+                all,
                 assigned: &assigned,
                 owners: &owners,
                 claimed: &claimed,
                 up: &up,
                 recorded: &recorded,
                 on_disk: &on_disk,
-                unanswered: &unanswered,
+                unanswered,
                 marked: &crate::scan::fleet_marked,
             };
             let (retired, gone, live) = dead_worktrees(&ground);
@@ -1427,8 +1426,7 @@ impl Host {
         )
     }
 
-    /// `scan_once`, in order: Each worktree's process group published; a group gone is cleared.
-    #[allow(clippy::needless_borrow)]
+    /// `scan_once`, in order: each worktree's process group published; a group gone is cleared.
     async fn publish_worktree_procs(
         self: &Arc<Self>,
         groups: BTreeMap<String, scan::Group>,
@@ -1450,7 +1448,7 @@ impl Host {
                 path: path.clone(),
                 procs: g.pids.len() as u32,
                 rss_kb,
-                cpu_pct: procs.cpu_pct(&before, &g.pids, gap),
+                cpu_pct: procs.cpu_pct(before, &g.pids, gap),
                 names: names.into_iter().take(8).map(str::to_string).collect(),
                 pids: g.pids.iter().take(20).copied().collect(),
                 orphaned: g.orphaned,
@@ -1473,8 +1471,9 @@ impl Host {
         }
     }
 
-    /// `scan_once`, in order: The attributed, dead-tree, unheld and live-tree orphan proofs, added to `proved`.
-    #[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+    /// `scan_once`, in order: the attributed, dead-tree, unheld and live-tree orphan proofs, added
+    /// to `proved`.
+    #[allow(clippy::too_many_arguments)]
     fn prove_orphans(
         &self,
         proved: &mut HashMap<u32, String>,
@@ -1497,11 +1496,11 @@ impl Host {
         // like a dead worktree's — "its agent <name> gone". Runs before `descendants`
         // so the proof carries the whole subtree under the attributed root.
         for (pid, why) in scan::attributed_strays(
-            &procs,
-            &before,
-            &attrib,
-            &up,
-            &exclude,
+            procs,
+            before,
+            attrib,
+            up,
+            exclude,
             chrono::Utc::now(),
             scan::ORPHAN_MIN,
         ) {
@@ -1514,18 +1513,18 @@ impl Host {
                 .0
                 .keys()
                 .copied()
-                .filter(|&pid| attrib.owner(&procs, pid).is_some_and(|a| up.contains(&a))),
+                .filter(|&pid| attrib.owner(procs, pid).is_some_and(|a| up.contains(&a))),
         );
         for (pid, why) in scan::worktree_orphans(
-            &procs,
-            &before,
+            procs,
+            before,
             &scan::Graves {
-                retired: &retired,
-                gone: &gone,
-                live: &live,
-                in_deleted: &in_deleted,
+                retired,
+                gone,
+                live,
+                in_deleted,
             },
-            &exclude,
+            exclude,
             chrono::Utc::now(),
             scan::ORPHAN_MIN,
         ) {
@@ -1535,9 +1534,7 @@ impl Host {
         // spawn in flight, no up agent or lead it is named for — can no longer clean up after
         // itself. The same proof there is killable, once a stray is `UNHELD_MIN` old,
         // idle or not.
-        for (pid, why) in
-            scan::unheld_strays(&procs, &before, &unheld, &exclude, chrono::Utc::now())
-        {
+        for (pid, why) in scan::unheld_strays(procs, before, unheld, exclude, chrono::Utc::now()) {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
         // The same leak inside a tree an agent still runs: reported (`LIVE_WHY`) so it is
@@ -1552,10 +1549,10 @@ impl Host {
             .cloned()
             .collect();
         for (pid, why) in scan::live_strays(
-            &procs,
-            &before,
+            procs,
+            before,
             &linked_assigned,
-            &exclude,
+            exclude,
             chrono::Utc::now(),
             scan::ORPHAN_MIN,
         ) {
@@ -1563,7 +1560,7 @@ impl Host {
         }
     }
 
-    /// `scan_once`, in order: The processes a service manager runs, published and cleared.
+    /// `scan_once`, in order: the processes a service manager runs, published and cleared.
     async fn publish_services(
         self: &Arc<Self>,
         serviced: HashMap<u32, String>,
@@ -1604,8 +1601,8 @@ impl Host {
         }
     }
 
-    /// `scan_once`, in order: Keeps, `run --detach` records and detached sessions whose process ended, cleared.
-    #[allow(clippy::needless_borrow)]
+    /// `scan_once`, in order: keeps, `run --detach` records and detached sessions whose process
+    /// ended, cleared.
     async fn clear_ended(
         self: &Arc<Self>,
         state: &State,
@@ -1653,7 +1650,7 @@ impl Host {
         }
         // A detached job's session ends when no live process holds it: from then on its number
         // may be reused, so the record must not outlive it (#470).
-        for (sid, agent) in scan::ended_sessions(state, &self.cfg.host, &procs, read_at) {
+        for (sid, agent) in scan::ended_sessions(state, &self.cfg.host, procs, read_at) {
             self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
                 host: self.cfg.host.clone(),
                 pid: sid,
@@ -1666,8 +1663,9 @@ impl Host {
         }
     }
 
-    /// `scan_once`, in order: Hot groups judged, reported, and stopped when every member carries a proof; a group gone is cleared.
-    #[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+    /// `scan_once`, in order: hot groups judged, reported, and stopped when every member carries a
+    /// proof; a group gone is cleared.
+    #[allow(clippy::too_many_arguments)]
     async fn judge_hogs(
         self: &Arc<Self>,
         procs: &scan::Procs,
@@ -1683,7 +1681,7 @@ impl Host {
         // minutes make a report; automatic stopping stays narrower than the report — every
         // member must carry a proof, then the same identity-checked TERM/KILL path as a
         // worktree sweep stops exactly those processes.
-        let hot = crate::hog::hot_groups(&procs, &before, gap, &hog_owned);
+        let hot = crate::hog::hot_groups(procs, before, gap, &hog_owned);
         let qualified = hogwatch.scan(&hot, now);
         let mut active: HashSet<u32> = HashSet::new();
         for hog in qualified {
@@ -1704,7 +1702,7 @@ impl Host {
             // A member still named by a `proc.kept` record is never stopped: a keep
             // lapsed only by its owner going down — the owner may return — is no
             // license to kill what it covered.
-            if !crate::hog::orphan_group(&hog, &proved)
+            if !crate::hog::orphan_group(&hog, proved)
                 || hog.pids.iter().any(|pid| {
                     state
                         .kepts()
