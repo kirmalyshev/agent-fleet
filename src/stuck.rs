@@ -567,19 +567,6 @@ pub(crate) fn devin_screen(
     Some((state, Some(until), fixed.is_some()))
 }
 
-/// Devin stopped at its output limit (#917): the notice `Response truncated … Send a message to
-/// continue` is the last block above its input box. Only a message resumes it.
-pub(crate) fn devin_truncated(screen: &str) -> bool {
-    let lines: Vec<&str> = screen.lines().collect();
-    let Some(top) = (0..lines.len().saturating_sub(1)).rev().find(|&i| {
-        lines[i].starts_with(&"─".repeat(10)) && lines[i + 1].trim_start().starts_with('❭')
-    }) else {
-        return false;
-    };
-    let above = lines[top.saturating_sub(6)..top].join("\n");
-    above.contains("Response truncated") && above.contains("Send a message to continue")
-}
-
 /// Devin's `(at 15:01 UTC)`: the reset as a clock time, from 20 h before `now` to 4 h after.
 fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let rest = &line[line.find("(at ")? + 4..];
