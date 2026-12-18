@@ -506,9 +506,13 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             }
         }
     }
-    // #456: only what held its dwell may wake — a state that settles inside it is noise the
-    // coordinator never hears. The continuity memory advances every tick, woken or quiet, or
-    // no change could ever age into its dwell.
+    // #456: only what outlived its dwell may wake — a divergence that settles inside it is
+    // noise the coordinator never hears. The damped copy is what the diff, the wake and the
+    // post-wake snapshot write see; `snap` stays the raw observation, which is what `--baseline`
+    // must record (a damped baseline on a first install would be empty, and the whole inventory
+    // would wake the coordinator one dwell later). The memory advances every tick, woken or
+    // quiet, or no divergence could ever age into its dwell; a failed write is one tick's memory
+    // lost, never the tick itself — above all on a full disk, the very run that must report it.
     let observed_path = tick::observed_path(&dir);
     let mut continuity = match tick::read_observed(&observed_path) {
         Ok(o) => o.unwrap_or_default(),
@@ -522,13 +526,14 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     };
     let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
-    tick::damp(&mut snap, &before, &mut continuity, now_secs);
-    if !*dry_run {
-        tick::write_observed(&observed_path, &continuity)?;
+    let mut reported = snap.clone();
+    tick::damp(&mut reported, &before, &mut continuity, now_secs);
+    if !*dry_run && let Err(e) = tick::write_observed(&observed_path, &continuity) {
+        eprintln!("agent-fleet: tick: observations not written: {e:#}");
     }
     // The wake first: it never waits on the PR lookups and writes below.
     let woke = async {
-        let changes = snap.diff(&before);
+        let changes = reported.diff(&before);
         if *dry_run {
             if changes.is_empty() {
                 println!("coordinator tick: no change");
@@ -556,7 +561,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                 to: COORDINATOR.into(),
                 kind: tick::TICK_KIND.into(),
                 reference: tick::TICK_REF.into(),
-                text: tick::wake_prompt(&changes, &snap),
+                text: tick::wake_prompt(&changes, &reported),
                 closes: Vec::new(),
                 group: None,
             });
@@ -570,7 +575,10 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         // order could lose one. Without a sent wake the snapshot is deliberately not written:
         // an unreported diff must stay a diff, not become the baseline.
         if plan.writes_snapshot() {
-            tick::write_snapshot(&path, &snap)?;
+            // The reported copy, not the raw one: a divergence still too young to report was
+            // no part of the wake, so it must not become the baseline — its clock runs on in
+            // the continuity memory until it outlives its dwell or returns.
+            tick::write_snapshot(&path, &reported)?;
         }
         match plan {
             tick::TickPlan::Wake => println!(

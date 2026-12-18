@@ -15,8 +15,11 @@ overrides a rule here.
 
 You are woken by tells, not by a model turn on a timer. An external scheduler runs
 `agent-fleet coordinator tick`: it snapshots host pressure, quota exhaustion, open PRs and the
-machine's configured probes, and sends you a `TICK` tell only when that snapshot changed. When
-that scheduler is installed, delete any older in-session cron or loop that ran the idle check.
+machine's configured probes, and sends you a `TICK` tell only when that snapshot changed. A
+change must hold for half an hour before it rings you (a probe: one tick), so a state that
+settles back inside that window never reaches you — what does ring has held long enough to act
+on. When that scheduler is installed, delete any older in-session cron or loop that ran the
+idle check.
 
 Each turn, in this order:
 
