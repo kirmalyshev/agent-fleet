@@ -70,12 +70,9 @@ impl Standing {
                     why: why.into(),
                 }
             }
-            None if c == "local" => Standing::Local,
-            // Unknown: not folded by the tail query either.
-            None => Standing::Refused {
-                status: 0,
-                why: c.into(),
-            },
+            // `local`, or a value a newer binary wrote: both stay non-terminal, so a later hub
+            // echo or verdict can still move the row.
+            None => Standing::Local,
         }
     }
 }
@@ -342,6 +339,21 @@ mod tests {
                 assert_eq!(from.clone().next(to.clone()), want, "{from:?} -> {to:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_unknown_standing_is_not_terminal() {
+        let s = Store::memory().unwrap();
+        let e = ev(1);
+        s.append_local(&e).unwrap();
+        s.conn
+            .execute(
+                "UPDATE events SET standing = 'held from a newer binary'",
+                [],
+            )
+            .unwrap();
+        assert!(s.advance(&e.id, Standing::Accepted).unwrap());
+        assert_eq!(s.all().unwrap(), vec![e]);
     }
 
     #[test]
