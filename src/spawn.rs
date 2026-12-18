@@ -1098,8 +1098,150 @@ async fn run_spawn(
     })
 }
 
-/// Hand back whatever the spawn took: the pane, and for a NEW worktree also the worktree and
-/// the branch; for an existing worktree only the workspace it opened.
+/// How old a cut-off start must be before the restart undoes it: more than the longest
+/// single spawn step, the ready hook's 15-minute cap. A younger start can still be a live
+/// overlapping host process inside that hook — nothing stops two host processes running at
+/// once — and undoing it would tear down a spawn in flight. Past it, every step the dead
+/// run could still be in is over, so the leavings really are a dead run's.
+const CUTOFF_MIN_AGE: chrono::Duration = chrono::Duration::minutes(20);
+
+/// The tree git still holds on the request's branch, when it is proved the spawn's own: the
+/// spawn marker in its gitdir names the request's agent, and no up agent works inside it.
+/// Anything else — a live agent's tree, a kept tree of a refused retire, the operator's —
+/// is left exactly where it is.
+async fn proven_cutoff_tree(host: &Host, r: &SpawnRequested, state: &State) -> Option<String> {
+    if r.worktree.is_some() || r.in_place {
+        return None;
+    }
+    let checkout = host.cfg.checkouts_now().ok()?.remove(&r.repo)?;
+    let list = git(&checkout, &["worktree", "list", "--porcelain"])
+        .await
+        .ok()?;
+    let (path, ..) = crate::scan::parse_worktrees(&list)
+        .into_iter()
+        .find(|(_, _, b)| b.as_deref() == Some(r.branch.as_str()))?;
+    let path = crate::scan::real(&path);
+    let marked = crate::scan::marked_agent(&path).unwrap_or_default();
+    if marked != r.agent {
+        return None;
+    }
+    if agent_inside(state, &path) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Hands back what a spawn cut off by the restart took — never a raw kill, and never anything
+/// that is not proved the attempt's own. The pane closes only when the mux shows it named for
+/// this agent with no agent running in it; the workspace only the one the spawn's label names
+/// (the attempt's own window) or, on a proven fresh tree, the mux's window on that tree. The
+/// tree and branch go only through `reclaim`'s guards — no unpushed commits, a clean tree, no
+/// agent inside — on a tree the spawn marker proves this attempt made; a handoff's branch is
+/// the replaced agent's work and is never deleted. What cannot be proved stays, and the
+/// answer says so.
+async fn undo_cutoff(host: &Host, r: &SpawnRequested, state: &State) -> Option<String> {
+    let mut left: Vec<String> = Vec::new();
+    let got = herdr_call(&host.cfg.mux, "agent.get", json!({ "target": r.name })).await;
+    if got
+        .as_ref()
+        .ok()
+        .and_then(crate::mux::running_agent)
+        .is_some()
+    {
+        // The dead run did start the agent: it is adoption's or the operator's, and undo
+        // never closes anything of a live agent's.
+        return None;
+    }
+    // The pane the attempt named and left at its shell.
+    if let Ok(g) = &got {
+        let a = &g["agent"];
+        if a["name"].as_str() == Some(r.name.as_str())
+            && let Some(pane) = a["pane_id"].as_str()
+        {
+            let _ = herdr_call(&host.cfg.mux, "pane.close", json!({ "pane_id": pane })).await;
+        }
+    }
+    let fresh = r.worktree.is_none() && !r.in_place;
+    let tree = proven_cutoff_tree(host, r, state).await;
+    let checkout = host
+        .cfg
+        .checkouts_now()
+        .ok()
+        .and_then(|mut c| c.remove(&r.repo));
+    if fresh && tree.is_none() {
+        left.push("its tree and branch are unproven or held, and stay".to_string());
+    }
+    if let (true, Some(t), Some(co)) = (fresh, &tree, &checkout) {
+        let dirty = git(Path::new(t), &["status", "--porcelain"])
+            .await
+            .map(|d| !d.trim().is_empty())
+            .unwrap_or(true);
+        if dirty {
+            left.push(format!("its tree {t} holds uncommitted work, and stays"));
+        } else if r.replaces.is_some() {
+            // The tree is the attempt's own scratch, but the branch continues the replaced
+            // agent's work: the tree goes, the branch never. No workspace lookup by branch
+            // or path: the replaced agent's own tree is on that branch too, and its
+            // workspace is live until the handoff succeeds — a forced worktree.remove
+            // there would close its panes. The attempt's own window is the label close
+            // below, and git removes the proved tree itself.
+            if Path::new(t).is_dir() {
+                let _ = git(co, &["worktree", "remove", "--force", t]).await;
+            }
+            let _ = git(co, &["worktree", "prune"]).await;
+        } else if !reclaim(host, co, &r.branch, state).await {
+            left.push(format!(
+                "its branch {} stays: unpushed commits, a dirty tree or an agent inside",
+                r.branch
+            ));
+        }
+    }
+    // The window the attempt opened is its own wherever it sits, and the label is its proof:
+    // close it always. The running-agent check on `r.name` above covers it: the fleet never
+    // moves an agent into another window, so the only agent that window can hold is the
+    // attempt's own, and undo has already returned when it runs. Where `reclaim` or the
+    // tree removal already took it the close is a harmless not-found; a window the mux
+    // refuses as not its own is exactly the one that must stay.
+    let label = label_of(r);
+    // Real herdr closes workspaces by id only — a label is `workspace_not_found` there, and
+    // the window would leak. Where the mux lists workspaces the label resolves to its id
+    // first, exactly one match: a close that guesses between two can kill the wrong agent's.
+    // The embedded muxes have no `workspace.list`; they resolve a name in the close itself.
+    let mut target = label.clone();
+    let mut close = true;
+    if let Ok(list) = herdr_call(&host.cfg.mux, "workspace.list", json!({})).await {
+        let hits: Vec<String> = list["workspaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w["label"].as_str() == Some(label.as_str()))
+            .filter_map(|w| w["workspace_id"].as_str().map(str::to_string))
+            .collect();
+        if hits.len() > 1 {
+            left.push(format!(
+                "its window {label:?} is one of {} of that label, and stays",
+                hits.len()
+            ));
+            close = false;
+        } else if let Some(id) = hits.into_iter().next() {
+            target = id;
+        }
+    }
+    if close {
+        let _ = herdr_call(
+            &host.cfg.mux,
+            "workspace.close",
+            json!({ "workspace_id": target }),
+        )
+        .await;
+    }
+    if left.is_empty() {
+        None
+    } else {
+        Some(format!("; {}", left.join("; ")))
+    }
+}
+
 async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
     let sock = &host.cfg.mux;
     if let Some(p) = &made.pane {
@@ -2370,8 +2512,13 @@ fn select(
         match sp.start() {
             // This process began it and has not owed a failed answer for it.
             Some(started) if started.run == run => continue,
-            Some(_) => {
-                lost.push(id.clone());
+            Some(started) => {
+                // Too young to prove the dead run is really gone: a live overlapping host
+                // process could still be inside the ready hook. Neither lost nor run — the
+                // next scans age it past the threshold (#729).
+                if now - started.at >= CUTOFF_MIN_AGE {
+                    lost.push(id.clone());
+                }
                 continue;
             }
             None => {}
@@ -2458,7 +2605,12 @@ pub async fn spawn_loop(host: Arc<Host>) {
         }
         for id in lost {
             if let Some(sp) = state.spawns.get(&id) {
-                reject(&host, &id, sp, "host restarted", state).await;
+                // First hand back what the cut-off attempt took, then answer for it: once the
+                // result stands nothing follows the spawn, and undo's proofs — not the
+                // answer — decide what is safe to remove. What was left is the answer's text.
+                let note = undo_cutoff(&host, &sp.request, state).await;
+                let error = format!("host restarted{}", note.unwrap_or_default());
+                reject(&host, &id, sp, &error, state).await;
             }
         }
         for id in retry {
@@ -7486,6 +7638,11 @@ profile = "devin"
         );
         started.re = Some(ev.id.clone());
         s.apply(&started.into_event());
+        let aged = Utc::now() - chrono::Duration::minutes(21);
+        s.spawns
+            .get_mut(ev.id.as_str())
+            .unwrap()
+            .set_start_for_test("old-run", aged);
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let first = Utc::now();
@@ -7853,6 +8010,12 @@ profile = "devin"
             e.into_event()
         };
         s.apply(&start("old-run"));
+        // Aged past the gate: the start is provably a dead run's, not a live overlap's.
+        let aged = Utc::now() - chrono::Duration::minutes(21);
+        s.spawns
+            .get_mut(ev.id.as_str())
+            .unwrap()
+            .set_start_for_test("old-run", aged);
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let (ex, todo, lost, _retry) =
@@ -7868,9 +8031,366 @@ profile = "devin"
             again.is_empty(),
             "a lost answer backs off after its first attempt"
         );
+
+        // The two-overlapping-processes gate: a start younger than the longest spawn step
+        // is not the new run's to undo — it is neither lost nor run, simply left to age.
+        let young = {
+            let mut s2 = State::default();
+            let ev2 = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None))))
+                .into_event();
+            s2.apply(&ev2);
+            let mut st = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::SpawnStarted(crate::event::SpawnStarted {
+                    agent: "agent:h/s/dv-7".into(),
+                    run: "old-run".into(),
+                }),
+            );
+            st.re = Some(ev2.id.clone());
+            let st = st.into_event();
+            s2.apply(&st);
+            (s2, ev2)
+        };
+        let (s2, ev2) = young;
+        let mut seen2 = HashSet::new();
+        let rejects2 = Rejects::default();
+        // The fixture's events are seconds old: far inside the gate.
+        let (_, _, lost_young, _) =
+            select(&s2, "h", "s", "new-run", &mut seen2, &rejects2, Utc::now());
+        assert!(
+            lost_young.is_empty(),
+            "a young start of another run is not lost: a live overlapping process may still be running it"
+        );
+        // Past the gate — longest spawn step, the ready hook's cap, plus margin — it is lost.
+        let mut s3 = s2.clone();
+        let aged = Utc::now() - chrono::Duration::minutes(21);
+        s3.spawns
+            .get_mut(ev2.id.as_str())
+            .unwrap()
+            .set_start_for_test("old-run", aged);
+        let (_, _, lost_old, _) =
+            select(&s3, "h", "s", "new-run", &mut seen2, &rejects2, Utc::now());
+        assert_eq!(lost_old, [ev2.id.as_str()], "an aged start is lost");
         // This run's own start is in flight, not lost.
         let (_, _, lost, _) = select(&s, "h", "s", "old-run", &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
+    }
+
+    /// The git fixture of a cut-off spawn: a checkout with a linked worktree on the spawn's
+    /// branch, the spawn marker written as `run_spawn` writes it. Returns (checkout, tree).
+    fn cutoff_tree(dir: &Path) -> (PathBuf, PathBuf) {
+        let co = checkout(dir);
+        let wt = dir.join("wt-cut");
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&co)
+            .args(["worktree", "add", "-q", "-b", "dv-7", wt.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let gd = crate::scan::worktree_gitdir(wt.to_str().unwrap()).unwrap();
+        std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-7").unwrap();
+        (co, wt)
+    }
+
+    fn branch_gone(co: &Path, branch: &str) -> bool {
+        !std::process::Command::new("git")
+            .arg("-C")
+            .arg(co)
+            .args(["rev-parse", "--verify", "-q", branch])
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn commit_in(wt: &Path, file: &str) {
+        std::fs::write(wt.join(file), "x\n").unwrap();
+        for args in [vec!["add", file], vec!["commit", "-qm", "x"]] {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(wt)
+                .args(&args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        }
+    }
+
+    /// #729: the dead run's tree, workspace and branch are handed back through `reclaim`'s
+    /// guarded paths: the tree and branch are really gone, not just the stub called.
+    #[tokio::test]
+    async fn a_cutoff_spawn_hands_back_what_its_attempt_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        let list = json!({ "result": { "worktrees": [
+            { "path": crate::scan::real(&wt.to_string_lossy()), "branch": "dv-7", "open_workspace_id": "ws-cut" }
+        ] } });
+        let (host, stub) = run(dir.path(), &[("worktree.list", vec![list])]).await;
+        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        assert!(note.is_none(), "nothing left: {note:?}");
+        assert!(!wt.exists(), "the tree is really removed");
+        assert!(branch_gone(&co, "dv-7"), "its branch is really deleted");
+        let calls = stub.calls();
+        assert!(
+            calls.contains(&"workspace.close".to_string()),
+            "the attempt's own window closes: {calls:?}"
+        );
+    }
+
+    /// #729 must-fix 2: a tree on the branch without the spawn marker is not proved the
+    /// spawn's — a live agent's, a kept tree of a refused retire, the operator's — and
+    /// everything stays, the answer's note saying so.
+    #[tokio::test]
+    async fn an_unmarked_tree_on_the_branch_is_never_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        let gd = crate::scan::worktree_gitdir(wt.to_str().unwrap()).unwrap();
+        std::fs::remove_file(gd.join(crate::scan::SPAWN_MARK)).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        assert!(note.is_some(), "the answer says what stays");
+        assert!(wt.exists(), "the unproven tree stays");
+        assert!(!branch_gone(&co, "dv-7"), "the unproven branch stays");
+        let calls = stub.calls();
+        assert!(
+            !calls.contains(&"worktree.remove".to_string()),
+            "no removal of another's tree: {calls:?}"
+        );
+    }
+
+    /// #729 must-fix 2: a tree with an up agent inside is not the dead attempt's to take.
+    #[tokio::test]
+    async fn a_tree_with_an_up_agent_inside_is_never_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        let mut s = State::default();
+        let mut a = live_agent();
+        a.usage = Some(crate::state::Usage {
+            rss_kb: None,
+            cpu_pct: None,
+            procs: None,
+            cwd: Some(crate::scan::real(&wt.to_string_lossy())),
+            ts: Utc::now(),
+        });
+        s.agents.insert("agent:h/s/other".into(), a);
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let note = undo_cutoff(&host, &req(None), &s).await;
+        assert!(note.is_some());
+        assert!(wt.exists() && !branch_gone(&co, "dv-7"), "everything stays");
+    }
+
+    /// #729: the dirty tree of a cut-off attempt stays: the uncommitted-work guard is not
+    /// optional just because the agent never ran.
+    #[tokio::test]
+    async fn a_dirty_cutoff_tree_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        std::fs::write(wt.join("dirty"), "x\n").unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        assert!(note.is_some(), "the answer names the dirty tree");
+        assert!(wt.exists(), "the dirty tree stays");
+        assert!(!branch_gone(&co, "dv-7"), "and its branch");
+    }
+
+    /// #729 must-fix 1: a branch with unpushed commits is never deleted — `reclaim`'s own
+    /// refusal — however fresh the spawn.
+    #[tokio::test]
+    async fn a_branch_with_unpushed_commits_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        commit_in(&wt, "work");
+        // The tree is clean (the commit is committed) but ahead of every remote.
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        assert!(note.is_some(), "the refusal is the answer's note");
+        assert!(
+            !branch_gone(&co, "dv-7"),
+            "the unpushed commits are not lost"
+        );
+    }
+
+    /// #729 must-fix 1: a fresh handoff continues the replaced agent's branch. The tree is
+    /// the attempt's scratch and goes, but the branch — commits and all — never does.
+    #[tokio::test]
+    async fn a_fresh_handoffs_branch_is_never_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        commit_in(&wt, "work");
+        let mut r = req(None);
+        r.replaces = Some("agent:h/s/dv-6".into());
+        // The mux still lists the replaced agent's workspace — live until the handoff
+        // succeeds — open on a tree of the same branch.
+        let list = json!({ "result": { "worktrees": [
+            { "path": "/elsewhere/old-tree", "branch": "dv-7", "open_workspace_id": "ws-replaced" }
+        ] } });
+        let (host, stub) = run(dir.path(), &[("worktree.list", vec![list])]).await;
+        undo_cutoff(&host, &r, &State::default()).await;
+        assert!(!wt.exists(), "the attempt's own tree goes");
+        assert!(
+            !branch_gone(&co, "dv-7"),
+            "the replaced agent's branch and its unpushed commits stay"
+        );
+        let calls = stub.calls();
+        assert!(
+            !calls.contains(&"worktree.remove".to_string()),
+            "never a forced removal where the live replaced agent's panes sit: {calls:?}"
+        );
+    }
+
+    /// #729: the handoff variant with everything pushed is the same shape — the tree goes,
+    /// the branch stays — because the branch is the replaced agent's however clean it is.
+    #[tokio::test]
+    async fn a_fresh_handoffs_branch_stays_even_fully_pushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        let mut r = req(None);
+        r.replaces = Some("agent:h/s/dv-6".into());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        undo_cutoff(&host, &r, &State::default()).await;
+        assert!(!wt.exists(), "the attempt's own tree goes");
+        assert!(
+            !branch_gone(&co, "dv-7"),
+            "the branch is never the attempt's"
+        );
+    }
+
+    /// #729 must-fix 3: in place, nothing of the host's own checkout is touched; only the
+    /// attempt's window — the one its label names — closes.
+    #[tokio::test]
+    async fn an_in_place_cutoff_closes_only_the_labelled_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let mut r = req(None);
+        r.in_place = true;
+        let (host, stub) = run(dir.path(), &[]).await;
+        undo_cutoff(&host, &r, &State::default()).await;
+        assert!(co.exists() && !branch_gone(&co, "main"));
+        let calls = stub.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.remove"),
+            "the main checkout is never removed: {calls:?}"
+        );
+        let close = calls.iter().find(|(m, _)| m == "workspace.close");
+        assert!(close.is_some(), "the attempt's window closes: {calls:?}");
+        assert_eq!(close.unwrap().1["workspace_id"], "dv-7 #7", "{calls:?}");
+    }
+
+    /// #729 must-fix 3: a borrowed tree (the author's, or a handoff's still-live tree) is not
+    /// the attempt's: no removal, no worktree-list workspace close — the label's alone.
+    #[tokio::test]
+    async fn a_borrowed_tree_is_never_removed_nor_its_workspace_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        let r = req(Some(crate::scan::real(&wt.to_string_lossy())));
+        let list = json!({ "result": { "worktrees": [
+            { "path": crate::scan::real(&wt.to_string_lossy()), "branch": "dv-7", "open_workspace_id": "ws-author" }
+        ] } });
+        let (host, stub) = run(dir.path(), &[("worktree.list", vec![list])]).await;
+        undo_cutoff(&host, &r, &State::default()).await;
+        assert!(
+            wt.exists() && !branch_gone(&co, "dv-7"),
+            "the author's tree and branch stay"
+        );
+        let calls = stub.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.remove"),
+            "the author's tree is never removed: {calls:?}"
+        );
+        for (_, params) in calls.iter().filter(|(m, _)| m == "workspace.close") {
+            assert_eq!(
+                params["workspace_id"], "dv-7 #7",
+                "only the attempt's own label closes, never the author's workspace: {calls:?}"
+            );
+        }
+    }
+
+    /// #729: real herdr closes workspaces by id, never by label — the close resolves the
+    /// attempt's label through the mux's workspace list and kills by the matched id.
+    #[tokio::test]
+    async fn the_label_close_resolves_to_the_workspaces_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, _wt) = cutoff_tree(dir.path());
+        let list = json!({ "result": { "workspaces": [
+            { "label": "dv-7 #7", "workspace_id": "w99" },
+            { "label": "someone else", "workspace_id": "w42" }
+        ] } });
+        let (host, stub) = run(dir.path(), &[("workspace.list", vec![list])]).await;
+        undo_cutoff(&host, &req(None), &State::default()).await;
+        let calls = stub.calls.lock().unwrap().clone();
+        let close = calls.iter().find(|(m, _)| m == "workspace.close");
+        assert!(close.is_some(), "the window closes: {calls:?}");
+        assert_eq!(close.unwrap().1["workspace_id"], "w99", "{calls:?}");
+    }
+
+    /// #729: two workspaces of one exact label — a close would have to guess which, so
+    /// neither dies and the answer says the window stays.
+    #[tokio::test]
+    async fn an_ambiguous_label_close_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, _wt) = cutoff_tree(dir.path());
+        let list = json!({ "result": { "workspaces": [
+            { "label": "dv-7 #7", "workspace_id": "w99" },
+            { "label": "dv-7 #7", "workspace_id": "w98" }
+        ] } });
+        let (host, stub) = run(dir.path(), &[("workspace.list", vec![list])]).await;
+        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        let calls = stub.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(m, _)| m == "workspace.close"),
+            "neither window is guessed at: {calls:?}"
+        );
+        assert!(
+            note.as_deref().is_some_and(|n| n.contains("stays")),
+            "the answer says it stays: {note:?}"
+        );
+    }
+
+    /// #729: never undo a live agent's: the dead run that got as far as `agent.start` leaves
+    /// the agent running in the pane, and adoption or the operator — not undo — owns it.
+    #[tokio::test]
+    async fn a_cutoff_spawn_never_undoes_a_live_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        let running = json!({ "result": { "agent": {
+            "name": "dv-7", "agent": "devin", "agent_status": "working", "pane_id": "w:1" } } });
+        let (host, stub) = run(dir.path(), &[("agent.get", vec![running])]).await;
+        undo_cutoff(&host, &req(None), &State::default()).await;
+        let calls = stub.calls();
+        assert!(
+            !calls.contains(&"pane.close".to_string())
+                && !calls.contains(&"worktree.remove".to_string())
+                && !calls.contains(&"workspace.close".to_string()),
+            "a live agent's pane, window and tree stay: {calls:?}"
+        );
+        assert!(
+            wt.exists() && !branch_gone(&co, "dv-7"),
+            "nothing is removed"
+        );
+    }
+
+    /// #729: the pane the attempt named before it died is closed even where no worktree list
+    /// answers — `agent.get` finds it by its fleet name, as `adopted_pane` does for adoption.
+    #[tokio::test]
+    async fn a_named_cutoff_pane_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, _wt) = cutoff_tree(dir.path());
+        let at_shell = json!({ "result": { "agent": {
+            "name": "dv-7", "agent_status": "idle", "pane_id": "w:9" } } });
+        let (host, stub) = run(dir.path(), &[("agent.get", vec![at_shell])]).await;
+        undo_cutoff(&host, &req(None), &State::default()).await;
+        let calls = stub.calls.lock().unwrap().clone();
+        let close = calls.iter().find(|(m, _)| m == "pane.close");
+        assert!(close.is_some(), "the shell pane is closed: {calls:?}");
+        assert_eq!(close.unwrap().1["pane_id"], "w:9", "{calls:?}");
     }
 
     #[test]

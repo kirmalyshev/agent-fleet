@@ -912,7 +912,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             }
             if tokio::time::Instant::now() >= until {
                 let text = format!(
-                    "{}: self-update restarts this host after {} min with work still running: {}. A spawn cut off by it is answered \"host restarted\" and must be re-requested; its worktree may stay.",
+                    "{}: self-update restarts this host after {} min with work still running: {}. A spawn cut off by it is answered \"host restarted\" and must be re-requested.",
                     c.me,
                     c.drain_max.as_secs() / 60,
                     io.busy_work().join(", ")
