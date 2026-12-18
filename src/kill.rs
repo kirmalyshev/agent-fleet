@@ -96,6 +96,23 @@ pub fn temp_roots() -> Vec<String> {
     )
 }
 
+/// The fleet scratch dirs of `agents` under the scratch root `base` (`tmpdir::dir_in`),
+/// resolved: an agent's own disposable space, which the sweep deletes once it is retired, so a
+/// daemon's data dir there is as throwaway as one in its worktree (#891).
+pub fn scratch_grounds<'a>(
+    base: Option<&Path>,
+    agents: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let Some(base) = base else {
+        return Vec::new();
+    };
+    agents
+        .into_iter()
+        .filter_map(|a| crate::tmpdir::dir_in(base, a))
+        .map(|d| crate::scan::real(&d.to_string_lossy()))
+        .collect()
+}
+
 /// `temp_roots` for a given `$TMPDIR` and scratch root.
 fn temp_roots_in(tmp: &Path, scratch: Option<&Path>) -> Vec<String> {
     let real = |p: &Path| crate::scan::real(&p.to_string_lossy());
