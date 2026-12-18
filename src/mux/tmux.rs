@@ -609,11 +609,12 @@ impl Tmux {
         Ok(res)
     }
 
-    /// The worktree of window `win` (empty when it has none), when the fleet made it
+    /// The matched id and worktree of window `win` (empty when it has none), when the fleet
+    /// made it
     /// (`@fleet`); one the fleet did not make is refused, and one the session has not is
     /// `workspace_not_found`. From the session's own list: tmux answers a `-t` at a gone window
     /// with nothing, not an error.
-    async fn fleet_window(&self, win: &str) -> Result<String> {
+    async fn fleet_window(&self, win: &str) -> Result<(String, String)> {
         let fmt =
             format!("#{{window_id}}\t#{{window_name}}\t#{{{OPT_FLEET}}}\t#{{{OPT_WORKTREE}}}");
         let list = match self
@@ -636,7 +637,12 @@ impl Tmux {
         if w.get(2) != Some(&"1") {
             return Err(NotTaken(format!("pane_refused: {win} is not a fleet window")).into());
         }
-        Ok(w.get(3).copied().unwrap_or_default().to_string())
+        // The id, not the caller's target: a name matched here kills by the id, so a bare
+        // label can never resolve in another session or fnmatch a longer name (#729).
+        Ok((
+            w[0].to_string(),
+            w.get(3).copied().unwrap_or_default().to_string(),
+        ))
     }
 
     /// Polls `target` until it holds an agent whose state is one of `until`, or `ms` pass.
@@ -858,20 +864,20 @@ impl Tmux {
             }
             "workspace.close" => {
                 let win = s("workspace_id");
-                self.fleet_window(&win).await?;
-                self.run(&["kill-window", "-t", &win]).await?;
+                let (id, _) = self.fleet_window(&win).await?;
+                self.run(&["kill-window", "-t", &id]).await?;
                 Ok(json!({}))
             }
             "worktree.remove" => {
                 let win = s("workspace_id");
-                let tree = self.fleet_window(&win).await?;
+                let (id, tree) = self.fleet_window(&win).await?;
                 if tree.is_empty() {
                     return Err(NotTaken(format!(
                         "invalid_target: {win} holds no worktree the fleet made here"
                     ))
                     .into());
                 }
-                match self.run(&["kill-window", "-t", &win]).await {
+                match self.run(&["kill-window", "-t", &id]).await {
                     // Gone meanwhile: the tree is what is left to remove.
                     Err(e) if !crate::mux::mux_gone(&e, &["workspace_not_found"]) => {
                         return Err(e);
@@ -1152,6 +1158,41 @@ mod tests {
         let fake = dir.join("claude");
         std::fs::copy(sh, &fake).unwrap();
         fake.to_string_lossy().into_owned()
+    }
+
+    /// #729 must-fix 4: `dv-7 #3` is a prefix of `dv-7 #30`, and tmux's own `-t` resolution
+    /// would fnmatch it — the close kills by the matched window's id, never the bare label.
+    #[tokio::test]
+    async fn a_close_by_name_kills_the_exact_window_not_a_prefix_match() {
+        let Some(srv) = Server::start() else { return };
+        let t = &srv.tmux;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = crate::scan::real(&dir.path().to_string_lossy());
+        t.call("ping", json!({})).await.unwrap();
+        for label in ["dv-7 #3", "dv-7 #30"] {
+            t.call(
+                "workspace.create",
+                json!({ "cwd": cwd, "label": label, "focus": false }),
+            )
+            .await
+            .unwrap();
+        }
+        t.call("workspace.close", json!({ "workspace_id": "dv-7 #3" }))
+            .await
+            .unwrap();
+        let target = t.target();
+        let left = t
+            .run(&["list-windows", "-t", &target, "-F", "#{window_name}"])
+            .await
+            .unwrap();
+        assert!(
+            left.lines().any(|l| l == "dv-7 #30"),
+            "the longer-named window survives: {left}"
+        );
+        assert!(
+            !left.lines().any(|l| l == "dv-7 #3"),
+            "the exact one is gone: {left}"
+        );
     }
 
     /// #729: a spawn cut off before its pane was named leaves the window under the spawn's
