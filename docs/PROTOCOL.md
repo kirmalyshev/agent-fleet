@@ -742,7 +742,10 @@ Only `BLOCKED`, `ASK` and a human's tell (`human:` sender) go direct at once. Ev
 including `TICK`, `READY`, `HANDOFF`, `SPAWN-FAILED`, `ROTATE` and a forced tell, waits in the
 same digest.
 A tell already rung on its own joins a digest only once its retransmit is due (see Read and
-retransmit), which the digest then carries in place of a ring of its own. A batch waits until
+retransmit), which the digest then carries in place of a ring of its own — except a `HELD`,
+which is news once: it rings a first time and never again (`max_rings` 1, so neither a digest
+nor a lone retransmit), and its source never re-sends the same text either — a wait that does
+not change is not news (#456); new text, or the agent working, starts over. A batch waits until
 `[tells] digest_sec` (the machine's fleet.toml; default 300 seconds) has passed since the later of
 its oldest tell and the previous digest, so after a quiet spell a lone tell still waits a window
 from its own send. The host writes one `msg.sent` to `coordinator` with
@@ -1305,9 +1308,9 @@ limit or an exhausted quota that has not reset, it gets no `IDLE`, its task no `
 `STALLED`; the ladder resumes once the reset passes. Parked means its own stop episode names the
 limit (a reset it does not name is 5 min for a rate limit, 30 min for a quota after the stop; none
 holds past 24 h), or, while it is not working, its account on its host is out (devin's shared
-rate limit, or any program's quota exhausted since before the agent went idle). A `HELD` repeats every `2 x stale_min` while the agent stays held, except that a
-`HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
-gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over.
+rate limit, or any program's quota exhausted since before the agent went idle). A `HELD` of unchanged text is never repeated while the agent stays held (#456) — a wait that does not
+change is not news — while new text rings once the base gap passes; the agent working or changing
+state, or an `IDLE` ring, starts over.
 `ref` is the agent's full id and the host's ring is what the reducer
 remembers (one ring per agent: quiet, idle, or held with its repeat count; on the wire still
 `idle_rung`, `lead_idled`, `held_streak`), so a restart
@@ -1414,11 +1417,22 @@ coordinator, so a check is sent once, and it takes the most sensitive `chain_min
   trusted, a fallback runs, a failed spawn ages out) the host writes `ask.withdrawn`.
 - **`DIGEST`** (`ref`: `digest:<local date>`). Once a day at or after `digest_at` (default
   `08:00`, the host's local time), the root gets the text `agent-fleet digest` prints:
-  - per lead, the five open tasks with the highest age / expected;
+  - per lead, the five open tasks with the highest age / expected — only work past the root's
+    own rung of the project's `[slow] k` ladder, or anything a day old whatever its expected
+    time, and never work that waits on someone else (its owner's blocker or open ask on the
+    task, input its lead owes, or its owner's READY review): a barely-over task or another's
+    decision is nothing the coordinator can act on (#456);
+  - under *waits on you*, the open work whose next move is the root's own — input the root
+    owes as lead, a READY nobody reviewed or one approved but not merged on a root-led line,
+    a blocker the root owns — because a decision the coordinator owes is exactly what the ring
+    exists for (#456);
   - the blocked chains;
   - the open asks — an ask whose task is completed, failed or canceled, or whose question or
     context names a PR a `merge.done` ended, is not an open ask but listed under *likely
     moot*, with the `agent-fleet ask withdraw` line that closes it.
+
+  An empty section prints nothing, and a day whose digest would be all empty sections is not
+  sent at all (#456).
 
 `agent-fleet task add <task> --queued` records a task with no owner, as planned work that has not
 started; the orphan sweep leaves it alone. `--after <task>` (repeatable) writes `task.dep.added`,

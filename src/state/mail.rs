@@ -114,7 +114,11 @@ impl Msg {
     /// gets one retransmit, in case its first was dropped from a queue, not the whole backoff:
     /// ringing it on only repeats what the recipient most likely saw (#803).
     pub fn max_rings(&self) -> u32 {
-        if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
+        // A HELD is news once: the same wait re-rung is noise a person, not the recipient,
+        // is the one to clear, and idle.rs re-sends nothing of the same text either (#456).
+        if self.kind == "HELD" {
+            1
+        } else if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
             2
         } else {
             crate::host::MAX_RINGS
@@ -2514,6 +2518,48 @@ mod tests {
         );
         let (ids, _) = plan.digest.expect("all three");
         assert_eq!(ids, vec!["n1", "u0", "u1"]);
+    }
+
+    /// #456: a HELD is news once — the same text re-rung in digest after digest is noise a
+    /// person, not the coordinator, is the one to clear. Rung once, it is never retransmitted;
+    /// an actionable relay still is.
+    #[test]
+    fn a_held_tell_is_never_retransmitted_in_a_digest() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        // h1 rung once, plus two actionable relays rung once and due their retransmit, so
+        // the batch is big enough to wrap at all.
+        for (id, kind) in [("h1", "HELD"), ("r1", "INFO"), ("r2", "INFO")] {
+            let (id, m) = relay(
+                id,
+                "agent:h/s/worker",
+                kind,
+                "same text",
+                now - chrono::Duration::minutes(10),
+            );
+            s.mail.insert(
+                id,
+                crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(9), 1),
+            );
+        }
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(
+            !plan.held.contains("h1"),
+            "a HELD already rung is news no more: {plan:?}"
+        );
+        let (ids, _) = plan.digest.expect("the two relays still wrap");
+        assert_eq!(ids, vec!["r1", "r2"], "actionable relays still retransmit");
+        // Never rung at all, a HELD still gets its one ring.
+        let (id, m) = relay(
+            "h2",
+            "agent:h/s/worker",
+            "HELD",
+            "fresh",
+            now - chrono::Duration::minutes(1),
+        );
+        s.mail.insert(id, crate::tell::Mail::sent(m));
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(plan.held.contains("h2"), "{plan:?}");
     }
 
     /// #803: an agent under a domain lead reports to it; the root keeps a BLOCKED, and an

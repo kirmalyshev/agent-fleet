@@ -278,18 +278,39 @@ pub fn due(
 /// asks for input, a blocker or ask it raised on this task is open, or a PR it sent `READY` for
 /// while on this task waits on its review, verdict or merge with no `changes` verdict at that sha.
 pub fn waiting_on(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> Option<String> {
+    waiting(s, owner, id, t).map(|(reason, _)| reason)
+}
+
+/// Whether the lead this work's next move belongs to is the root itself: the lead the task
+/// names or the owner's escalation, or the root as the fallback when neither exists. Work
+/// waiting on the root is the coordinator's own decision, never noise (#456).
+fn lead_is_root(s: &State, owner: &str, t: &crate::state::Task) -> bool {
+    let root = s.coordinator();
+    match lead_of(s, owner, t).or(t.lead.as_deref()) {
+        Some(l) => Some(l) == root,
+        None => true,
+    }
+}
+
+/// What the task waits on, and whether the one who must move is the root itself. The
+/// coordinator's digest drops a wait on anyone else but keeps its own — those are the
+/// decisions, blockers and READY PRs the ring exists for (#456).
+fn waiting(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> Option<(String, bool)> {
     if t.state() == crate::event::TaskState::InputRequired {
-        return Some("input from its lead".into());
+        return Some(("input from its lead".into(), lead_is_root(s, owner, t)));
     }
     let this = |task: &Option<String>| task.as_deref() == Some(id);
     if let Some(b) = s.blockers.values().find(|b| b.by == owner && this(&b.task)) {
-        return Some(format!("its blocker: {}", b.what));
+        let on_root = b.owner.is_some() && b.owner.as_deref() == s.coordinator();
+        return Some((format!("its blocker: {}", b.what), on_root));
     }
     if s.asks
         .values()
         .any(|a| matches!(a, crate::state::AskState::Open(a) if a.by == owner && this(&a.task)))
     {
-        return Some("an answer to its ask".into());
+        // An ask waits on whoever answers — the owner's lead — never on the asker; the root
+        // hears an old one as a DECISION of its own either way.
+        return Some(("an answer to its ask".into(), false));
     }
     // ponytail: a READY names no task, so "of this task" is a READY sent since the assignment.
     let since = t.assigned_at()?;
@@ -298,8 +319,14 @@ pub fn waiting_on(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> O
             let r = open.ready.as_ref()?;
             let changes = matches!(&open.verdict, crate::pr_lifecycle::VerdictState::Changes { sha, .. }
                 if crate::pr_lifecycle::same_sha(sha, &r.sha));
-            (r.worker == owner && r.at >= since && !changes)
-                .then(|| format!("the review and merge of {key}"))
+            (r.worker == owner && r.at >= since && !changes).then(|| {
+                // Unreviewed or approved-not-merged alike: the review and the merge are the
+                // lead's move.
+                (
+                    format!("the review and merge of {key}"),
+                    lead_is_root(s, owner, t),
+                )
+            })
         }
         _ => None,
     })
@@ -537,6 +564,7 @@ pub fn asks(
 pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> String {
     use std::fmt::Write;
     let mut per: std::collections::BTreeMap<String, Vec<(f64, String)>> = Default::default();
+    let mut waits: Vec<String> = Vec::new();
     for (id, t) in &s.tasks {
         let (Some(owner), Some(at)) = (t.owner(), t.assigned_at()) else {
             continue;
@@ -550,6 +578,21 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
         ) {
             continue;
         }
+        // Work that waits on a person — its blocker, its ask, its lead's input, its
+        // review — is not slow work however old, and barely-over work is not worth the
+        // coordinator's ring either (#456). What waits on the root itself is the
+        // coordinator's own decision: never dropped, listed under "waits on you".
+        if let Some((reason, on_root)) = waiting(s, owner, id, t) {
+            if on_root {
+                waits.push(format!(
+                    "{} ({}): {} — {reason}",
+                    task_name(id),
+                    crate::spawn::short(owner),
+                    t.title
+                ));
+            }
+            continue;
+        }
         let expect = t
             .expect
             .map_or(cfg(&t.project).default_expect.saturating_mul(60), |e| {
@@ -557,11 +600,19 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
             })
             .max(1);
         let age = (now - at).num_seconds().max(0);
+        let ratio = age as f64 / expect as f64;
+        // The digest is the root's own surface: slow enough to ring the root means the
+        // root's rung of the project's ladder, and anything a day old is always listed,
+        // whatever its expected time (#456).
+        let rung = cfg(&t.project).k.last().copied().unwrap_or(2.0);
+        if ratio < rung && age < 24 * 3600 {
+            continue;
+        }
         let lead = lead_of(s, owner, t).map_or("(no lead)".to_string(), |l| {
             crate::spawn::short(l).to_string()
         });
         per.entry(lead).or_default().push((
-            age as f64 / expect as f64,
+            ratio,
             format!(
                 "{} {} of {} expected ({}): {}",
                 task_name(id),
@@ -572,10 +623,11 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
             ),
         ));
     }
+    // Empty sections print nothing: a line the coordinator cannot act on is noise, and a
+    // digest of only empty sections is never sent at all (#456).
     let mut o = String::new();
-    let _ = writeln!(o, "Slow work, by lead (top 5 by age / expected):");
-    if per.is_empty() {
-        let _ = writeln!(o, "  none open");
+    if !per.is_empty() {
+        let _ = writeln!(o, "Slow work, by lead (top 5 by age / expected):");
     }
     for (lead, mut rows) in per {
         rows.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -584,12 +636,17 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
             let _ = writeln!(o, "    {ratio:.1}x {line}");
         }
     }
+    if !waits.is_empty() {
+        waits.sort();
+        let _ = writeln!(o, "Waits on you:");
+        for line in &waits {
+            let _ = writeln!(o, "  {line}");
+        }
+    }
     let chains = chain_lines(s, now, Duration::zero());
-    let _ = writeln!(
-        o,
-        "Blocked chains:{}",
-        if chains.is_empty() { " none" } else { "" }
-    );
+    if !chains.is_empty() {
+        let _ = writeln!(o, "Blocked chains:");
+    }
     for (_, _, line) in chains {
         let _ = writeln!(o, "  {line}");
     }
@@ -608,19 +665,15 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     }
     open_asks.sort_by_key(|(_, a)| a.since);
     moot_asks.sort_by_key(|(_, a, _)| a.since);
-    let _ = writeln!(
-        o,
-        "Open asks:{}",
-        if open_asks.is_empty() { " none" } else { "" }
-    );
+    if !open_asks.is_empty() {
+        let _ = writeln!(o, "Open asks:");
+    }
     for (id, a) in open_asks {
         let _ = writeln!(o, "  {}", ask_line(s, id, a, now));
     }
-    let _ = writeln!(
-        o,
-        "Likely moot asks:{}",
-        if moot_asks.is_empty() { " none" } else { "" }
-    );
+    if !moot_asks.is_empty() {
+        let _ = writeln!(o, "Likely moot asks:");
+    }
     for (id, a, why) in moot_asks {
         let _ = writeln!(
             o,
@@ -659,11 +712,17 @@ pub fn digest_due(
     {
         return None;
     }
+    let text = digest(s, now, project);
+    // Nothing slow, blocked or asked: the coordinator cannot act on an empty digest, so
+    // none is sent — the reference stays unsent and the next pass checks again (#456).
+    if text.is_empty() {
+        return None;
+    }
     Some(Notice {
         to: root.to_string(),
         kind: "DIGEST",
         reference,
-        text: digest(s, now, project),
+        text,
     })
 }
 
@@ -1976,7 +2035,7 @@ mod tests {
             })
             .is_none()
         );
-        let n = digest_due(&s, &log, "h", at(90), day, t("08:00"), &c, &|_| {
+        let n = digest_due(&s, &log, "h", at(130), day, t("08:00"), &c, &|_| {
             Config::default()
         })
         .unwrap();
@@ -1985,13 +2044,13 @@ mod tests {
             (ROOT, "DIGEST", "digest:2026-12-03")
         );
         assert!(
-            n.text.contains("1.5x r/1 1h30m of 1h00m expected (worker)"),
+            n.text.contains("2.2x r/1 2h10m of 1h00m expected (worker)"),
             "{}",
             n.text
         );
         assert!(
-            n.text.contains("Blocked chains: none") && n.text.contains("Open asks: none"),
-            "{}",
+            !n.text.contains("Blocked chains") && !n.text.contains("Open asks"),
+            "empty sections print nothing (#456): {}",
             n.text
         );
         let mut sent = log.clone();
@@ -2027,6 +2086,219 @@ mod tests {
                 &|_| Config::default()
             )
             .is_some()
+        );
+    }
+
+    /// #456: the digest rings the coordinator only for what it can act on. Work that waits
+    /// on a person — a blocker, an open ask, input its lead owes, a review — is not slow
+    /// work however old, and barely-over work is not worth a ring either.
+    #[test]
+    fn the_digest_lists_neither_waiting_work_nor_barely_over_work() {
+        let mut log = fixture();
+        // The fixture task at 1.5x but waiting on its owner's open ask: not listed.
+        log.push(ask(WORKER, 5, Some(TASK)));
+        let s = fold(&log);
+        let d = digest(&s, at(90), &|_| Config::default());
+        assert!(
+            !d.contains("expected (worker)"),
+            "a task waiting on its ask is not slow work: {d}"
+        );
+
+        // Not waiting, but only 1.02x over: not worth the coordinator's ring.
+        let log2 = fixture();
+        let s2 = fold(&log2);
+        let d2 = digest(&s2, at(61), &|_| Config::default());
+        assert!(
+            !d2.contains("r/1"),
+            "1.02x is not slow work worth a ring: {d2}"
+        );
+        // Past the root's rung of the ladder it is.
+        let d3 = digest(&s2, at(125), &|_| Config::default());
+        assert!(d3.contains("r/1"), "past the root rung it is listed: {d3}");
+    }
+
+    /// #456: work waiting on the root itself is the coordinator's own decision — input the
+    /// root owes as lead, a READY nobody has reviewed, an approved READY not merged, a
+    /// blocker the root owns. Never dropped: listed under "waits on you". The same waits on
+    /// a domain lead are the lead's, and stay out.
+    #[test]
+    fn the_digest_lists_what_waits_on_the_root_and_drops_what_waits_on_others() {
+        // Input required, the worker's lead chain ending at the root.
+        let mut log = fixture();
+        log.retain(|e| e.id != "role-worker");
+        log.push(role(
+            "role-worker",
+            0,
+            WORKER,
+            Level::Implementer,
+            Some(ROOT),
+        ));
+        let mut input = Envelope::new(
+            actor(),
+            "r",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::InputRequired,
+            }),
+        )
+        .task(TASK);
+        input.ts = at(1);
+        let mut input = input.into_event();
+        input.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        input.re = Some("assign".into());
+        log.push(input.clone());
+        let s = fold(&log);
+        let d = digest(&s, at(90), &|_| Config::default());
+        assert!(d.contains("Waits on you:"), "{d}");
+        assert!(d.contains("input from its lead"), "{d}");
+
+        // The same input owed to a domain lead: not the root's, not listed.
+        let mut log2 = fixture();
+        log2.push(input);
+        let s2 = fold(&log2);
+        let d2 = digest(&s2, at(90), &|_| Config::default());
+        assert!(!d2.contains("Waits on you:"), "{d2}");
+        assert!(!d2.contains("input from its lead"), "{d2}");
+    }
+
+    #[test]
+    fn the_digest_lists_a_root_owned_blocker_and_a_ready_awaiting_the_root() {
+        // A blocker the root owns.
+        let mut log = fixture();
+        log.retain(|e| e.id != "role-worker");
+        log.push(role(
+            "role-worker",
+            0,
+            WORKER,
+            Level::Implementer,
+            Some(ROOT),
+        ));
+        let mut blocker = event(
+            "blk",
+            2,
+            "r",
+            Known::BlockerRaised(crate::event::BlockerRaised {
+                what: "the product decision".into(),
+                owner: Some(ROOT.into()),
+                unblocks_when: None,
+                pid: None,
+                started: None,
+            }),
+        );
+        blocker.task = Some(TASK.into());
+        blocker.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        log.push(blocker);
+        let s = fold(&log);
+        let d = digest(&s, at(90), &|_| Config::default());
+        assert!(
+            d.contains("Waits on you:") && d.contains("the product decision"),
+            "a blocker the root owns: {d}"
+        );
+
+        // A READY nobody reviewed: the review and merge are the root-led line's move.
+        let mut log3 = fixture();
+        log3.retain(|e| e.id != "role-worker");
+        log3.push(role(
+            "role-worker",
+            0,
+            WORKER,
+            Level::Implementer,
+            Some(ROOT),
+        ));
+        let mut ready = report("ready", 2, WORKER, "READY");
+        if let Body::Known(Known::MsgSent(m)) = &mut ready.body {
+            m.reference = "o/r#7".into();
+            m.text = "gates green at 0123456789abcdef0123456789abcdef01234567".into();
+        }
+        log3.push(ready);
+        let s3 = fold(&log3);
+        let d3 = digest(&s3, at(90), &|_| Config::default());
+        assert!(
+            d3.contains("the review and merge of o/r#7"),
+            "an unreviewed READY on a root-led line: {d3}"
+        );
+
+        // Approved but not merged: still the root's move, still listed.
+        let mut approved = event(
+            "verdict",
+            3,
+            "r",
+            Known::ReviewVerdict(ReviewVerdict {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                verdict: Verdict::Ready,
+                at_head: None,
+            }),
+        );
+        approved.actor = Actor {
+            kind: ActorKind::Agent,
+            id: ROOT.into(),
+        };
+        log3.push(approved);
+        let s4 = fold(&log3);
+        let d4 = digest(&s4, at(90), &|_| Config::default());
+        assert!(
+            d4.contains("the review and merge of o/r#7"),
+            "approved-not-merged is still the root's: {d4}"
+        );
+    }
+
+    /// #456: the slow-work floor is the project's own ladder — the root's rung of `[slow] k` —
+    /// and anything a day old is always listed whatever its expect.
+    #[test]
+    fn the_digest_floor_is_the_root_rung_and_a_day_old_is_always_listed() {
+        let log = fixture();
+        let s = fold(&log);
+        // Default ladder 1.0/1.5/2.0: at 1.8x the lead has heard but the digest stays quiet.
+        let d = digest(&s, at(108), &|_| Config::default());
+        assert!(!d.contains("r/1"), "1.8x is under the root rung: {d}");
+        let d = digest(&s, at(121), &|_| Config::default());
+        assert!(d.contains("r/1"), "past 2x it is listed: {d}");
+        // Whatever the expect, a day-old task is listed.
+        let mut long = fixture();
+        long.retain(|e| e.id != "assign");
+        long.push(assigned_with_expect(0, Some(7 * 24 * 3600)));
+        let s2 = fold(&long);
+        let d2 = digest(&s2, at(24 * 60 + 30), &|_| Config::default());
+        assert!(
+            d2.contains("r/1"),
+            "a day old is always listed, expect or not: {d2}"
+        );
+    }
+
+    /// #456: an empty section prints nothing — no "Blocked chains: none" — and a digest
+    /// with nothing to act on in any section is not sent at all.
+    #[test]
+    fn the_digest_omits_empty_sections_and_an_empty_digest_is_never_sent() {
+        let log = fixture();
+        let s = fold(&log);
+        let d = digest(&s, at(130), &|_| Config::default());
+        assert!(!d.contains("none"), "no 'none' filler lines: {d}");
+        assert!(
+            !d.contains("Blocked chains") && !d.contains("Open asks") && !d.contains("Likely moot"),
+            "empty sections are absent, not empty: {d}"
+        );
+        assert!(
+            d.contains("Slow work"),
+            "the one non-empty section stands: {d}"
+        );
+
+        // Nothing slow, nothing blocked, no asks: digest_due finds nothing to send.
+        let day: NaiveDate = "2026-12-03".parse().unwrap();
+        let t = |hm: &str| NaiveTime::parse_from_str(hm, "%H:%M").unwrap();
+        let c = Config::default();
+        assert!(
+            digest_due(&s, &log, "h", at(30), day, t("08:00"), &c, &|_| {
+                Config::default()
+            })
+            .is_none(),
+            "a digest with nothing to act on is not sent"
         );
     }
 

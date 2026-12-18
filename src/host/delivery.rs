@@ -1640,6 +1640,18 @@ mod tests {
         let (_host, fake) = host_with_delivered(dir.path(), "idle", 6, 2, false).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(fake.prompts.lock().unwrap().is_empty());
+
+        // #456: a HELD is news once — rung one time, however long ago, it never rings again,
+        // alone or in a digest.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) =
+            host_with_delivered_kind(dir.path(), "idle", 50, 1, false, "claude", true, "HELD")
+                .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "a HELD rung once is never retransmitted"
+        );
     }
 
     /// #460: an agent stopped on its account cannot read; its unread tell is not typed again

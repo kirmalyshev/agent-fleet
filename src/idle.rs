@@ -21,7 +21,7 @@ use crate::ui::ago;
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     /// Minutes an agent may sit not working before its lead is rung `IDLE`/`HELD`; rung again
-    /// every twice that while it stays so (`HELD` with unchanged text backs off, see `HELD_CAP`).
+    /// (`HELD` with unchanged text is never rung again, #456).
     pub stale_min: u64,
     /// Retire an agent that reported MERGED (or whose tasks all ended) and idled `RETIRE_AFTER`.
     pub auto_retire: bool,
@@ -224,22 +224,20 @@ pub fn due(
         if is_lead && held.is_none() && s.idle.get(id).is_some_and(|e| e.asked_once) {
             continue;
         }
-        // A wait that does not change is not news: the same HELD text backs off, 2x, 4x, 8x the
-        // base gap, up to `HELD_CAP`. New text, or the agent working, starts over.
+        // A wait that does not change is not news: the HELD of the same text is never rung
+        // again (#456) — not into a digest, not alone. New text, or the agent working, starts
+        // over: the ring resets when it works or changes state, and then it may be asked again.
         let ring = s.idle.get(id).map(|e| e.ring());
-        // The same agent idle in the same state is asked once (#803): the ring resets when it
-        // works or changes state, and then it may be asked again.
         if held.is_none() && matches!(ring, Some(Ring::Idle { .. })) {
             continue;
         }
-        let gap = match (&held, ring) {
-            (Some(h), Some(Ring::Held { text, n, .. })) if *text == format!("{name}: {h}") => {
-                (stale * 2 * 2i32.saturating_pow(n.saturating_sub(1).min(16)))
-                    .min(HELD_CAP.max(stale * 2))
-            }
-            _ => stale * 2,
-        };
-        if ring.and_then(Ring::at).is_some_and(|t| now - t < gap) {
+        if let (Some(h), Some(Ring::Held { text, .. })) = (&held, ring)
+            && *text == format!("{name}: {h}")
+        {
+            continue;
+        }
+        // A different text still waits out the base gap since the last ring.
+        if ring.and_then(Ring::at).is_some_and(|t| now - t < stale * 2) {
             continue;
         }
         let (kind, text) = match held {
@@ -1249,8 +1247,10 @@ mod tests {
         assert_eq!(*kind, "HELD");
     }
 
+    /// #456: a wait that does not change is not news — the HELD of the same text is never
+    /// rung again, however long the wait. New text rings once the base gap passes.
     #[test]
-    fn an_unchanged_held_backs_off_to_the_cap_and_new_text_starts_over() {
+    fn an_unchanged_held_is_never_rung_again_and_new_text_starts_over() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         s.tasks.insert(
@@ -1276,70 +1276,25 @@ mod tests {
         s.blockers
             .insert("b1".into(), blocker("waits the operator"));
         let held_text = "a: held: waits the operator";
-        // Ring n at `at`; the next is due `gap` later, not a minute before.
-        let mut at = 20;
-        for (n, gap) in [(1, 40), (2, 80), (3, 160), (4, 320), (5, 480), (6, 480)] {
-            held_rung(
-                &mut s,
-                "agent:h/s/a",
-                t0() + Duration::minutes(at),
-                held_text,
-                n,
-            );
-            assert!(
-                acts(&s, at + gap - 1, Config::default()).is_empty(),
-                "n={n}"
-            );
-            assert_eq!(acts(&s, at + gap, Config::default()).len(), 1, "n={n}");
-            at += gap;
-        }
-        // The blocker text changes: back to the base gap.
-        s.blockers.insert("b1".into(), blocker("waits for the key"));
-        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(at));
-        assert_eq!(acts(&s, at + 40, Config::default()).len(), 1);
-    }
-
-    #[test]
-    fn the_held_cap_never_undercuts_the_plain_gap() {
-        let mut s = state();
-        spawned(&mut s, "agent:h/s/a");
-        s.blockers.insert(
-            "b1".into(),
-            crate::state::Blocker {
-                task: Some("t1".into()),
-                what: "x".into(),
-                owner: None,
-                unblocks_when: None,
-                pid: None,
-                started: None,
-                by: "x".into(),
-                since: t0(),
-            },
-        );
-        s.tasks.insert(
-            "t1".into(),
-            crate::state::task_for_test(
-                "p",
-                "T",
-                crate::event::TaskState::Working,
-                Some("agent:h/s/a".into()),
-                t0(),
-            ),
-        );
-        // stale_min 300: plain gap 600 min > the 8 h cap
-        let c = Config {
-            stale_min: 300,
-            ..Config::default()
-        };
         held_rung(
             &mut s,
             "agent:h/s/a",
-            t0() + Duration::minutes(300),
-            "a: held: x",
-            5,
+            t0() + Duration::minutes(20),
+            held_text,
+            1,
         );
-        assert!(acts(&s, 300 + 599, c.clone()).is_empty());
-        assert_eq!(acts(&s, 300 + 600, c).len(), 1);
+        // Never again: not at the old backoff steps, not at the cap, not days later.
+        for at in [60, 100, 260, 500, 600, 10_000] {
+            assert!(
+                acts(&s, at, Config::default()).is_empty(),
+                "the same text is news once, still empty at {at}"
+            );
+        }
+        // The blocker text changes: the new wait is news again, once, and no more.
+        s.blockers.insert("b1".into(), blocker("waits for the key"));
+        let rings = acts(&s, 10_000, Config::default());
+        assert_eq!(rings.len(), 1, "new text is news");
+        assert!(matches!(rings[0].1, Act::Ring { kind: "HELD", .. }));
     }
 
     #[test]
