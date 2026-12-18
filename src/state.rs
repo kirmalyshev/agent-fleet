@@ -1984,6 +1984,18 @@ impl State {
                         return;
                     }
                 }
+                // A host's handoff reroute replaces the tell it names (`re`) with the copy this
+                // event carries. The copy stands for the original through the same existing
+                // `digested` mail shape a coordinator digest uses — no wire shape changes, and
+                // the sender still watches its tell move from sent to read. A reroute for one
+                // already read or handed over (a host's view lagging) is dropped.
+                if e.actor.kind == ActorKind::Host
+                    && d.text.ends_with(HANDOFF_REROUTED)
+                    && let Some(id) = &e.re
+                    && !self.move_mail(id, MailEvent::Digest { digest: &e.id })
+                {
+                    return;
+                }
                 // A host's dead letter takes the tell it names (`re`) off the recipient's queue.
                 // One for a tell already read or handed over (a host's view lagging) is dropped.
                 // A digest hands over every tell in `closes`.
@@ -2111,13 +2123,13 @@ impl State {
                     && let Some(m) = self.mail.get(re).map(|m| &m.msg)
                     && (m.to == e.actor.id || self.recipient(&m.to) == Some(e.actor.id.as_str()))
                 {
-                    let digest = m.kind == TELL_DIGEST;
+                    let represents = m.kind == TELL_DIGEST || m.text.ends_with(HANDOFF_REROUTED);
                     let read = MailEvent::Read {
                         by: &e.actor.id,
                         at: ts,
                     };
                     if self.move_mail(re, read) {
-                        if digest {
+                        if represents {
                             for id in self.batched(re) {
                                 self.move_mail(&id, read);
                             }

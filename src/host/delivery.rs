@@ -51,17 +51,25 @@ impl Host {
             // Recipients whose ring drew no `prompt` this pass: their further rings are not
             // waited on again, so one wedged pane holds the loop `PROMPT_WAIT` once per pass.
             let mut no_turn: HashSet<String> = HashSet::new();
-            // Expired, or its recipient gone: handed to the coordinator, never rung. The dead
-            // letter's id comes from the tell's, so a retry or a second writer is the same event.
-            let dead = view.state.dead_letters(&self.cfg.host, now);
-            for (id, letter) in &dead {
+            // Expired, or its recipient gone: handed on, never rung — rerouted once to a handoff
+            // replacement when one is proven, else dead-lettered to the coordinator. The hand-over's
+            // id comes from the tell's, so a retry or a second writer is the same event.
+            let handovers = view.state.dead_letters(&self.cfg.host, now);
+            for (id, letter) in &handovers {
                 let mut e = self.presence(Known::MsgSent(letter.clone())).re(id);
                 e.id = dead_letter_id(std::slice::from_ref(id));
                 if self.publish(e).await {
-                    eprintln!(
-                        "agent-fleet host: {id} handed to the coordinator: {}",
-                        letter.text
-                    );
+                    if letter.kind == crate::state::DEADLETTER {
+                        eprintln!(
+                            "agent-fleet host: {id} handed to the coordinator: {}",
+                            letter.text
+                        );
+                    } else {
+                        eprintln!(
+                            "agent-fleet host: {id} rerouted to {}: {}",
+                            letter.to, letter.text
+                        );
+                    }
                 }
             }
             // #456: a quiet tell that is dead anyway — expired, its recipient or its task gone —
@@ -109,7 +117,7 @@ impl Host {
                     );
                 }
             }
-            let dead: HashSet<&String> = dead.iter().map(|(id, _)| id).collect();
+            let handed: HashSet<&String> = handovers.iter().map(|(id, _)| id).collect();
             let (pending, unread) = (view.state.msgs(), view.state.unread());
             let live = |id: &String| view.state.mail.get(id).is_some_and(Mail::queued);
             rings.retain(|id, r| {
@@ -147,7 +155,7 @@ impl Host {
                 now,
                 chrono::Duration::seconds(digest_sec as i64),
             );
-            if digest_plan.held.iter().any(|id| dead.contains(id))
+            if digest_plan.held.iter().any(|id| handed.contains(id))
                 || digest_plan
                     .held
                     .iter()
@@ -198,7 +206,7 @@ impl Host {
                 .map(|(id, u)| (id, u.msg, (u.rings > 0).then_some(u.rings)));
             for (id, msg, cycle) in pending.iter().map(|(id, m)| (id, *m, None)).chain(due) {
                 let again = cycle.is_some();
-                if dead.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
+                if handed.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
                     continue;
                 }
                 // A digest whose batched tells all moved on — read, as their acks written

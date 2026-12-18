@@ -30,7 +30,8 @@ pub enum MailState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
     },
-    /// The coordinator digest `digest` stands for it.
+    /// Another tell stands for it: the coordinator digest `digest`, or the handoff reroute
+    /// copy that field names (the wire shape predates the reroute and is unchanged).
     Digested { digest: String },
     /// `by`: the agent that read it.
     Read { by: String, at: DateTime<Utc> },
@@ -52,6 +53,8 @@ pub enum MailEvent<'a> {
     },
     /// The program of the agent it was rung to left.
     Left,
+    /// Another tell `digest` now stands for this one: a coordinator digest, or a host's
+    /// handoff reroute copy.
     Digest {
         digest: &'a str,
     },

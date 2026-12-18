@@ -144,6 +144,12 @@ pub const REROUTED: &str = "[sent to the root; rerouted to you, its sender's lea
 /// Unread rings after which a rerouted report goes to the root.
 pub const REROUTED_RINGS: u32 = 2;
 
+/// The end a host-written copy carries when a tell is rerouted once to the replacement of an
+/// agent a handoff superseded (#456). The copy keeps the original kind; the suffix is how every
+/// fold knows both to close the original and never to reroute the copy a second time. It rides in
+/// the existing `text` field, like `REROUTED`, so the wire shape does not change.
+pub const HANDOFF_REROUTED: &str = "[rerouted once after a handoff]";
+
 /// The kind of the host-written tell that represents a batch of relayed tells to the coordinator.
 pub const TELL_DIGEST: &str = "TELL-DIGEST";
 
@@ -393,6 +399,16 @@ impl State {
             .collect()
     }
 
+    /// The proven replacement owning a tell to a handoff-superseded recipient, unless the tell
+    /// already is such a reroute. This is evidence from the replacement's `replaces` and the
+    /// replaced incarnation's own handoff state (`State::superseded`), never a bare claim.
+    pub(super) fn handoff_replacement(&self, m: &Msg) -> Option<&str> {
+        if m.text.ends_with(HANDOFF_REROUTED) {
+            return None;
+        }
+        self.superseded(self.recipient(&m.to)?)
+    }
+
     /// #456: the tell is moot — quiet (`quiet_kind`: a status report or informational, nothing
     /// for anyone to act on) and tied by its reference to a task in a terminal state, so what
     /// it says is dead with the task. The host drops it unrung instead of dead-lettering or
@@ -414,13 +430,23 @@ impl State {
     /// that would relay (recipient gone, rerouted and unread past its rings, or a stale
     /// undelivered report). The recipient's host writes them; an expired one is also the
     /// coordinator host's to write — the recipient's may be gone — the same event either
-    /// way. The fold refuses any other host's word. A quiet tell that is none of these is
+    /// way. The fold refuses any other host's word. One to a handoff-superseded recipient is
+    /// never dropped: its replacement owns the one reroute. A quiet tell that is none of these is
     /// in flight to a live reader: delivered, or digested, as before.
     pub fn quiet_drops(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
         self.queued()
-            .filter(|(_, m)| m.msg.kind != DEADLETTER && quiet_kind(&m.msg.kind))
+            .filter(|(_, m)| {
+                m.msg.kind != DEADLETTER
+                    && quiet_kind(&m.msg.kind)
+                    // A tell already rerouted once after a handoff is the one piece of work the
+                    // fleet chose to preserve: its second hand-on dead-letters, never drops.
+                    && !m.msg.text.ends_with(HANDOFF_REROUTED)
+            })
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
+                if self.handoff_replacement(m).is_some() {
+                    return None;
+                }
                 let to = self.recipient(&m.to)?;
                 let mine = agent_host(to) == Some(host);
                 let gone = !self.agents.contains_key(to)
@@ -441,32 +467,47 @@ impl State {
             .collect()
     }
 
-    /// Tells `host` must hand to the coordinator now, as `(id, dead letter)`: unread (delivered or
-    /// not) `MSG_EXPIRE` after the send, or to an agent down (`agent.down`) for `GONE_AFTER`. The
-    /// recipient's host hands them over; an expired one also the coordinator's host, for a
-    /// recipient whose host is gone (both write the same event). A tell to a role nobody holds waits.
+    /// Tells `host` must hand on now, as `(id, letter)`: unread (delivered or not) `MSG_EXPIRE`
+    /// after the send, or to an agent down (`agent.down`) for `GONE_AFTER`. One to an incarnation a
+    /// successful handoff superseded goes once to its replacement, in a copy of its own kind marked
+    /// `HANDOFF_REROUTED`; every other one is a dead letter to the coordinator. The recipient's host
+    /// hands them over; an expired one also the coordinator's host, for a recipient whose host is
+    /// gone (both write the same event). A tell to a role nobody holds waits.
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
             .filter(|(_, m)| m.msg.kind != DEADLETTER)
             // #456: a quiet tell dead anyway — moot, or expired — is the drop of
-            // `quiet_drops`, never a relay.
-            .filter(|(_, m)| !self.moot(&m.msg) && !(quiet_kind(&m.msg.kind) && m.msg.expired(now)))
+            // `quiet_drops`, never a relay, unless a handoff replacement owns its one reroute.
+            // Once it carried a handoff reroute, its second hand-on is the dead letter below.
+            .filter(|(_, m)| {
+                m.msg.text.ends_with(HANDOFF_REROUTED)
+                    || self.handoff_replacement(&m.msg).is_some()
+                    || !self.moot(&m.msg)
+                        && !(quiet_kind(&m.msg.kind) && m.msg.expired(now))
+            })
             // A digest standing for nothing stays unrung and never dead-letters either (#456).
             .filter(|(id, _)| !self.digest_spent(id))
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
-                // An undelivered stale report goes in the digest (`report_digest`) instead.
-                if *mail.state() == MailState::Sent && m.stale(now).is_some() {
+                let to = self.recipient(&m.to)?;
+                let replacement = self.handoff_replacement(m);
+                // An undelivered stale report goes in the digest (`report_digest`) instead —
+                // unless a handoff replacement owns it: then it reroutes here rather than
+                // reaching the coordinator in either shape (#456).
+                if replacement.is_none()
+                    && *mail.state() == MailState::Sent
+                    && !m.expired(now)
+                    && m.stale(now).is_some()
+                {
                     return None;
                 }
-                let to = self.recipient(&m.to)?;
                 let mine = agent_host(to) == Some(host);
                 let gone = !self.agents.contains_key(to)
                     && self
                         .agents
                         .away_since(to)
                         .is_some_and(|at| now - at >= GONE_AFTER);
-                if gone && m.kind == "FYI" {
+                if gone && m.kind == "FYI" && replacement.is_none() {
                     return None;
                 }
                 let why = if m.expired(now) && (mine || self.coordinator_on(host)) {
@@ -486,6 +527,31 @@ impl State {
                     return None;
                 };
                 let age = now - m.since;
+                if let Some(replacement) = replacement {
+                    // The handoff, not the coordinator, owns the tell now. The copy starts its own
+                    // queue clock when its event folds; its suffix is the one-reroute memory, so a
+                    // second expiry is the ordinary dead letter below.
+                    let text = format!(
+                        "[{why}, handoff reroute from {} to {}, originally from {}, sent {}] {} {}",
+                        m.to,
+                        replacement,
+                        m.from,
+                        m.since.format("%Y-%m-%d %H:%MZ"),
+                        m.text,
+                        HANDOFF_REROUTED
+                    );
+                    return Some((
+                        id.clone(),
+                        MsgSent {
+                            to: replacement.into(),
+                            kind: m.kind.clone(),
+                            reference: m.reference.clone(),
+                            text,
+                            closes: Vec::new(),
+                            group: None,
+                        },
+                    ));
+                }
                 let text = format!(
                     "[{why}, queued {}h{:02}m ago from {} to {}, sent {}] {}",
                     age.num_hours(),
@@ -781,8 +847,10 @@ impl State {
 
     /// Status reports (`Msg::stale`) still undelivered and unexpired to an agent on `host`,
     /// oldest first, as one `DEADLETTER` digest to the coordinator: a count, then one line
-    /// each. `None` with none. A long absence costs the coordinator one message per sweep,
-    /// never one per report; past `MSG_EXPIRE` a report drops instead (`quiet_drops`).
+    /// each. One whose gone recipient a handoff superseded is absent: `dead_letters` reroutes it
+    /// to the replacement instead. `None` with none. A long absence costs the coordinator one
+    /// message per sweep, never one per report; past `MSG_EXPIRE` a report drops instead
+    /// (`quiet_drops`), unless it already carried a handoff reroute.
     pub fn report_digest(&self, host: &str, now: DateTime<Utc>) -> Option<(Vec<String>, MsgSent)> {
         let mut stale: Vec<(&String, &Msg)> = self
             .mail
@@ -796,8 +864,10 @@ impl State {
                 self.recipient(&m.to)
                     .is_some_and(|to| agent_host(to) == Some(host))
             })
-            // #456: tied to an ended task, the same drop, never a relay.
+            // #456: tied to an ended task, the same drop, never a relay. One a handoff
+            // replacement owns is its reroute (`dead_letters`), never the coordinator's digest.
             .filter(|(_, m)| !self.moot(m))
+            .filter(|(_, m)| self.handoff_replacement(m).is_none())
             .collect();
         if stale.is_empty() {
             return None;
@@ -899,7 +969,47 @@ pub const LOOP_WINDOW: Duration = Duration::minutes(10);
 mod tests {
     use super::*;
     use crate::event::*;
-    use crate::state::tests::{ev, from, role, role_led};
+    use crate::state::tests::{
+        ev, from, handoff_req_ev, role, role_led, spawn_req_ev, spawn_result_ev,
+    };
+
+    fn successful_handoff_events(old: &str, new: &str) -> Vec<Event> {
+        let target = spawn_req_ev(old, None);
+        let target_ok = spawn_result_ev(&target, old, true, None);
+        let replacement = handoff_req_ev(new, old);
+        let replacement_ok = spawn_result_ev(&replacement, new, true, None);
+        vec![target, target_ok, replacement, replacement_ok]
+    }
+
+    fn up_at(agent: &str, at: DateTime<Utc>) -> Event {
+        let mut e = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some(format!("w:{agent}")),
+            }),
+        )
+        .into_event();
+        e.ts = at;
+        e
+    }
+
+    fn down_at(agent: &str, at: DateTime<Utc>) -> Event {
+        let mut e = ev(
+            ActorKind::Host,
+            Known::AgentDown(AgentDown {
+                agent: agent.into(),
+                reason: None,
+                session: None,
+            }),
+        )
+        .into_event();
+        e.ts = at;
+        e
+    }
 
     #[test]
     fn agent_tells_are_kept_ten_minutes_and_capped() {
@@ -1401,6 +1511,229 @@ mod tests {
             }),
         ));
         assert!(s.msgs().is_empty() && s.unread().is_empty());
+    }
+
+    /// #456: a tell that would dead-letter to an incarnation a handoff replaced is handed to
+    /// the replacement instead, once. Folding the host's reroute closes the original and starts
+    /// the copy's own expiry clock; when that copy expires it dead-letters, even if the
+    /// replacement has itself been replaced meanwhile.
+    #[test]
+    fn a_tell_to_a_handoff_replaced_agent_reroutes_once_to_the_replacement() {
+        let now = Utc::now();
+        let (old, new, later) = ("agent:h/s/old", "agent:h/s/new", "agent:h/s/new-2");
+        let down = down_at(old, now - chrono::Duration::minutes(11));
+        let mut tell = from(
+            "agent:h/s/lead",
+            Known::MsgSent(MsgSent {
+                to: old.into(),
+                kind: "ASK".into(),
+                reference: "o/r#1".into(),
+                text: "which way?".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        tell.ts = now - chrono::Duration::hours(25);
+        let mut events = successful_handoff_events(old, new);
+        events.extend([
+            up_at(old, now - chrono::Duration::minutes(30)),
+            up_at(new, now - chrono::Duration::minutes(5)),
+            tell.clone(),
+            down,
+        ]);
+        let mut s = State::fold(&events);
+        let got = s.dead_letters("h", now);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, tell.id);
+        assert_eq!(got[0].1.to, new, "never the coordinator");
+        assert_eq!(got[0].1.kind, "ASK");
+        assert_eq!(got[0].1.reference, "o/r#1");
+        assert!(
+            got[0].1.text.contains("agent:h/s/lead")
+                && got[0].1.text.contains("which way?")
+                && got[0].1.text.ends_with("[rerouted once after a handoff]"),
+            "{}",
+            got[0].1.text
+        );
+
+        let mut reroute = from("host:h", Known::MsgSent(got[0].1.clone()))
+            .re(&tell.id)
+            .into_event();
+        reroute.ts = now;
+        s.apply(&reroute);
+        assert!(
+            !s.msgs().contains_key(&tell.id),
+            "the reroute closes the original"
+        );
+        assert_eq!(s.mail[&reroute.id].msg.to, new);
+        assert_eq!(s.mail[&reroute.id].msg.kind, "ASK");
+
+        // The replacement is itself replaced later: the already rerouted tell still must not
+        // chase the chain. Its own expiry is an ordinary dead letter.
+        let next = handoff_req_ev(later, new);
+        let next_ok = spawn_result_ev(&next, later, true, None);
+        s.apply(&next);
+        s.apply(&next_ok);
+        let second = s.dead_letters("h", now + chrono::Duration::hours(25));
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0].0, reroute.id);
+        assert_eq!(second[0].1.to, COORDINATOR);
+        assert_eq!(second[0].1.kind, DEADLETTER);
+        let mut letter = from("host:h", Known::MsgSent(second[0].1.clone()))
+            .re(&reroute.id)
+            .into_event();
+        letter.ts = now + chrono::Duration::hours(25);
+        s.apply(&letter);
+        assert!(
+            matches!(s.mail[&reroute.id].state(), MailState::DeadLettered { .. }),
+            "the copy dead-letters"
+        );
+        assert!(
+            matches!(s.mail[&tell.id].state(), MailState::DeadLettered { .. }),
+            "and the original it stood for dead-letters with it"
+        );
+    }
+
+    /// The original sender is not told its tell died when the reroute copy is what moved on:
+    /// the copy stands for it, and the replacement's read acks it.
+    #[test]
+    fn a_handoff_reroute_copy_stands_for_the_original_and_its_read_acks_it() {
+        let now = Utc::now();
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut tell = from(
+            "agent:h/s/lead",
+            Known::MsgSent(MsgSent {
+                to: old.into(),
+                kind: "ASK".into(),
+                reference: "o/r#1".into(),
+                text: "which way?".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        tell.ts = now - chrono::Duration::hours(25);
+        let mut events = successful_handoff_events(old, new);
+        events.push(tell.clone());
+        let mut s = State::fold(&events);
+        let got = s.dead_letters("h", now);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let mut reroute = from("host:h", Known::MsgSent(got[0].1.clone()))
+            .re(&tell.id)
+            .into_event();
+        reroute.ts = now;
+        s.apply(&reroute);
+        assert!(
+            matches!(
+                s.mail[&tell.id].state(),
+                MailState::Digested { digest } if *digest == reroute.id
+            ),
+            "the copy stands for the original: {:?}",
+            s.mail[&tell.id].state()
+        );
+        let read = from(new, Known::MsgRead(MsgRead {}))
+            .re(&reroute.id)
+            .into_event();
+        s.apply(&read);
+        assert_eq!(s.mail_status(&tell.id), Some(MailStatus::Read));
+        assert_eq!(s.outbox("agent:h/s/lead")[0].3, MailStatus::Read);
+    }
+
+    /// The reroute rule names every unacked tell, quiet kinds included: even one the noise rules
+    /// would otherwise drop follows the replacement once rather than vanishing.
+    #[test]
+    fn an_expired_quiet_tell_to_a_handoff_replaced_agent_reroutes_instead_of_dropping() {
+        let now = Utc::now();
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut tell = from(
+            "agent:h/s/lead",
+            Known::MsgSent(MsgSent {
+                to: old.into(),
+                kind: "INFO".into(),
+                reference: "o/r#3".into(),
+                text: "context you still need".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        tell.ts = now - chrono::Duration::hours(25);
+        let mut events = successful_handoff_events(old, new);
+        events.push(tell.clone());
+        let s = State::fold(&events);
+        assert!(
+            !s.quiet_drops("h", now).iter().any(|(id, _)| *id == tell.id),
+            "the replacement, not the quiet drop, owns it"
+        );
+        let got = s.dead_letters("h", now);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, tell.id);
+        assert_eq!(got[0].1.to, new);
+        assert_eq!(got[0].1.kind, "INFO");
+    }
+
+    /// A stale status report is the other coordinator hand-over: a handoff replacement owns it
+    /// first too, so it neither joins the coordinator's report digest nor waits to expire there.
+    #[test]
+    fn a_stale_report_to_a_gone_handoff_replaced_agent_reroutes_instead_of_digesting() {
+        let now = Utc::now();
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut report = from(
+            "agent:h/s/lead",
+            Known::MsgSent(MsgSent {
+                to: old.into(),
+                kind: "DONE".into(),
+                reference: "o/r#2".into(),
+                text: "piece done".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        report.ts = now - chrono::Duration::hours(7);
+        let mut events = successful_handoff_events(old, new);
+        events.extend([
+            up_at(old, now - chrono::Duration::hours(8)),
+            report.clone(),
+            down_at(old, now - chrono::Duration::minutes(11)),
+        ]);
+        let s = State::fold(&events);
+        let got = s.dead_letters("h", now);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, report.id);
+        assert_eq!(got[0].1.to, new);
+        assert_eq!(got[0].1.kind, "DONE");
+        assert!(
+            s.report_digest("h", now).is_none(),
+            "the reroute, not the coordinator digest, owns it"
+        );
+
+        // Quiet or not, a tell already rerouted once is now the one piece of work the fleet
+        // chose to preserve: its second expiry is a dead letter, not the quiet drop.
+        let mut s = s;
+        let mut reroute = from("host:h", Known::MsgSent(got[0].1.clone()))
+            .re(&report.id)
+            .into_event();
+        reroute.ts = now;
+        s.apply(&reroute);
+        assert!(
+            s.report_digest("h", now + chrono::Duration::hours(7))
+                .is_none(),
+            "a once-rerouted report waits for its own expiry, not the coordinator digest"
+        );
+        let later = now + chrono::Duration::hours(25);
+        assert!(
+            !s.quiet_drops("h", later)
+                .iter()
+                .any(|(id, _)| *id == reroute.id),
+            "a once-rerouted tell never drops quietly"
+        );
+        let second = s.dead_letters("h", later);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0].0, reroute.id);
+        assert_eq!(second[0].1.to, COORDINATOR);
+        assert_eq!(second[0].1.kind, DEADLETTER);
     }
 
     #[test]

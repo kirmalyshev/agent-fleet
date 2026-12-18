@@ -104,7 +104,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started). `agent-fleet tell <x> BLOCKED` to the root coordinator or a lead writes one too, before its tell: what = the text, owner = the recipient (#456) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
 | question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work). `agent-fleet tell <x> ASK` to the root coordinator or a lead writes one too, before its tell: question = the text, context = the tell's recipient and ref (#456), and the tell's text ends with `` [ask <id>: answer, then `agent-fleet ask withdraw <id> --reason answered`] ``, so whoever answers by tell closes the card and the root gets no `DECISION` for it. Both take the open task the tell's ref names when the sender owns it or leads its owner, else the sender's one open task, and write nothing when that is not exactly one task, nor when an earlier tell of that kind from the sender raised the same text on that task and it is still open (the tell then names that one's id). An ask raised any other way (`agent-fleet ask`, another question) is never reused or named. A tell to a plain worker raises nothing. A failed raise sends no tell; the tell stays the doorbell | task (none on a host's escalation) | agent, host |
-| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, TICK, the tick's CHECKS, the hub's APPROVED, `orphan-pr`) only the fleet writes. STOP and HOLD, the merge brake, bypass the root's digest like BLOCKED and ASK. The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
+| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, handoff reroutes, TICK, the tick's CHECKS, the hub's APPROVED, `orphan-pr`) only the fleet writes. STOP and HOLD, the merge brake, bypass the root's digest like BLOCKED and ASK. The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before | re? (a `DEADLETTER`, `UNREAD` or handoff reroute: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`), when the post names the held one in `replaces` — a repeat of the held answer and `approve` is a duplicate (the held tell's id back, nothing appended) and a different `replaces` is `409` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
 | | `msg.delivered` | to, observed, rung?, attempts?, session? | re = the send | host |
@@ -816,7 +816,21 @@ delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones th
 last three stay in the state for 24 h.
 
 No unread tell is silently discarded. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
-down (`agent.down`) for 10 min (a listing flap that comes back up is not), is a **dead letter**:
+down (`agent.down`) for 10 min (a listing flap that comes back up is not), is handed on. When the
+recipient's current incarnation was superseded by a successful handoff — the replacement spawn's
+`replaces` names it, and the replaced incarnation's handoff state is `replaced` — the first
+hand-on of a tell this paragraph hands on is a **handoff reroute**, never a dead letter (#456;
+the quiet-drop rules below do not preempt this one reroute): the same host writes one ordinary
+`msg.sent` to the replacement with the tell's own kind and ref, `re` = the tell, and the text
+`[expired|recipient gone|unread by the lead, handoff reroute from <recipient> to <replacement>,
+originally from <sender>, sent <time>] <text> [rerouted once after a handoff]`. That one event
+takes the original off its queue by putting the original in the same one-to-many `digested` mail
+shape a coordinator digest uses, here one-to-one: the copy stands for the original, so the sender
+still sees it sent, delivered and finally read when the replacement reads the copy (one reroute
+for a tell already read or handed over is ignored). The copy is a fresh unread tell with its
+own 24 h clock. The suffix is the one-reroute memory: a copy already carrying it never follows a
+later handoff, so when it expires or its recipient goes it dead-letters as below. Without that
+handoff proof, or on the second expiry, the hand-on is a **dead letter**:
 the recipient's host (for an expired one, also the coordinator's host, so a tell to an agent whose
 host is gone still arrives) writes one
 `msg.sent` to `coordinator` with kind `DEADLETTER`, `re` = the tell, the tell's ref, and the text
@@ -824,15 +838,21 @@ host is gone still arrives) writes one
 one event takes the tell off its recipient's queue (only a host's `DEADLETTER` does; one for a tell
 already read or handed over is ignored), and its id is
 derived from the tell's id, so a retry or a second writer is the same event and the hub keeps it
-once. The coordinator redistributes it. A dead letter never expires itself and waits while no
+once. A reroute's id is derived the same way from the original tell's id. The coordinator redistributes
+a dead letter. A dead letter never expires itself and waits while no
 agent holds the role; the board counts them. The `FYI` kind alone is the exception for a gone
 recipient: its host writes `msg.delivered` with `attempts: 0` and no ack, which drops it without a
-`DEADLETTER`; `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other
+`DEADLETTER` — unless a successful handoff gives the recipient a replacement (it reroutes instead)
+or it already carries the handoff-reroute suffix (its one quiet reprieve is spent and it
+dead-letters); `READY`, `HANDOFF`, `SPAWN-FAILED`, `BLOCKED`, `ASK` and every other
 action kind keep the dead-letter fallback, whatever their reference. A quiet tell — a status
 report (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) or informational (`ACK`, `INFO`, `FYI`),
-nothing for anyone to act on — that is dead anyway never reaches the coordinator at all (#456):
+nothing for anyone to act on — that is dead anyway ordinarily does not reach the coordinator (#456):
 it is dropped through the same `msg.delivered` with `attempts: 0` and no ack, one log line a
-drop, never a ring. Dead is: expired; or tied by its reference to a task in a terminal state
+drop, never a ring. One whose recipient a successful handoff superseded follows the reroute
+instead; one already carrying the handoff-reroute suffix has spent that reprieve, so its second
+hand-on dead-letters. Dead is:
+expired; or tied by its reference to a task in a terminal state
 once it would otherwise relay (recipient gone, rerouted and unread, or a stale undelivered
 report), since the task it speaks of no longer exists to act on — the coordinator once got
 hundreds of them in one digest. The recipient's host writes the drop; an expired one is also
@@ -848,7 +868,9 @@ ref and text hold nothing but that PR (`<owner/repo>#<n>` or `#<n>`), a sha and 
 `merge.done` is not rung again after it. Any other word (another `#n`, a follow-up) rings it as
 usual. Status reports (`MERGED`, `DONE`, `RETIRE`, `OPEN`, `FIX`) still
 undelivered 6 h after they were sent are not rung (they waited out a reconnect); each pass, the
-recipient's host writes them to the coordinator as **one** `DEADLETTER` digest — past 24 h they
+recipient's host writes them to the coordinator as **one** `DEADLETTER` digest — except one whose
+recipient a successful handoff superseded, which is left for the handoff reroute above instead —
+past 24 h they
 are the quiet drop above instead — ref
 `digest`, text `<n> status reports unread over 6 h:` and one line each (`- <age> ago <from> → <to>
 <TYPE> <ref>: <text>`), oldest first. The digest's `closes` lists every report it hands over, and
