@@ -1612,8 +1612,8 @@ the host re-reads it each minute.
   not already told over 0.1 GB. A tree kept because a live agent holds it, or only because its dead-tree
   dwell has not passed yet, is never in it, and a sweep
   that freed less than 0.1 GB sends no INFO. A broken sweep or retire configuration, a failed
-  cache prune, or an unreadable free-space probe is one BLOCKED tell instead: it has no tree
-  size, so the floor must not silence it. A tree kept because a path inside it cannot be read
+  repo clean or cache prune, or an unreadable free-space probe is one BLOCKED tell instead:
+  it has no tree size, so the floor must not silence it. A tree kept because a path inside it cannot be read
   during the unique-work proof raises one BLOCKED ask instead, naming the path, its owner uid
   when proven and the repo retire hook that can make it removable. Each kept tree or problem is told once
   per path and reason (the full report in `sweep-last.json` and an ask's answer keep them all).
@@ -1643,10 +1643,12 @@ the host re-reads it each minute.
   never a shell, 15-minute process-group limit, capped output. argv[0] must be a path inside
   the checkout that is tracked, unmodified, not ignored and identical to the default branch's
   (`git diff --quiet origin/HEAD`), as must the fleet.toml itself — a working-tree difference
-  is `skipped`, never run — and each repo's exit status and
+  is `skipped`, never run — and each successful repo clean's exit status and
   the signed GB delta on its volume join `clean_report` of
-  `sweep-last.json` as `clean owner/repo: …` lines; the one-line INFO carries the total freed. A failing or hanging command is reported,
-  never retried inside a sweep. In the machine's fleet.toml the key parses but is never run.
+  `sweep-last.json` as `clean owner/repo: …` lines; the one-line INFO carries the total
+  freed. A skipped, failing or hanging command is a kept `clean owner/repo` line there and
+  one deduplicated BLOCKED tell, never retried inside a sweep. In the machine's fleet.toml
+  the key parses but is never run.
 - `[retire] transcripts` (the machine's fleet.toml; `script` shares the table): with `"delete"`
   a due disk sweep also takes dead claude transcript folders — every `projects` dir of the
   default config dir and each claude profile's, and the per-uid scratch root itself; the

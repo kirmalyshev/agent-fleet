@@ -385,7 +385,7 @@ pub(super) struct Sweeps {
     /// The running removal task, at most one.
     job: Job<SweepDone>,
     /// The running repo-clean task, at most one and never inside `job` (#430).
-    clean_job: Job<Option<String>>,
+    clean_job: Job<CleanDone>,
     /// `sweep.requested` ids this process answered, ahead of the hub's state (#226).
     sent: HashSet<String>,
 }
@@ -447,6 +447,15 @@ struct SweepDone {
     /// The asks it answers and their answer: the report and the free space per filesystem.
     asked: Vec<String>,
     answer: String,
+}
+
+/// What a repo-clean task found, applied by the next scan.
+#[derive(Default, Debug)]
+struct CleanDone {
+    /// The full clean report, kept in `sweep-last.json`.
+    report: Option<String>,
+    /// Keys of clean failures whose BLOCKED tells were sent.
+    told: Vec<String>,
 }
 
 impl Sweeps {
@@ -521,8 +530,13 @@ impl Host {
         }
         if let Some(res) = sw.clean_job.take_finished().await {
             match res {
-                Ok(Some(r)) => sw.schedule.note_clean(r, &self.cfg.data_dir),
-                Ok(None) => {}
+                Ok(done) => {
+                    sw.schedule.note_told(&done.told, &self.cfg.data_dir);
+                    sw.told.extend(done.told);
+                    if let Some(r) = done.report {
+                        sw.schedule.note_clean(r, &self.cfg.data_dir)
+                    }
+                }
                 Err(e) => eprintln!("agent-fleet host: repo clean task: {e}"),
             }
         }
@@ -706,15 +720,16 @@ impl Host {
             && sw.schedule.clean_due(home_disk, now, &self.cfg.data_dir);
         if clean && let Some(w) = why {
             let dirs = checkouts.clone();
+            let told = sw.told.clone();
             let host = self.clone();
             sw.clean_job.start(async move {
                 let Some(_busy) = host.busy_guard("repo cleans") else {
                     eprintln!(
                         "agent-fleet host: draining: repo cleans left for the restarted host"
                     );
-                    return None;
+                    return CleanDone::default();
                 };
-                host.run_repo_cleans(dirs, w).await
+                host.run_repo_cleans(dirs, w, told).await
             });
         }
         // SAFETY: getuid only reads the process's real user id.
@@ -1112,13 +1127,14 @@ impl Host {
     }
 
     /// The connected repos' own `[sweep] clean` commands (#430), on their own task so a long
-    /// one never holds the sweep job. Returns the full `disk sweep` report text for
-    /// `sweep-last.json`; `None` when nothing ran.
+    /// one never holds the sweep job. Returns the full report for `sweep-last.json` and the
+    /// failure keys whose tells went out; empty when nothing ran.
     async fn run_repo_cleans(
         &self,
         checkouts: Vec<(String, PathBuf)>,
         why: &'static str,
-    ) -> Option<String> {
+        told: HashSet<String>,
+    ) -> CleanDone {
         let mut rep = crate::sweep::Report::default();
         let mut seen = BTreeSet::new();
         for (repo, dir) in &checkouts {
@@ -1129,19 +1145,28 @@ impl Host {
             match crate::sweep::repo_clean(dir).await {
                 Ok(Some(argv)) => crate::sweep::run_repo_clean(repo, dir, &argv, &mut rep).await,
                 Ok(None) => {}
-                Err(e) => rep.ran.push(format!("{repo}: skipped: {e}")),
+                Err(e) => rep
+                    .kept
+                    .push((format!("clean {repo}"), 0, format!("skipped: {e}"))),
             }
         }
         if rep.empty() {
-            return None;
+            return CleanDone::default();
         }
         let text = rep.text(why);
-        // ponytail: a lost INFO is not retried; the report lands in sweep-last.json anyway.
-        if rep.info_worthy() {
-            self.tell(crate::event::COORDINATOR.into(), "INFO", rep.notice(why))
-                .await;
+        // ponytail: a lost tell is not retried; the report lands in sweep-last.json anyway.
+        let sent = crate::sweep::send_selected(&rep, why, &told, |kind, text| {
+            let host = self;
+            async move {
+                host.tell(crate::event::COORDINATOR.into(), &kind, text)
+                    .await
+            }
+        })
+        .await;
+        CleanDone {
+            report: Some(text),
+            told: sent,
         }
-        Some(text)
     }
 }
 
@@ -1211,6 +1236,67 @@ mod tests {
                 && report.contains("extra")
                 && report.contains("unproven:"),
             "{report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repo_clean_failure_is_told_once_by_the_clean_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        let script = repo.join("clean.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 3\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            repo.join(".agent-fleet/fleet.toml"),
+            "[sweep]\nclean = [\"./clean.sh\"]\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "c"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+
+        let checkouts = vec![("owner/repo".to_string(), repo)];
+        let first = host
+            .run_repo_cleans(checkouts.clone(), "daily", HashSet::new())
+            .await;
+        assert_eq!(first.told.len(), 1, "one failure tell: {first:?}");
+        assert!(
+            first
+                .report
+                .as_deref()
+                .is_some_and(|r| r.contains("clean owner/repo") && r.contains("exit 3")),
+            "{:?}",
+            first.report
+        );
+        let again = host
+            .run_repo_cleans(
+                checkouts,
+                "daily",
+                first.told.iter().cloned().collect::<HashSet<_>>(),
+            )
+            .await;
+        assert!(
+            again.told.is_empty(),
+            "the same failure is not told again: {again:?}"
         );
     }
 

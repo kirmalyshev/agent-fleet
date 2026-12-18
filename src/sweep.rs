@@ -492,18 +492,23 @@ pub fn quiet_keep(why: &str) -> bool {
     why.starts_with("its agent is up or unproven")
         || why.starts_with("down only ")
         || why.starts_with("a live agent uses it too")
-        || why.contains(" is up in it")
+        || why
+            .split("; its work is in ")
+            .next()
+            .unwrap_or(why)
+            .ends_with(" is up in it")
 }
 
 /// Whether a zero-size keep is really a sweep problem rather than a sized tree: a
-/// broken machine or repo sweep configuration, a failed cache prune, or a filesystem
-/// whose free space cannot be read. Size tells nothing about those, so the floor must
-/// not silence them.
+/// broken machine or repo sweep configuration, a failed repo clean or cache prune, or a
+/// filesystem whose free space cannot be read. Size tells nothing about those, so the
+/// floor must not silence them.
 fn problem_keep(path: &str, why: &str) -> bool {
     matches!(
         path,
         "docker" | "uv cache" | "target caches" | "dead worktrees" | "transcripts"
-    ) || why.starts_with("target caches skipped:")
+    ) || path.starts_with("clean ")
+        || why.starts_with("target caches skipped:")
         || why.starts_with("scratch targets skipped:")
         || why == "unproven: free space unreadable"
 }
@@ -544,10 +549,52 @@ pub struct Told {
     pub keys: Vec<String>,
 }
 
+/// The stable reason a kept path's dedupe key names: proof text around it (the patch a
+/// stash wrote, the pid that happened to hold it, one command's stderr tail) is evidence,
+/// not a new episode. The text itself keeps that evidence; only the key drops it.
+fn stable_reason(path: &str, why: &str) -> String {
+    let core = why.split("; its work is in ").next().unwrap_or(why);
+    if core.starts_with("in use by pid ") {
+        return "in use by pid".into();
+    }
+    if core.starts_with("in use; leaked pids ") {
+        return "in use; leaked pids not stopped".into();
+    }
+    if let Some(rest) = core.strip_prefix("pid ")
+        && let Some((pid, rest)) = rest.split_once(' ')
+        && !pid.is_empty()
+        && pid.chars().all(|c| c.is_ascii_digit())
+        && rest.ends_with(" in it is no idle shell")
+    {
+        return format!("pid <pid> {rest}");
+    }
+    for prefix in [
+        "unpushed; PR lookup failed",
+        "unproven: its PRs are unreadable",
+    ] {
+        if core.starts_with(prefix) {
+            return prefix.into();
+        }
+    }
+    if path.starts_with("clean ") && core.starts_with("skipped: modified/untracked: ") {
+        return "skipped: modified/untracked".into();
+    }
+    let command_output = path == "docker"
+        || (path == "uv cache" && core.starts_with("prune "))
+        || (path.starts_with("clean ")
+            && (core.starts_with("exit ") || core.starts_with("killed")));
+    if command_output && let Some((head, _)) = core.split_once(": ") {
+        return head.into();
+    }
+    core.into()
+}
+
+fn kept_key(path: &str, why: &str) -> String {
+    let reason = unreadable_detail(why).map_or_else(|| stable_reason(path, why), str::to_string);
+    format!("kept {path} {reason}")
+}
+
 pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
-    let key = |p: &str, w: &str| {
-        unreadable_detail(w).map_or_else(|| format!("kept {p} {w}"), |d| format!("kept {p} {d}"))
-    };
     let mut out = Told {
         info: Report {
             freed: rep.freed,
@@ -566,7 +613,7 @@ pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
         if quiet_keep(w) || (*b <= KEPT_TELL_FLOOR && !unreadable_keep(w) && !problem) {
             continue;
         }
-        let k = key(p, w);
+        let k = kept_key(p, w);
         if told.contains(&k) || !selected.insert(k.clone()) {
             continue;
         }
@@ -1612,8 +1659,8 @@ async fn run_repo_clean_with(
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
-    let what = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
-        Ok(o) if o.status.success() => "exit 0".to_string(),
+    let (what, failed) = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
+        Ok(o) if o.status.success() => ("exit 0".to_string(), false),
         Ok(o) => {
             let status = o
                 .status
@@ -1628,9 +1675,9 @@ async fn run_repo_clean_with(
                 .chars()
                 .take(CLEAN_TAIL)
                 .collect::<String>();
-            format!("{status}: {tail}")
+            (format!("{status}: {tail}"), true)
         }
-        Err(e) => format!("{e:#}"),
+        Err(e) => (format!("{e:#}"), true),
     };
     let (freed, delta) = match before.and_then(|b| free(dir).ok().map(|a| a - b)) {
         Some(d) if d >= 0.0 => ((d * 1e9) as u64, format!("freed {d:.1} GB")),
@@ -1638,7 +1685,12 @@ async fn run_repo_clean_with(
         None => (0, "delta unproven".to_string()),
     };
     rep.freed += freed;
-    rep.ran.push(format!("{repo}: {what}, {delta}"));
+    if failed {
+        rep.kept
+            .push((format!("clean {repo}"), 0, format!("{what}, {delta}")));
+    } else {
+        rep.ran.push(format!("{repo}: {what}, {delta}"));
+    }
 }
 
 async fn uv_prune(rep: &mut Report) {
@@ -2714,6 +2766,92 @@ mod tests {
         let marked: HashSet<String> = told.asks.iter().map(|(k, _)| k.clone()).collect();
         let again = select_told(&rep, &marked);
         assert!(again.asks.is_empty(), "the same failure is not repeated");
+    }
+
+    #[test]
+    fn a_repo_clean_failure_is_one_block_despite_the_size_floor() {
+        let rep = keptrep(&[(
+            "clean owner/repo",
+            0,
+            "exit 3: fixture failed, delta unproven",
+        )]);
+        let told = select_told(&rep, &HashSet::new());
+        assert_eq!(
+            told.asks.len(),
+            1,
+            "a clean the sweep cannot run is operational news: {told:?}"
+        );
+        assert!(told.asks[0].1.contains("clean owner/repo"));
+    }
+
+    #[test]
+    fn a_holder_key_does_not_change_with_only_the_holder_pid() {
+        let key = |why: &str| {
+            let rep = keptrep(&[("/t/held", KEPT_TELL_FLOOR + 1, why)]);
+            select_told(&rep, &HashSet::new()).keys[0].clone()
+        };
+        assert_eq!(
+            key("pid 42 (zsh) in it is no idle shell"),
+            key("pid 43 (zsh) in it is no idle shell"),
+            "the same shell episode is one key"
+        );
+        assert_ne!(
+            key("pid 42 (zsh) in it is no idle shell"),
+            key("pid 42 (cargo) in it is no idle shell"),
+            "a different holder kind is a different reason"
+        );
+        assert_eq!(
+            key("in use by pid 42 43"),
+            key("in use by pid 44"),
+            "retire's pid list is evidence, not the episode"
+        );
+        assert_eq!(
+            key("in use; leaked pids [42] not stopped (host log says why)"),
+            key("in use; leaked pids [43, 44] not stopped (host log says why)"),
+            "a leaked-holder episode does not rekey as pids come and go"
+        );
+        assert_eq!(
+            key("unpushed; PR lookup failed: gh: one network error"),
+            key("unpushed; PR lookup failed: gh: another network error"),
+            "one unproven-PR episode does not rekey on network noise"
+        );
+        assert_eq!(
+            key("unproven: its PRs are unreadable: gh: one network error"),
+            key("unproven: its PRs are unreadable: gh: another network error"),
+            "one PR-read failure does not rekey on network noise"
+        );
+    }
+
+    #[test]
+    fn a_problem_key_does_not_change_with_only_stderr_noise() {
+        let key = |why: &str| {
+            let rep = keptrep(&[("docker", 0, why)]);
+            select_told(&rep, &HashSet::new()).asks[0].0.clone()
+        };
+        assert_eq!(
+            key("container prune failed: first stderr"),
+            key("container prune failed: second stderr"),
+            "the same prune failure is one key"
+        );
+        let clean_key = |why: &str| {
+            let rep = keptrep(&[("clean owner/repo", 0, why)]);
+            select_told(&rep, &HashSet::new()).asks[0].0.clone()
+        };
+        assert_eq!(
+            clean_key("exit 3: first stderr, delta unproven"),
+            clean_key("exit 3: second stderr, delta unproven"),
+            "the same clean failure is one key"
+        );
+        assert_ne!(
+            clean_key("exit 3: stderr, delta unproven"),
+            clean_key("exit 4: stderr, delta unproven"),
+            "a different exit is a different reason"
+        );
+        assert_eq!(
+            clean_key("skipped: modified/untracked: clean.sh"),
+            clean_key("skipped: modified/untracked: clean.sh, .agent-fleet/fleet.toml"),
+            "the files proving one uncommitted-edit skip are evidence"
+        );
     }
 
     #[test]
@@ -4445,14 +4583,18 @@ mod tests {
             free,
         )
         .await;
+        assert_eq!(rep.kept.len(), 3, "failures are sweep problems: {rep:?}");
         assert!(
-            rep.ran[0].contains("exit 3") && rep.ran[0].contains("why"),
+            rep.kept[0].0 == "clean owner/repo"
+                && rep.kept[0].2.contains("exit 3")
+                && rep.kept[0].2.contains("why"),
             "{rep:?}"
         );
-        assert!(rep.ran[1].contains("timed out"), "{rep:?}");
+        assert!(rep.kept[1].2.contains("timed out"), "{rep:?}");
         // The stderr tail is what a report line may carry — capped, not the whole stream.
         assert!(
-            rep.ran[2].contains("exit 3") && !rep.ran[2].contains(&"x".repeat(CLEAN_TAIL + 1)),
+            rep.kept[2].2.contains("exit 3")
+                && !rep.kept[2].2.contains(&"x".repeat(CLEAN_TAIL + 1)),
             "{rep:?}"
         );
     }

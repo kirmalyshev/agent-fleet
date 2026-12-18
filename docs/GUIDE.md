@@ -213,8 +213,8 @@ A connected repository can also hand the host its own cleanup: `[sweep] clean = 
 machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is skipped). On a
 disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
-`sweep-last.json`; the one-line notice carries the total freed. A failing or hanging command is
-reported, not retried.
+`sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
+command is one deduplicated BLOCKED tell, not retried inside the sweep.
 
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
@@ -227,8 +227,8 @@ longer blocks a retire of the path. Every removal and every kept tree — with t
 a line in `sweep-last.json`. The sweep's INFO is one line: the GB freed plus at most the
 three largest kept items not already told over 0.1 GB, and it is sent only when the sweep freed at least 0.1 GB.
 A tree kept because a live agent holds it, or only because its dead-tree dwell has not
-passed yet, is never in it. A broken sweep configuration or
-failed cache prune is one BLOCKED tell, once; an unreadable path inside a tree instead raises
+passed yet, is never in it. A broken sweep configuration, a failed repo clean or cache prune
+is one BLOCKED tell, once; an unreadable path inside a tree instead raises
 one ask naming the path, its owner uid when proven and the repo retire hook that can make it removable.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
