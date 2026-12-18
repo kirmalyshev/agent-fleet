@@ -1608,11 +1608,14 @@ the host re-reads it each minute.
   <after> GB (+<gain>)` line per filesystem the fleet writes to. Every removal is proved either
   way; the interval's cost is the walks and one GitHub lookup per proved detached tree no remote
   branch holds. A recipient's INFO tell is one line: `freed X GB` plus at most the three largest kept items
-  not already told over 0.1 GB. A tree kept because a live agent holds it is never in it, and a sweep
-  that freed less than 0.1 GB sends no INFO. A tree kept because a path cannot be read raises
-  one BLOCKED ask instead, naming the path, its owner uid and the repo retire hook that can
-  make it removable. Each kept tree is told once per path and reason (the full report in
-  `sweep-last.json` and an ask's answer keep them all).
+  not already told over 0.1 GB. A tree kept because a live agent holds it, or only because its dead-tree
+  dwell has not passed yet, is never in it, and a sweep
+  that freed less than 0.1 GB sends no INFO. A broken sweep or retire configuration, a failed
+  cache prune, or an unreadable free-space probe is one BLOCKED tell instead: it has no tree
+  size, so the floor must not silence it. A tree kept because a path inside it cannot be read
+  during the unique-work proof raises one BLOCKED ask instead, naming the path, its owner uid
+  when proven and the repo retire hook that can make it removable. Each kept tree or problem is told once
+  per path and reason (the full report in `sweep-last.json` and an ask's answer keep them all).
 - Every filesystem the fleet writes to (#515): beside the host's own disk figure, each scan
   reads the free space of home, the cache root, the temp dir, `/tmp`, `/var/tmp`, the data
   dir, the connected checkouts and herdr's worktree dir, once per device. One under the

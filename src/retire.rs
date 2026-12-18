@@ -283,7 +283,7 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
                     String::new()
                 }
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|_| " (owner unproven)".to_string());
         format!("unproven: unreadable {}{owner}: {e}", p.display())
     };
     let at = [

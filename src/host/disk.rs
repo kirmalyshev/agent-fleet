@@ -377,7 +377,8 @@ pub(super) async fn dust_breakdown(
 pub(super) struct Sweeps {
     attr: crate::sweep::Attribution,
     schedule: crate::sweep::Schedule,
-    /// Kept trees already told to a lead, so a dirty one is not told every scan.
+    /// Kept trees and sweep problems already told, so one is not told every scan
+    /// or again after a host restart.
     told: HashSet<String>,
     /// `attr` changed and is not saved yet.
     dirty: bool,
@@ -426,6 +427,12 @@ struct SweepJob {
     free_before: Vec<(PathBuf, u64, u64)>,
 }
 
+/// Persist a sent key once and suppress it for the rest of this sweep run too.
+fn remember_told(sent: Vec<String>, done: &mut SweepDone, run_told: &mut HashSet<String>) {
+    done.told.extend(sent.iter().cloned());
+    run_told.extend(sent);
+}
+
 /// What a sweep task found, applied by the next scan.
 #[derive(Default)]
 struct SweepDone {
@@ -442,10 +449,12 @@ struct SweepDone {
 
 impl Sweeps {
     pub(super) fn load(dir: &Path) -> Self {
+        let schedule = crate::sweep::Schedule::load(dir);
+        let told = schedule.told().iter().cloned().collect();
         Self {
             attr: crate::sweep::load(dir),
-            schedule: crate::sweep::Schedule::load(dir),
-            told: HashSet::new(),
+            schedule,
+            told,
             dirty: false,
             job: Job::default(),
             clean_job: Job::default(),
@@ -455,6 +464,7 @@ impl Sweeps {
 
     /// Drop what a reap took from the attribution and remember what was told.
     fn apply(&mut self, done: SweepDone, dir: &Path) {
+        self.schedule.note_told(&done.told, dir);
         self.told.extend(done.told);
         if let Some(r) = done.report {
             self.schedule.note(r, dir);
@@ -812,6 +822,11 @@ impl Host {
         let cache = crate::cache::root();
         let probe: crate::sweep::Prober = crate::sweep::real_probe;
         let mut done = SweepDone::default();
+        // A tree can surface in more than one part of one sweep — first as a retired
+        // agent's attributed extra, then among the orphans or dead worktrees. What this
+        // run already told suppresses the second tell at once, not only from the next
+        // sweep on (#456).
+        let mut run_told = job.told.clone();
         for agent in &job.gone {
             // Its attributed extra trees retire under its own tree's guards (#442), its
             // cargo target as before; both land in the one report.
@@ -827,61 +842,17 @@ impl Host {
                 agent.clone(),
                 rep.kept.iter().map(|(p, ..)| p.clone()).collect(),
             ));
-            let key = |p: &str, w: &str| format!("kept {p} {w}");
-            let fresh: Vec<_> = rep
-                .kept
-                .iter()
-                .filter(|(p, _, w)| !crate::sweep::quiet_keep(w) && !job.told.contains(&key(p, w)))
-                .collect();
-            let news = !fresh.is_empty() || !rep.removed.is_empty();
-            if !fresh.is_empty() {
-                let mut lines = Vec::new();
-                let mut keys = Vec::new();
-                for (p, _, w) in &fresh {
-                    if crate::sweep::unreadable_keep(w) {
-                        // The action that can work is the repo's hook or its owner, never
-                        // the same failing remove again (#456): one ask per tree.
-                        if self
-                            .tell(
-                                job.leads[agent].clone(),
-                                "BLOCKED",
-                                crate::sweep::unreadable_ask(p, w),
-                            )
-                            .await
-                        {
-                            done.told.push(key(p, w));
-                        }
-                        continue;
-                    }
-                    let dir = PathBuf::from(p);
-                    let b = tokio::task::spawn_blocking(move || crate::tmpdir::size(&dir))
-                        .await
-                        .unwrap_or(0);
-                    lines.push(format!(
-                        "{agent} left {p} ({:.1} GB): {w}; not removed",
-                        b as f64 / 1e9
-                    ));
-                    keys.push(key(p, w));
-                }
-                // Marked told only once sent: a lost tell is tried again next scan.
-                if !lines.is_empty()
-                    && self
-                        .tell(job.leads[agent].clone(), "BLOCKED", lines.join("\n"))
-                        .await
-                {
-                    done.told.extend(keys);
-                }
-            }
-            if news && rep.info_worthy() {
-                // ponytail: a lost INFO is not retried; the removal is in the host log.
-                // The agent's own lead hears of its sweep, the coordinator only without one (#456).
-                self.tell(
-                    job.leads[agent].clone(),
-                    "INFO",
-                    rep.notice(&format!("{agent} retired")),
-                )
-                .await;
-            }
+            let why_retired = format!("{agent} retired");
+            let to = job.leads[agent].clone();
+            // ponytail: a lost INFO is not retried; the removal is in the host log.
+            // The agent's own lead hears of its sweep, the coordinator only without one (#456).
+            let sent = crate::sweep::send_selected(&rep, &why_retired, &run_told, |kind, text| {
+                let host = self;
+                let to = to.clone();
+                async move { host.tell(to, &kind, text).await }
+            })
+            .await;
+            remember_told(sent, &mut done, &mut run_told);
         }
         if let Some(why) = job.why {
             let mut trees = Vec::new();
@@ -1018,18 +989,17 @@ impl Host {
                         let mut by_lead = BTreeMap::new();
                         self.retire_dead(&mut by_lead, &made, after, floor, &crate::retire::gh_prs)
                             .await;
-                        let split = split_dead(by_lead, &job.told);
-                        rep.absorb(split.own.full);
+                        let split = split_dead(by_lead);
+                        rep.absorb(split.own);
                         // Every lead's full lines stay in the stored report, though only
                         // the coordinator's share shapes the coordinator's own notice.
                         dead_lead_full = split.lead_full;
-                        done.told.extend(
-                            tell_leads(split.leads, why, |l, k, t| {
-                                let host = self;
-                                async move { host.tell(l, &k, t).await }
-                            })
-                            .await,
-                        );
+                        let sent = tell_leads(split.leads, why, &run_told, |l, k, t| {
+                            let host = self;
+                            async move { host.tell(l, &k, t).await }
+                        })
+                        .await;
+                        remember_told(sent, &mut done, &mut run_told);
                     }
                     Err(e) => rep.kept.push((
                         "dead worktrees".into(),
@@ -1092,35 +1062,27 @@ impl Host {
                         .collect();
                     let day = Utc::now().format("%Y-%m-%d");
                     let key = format!("floor card {day} {}", roots.join(" "));
-                    if !job.told.contains(&key)
+                    if !run_told.contains(&key)
                         && self
                             .tell(crate::event::COORDINATOR.into(), "BLOCKED", card)
                             .await
                     {
-                        done.told.push(key);
+                        remember_told(vec![key], &mut done, &mut run_told);
                     }
                 }
             }
             let mut full = rep.clone();
             full.absorb(dead_lead_full);
             done.report = Some(full.text(why));
-            let t = crate::sweep::select_told(&rep, &job.told);
-            for (key, ask) in t.asks {
-                if self
-                    .tell(crate::event::COORDINATOR.into(), "BLOCKED", ask)
-                    .await
-                {
-                    done.told.push(key);
+            let sent = crate::sweep::send_selected(&rep, why, &run_told, |kind, text| {
+                let host = self;
+                async move {
+                    host.tell(crate::event::COORDINATOR.into(), &kind, text)
+                        .await
                 }
-            }
-            if !t.info.empty()
-                && t.info.info_worthy()
-                && self
-                    .tell(crate::event::COORDINATOR.into(), "INFO", t.info.notice(why))
-                    .await
-            {
-                done.told.extend(t.keys);
-            }
+            })
+            .await;
+            remember_told(sent, &mut done, &mut run_told);
         }
         if !job.asked.is_empty() {
             let after = crate::sweep::free_by_fs(&job.roots, self.fs);
@@ -1173,6 +1135,25 @@ impl Host {
 mod tests {
     use super::*;
     use crate::host::tests::{fake_host_cfg, host_on_fake, repo_tree};
+
+    #[test]
+    fn a_told_key_is_remembered_across_a_host_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sw = Sweeps::load(dir.path());
+        sw.apply(
+            SweepDone {
+                told: vec!["kept /t/a dirty".to_string()],
+                ..SweepDone::default()
+            },
+            dir.path(),
+        );
+        assert!(sw.told.contains("kept /t/a dirty"));
+        let sw = Sweeps::load(dir.path());
+        assert!(
+            sw.told.contains("kept /t/a dirty"),
+            "the restarted host does not tell it again"
+        );
+    }
 
     #[test]
     fn the_breakdown_opens_only_worktrees_and_declared_caches() {
