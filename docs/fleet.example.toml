@@ -117,8 +117,12 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               own quota account still has quota on this host
 #   handoff_min minutes a spawned agent has to reach `working` before its lead is told (default 5)
 #   review      a reviewer profile spawned at the agent's READY, only for a program that cannot
-#               run review subagents (devin, codex): it opens in the author's own worktree on the
-#               author's host, never a new one. A claude author reviews with its own subagents
+#               run review subagents (devin, codex): it borrows the author's tree while that
+#               tree's HEAD is the PR's head commit, and otherwise gets a light detached
+#               worktree at the PR head where the ready hook does not run. A claude author
+#               reviews with its own subagents
+#   review_ready  on a reviewer profile, default false: true runs the repository's ready hook
+#               in the reviewer's light tree, for a review that must build or run the gates
 #   host        pin this profile to one host; strict unless an explicit --host overrides it.
 #               A handoff keeps the old worktree, so a profile pinned elsewhere cannot take it
 #   browser     default true: the agent keeps its browser tools (Claude in Chrome, browser MCP

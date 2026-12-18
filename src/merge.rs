@@ -2938,7 +2938,9 @@ kind = \"devin\"
     /// #569: a worker with no tree of its own gets no reviewer (`review::want`), so the gate
     /// says so at once.
     #[tokio::test]
-    async fn a_fresh_ready_from_a_worker_with_no_tree_merges_with_the_missing_note() {
+    /// #713: the light form is the universal fallback, so a worker whose tree is unknown no
+    /// longer makes the review impossible — it is owed like any other, and the gate waits.
+    async fn a_fresh_ready_from_a_worker_with_no_tree_waits_for_the_light_reviewer() {
         let (f, mut state) = worker_ready_state(
             "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
         );
@@ -2948,11 +2950,10 @@ kind = \"devin\"
             }
         }
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
-        assert!(r.is_ok(), "{r:?}");
+        assert!(r.is_err(), "{r:?}");
         assert!(
-            said.iter()
-                .any(|l| l.contains("review missing") && l.contains("no worktree of its own")),
-            "{said:?}"
+            format!("{said:?}{r:?}").contains("review at"),
+            "{said:?} {r:?}"
         );
     }
 

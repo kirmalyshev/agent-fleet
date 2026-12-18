@@ -397,6 +397,26 @@ impl State {
                     ));
                 }
             }
+            Known::MsgSent(d)
+                if e.actor.kind == ActorKind::Agent
+                    && d.kind.eq_ignore_ascii_case("BLOCKED")
+                    && d.text.starts_with("HEAD is ")
+                    && d.text.contains("not reviewed") =>
+            {
+                // The GENERIC brief's mismatch stop (#713): `HEAD is <x>, not <sha8>: not
+                // reviewed` keyed at the PR. Whether the writer is the attempt's reviewer is
+                // the lifecycle's judgment, not the reducer's.
+                if let Some((slug, pr)) = crate::state::pr_of(&d.reference, &d.text) {
+                    let key = Self::verdict_key(&slug, pr);
+                    one.push((
+                        key,
+                        PrEvent::ReviewerMismatch {
+                            by: e.actor.id.clone(),
+                            at: ts,
+                        },
+                    ));
+                }
+            }
             Known::SpawnRequested(d) => {
                 if e.actor.id.starts_with("host:")
                     && let Some((worker, slug, pr, sha)) = crate::state::made_parts(&d.why)
@@ -2762,6 +2782,49 @@ mod tests {
             .into_event(),
         );
         (s, reviewer, task)
+    }
+
+    /// #713: the GENERIC brief's mismatch stop — `HEAD is <x>, not <sha8>: not reviewed` as a
+    /// BLOCKED keyed at the PR — folds the running review back to due once, so the host can
+    /// start the light-form retry without waiting for a lead.
+    #[test]
+    fn a_reviewers_head_mismatch_report_re_dues_the_review_once() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _) = running_review();
+        let blocked = |by: &str, reference: &str, text: &str| {
+            from(
+                by,
+                Known::MsgSent(crate::event::MsgSent {
+                    to: "agent:h/s/lead".into(),
+                    kind: "BLOCKED".into(),
+                    reference: reference.into(),
+                    text: text.into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .into_event()
+        };
+        let mismatch = "HEAD is aaaa1111aaaa1111, not 01234567: not reviewed";
+        // A plain blocker, the same text from somebody else, and the same shape keyed
+        // elsewhere are not the reviewer's mismatch report.
+        s.apply(&blocked(&reviewer, "o/r#7", "the gates do not pass"));
+        s.apply(&blocked("agent:h/s/dv-7", "o/r#7", mismatch));
+        s.apply(&blocked(&reviewer, "o/r#99", mismatch));
+        assert!(
+            matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                ReviewState::Running { .. }
+            ),
+            "none of those re-asked: {:?}",
+            s.open_pr("o/r", 7).unwrap().review
+        );
+        s.apply(&blocked(&reviewer, "o/r#7", mismatch));
+        assert!(
+            matches!(s.open_pr("o/r", 7).unwrap().review, ReviewState::Due { .. }),
+            "the attempt failed rather than finished: {:?}",
+            s.open_pr("o/r", 7).unwrap().review
+        );
     }
 
     #[test]

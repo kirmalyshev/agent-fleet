@@ -5976,6 +5976,13 @@
               "$ref": "#/$defs/ReviewState",
               "default": "not-required"
             },
+            "review_mismatches": {
+              "description": "The shas whose review attempt already failed once on a borrowed tree's HEAD mismatch\nand was re-asked in the light form (#713): the retry is once per sha, and forced light.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "review_posts": {
               "description": "Current-attempt review posts whose spawn evidence may fold before or after them. A fresh\nREADY drops the prior attempt's posts; promotion compares writer, sha and attempt time.",
               "items": {

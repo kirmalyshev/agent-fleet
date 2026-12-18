@@ -64,6 +64,10 @@ pub struct OpenPr {
     /// erase the fact that the reviewer of a finished attempt recorded its review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recorded_reviews: Vec<ReviewPost>,
+    /// The shas whose review attempt already failed once on a borrowed tree's HEAD mismatch
+    /// and was re-asked in the light form (#713): the retry is once per sha, and forced light.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_mismatches: Vec<String>,
     #[serde(default)]
     pub verdict: VerdictState,
     #[serde(default)]
@@ -385,6 +389,12 @@ pub enum PrEvent {
         sha: String,
         commit: Option<String>,
         skip_review: Option<String>,
+        at: DateTime<Utc>,
+    },
+    /// A borrowed-tree reviewer stopped on a HEAD mismatch: the attempt failed, and once per
+    /// sha the lifecycle owes a new attempt in the light form (#713).
+    ReviewerMismatch {
+        by: String,
         at: DateTime<Utc>,
     },
     ReviewerTaskClosed {
@@ -984,6 +994,37 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 at: *at,
             });
         }
+        PrEvent::ReviewerMismatch { by, at } => {
+            // The reviewer of a borrowed-tree attempt stopped rather than reviewing the wrong
+            // commit: the attempt failed, it did not finish. Once per sha the review is due
+            // again — the host's re-ask is forced into the light form, so a mismatching retry
+            // cannot re-arm this and a light-form stopper stays a lead's problem (#713).
+            let current = match &open.review {
+                ReviewState::Requested {
+                    sha,
+                    worker,
+                    reviewer,
+                    ..
+                }
+                | ReviewState::Running {
+                    sha,
+                    worker,
+                    reviewer,
+                    ..
+                } if reviewer == by => Some((sha.clone(), worker.clone())),
+                _ => None,
+            };
+            if let Some((sha, worker)) = current
+                && !open.review_mismatches.iter().any(|s| same_sha(s, &sha))
+            {
+                open.review_mismatches.push(sha.clone());
+                open.review = ReviewState::Due {
+                    sha,
+                    worker,
+                    since: *at,
+                };
+            }
+        }
         PrEvent::ReviewerTaskClosed { task, at } => {
             let (sha, why) = match &open.review {
                 ReviewState::Requested {
@@ -1206,6 +1247,61 @@ mod tests {
         ] {
             assert_eq!(next("o/r#7", &s, &e), ended);
         }
+    }
+
+    /// #713: a borrowed-tree reviewer that stops on a HEAD mismatch failed its attempt rather
+    /// than finishing it. The review is due again once per sha — the host forces the retry
+    /// into the light form — and a second mismatch stays a lead's problem.
+    #[test]
+    fn a_head_mismatch_re_asks_the_review_once() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        let spawn = |id: &str, name: &str, seconds: i64| PrEvent::ReviewerSpawn {
+            id: id.into(),
+            worker: "agent:h/s/dv".into(),
+            sha: SHA.into(),
+            task: format!("task:r/{name}"),
+            reviewer: format!("agent:h/s/{name}"),
+            at: at(seconds),
+        };
+        let result = |id: &str, seconds: i64| PrEvent::ReviewerSpawnResult {
+            spawn: id.into(),
+            ok: true,
+            error: None,
+            at: at(seconds),
+        };
+        let mismatch = |name: &str, seconds: i64| PrEvent::ReviewerMismatch {
+            by: format!("agent:h/s/{name}"),
+            at: at(seconds),
+        };
+        s = next("o/r#7", &s, &spawn("sp1", "rv7-01234567", 10));
+        s = next("o/r#7", &s, &result("sp1", 15));
+        // Somebody else's mismatch-shaped report is not the reviewer's.
+        s = next("o/r#7", &s, &mismatch("someone", 18));
+        s = next("o/r#7", &s, &mismatch("rv7-01234567", 20));
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Due { ref sha, .. } if sha == SHA),
+            "the failed attempt is owed again: {:?}",
+            open.review
+        );
+        assert_eq!(open.review_mismatches.len(), 1);
+        // The retry is a new attempt like any other.
+        s = next("o/r#7", &s, &spawn("sp2", "rv7-01234567-r2", 30));
+        s = next("o/r#7", &s, &result("sp2", 35));
+        // Once per sha: a second mismatch does not re-arm it.
+        s = next("o/r#7", &s, &mismatch("rv7-01234567-r2", 40));
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Running { .. }),
+            "no third attempt: {:?}",
+            open.review
+        );
+        assert_eq!(open.review_mismatches.len(), 1);
     }
 
     /// #627: the live head moves past the last READY tell (a lead's own commit), and the
