@@ -1552,7 +1552,7 @@ async fn write_reject(
     let outcome = host.publish_outcome(answer).await;
     let mv = match outcome {
         crate::host::PublishOutcome::Written => RejectMove::Written { event },
-        crate::host::PublishOutcome::Unwritten => RejectMove::Unwritten { event },
+        crate::host::PublishOutcome::Unwritten(_) => RejectMove::Unwritten { event },
         crate::host::PublishOutcome::Refused(why) => RejectMove::Refused { event, why },
     };
     if ring {
