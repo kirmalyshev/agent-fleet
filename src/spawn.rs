@@ -476,6 +476,7 @@ pub(crate) async fn run_retire<'a>(
         reviewer,
         transcripts,
         protect,
+        agent: Some(agent),
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),

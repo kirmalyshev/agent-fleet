@@ -95,7 +95,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // The caller's worktree is the one the fleet assigned at spawn (`spawn.result`), or, for
     // a hand-started agent, where its host first saw it; never its pane's live cwd, which
     // follows a `cd`; and never a main checkout. No record fails closed.
-    let homes = match (&state, ctx.me().await) {
+    let (homes, led) = match (&state, ctx.me().await) {
         (Some(s), Ok(a)) => {
             let here: Vec<_> = s
                 .worktrees
@@ -191,7 +191,15 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     h.held.clear();
                 }
             }
-            h
+            // The agents the caller leads: their fleet scratch is a test daemon's
+            // throwaway ground too (#891), a retired one's included.
+            let led: Vec<String> = s
+                .roles
+                .iter()
+                .filter(|(_, r)| r.lead.as_deref() == Some(a.id.as_str()))
+                .map(|(x, _)| x.clone())
+                .collect();
+            (h, led)
         }
         _ => Default::default(),
     };
@@ -203,6 +211,10 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let mut grounds = kill::temp_roots();
     grounds.extend(homes.mine.iter().cloned());
     grounds.extend(homes.held.iter().cloned());
+    grounds.extend(kill::scratch_grounds(
+        tmpdir::cache_base().as_deref(),
+        led.iter().map(String::as_str),
+    ));
     let is_test: std::collections::HashMap<u32, bool> = pids
         .iter()
         .map(|&pid| {

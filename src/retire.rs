@@ -799,6 +799,9 @@ pub struct Plan<'a> {
     /// Keeps or other outside proof a process stop must honor. `None` disables the stop:
     /// use it only where no stop may happen.
     pub protect: Option<Box<crate::scan::Protect<'a>>>,
+    /// The agent being retired: a test daemon whose data dir is in its fleet scratch
+    /// (`kill::scratch_grounds`) is its own leak, as one in the tree is (#891).
+    pub agent: Option<&'a str>,
 }
 
 /// No PR is known merged: unpushed commits keep an extra tree.
@@ -936,6 +939,7 @@ pub async fn sweep(
         reviewer: false,
         transcripts: &[],
         protect: None,
+        agent: Some(agent),
     };
     let mut clean = Clean::default();
     for x in &found {
@@ -1294,7 +1298,7 @@ pub async fn finish(
             // foreign and still refuses the retire (#840).
             let them: Vec<crate::scan::Leftover> = own
                 .into_iter()
-                .chain(test_daemons(&procs, wt, &me))
+                .chain(test_daemons(&procs, wt, &me, plan.agent))
                 .collect();
             if !them.is_empty() {
                 match crate::scan::stop_guarded(&them, wt, crate::scan::GRACE, protect).await {
@@ -1375,12 +1379,18 @@ fn test_daemons(
     procs: &crate::scan::Procs,
     dir: &str,
     me: &std::collections::HashSet<u32>,
+    agent: Option<&str>,
 ) -> Vec<crate::scan::Leftover> {
     let Some(registered) = crate::client::Paths::instance_dirs() else {
         return Vec::new();
     };
     let mut grounds = crate::kill::temp_roots();
     grounds.push(crate::scan::real(dir));
+    // `cache_base`, not `base`: the agent's real scratch, also under `cfg(test)`.
+    grounds.extend(crate::kill::scratch_grounds(
+        crate::tmpdir::cache_base().as_deref(),
+        agent,
+    ));
     test_daemons_in(
         procs,
         dir,
@@ -1979,6 +1989,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         reviewer: crate::review::made(sp),
         transcripts: &transcripts,
         protect: Some(protect_for(h.state, h.host, Some(&sp.request.agent))),
+        agent: Some(&sp.request.agent),
     };
     // Locked, then read, all BEFORE the pane closes: a refusal leaves the agent up and starts no
     // host retire; the host's retire of the close that does follow waits on these locks and finds
@@ -2590,6 +2601,7 @@ async fn try_path(
         reviewer,
         transcripts: &transcripts,
         protect: Some(protect_for(h.state, h.host, retiring)),
+        agent: retiring,
     };
     let (outcome, clean) = match up {
         None => guarded(&plan, &wt, h.decide, WAIT).await?,
@@ -2923,6 +2935,7 @@ mod tests {
                 reviewer: false,
                 transcripts: &[],
                 protect: Some(Box::new(|_: &crate::scan::Procs, _: u32| false)),
+                agent: None,
             }
         }
         pub(super) fn wt(&self) -> &str {
@@ -3871,6 +3884,48 @@ mod tests {
         let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &env);
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
         assert_eq!(pids, [40, 47, 49, 62]);
+    }
+
+    /// #891: a test hub whose data dir is in the retired agent's own fleet scratch is the
+    /// retire's to stop; the same hub in another agent's scratch is not.
+    #[test]
+    fn a_test_hub_in_the_retired_agents_scratch_is_stopped_and_in_anothers_refused() {
+        let hub = |pid: u32| crate::scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 0,
+            name: "agent-fleet".into(),
+            cwd: Some("/wt".into()),
+            deleted: false,
+            args: Some(
+                "t-base/debug/agent-fleet --instance bench hub --listen 127.0.0.1:7715".into(),
+            ),
+            started: Some(chrono::Utc::now()),
+            pgid: Some(pid),
+            sid: None,
+            zombie: false,
+            service: None,
+        };
+        let procs = crate::scan::Procs([(40, hub(40)), (41, hub(41))].into());
+        let base = "/cache/agent-fleet/tmp";
+        let env = |pid: u32, k: &str| match (pid, k) {
+            (40, "AGENT_FLEET_HOME" | "HOME") => Some(format!("{base}/s/me/h1")),
+            (41, "AGENT_FLEET_HOME" | "HOME") => Some(format!("{base}/s/other/h1")),
+            _ => None,
+        };
+        let registered = vec![("default".to_string(), "/data/agent-fleet".to_string())];
+        let mut grounds = vec!["/wt".to_string()];
+        grounds.extend(crate::kill::scratch_grounds(
+            Some(Path::new(base)),
+            Some("agent:h/s/me"),
+        ));
+        let me = std::collections::HashSet::new();
+        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &env);
+        let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
+        assert_eq!(pids, [40]);
+        // With no agent named, its scratch is no ground: refused too.
+        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &["/wt".into()], &env);
+        assert!(daemons.is_empty());
     }
 
     const FLEET_TOML: &str = r#"

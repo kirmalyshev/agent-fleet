@@ -1200,6 +1200,7 @@ impl Host {
             reviewer,
             transcripts: &transcripts,
             protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),
+            agent: (!agent.is_empty()).then_some(agent.as_str()),
         };
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, Some(crate::retire::Decide::Stash)) {
