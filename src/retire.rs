@@ -3544,7 +3544,7 @@ mod tests {
                 Some(at),
             );
         assert!(crate::review::borrowed(&s, &reviewer));
-        s.spawns.insert("rv".into(), reviewer);
+        s.spawns.insert("rv".into(), reviewer.clone());
         add_up(&mut s, rv, f.wt());
         s.agents.get_mut(rv).unwrap().pane = Some("pr".into());
 
@@ -3565,6 +3565,15 @@ mod tests {
         );
         assert!(f.wt.exists());
         assert!(calls.lock().unwrap().is_empty(), "nothing closes");
+
+        let d = run_here(&here_with(&f, &s, &reviewer, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(
+            d.text.contains("reviewed in its author's tree"),
+            "the borrowing retire is only the pane close: {}",
+            d.text
+        );
+        assert!(f.wt.exists(), "the author's tree stays");
 
         s.agents.remove(rv);
         s.agents.insert_away(rv.into(), chrono::Utc::now());

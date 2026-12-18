@@ -189,7 +189,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<Ret
 }
 
 /// Why an open request must not run any more: the agent it was asked of is not the one there
-/// now, or an idle rule's agent got work since.
+/// now, or a rule's agent got work since.
 pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Option<String> {
     let agent = &r.request.agent;
     let up = state.agents.get(agent);
@@ -199,6 +199,7 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
         ));
     }
     let idle_rule = r.request.rule.as_deref() == Some(crate::idle::AUTO_RETIRE_RULE);
+    let review_rule = r.request.rule.as_deref() == Some(crate::review::RECORDED_RETIRE_RULE);
     // Judged over the whole idle stretch the rule relied on, not from `r.since`: work can
     // arrive between the decision and the request.
     let new_work = up.is_some_and(|a| {
@@ -213,7 +214,16 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
                     && t.assigned_at().is_some_and(|at| at > stretch)
             })
     });
-    (idle_rule && new_work).then(|| format!("{agent} has new work since it was idle"))
+    if idle_rule && new_work {
+        return Some(format!("{agent} has new work since it was idle"));
+    }
+    // The review rule's decision point is the request itself: a reviewer working since is not
+    // the idle pane the host chose to retire.
+    let review_new_work = up.is_some_and(|a| {
+        a.state == crate::event::AgentState::Working || a.worked.is_some_and(|t| t > r.since)
+    });
+    (review_rule && review_new_work)
+        .then(|| format!("{agent} has new work since its review was recorded"))
 }
 
 /// Why the run of `id` must not close anything any more.
@@ -830,6 +840,12 @@ mod tests {
             .is_some()
         );
         assert!(stale(&s, &asked(None, Some("up-1"))).is_none());
+        s.agents.get_mut(id).unwrap().worked = None;
+        // The review rule is stale on work since its own ask too (#712).
+        let review = Some(crate::review::RECORDED_RETIRE_RULE);
+        assert!(stale(&s, &asked(review, Some("up-1"))).is_none());
+        s.agents.get_mut(id).unwrap().worked = Some(now + chrono::Duration::seconds(1));
+        assert!(stale(&s, &asked(review, Some("up-1"))).is_some());
         s.agents.get_mut(id).unwrap().worked = None;
         // So is a task assigned after it was asked, with no tell.
         let mut t = s.clone();

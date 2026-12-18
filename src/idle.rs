@@ -57,6 +57,8 @@ pub enum Act {
     },
     /// `retire.requested` for the agent.
     Retire,
+    /// `retire.requested` for a reviewer whose review the PR lifecycle recorded.
+    RetireReviewed,
 }
 
 /// Whether its lead told it something it has not reported on since.
@@ -79,6 +81,30 @@ pub fn due(
         if a.host != host || a.state == AgentState::Working {
             continue;
         }
+        let sp = crate::spawn::find_spawn(s, id);
+        // A host-spawned reviewer's job ends when its review is recorded. This is not the
+        // idle policy and waits for no timer or `auto_retire`: ask once for the ordinary
+        // retire, and ring nobody while that ask is still open (#712).
+        if let Some(recorded) = crate::review::recorded_at(s, id)
+            && sp.is_some()
+        {
+            let asks: Vec<_> = s
+                .retires
+                .values()
+                .filter(|r| r.request.agent == *id)
+                .collect();
+            let open = asks.iter().any(|r| r.open());
+            // Once in this idle stretch: work since an earlier ask moves the stretch, and the
+            // reviewer may be asked again after that work ends.
+            let since = recorded.max(a.stretch());
+            let asked = asks.iter().any(|r| r.since >= since);
+            if !open && !asked {
+                out.push((id.clone(), Act::RetireReviewed));
+            }
+            if open || !asked {
+                continue;
+            }
+        }
         let c = cfg(id);
         let wt = worktree_of(s, a)
             .map(|(_, w)| w.state.path.clone())
@@ -93,7 +119,6 @@ pub fn due(
             continue;
         }
         let lead = escalate(s, id).map(str::to_string);
-        let sp = crate::spawn::find_spawn(s, id);
         if sp.is_none()
             && let Some(to) = &lead
             && s.idle.get(id).is_none_or(|e| e.unmanaged.is_none())
@@ -340,6 +365,11 @@ pub(crate) async fn idle(host: &Host, state: &State) {
         {
             continue;
         }
+        let retire_rule = match &act {
+            crate::idle::Act::Retire => Some(crate::idle::AUTO_RETIRE_RULE),
+            crate::idle::Act::RetireReviewed => Some(crate::review::RECORDED_RETIRE_RULE),
+            crate::idle::Act::Ring { .. } => None,
+        };
         match act {
             crate::idle::Act::Ring { to, kind, text } => {
                 let ring = host.presence(Known::MsgSent(MsgSent {
@@ -352,7 +382,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                 }));
                 host.publish(ring.re(stretch)).await;
             }
-            crate::idle::Act::Retire => {
+            crate::idle::Act::Retire | crate::idle::Act::RetireReviewed => {
                 let Some(sp) = find_spawn(state, &agent) else {
                     continue;
                 };
@@ -363,7 +393,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                         agent: agent.clone(),
                         host: host.cfg.host.clone(),
                         decide: None,
-                        rule: Some(crate::idle::AUTO_RETIRE_RULE.into()),
+                        rule: retire_rule.map(str::to_string),
                         replace_lead: None,
                     }),
                 );
@@ -435,6 +465,131 @@ mod tests {
         s
     }
 
+    fn ev(actor: &str, body: Known) -> Envelope<Known> {
+        Envelope::new(
+            Actor {
+                kind: match actor.starts_with("host:") {
+                    true => ActorKind::Host,
+                    false => ActorKind::Agent,
+                },
+                id: actor.into(),
+            },
+            "p",
+            body,
+        )
+    }
+
+    fn fold(s: &mut State, e: Envelope<Known>) {
+        s.apply(&e.into_event());
+    }
+
+    const REVIEW_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const NEW_REVIEW_SHA: &str = "abcdef0123456789abcdef0123456789abcdef01";
+    const REVIEW_WORKER: &str = "agent:h/s/dv-7";
+
+    fn ready_ev(sha: &str) -> Envelope<Known> {
+        ev(
+            REVIEW_WORKER,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "READY".into(),
+                reference: "o/r#7".into(),
+                text: format!("gates green at {sha}"),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+    }
+
+    fn ready(s: &mut State, sha: &str) {
+        let e = ready_ev(sha);
+        fold(s, e);
+    }
+
+    /// The requested reviewer of `o/r#7` at `sha`: its agent and spawn event id.
+    fn requested_reviewer(s: &mut State, sha: &str) -> (String, String) {
+        let short = &sha[..8];
+        let name = format!("s-rv7-{short}");
+        let reviewer = format!("agent:h/s/{name}");
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{REVIEW_WORKER} READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let asked = ev("host:h", Known::SpawnRequested(Box::new(request)));
+        let spawn = asked.id.clone();
+        fold(s, asked);
+        (reviewer, spawn)
+    }
+
+    fn reviewer_up(s: &mut State, reviewer: &str, state: AgentState) {
+        fold(
+            s,
+            ev(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: reviewer.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: Some("w:1".into()),
+                    state,
+                }),
+            ),
+        );
+    }
+
+    /// The running reviewer of `o/r#7` at `sha`, up and idle.
+    fn running_reviewer(s: &mut State, sha: &str) -> String {
+        let (reviewer, spawn) = requested_reviewer(s, sha);
+        fold(
+            s,
+            ev(
+                "host:h",
+                Known::SpawnResult(crate::event::SpawnResult {
+                    agent: reviewer.clone(),
+                    ok: true,
+                    pane: Some("w:1".into()),
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn),
+        );
+        reviewer_up(s, &reviewer, AgentState::Idle);
+        reviewer
+    }
+
+    fn post_review(s: &mut State, reviewer: &str, sha: &str) {
+        fold(
+            s,
+            ev(
+                reviewer,
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 2,
+                }),
+            ),
+        );
+    }
+
+    /// `o/r#7` at `REVIEW_SHA` with its review recorded by its idle host-spawned reviewer.
+    fn reviewed_reviewer() -> (State, String) {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let reviewer = running_reviewer(&mut s, REVIEW_SHA);
+        post_review(&mut s, &reviewer, REVIEW_SHA);
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            crate::pr_lifecycle::ReviewState::Reviewed { .. }
+        ));
+        (s, reviewer)
+    }
+
     fn spawned(s: &mut State, id: &str) {
         let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
             "name": "a", "agent": id, "host": "h", "session": "s", "repo": "o/r",
@@ -445,6 +600,225 @@ mod tests {
             "sp".into(),
             crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), t0()),
         );
+    }
+
+    /// #712: the review's end is the reviewer agent's end. One scan asks for its retire, and
+    /// folding that ask makes the next scan ask nothing again.
+    #[tokio::test]
+    async fn a_recorded_review_retires_the_idle_reviewer_once_across_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (mut s, reviewer) = reviewed_reviewer();
+        let fold = |s: &mut State| {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            for e in all {
+                s.apply(&e);
+            }
+        };
+        idle(&host, &s).await;
+        fold(&mut s);
+        idle(&host, &s).await;
+        let asks: Vec<_> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::RetireRequested(r)) if r.agent == reviewer => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks.len(), 1, "exactly one retire across scans");
+        assert_eq!(asks[0].rule.as_deref(), Some("review.recorded"));
+    }
+
+    /// #712: the merge may end the PR lifecycle before this host's next scan. The recorded
+    /// review is terminal evidence, so the idle reviewer is still retired after it.
+    #[test]
+    fn a_merge_after_the_recording_does_not_lose_the_reviewers_end() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let mut done = ev(
+            "host:h",
+            Known::MergeDone(crate::event::MergeDone {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: REVIEW_SHA.into(),
+                commit: Some("m1".into()),
+                skip_review: None,
+            }),
+        );
+        done.ts = Utc::now() + Duration::seconds(1);
+        fold(&mut s, done);
+        assert!(matches!(
+            s.prs["o/r#7"],
+            crate::pr_lifecycle::PrLifecycle::Ended(_)
+        ));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            matches!(got.as_slice(), [(_, Act::RetireReviewed)]),
+            "the ended lifecycle lost the recorded review: {got:?}"
+        );
+    }
+
+    /// #712: a newer READY starts another review attempt, but the reviewer whose review was
+    /// already recorded is still done: its end must survive that lifecycle moving on.
+    #[test]
+    fn a_new_ready_after_the_recording_does_not_lose_the_reviewers_end() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        ready(&mut s, NEW_REVIEW_SHA);
+        assert!(
+            !matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                crate::pr_lifecycle::ReviewState::Reviewed { .. }
+            ),
+            "the newer READY moved the review lifecycle on"
+        );
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            matches!(got.as_slice(), [(_, Act::RetireReviewed)]),
+            "the moved-on lifecycle lost the recorded review: {got:?}"
+        );
+    }
+
+    /// A reopened PR is a new attempt, but the reviewer of the ended one is still done.
+    #[test]
+    fn a_reopen_after_the_merge_does_not_lose_the_reviewers_end() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let mut done = ev(
+            "host:h",
+            Known::MergeDone(crate::event::MergeDone {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: REVIEW_SHA.into(),
+                commit: None,
+                skip_review: None,
+            }),
+        );
+        done.ts = Utc::now() + Duration::seconds(1);
+        let done_at = done.ts;
+        fold(&mut s, done);
+        let mut again = ready_ev(NEW_REVIEW_SHA);
+        again.ts = done_at + Duration::seconds(1);
+        fold(&mut s, again);
+        assert!(matches!(
+            s.prs["o/r#7"],
+            crate::pr_lifecycle::PrLifecycle::Open(_)
+        ));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            matches!(got.as_slice(), [(_, Act::RetireReviewed)]),
+            "the reopened lifecycle lost the recorded review: {got:?}"
+        );
+    }
+
+    /// #712: a post kept pending because the reviewer spawn has not answered is not a recorded
+    /// review yet, and a reviewer still working is not the idle pane the rule retires.
+    #[test]
+    fn a_pending_post_or_working_reviewer_is_not_retired() {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let (reviewer, _spawn) = requested_reviewer(&mut s, REVIEW_SHA);
+        reviewer_up(&mut s, &reviewer, AgentState::Idle);
+        post_review(&mut s, &reviewer, REVIEW_SHA);
+        assert!(
+            !matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                crate::pr_lifecycle::ReviewState::Reviewed { .. }
+            ),
+            "the post is still pending on the spawn result"
+        );
+        let acts = |s: &State, id: &str| {
+            due(s, "h", Utc::now(), &|_| Config::default())
+                .into_iter()
+                .filter(|(got, _)| got == id)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            acts(&s, &reviewer).is_empty(),
+            "pending: {:?}",
+            acts(&s, &reviewer)
+        );
+
+        let (mut s, reviewer) = reviewed_reviewer();
+        s.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert!(
+            acts(&s, &reviewer).is_empty(),
+            "working: {:?}",
+            acts(&s, &reviewer)
+        );
+    }
+
+    /// A refused ask still owns its idle stretch, but work moves the stretch: once that work
+    /// ends, the recorded reviewer's end is due again.
+    #[test]
+    fn a_refused_review_retire_is_asked_again_only_after_new_work() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let recorded = crate::review::recorded_at(&s, &reviewer).unwrap();
+        let ask = |since| {
+            crate::retire_state::Retire::requested(
+                crate::event::RetireRequested {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::review::RECORDED_RETIRE_RULE.into()),
+                    replace_lead: None,
+                },
+                "host:h".into(),
+                "p".into(),
+                since,
+                None,
+            )
+            .answered(crate::event::RetireOutcome::Refused)
+        };
+        s.retires.insert("r1".into(), ask(recorded));
+        let acts = |s: &State, id: &str| {
+            due(s, "h", Utc::now(), &|_| Config::default())
+                .into_iter()
+                .filter(|(got, _)| got == id)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            acts(&s, &reviewer).is_empty(),
+            "the same idle stretch is not asked twice"
+        );
+        s.agents.get_mut(&reviewer).unwrap().worked = Some(recorded + Duration::seconds(1));
+        assert!(
+            matches!(acts(&s, &reviewer).as_slice(), [(_, Act::RetireReviewed)]),
+            "the newer idle stretch is due: {:?}",
+            acts(&s, &reviewer)
+        );
+    }
+
+    /// #712: another sha's recorded review is not the older reviewer's evidence.
+    #[test]
+    fn an_unrecorded_reviewer_of_an_older_sha_is_not_retired() {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let old = running_reviewer(&mut s, REVIEW_SHA);
+        ready(&mut s, NEW_REVIEW_SHA);
+        let new = running_reviewer(&mut s, NEW_REVIEW_SHA);
+        post_review(&mut s, &new, NEW_REVIEW_SHA);
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            crate::pr_lifecycle::ReviewState::Reviewed { .. }
+        ));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+            .into_iter()
+            .filter(|(id, _)| *id == old)
+            .collect();
+        assert!(got.is_empty(), "the older reviewer never posted: {got:?}");
     }
 
     fn acts(s: &State, mins: i64, c: Config) -> Vec<(String, Act)> {

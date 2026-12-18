@@ -2822,6 +2822,85 @@ mod tests {
         assert_eq!(why, "its agent is retired");
     }
 
+    /// #712: the reducer, not only the scanning host, folds a duplicate review-rule ask of an
+    /// open one to nothing. A later lifecycle move does not invalidate the first ask.
+    #[test]
+    fn a_review_rule_retire_folds_once_while_open() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (mut s, reviewer, _) = running_review();
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Idle,
+                }),
+            )
+            .into_event(),
+        );
+        let stretch = s.agents[&reviewer].stretch().to_rfc3339();
+        let ask = || {
+            from(
+                "host:h",
+                Known::RetireRequested(RetireRequested {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::review::RECORDED_RETIRE_RULE.into()),
+                    replace_lead: None,
+                }),
+            )
+            .re(&stretch)
+            .into_event()
+        };
+        let count = |s: &State| {
+            s.retires
+                .values()
+                .filter(|r| {
+                    r.request.agent == reviewer
+                        && r.request.rule.as_deref() == Some(crate::review::RECORDED_RETIRE_RULE)
+                })
+                .count()
+        };
+        s.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 1,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Reviewed { .. }
+        ));
+        s.apply(&ready_by(
+            "agent:h/s/dv-7",
+            "o/r",
+            7,
+            "abcdef0123456789abcdef0123456789abcdef01",
+        ));
+        assert!(
+            !matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                ReviewState::Reviewed { .. }
+            ),
+            "the newer READY moved the review lifecycle on"
+        );
+        s.apply(&ask());
+        assert_eq!(count(&s), 1, "the ask was decided on the recorded review");
+        s.apply(&ask());
+        assert_eq!(count(&s), 1, "a duplicate of the open ask folds nothing");
+    }
+
     #[test]
     fn a_reviewer_back_up_clears_the_reviews_down_clock() {
         use crate::pr_lifecycle::ReviewState;
