@@ -2685,13 +2685,10 @@
             },
             {
               "additionalProperties": false,
-              "description": "Built and installed; the host restarts onto `commit`. Absent only when a legacy `ok`\nanswer named none.",
+              "description": "Built and installed; the host restarts onto `commit`. Always written, because a deployed\nreader refuses the shape without it; empty only when a legacy `ok` answer named none.",
               "properties": {
                 "commit": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
+                  "type": "string"
                 },
                 "status": {
                   "const": "replaced",
@@ -2699,19 +2696,17 @@
                 }
               },
               "required": [
-                "status"
+                "status",
+                "commit"
               ],
               "type": "object"
             },
             {
               "additionalProperties": false,
-              "description": "It did not get there: `running` is the commit it still runs (absent when the binary\ncannot say it) and `error` what stopped it (absent only in a legacy answer).",
+              "description": "It did not get there: `running` is the commit it still runs (absent when the binary\ncannot say it) and `error` what stopped it. `error` is always written, because a deployed\nreader refuses the shape without it; empty only when a legacy answer named none.",
               "properties": {
                 "error": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
+                  "type": "string"
                 },
                 "running": {
                   "type": [
@@ -2725,7 +2720,8 @@
                 }
               },
               "required": [
-                "status"
+                "status",
+                "error"
               ],
               "type": "object"
             }
