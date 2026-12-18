@@ -63,6 +63,7 @@ fn tree_at(
     path: &str,
     agents: &[String],
     now: chrono::DateTime<chrono::Utc>,
+    marked_agent: &dyn Fn(&str) -> Option<String>,
 ) -> crate::tree::Tree {
     use crate::tree::Tree;
     if !agents.is_empty() {
@@ -71,10 +72,13 @@ fn tree_at(
         };
     }
     let mut owners: Vec<String> = Vec::new();
+    // A new-tree spawn names no path until it answers; the marker it wrote in the tree names it.
+    let marked = marked_agent(path);
     for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
         let named = |w: Option<&str>| w.is_some_and(|w| crate::scan::real(w) == path);
         if (named(sp.request.worktree.as_deref())
-            || named(sp.result().and_then(|r| r.worktree.as_deref())))
+            || named(sp.result().and_then(|r| r.worktree.as_deref()))
+            || marked.as_deref() == Some(sp.request.agent.as_str()))
             && !owners.contains(&sp.request.agent)
         {
             owners.push(sp.request.agent.clone());
@@ -432,7 +436,14 @@ fn scan(
         let agents = workers.get(&key).cloned().unwrap_or_default();
         let dirty =
             git(Path::new(&path), &["status", "--porcelain"]).map_or(0, |o| o.lines().count());
-        let tree = tree_at(s, host, &path, &agents, chrono::Utc::now());
+        let tree = tree_at(
+            s,
+            host,
+            &path,
+            &agents,
+            chrono::Utc::now(),
+            &crate::scan::marked_agent,
+        );
         let block = blocked(
             i == 0,
             here.starts_with(&path),
@@ -741,7 +752,7 @@ mod tests {
         .unwrap();
         let ask = Known::SpawnRequested(Box::new(req));
         let removable = |s: &State, path: &str| {
-            let tree = tree_at(s, "h", path, &[], Utc::now());
+            let tree = tree_at(s, "h", path, &[], Utc::now(), &|_| None);
             blocked(false, false, None, &tree, 0, &[])
         };
         let s = folded(vec![]);
@@ -797,20 +808,51 @@ mod tests {
     }
 
     fn removable_at(s: &State, path: &str, now: chrono::DateTime<Utc>) -> Option<String> {
-        blocked(false, false, None, &tree_at(s, "h", path, &[], now), 0, &[])
+        blocked(
+            false,
+            false,
+            None,
+            &tree_at(s, "h", path, &[], now, &|_| None),
+            0,
+            &[],
+        )
     }
 
     #[test]
     fn a_booting_tree_is_not_removable_by_clean() {
         let s = spawned(Some("/w/a"), "/w/a", vec![]);
         assert!(matches!(
-            tree_at(&s, "h", "/w/a", &[], Utc::now()),
+            tree_at(&s, "h", "/w/a", &[], Utc::now(), &|_| None),
             crate::tree::Tree::Booting { .. }
         ));
         assert_eq!(
             removable_at(&s, "/w/a", Utc::now()).unwrap(),
             "a spawn claims it"
         );
+    }
+
+    #[test]
+    fn an_unanswered_new_tree_spawn_blocks_the_tree_its_marker_names() {
+        use crate::event::{Known, SpawnRequested};
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let s = folded(vec![Known::SpawnRequested(Box::new(req))]);
+        let mark = |p: &str| (p == "/w/new").then(|| "agent:h/s/a".to_string());
+        let blocked_at = |p: &str| {
+            blocked(
+                false,
+                false,
+                None,
+                &tree_at(&s, "h", p, &[], Utc::now(), &mark),
+                0,
+                &[],
+            )
+        };
+        assert_eq!(blocked_at("/w/new").unwrap(), "a spawn claims it");
+        assert_eq!(blocked_at("/w/other"), None, "an unmarked tree");
     }
 
     #[test]
