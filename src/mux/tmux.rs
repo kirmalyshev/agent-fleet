@@ -614,7 +614,8 @@ impl Tmux {
     /// `workspace_not_found`. From the session's own list: tmux answers a `-t` at a gone window
     /// with nothing, not an error.
     async fn fleet_window(&self, win: &str) -> Result<String> {
-        let fmt = format!("#{{window_id}}\t#{{{OPT_FLEET}}}\t#{{{OPT_WORKTREE}}}");
+        let fmt =
+            format!("#{{window_id}}\t#{{window_name}}\t#{{{OPT_FLEET}}}\t#{{{OPT_WORKTREE}}}");
         let list = match self
             .run(&["list-windows", "-t", &self.target(), "-F", &fmt])
             .await
@@ -623,17 +624,19 @@ impl Tmux {
             Err(e) if crate::mux::mux_gone(&e, &["session_not_found"]) => String::new(),
             Err(e) => return Err(e),
         };
+        // The id, or the window's name: a spawn cut off before its pane was named still has
+        // its window under the spawn's label, and a restarted host holds nothing else (#729).
         let Some(w) = list
             .lines()
-            .map(|l| l.splitn(3, '\t').collect::<Vec<_>>())
-            .find(|f| f[0] == win)
+            .map(|l| l.splitn(4, '\t').collect::<Vec<_>>())
+            .find(|f| f[0] == win || f[1] == win)
         else {
             return Err(NotTaken(format!("workspace_not_found: no tmux window {win:?}")).into());
         };
-        if w.get(1) != Some(&"1") {
+        if w.get(2) != Some(&"1") {
             return Err(NotTaken(format!("pane_refused: {win} is not a fleet window")).into());
         }
-        Ok(w.get(2).copied().unwrap_or_default().to_string())
+        Ok(w.get(3).copied().unwrap_or_default().to_string())
     }
 
     /// Polls `target` until it holds an agent whose state is one of `until`, or `ms` pass.
@@ -1149,6 +1152,55 @@ mod tests {
         let fake = dir.join("claude");
         std::fs::copy(sh, &fake).unwrap();
         fake.to_string_lossy().into_owned()
+    }
+
+    /// #729: a spawn cut off before its pane was named leaves the window under the spawn's
+    /// label, and the label is all a restarted host can name it by: the fleet-window lookup
+    /// resolves the window name as well as the id.
+    #[tokio::test]
+    async fn a_fleet_window_is_found_by_its_name_as_well_as_its_id() {
+        let Some(srv) = Server::start() else { return };
+        let t = &srv.tmux;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = crate::scan::real(&dir.path().to_string_lossy());
+        t.call("ping", json!({})).await.unwrap();
+        let made = t
+            .call(
+                "workspace.create",
+                json!({ "cwd": cwd, "label": "w-9 #3", "focus": false }),
+            )
+            .await
+            .unwrap();
+        let win = made["workspace"]["workspace_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // A second window, made the same way, closes by id as before; the first closes by the
+        // label alone, which is all a restarted host knows (#729).
+        let made2 = t
+            .call(
+                "workspace.create",
+                json!({ "cwd": cwd, "label": "w-10 #4", "focus": false }),
+            )
+            .await
+            .unwrap();
+        let win2 = made2["workspace"]["workspace_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        t.call("workspace.close", json!({ "workspace_id": win2 }))
+            .await
+            .unwrap();
+        t.call("workspace.close", json!({ "workspace_id": "w-9 #3" }))
+            .await
+            .unwrap();
+        assert_ne!(win, win2);
+        // Both are gone afterwards; a second close is the not-found the protocol names.
+        let e = t
+            .call("workspace.close", json!({ "workspace_id": "w-9 #3" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("workspace_not_found"), "{e:#}");
     }
 
     #[tokio::test]
