@@ -301,12 +301,14 @@ fn waiting(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> Option<(
     }
     let this = |task: &Option<String>| task.as_deref() == Some(id);
     if let Some(b) = s.blockers.values().find(|b| b.by == owner && this(&b.task)) {
-        // An unowned blocker has nobody resolving it: the wait never lifts itself, so it is
-        // the root's to hand out, not a wait on someone else the digest may drop (#456).
-        let on_root = b
-            .owner
-            .as_deref()
-            .is_none_or(|o| Some(o) == s.coordinator());
+        // An unowned blocker with a pid or an `unblocks_when` lifts itself — the host resolves
+        // it once the process exits or the condition holds — so only one with neither waits on
+        // the root handing it out; listing a wait on a running build is the noise #456 cuts.
+        let self_lifting = b.pid.is_some() || b.unblocks_when.is_some();
+        let on_root = !self_lifting
+            && b.owner
+                .as_deref()
+                .is_none_or(|o| Some(o) == s.coordinator());
         return Some((format!("its blocker: {}", b.what), on_root));
     }
     if s.asks
@@ -2204,6 +2206,41 @@ mod tests {
         assert!(
             d.contains("Waits on you:") && d.contains("the disk nobody owns"),
             "an unowned blocker waits on the root: {d}"
+        );
+
+        // One with a pid lifts itself when the process exits: not the root's, never listed.
+        let mut pidlog = fixture();
+        pidlog.retain(|e| e.id != "role-worker");
+        pidlog.push(role(
+            "role-worker",
+            0,
+            WORKER,
+            Level::Implementer,
+            Some(ROOT),
+        ));
+        let mut pidblock = event(
+            "blk",
+            2,
+            "r",
+            Known::BlockerRaised(crate::event::BlockerRaised {
+                what: "the build finishing".into(),
+                owner: None,
+                unblocks_when: None,
+                pid: Some(4242),
+                started: None,
+            }),
+        );
+        pidblock.task = Some(TASK.into());
+        pidblock.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        pidlog.push(pidblock);
+        let s2 = fold(&pidlog);
+        let d2 = digest(&s2, at(90), &|_| Config::default());
+        assert!(
+            !d2.contains("the build finishing"),
+            "a pid blocker lifts itself, the digest drops it: {d2}"
         );
     }
 

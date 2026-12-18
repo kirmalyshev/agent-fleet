@@ -897,7 +897,7 @@ impl State {
             (other.kind == RecordKind::Issue && other.repo == rec.repo && other.n == rec.n).then(
                 || {
                     format!(
-                        "{other_id} already tracks {}#{}: one issue is one task",
+                        "{other_id} already tracks {}#{}: one issue is one task — use {other_id}, or `task rm` it first",
                         rec.repo, rec.n
                     )
                 },
@@ -3568,13 +3568,16 @@ mod tests {
     /// (or a rollback) folds exactly what was written, duplicates and all.
     #[test]
     fn the_fold_keeps_a_duplicate_pair_as_written() {
-        let events: Vec<Event> = [
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/app"]);
+        for e in [
             created_ev("task:app/7", None).into_event(),
             created_ev("task:default/7", Some("https://github.com/o/app/issues/7")).into_event(),
-        ]
-        .into_iter()
-        .collect();
-        let s = State::fold(&events);
+        ] {
+            // Applied one at a time, as the fold applies them, with the repository connected:
+            // the proof the sequencer would refuse on is present, and the fold still keeps both.
+            s.apply(&e);
+        }
         assert!(s.tasks.contains_key("task:app/7"));
         assert!(s.tasks.contains_key("task:default/7"));
     }
