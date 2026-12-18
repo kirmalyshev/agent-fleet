@@ -185,7 +185,7 @@ impl Retire {
 #[serde(deny_unknown_fields)]
 pub struct Checks {
     /// The iOS preset: the host measures the Xcode, simulator, Maestro, Playwright and headless
-    /// Chrome caches (`host::IOS_CACHE_ROOTS`), and their tools are device tools
+    /// Chrome caches (`host::disk::IOS_CACHE_ROOTS`), and their tools are device tools
     /// (`scan::device_tool`): working while they run, strays once their session is dead.
     #[serde(default)]
     pub ios: bool,
