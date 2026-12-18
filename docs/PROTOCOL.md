@@ -1323,9 +1323,10 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 
 ## Idle agents
 
-A project's fleet.toml `[idle]` sets `stale_min` (default 20); `auto_retire` is still
-parsed, and `false` opts the repo's agents out of the `task.ended` retire — a task's end
-retires the implementer with no opt-in (#903). An agent not `working` for `stale_min` gets its lead one
+A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default
+`false`): `true` opts the repo's agents in to the `task.ended` retire (#903). Off, an agent is
+retired only on a person's or its lead's say. A spawn repo whose fleet.toml does not load gets the
+default, so no rule retire. An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
 comes again only after the agent works or changes state. While the agent is parked on a rate
@@ -1356,9 +1357,10 @@ coordinator. Notices from the watch use the same lookup. A lead
 is down or gone when it is not up and its latest incarnation ended: its `agent.down`, a failed
 spawn, or a spawn nobody answered or that never booted for an hour. A lead with a spawn
 requested or booting, or one the log knows nothing of, is still addressed. An agent that reported
-`MERGED` after it last worked (or every task it owns ended) has a task that ended: the host asks the
-ordinary `retire.requested` itself (`rule: idle.task_ended`, #903), once per idle stretch and with no
-timer — the same locked retire, which stops on uncommitted work and rings the lead, and once it
+`MERGED` after it last worked (or every task it owns ended) has a task that ended: with
+`auto_retire = true` the host asks the ordinary `retire.requested` itself (`rule: idle.task_ended`,
+#903), once per idle stretch and only after the agent sat idle `stale_min` (never at the start of
+the stretch, so a pane someone just talked in is not taken) — the same locked retire, which stops on uncommitted work and rings the lead, and once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
