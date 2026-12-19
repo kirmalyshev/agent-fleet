@@ -1674,6 +1674,13 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         .into());
     }
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
+    if let Some((id, m)) = a.hub.and_then(|s| s.unread_brake(a.repo, n)) {
+        bail!(
+            "#{n}: an unread {} from {} stops this merge ({id}): `agent-fleet read` it, then retry",
+            m.kind,
+            m.from
+        );
+    }
     let head = pr.head;
     let mut cfg = base_config(a.gh, a.repo, &pr.base, a.machine).await?;
     // The worker's repository defines the worker and reviewer profiles `review::want` reads;
@@ -2305,6 +2312,35 @@ esac
             ),
             "the newer READY's review must gate even though the verdict names the old sha"
         );
+    }
+
+    /// #855: an unread STOP or HOLD on the PR refuses the merge before any gate runs; reading
+    /// it releases the merge.
+    #[tokio::test]
+    async fn an_unread_stop_on_the_pr_refuses_the_merge_until_it_is_read() {
+        let f = Fake::new();
+        let mut state = verdict_state(&f.head());
+        apply_agent(&mut state, "agent:h/s/lead", tell("lead", "STOP", "wait"));
+        let (r, _) = f.run_review(&H[..9], None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(
+            e.contains("unread STOP") && e.contains("agent-fleet read"),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        let id = state.queued().next().map(|(id, _)| id.clone()).unwrap();
+        let read = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            },
+            "r",
+            crate::event::Known::MsgRead(crate::event::MsgRead {}),
+        )
+        .re(id);
+        state.apply(&read.into_event());
+        let (r, _) = f.run_review(&H[..9], None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[tokio::test]
