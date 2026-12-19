@@ -187,8 +187,12 @@ pub(super) fn codex_start_args(worktree: &str) -> [String; 4] {
 /// agy asks "Do you trust this folder?" in every folder its settings do not list (#628), and the
 /// brief would wait on that dialog until the spawn times out. Add the worktree, as given and as
 /// resolved, to `trustedWorkspaces` in `settings` (agy's `settings.json`) before it starts. Other
-/// keys stay; a settings file that is not a JSON object is left alone and fails the spawn.
+/// keys stay; entries are never removed (the list only grows); a settings file that is not a JSON object is left alone and fails the spawn.
 pub(super) fn agy_trust_worktree(settings: &Path, worktree: &str) -> Result<()> {
+    // Spawns run concurrently in one host process: an unlocked read-modify-write loses an entry.
+    // ponytail: other processes writing agy's settings are not covered.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut v: Value = match std::fs::read_to_string(settings) {
         Ok(s) => serde_json::from_str(&s)
             .ok()
@@ -830,6 +834,21 @@ mod tests {
         std::fs::write(&f, "not json").unwrap();
         assert!(agy_trust_worktree(&f, "/w/c").is_err());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "not json");
+    }
+
+    #[test]
+    fn concurrent_agy_trusts_lose_no_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("settings.json");
+        let hs: Vec<_> = (0..8)
+            .map(|i| {
+                let f = f.clone();
+                std::thread::spawn(move || agy_trust_worktree(&f, &format!("/w/{i}")).unwrap())
+            })
+            .collect();
+        hs.into_iter().for_each(|h| h.join().unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["trustedWorkspaces"].as_array().unwrap().len(), 8);
     }
 
     #[test]
