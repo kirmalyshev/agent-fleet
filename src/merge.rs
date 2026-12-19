@@ -446,6 +446,9 @@ enum ReviewDue {
     },
     /// The reviewer is gone without posting one, with why.
     Gone { sha: String, why: String },
+    /// No reviewer can be placed: a pin or trust configuration mistake, not an unavailable
+    /// reviewer, so the review is not waived (#629).
+    Misplaced { sha: String, why: String },
     /// The reviewer wrote `review.posted` at this sha, with this findings count.
     Reviewed { sha: String, findings: u64 },
 }
@@ -578,7 +581,7 @@ fn reviewer_candidate(
             since,
             spawned: false,
         },
-        Err(why) => ReviewDue::Gone {
+        Err(why) => ReviewDue::Misplaced {
             sha: sha.into(),
             why: format!("no reviewer host: {why}"),
         },
@@ -744,6 +747,11 @@ async fn review_gate(
             ));
             Ok(())
         }
+        Some(ReviewDue::Misplaced { sha, why }) => bail!(
+            "#{p}: review at {} cannot be placed: {why}; fix the configuration, or use --skip-review <reason>",
+            sha8(&sha),
+            p = a.pr
+        ),
         Some(ReviewDue::Waiting {
             agent,
             sha,
@@ -2669,7 +2677,7 @@ esac
         assert!(
             matches!(
                 review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
-                Some(ReviewDue::Gone { .. })
+                Some(ReviewDue::Misplaced { .. })
             ),
             "the checkout opened is the submodule's, so its trust decides here too"
         );
@@ -2700,7 +2708,7 @@ esac
         assert!(
             matches!(
                 review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
-                Some(ReviewDue::Gone { .. })
+                Some(ReviewDue::Misplaced { .. })
             ),
             "the fresh tree would be of untrusted o/super here, so no reviewer can start"
         );
@@ -2761,7 +2769,7 @@ esac
         assert!(
             matches!(
                 review_due(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
-                Some(ReviewDue::Gone { .. })
+                Some(ReviewDue::Misplaced { .. })
             ),
             "the fresh tree would be of untrusted o/super here, so no reviewer can start"
         );
@@ -2885,11 +2893,10 @@ host = \"h2\"
         );
     }
 
-    /// GitHub slugs compare case-insensitively, but a host finds its checkout by the spelling
-    /// the writer puts in the request. The gate must predict with that same spelling, or it
-    /// waits forever for a spawn the writer refuses as unconnected on the pin.
+    /// GitHub slugs compare case-insensitively, and the spawn is written in the executing
+    /// host's own spelling (#629), so a pin that spells the repository differently still places.
     #[test]
-    fn a_cross_repository_checkout_keeps_the_writer_s_spelling() {
+    fn a_cross_repository_checkout_takes_the_executing_hosts_spelling() {
         let mut state = worker_ready(H);
         for sp in state.spawns.values_mut() {
             if sp.request.name == "dv-7" {
@@ -2918,12 +2925,13 @@ host = \"h2\"
 ",
         )
         .unwrap();
-        match review_due(&state, "o/r", 7, &cfg, Utc::now(), "h") {
-            Some(ReviewDue::Gone { why, .. }) => {
-                assert!(why.contains("h2 does not connect O/R"), "{why}")
-            }
-            got => panic!("{got:?}"),
-        }
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "h2 connects the repository, spelled its own way"
+        );
     }
 
     /// #616: the worker's host writes the reviewer spawn even when the reviewer will run on the
@@ -2993,7 +3001,7 @@ kind = \"devin\"
     /// #487: a claude reviewer no host can take never starts, so the gate says so at once
     /// instead of waiting the READY's hour on an agent that will not exist.
     #[tokio::test]
-    async fn a_fresh_ready_whose_claude_reviewer_has_no_host_merges_with_the_missing_note() {
+    async fn a_fresh_ready_whose_claude_reviewer_has_no_host_refuses_as_misplaced_not_waived() {
         let (f, mut state) = worker_ready_state(
             "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
         );
@@ -3005,14 +3013,12 @@ kind = \"devin\"
             .hosts
             .insert("h".into(), serde_json::from_value(host).unwrap());
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
-        assert!(r.is_ok(), "{r:?}");
+        let e = format!("{:#}", r.unwrap_err());
         assert!(
-            said.iter().any(|l| l.contains("review missing")
-                && l.contains("no reviewer host")
-                && l.contains("trust o/r on h")),
-            "{said:?}"
+            e.contains("cannot be placed") && e.contains("no reviewer host"),
+            "{e} {said:?}"
         );
-        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
     }
 
     /// #616: when a cross-repository PR's own repository is connected and knows the reviewer,
