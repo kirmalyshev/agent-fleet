@@ -668,10 +668,30 @@ const REPAIR_KEYS: &[&str] = &[
     "right",
 ];
 
+/// `w` without its redirections (`2>&1`, `>f`, `> f`, `2>>f`, `<f`): the shell consumes them, so
+/// they are no argument of the command. Quoting is gone by now, so a quoted `">"` goes too.
+fn without_redirects(w: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = w.iter();
+    while let Some(a) = it.next() {
+        let op = a.trim_start_matches(|c: char| c.is_ascii_digit());
+        if op.starts_with(['<', '>']) {
+            // A bare operator takes the next word as its target.
+            if op.chars().all(|c| matches!(c, '<' | '>')) {
+                it.next();
+            }
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
 fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
     if base(&w[0]) != "herdr" {
         return None;
     }
+    let w = &without_redirects(w)[..];
     let mut session = None;
     let mut i = 1;
     while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
@@ -1040,6 +1060,10 @@ mod tests {
             ),
             ("herdr agent prompt --until idle reviewer go", "reviewer"),
             ("herdr agent send-keys reviewer y", "reviewer"),
+            (
+                "herdr agent send-keys reviewer y 2>&1 | tail -1",
+                "reviewer",
+            ),
             ("herdr pane send-keys w1:p2 enter h i enter", "w1:p2"),
             ("herdr agent send-keys reviewer ctrl+c", "reviewer"),
             ("/opt/homebrew/bin/herdr pane send-text p1 x", "p1"),
@@ -1064,6 +1088,8 @@ mod tests {
             "herdr pane send-text --current hi",
             // repairing a terminal's input: named keys only, no text
             "herdr agent send-keys reviewer enter",
+            "herdr agent send-keys reviewer enter 2>&1 | tail -1",
+            "herdr --session eait agent send-keys reviewer enter > /dev/null 2>/dev/null",
             "herdr pane send-keys w1:p2 Esc",
             "herdr agent send-keys reviewer esc esc up enter",
             "herdr --machine box pane send-text p1 x",
