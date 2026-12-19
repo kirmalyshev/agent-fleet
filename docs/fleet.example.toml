@@ -264,6 +264,7 @@ profile = ["devin", "sonnet", "haiku"]
 # [chores.sweep]                 # a command run in this checkout, without a shell
 # run = ["./scripts/clean"]
 # every_min = 5
+# also = ["~/code/other-checkout"]  # run it in these checkouts too (set only after every host runs this build)
 # [chores.watch.refresh]         # doctor shows it while its last log line holds `bad`.
 #                                # Set it only after EVERY host serving this repo runs this build:
 #                                # an older host refuses the whole fleet.toml (unknown field).

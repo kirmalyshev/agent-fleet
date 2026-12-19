@@ -1537,7 +1537,8 @@ the host re-reads it each minute.
   the request is in flight and leaves when that request is answered ok or its agent is live, so a request nobody answers
   (a host down 15 min) loses nothing. Each line's state is kept in `<file>.state` by target: `requested` (the id of its `spawn.requested`; only that request's result moves it) or `cooling` (until when); no record is queued. An issue whose request failed, expired unanswered, or whose agent is gone is not tried again for 10
   min and gives its seat to the next line. The file is re-read before it is rewritten.
-- `[chores.sweep]` (`run` as an argument list, no shell; `every_min`, default 5; `on`: only that host runs it): run in the
+- `[chores.sweep]` (`run` as an argument list, no shell; `every_min`, default 5; `on`: only that host runs it; `also`: more checkouts, `~/…` ok, that run it after the first, an older host refuses the
+  key): run in the
   checkout, in the background, with a 15 min limit.
 - `[chores.watch.<name>]` (#543; the writer of `watch.reported`): `log` (a file, `~/…` ok) with `bad` (text), or `unit` (a
   systemd user unit) alone; `on`: only that host reports it. Checked each minute; the host writes only a change of

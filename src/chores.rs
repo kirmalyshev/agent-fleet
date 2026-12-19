@@ -91,6 +91,10 @@ pub struct SweepCfg {
     /// Only the host with this name runs it; absent, every host that serves the checkout.
     #[serde(default)]
     pub on: Option<String>,
+    /// Other checkouts of the same project (absolute, or `~/…`): the command runs in each of
+    /// them after the owning one, so a merged worktree of a second repository is retired too.
+    #[serde(default)]
+    pub also: Vec<String>,
 }
 
 fn default_every() -> u64 {
@@ -1507,7 +1511,11 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 let (running, key) = (seen.sweeping.clone(), repo.clone());
                 let (sw, dir) = (sw.clone(), dir.clone());
                 tokio::spawn(async move {
-                    sweep(sw, dir).await;
+                    let extra = sw.also.iter().map(|d| expand(d)).collect::<Vec<_>>();
+                    sweep(sw.clone(), dir).await;
+                    for d in extra {
+                        sweep(sw.clone(), d).await;
+                    }
                     if let Ok(mut r) = running.lock() {
                         r.remove(&key);
                     }
@@ -1523,6 +1531,12 @@ mod tests {
 
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    }
+
+    #[test]
+    fn sweep_also_lists_more_checkouts() {
+        let c: Config = toml::from_str("[sweep]\nrun = [\"x\"]\nalso = [\"/a\", \"~/b\"]").unwrap();
+        assert_eq!(c.sweep.unwrap().also, ["/a", "~/b"]);
     }
 
     #[test]
