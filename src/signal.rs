@@ -768,7 +768,7 @@ mod tests {
     }
 
     /// The tell to `b`, a ring of it with `taken` typed at `rung`, and `before` events between.
-    fn rung_with(rung_offset_s: i64, before: Vec<Known>) -> (State, Actor, String) {
+    fn rung_with(rung_offset_s: i64, up_age_s: i64, before: Vec<Known>) -> (State, Actor, String) {
         let (_, b, mut es) = tell_to_b("secret");
         let sent = es[0].id.clone();
         let host = Actor {
@@ -780,7 +780,13 @@ mod tests {
                 Known::AgentUp(_) => host.clone(),
                 _ => b.clone(),
             };
-            es.push(Envelope::new(who, "p", k));
+            let mut e = Envelope::new(who, "p", k);
+            // An `agent.up` is numbered by its id: this one came up `up_age_s` ago.
+            if matches!(e.body, Known::AgentUp(_)) {
+                let at = chrono::Utc::now() - chrono::Duration::seconds(up_age_s);
+                e.id = ulid::Ulid::from_datetime(at.into()).to_string();
+            }
+            es.push(e);
         }
         es.push(
             Envelope::new(
@@ -823,23 +829,23 @@ mod tests {
             state: crate::event::AgentState::Working,
             pane: None,
         });
-        // The ring was typed 10 s ago; each of these was logged before its late `msg.delivered`.
-        for (what, before) in [
-            (
-                "auto compaction",
-                vec![up.clone(), signal(&b, "compacting")],
-            ),
-            (
-                "manual compact or new session",
-                vec![up.clone(), signal(&b, "context_reset")],
-            ),
-            ("a program that came up after it", vec![up.clone()]),
+        // Up 20 s ago, rung 10 s ago; the signal (logged now) came before the late
+        // `msg.delivered`: only the compaction or reset guard can refuse it.
+        for (what, signal_name) in [
+            ("auto compaction", "compacting"),
+            ("manual compact or new session", "context_reset"),
         ] {
-            let (s, b, sent) = rung_with(-10, before);
+            let (s, b, sent) = rung_with(-10, 20, vec![up.clone(), signal(&b, signal_name)]);
             assert!(!s.taken(&sent, &b.id), "{what}");
+            // Control: the same events with the ring typed after the signal hold.
+            let (s, b, sent) = rung_with(10, 20, vec![up.clone(), signal(&b, signal_name)]);
+            assert!(s.taken(&sent, &b.id), "{what}: ring after it");
         }
-        // Control: the ring typed 10 s from now is after all of them, so it holds.
-        let (s, b, sent) = rung_with(10, vec![up, signal(&b, "context_reset")]);
+        // A program that came up (now) after the ring (10 s ago): the life guard.
+        let (s, b, sent) = rung_with(-10, 0, vec![up.clone()]);
+        assert!(!s.taken(&sent, &b.id), "a program that came up after it");
+        // Control: up 20 s ago, nothing since.
+        let (s, b, sent) = rung_with(-10, 20, vec![up]);
         assert!(s.taken(&sent, &b.id));
     }
 

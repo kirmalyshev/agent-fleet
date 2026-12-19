@@ -1720,6 +1720,7 @@ the `|| true` keeps an old binary from blocking the program it hooks.
   "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "PreCompact":       [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
+  "SessionStart":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ] } }
 ```
 

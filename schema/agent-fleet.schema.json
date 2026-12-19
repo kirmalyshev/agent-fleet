@@ -218,7 +218,7 @@
               "type": "string"
             },
             "signal": {
-              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `quota`, `resumed`, `compacting`, `context_full`, `prompt`, `turn_end`.",
+              "description": "What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,\n`question`, `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,\n`turn_end`.",
               "type": "string"
             }
           },

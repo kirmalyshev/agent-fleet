@@ -385,6 +385,7 @@ file) or to `~/.claude/settings.json`:
     "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "PreCompact":       [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
+    "SessionStart":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ]
   },
   "statusLine": { "type": "command", "command": "agent-fleet hook statusline" }

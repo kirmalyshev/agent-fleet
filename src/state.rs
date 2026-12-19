@@ -1288,7 +1288,6 @@ impl State {
         }
     }
 
-    /// What was rung to `agent` reached a conversation that is over.
     /// `agent`'s context was reset at `at`: a ring typed before it no longer holds.
     fn note_reset(&mut self, agent: &str, at: DateTime<Utc>) {
         let t = self.resets.entry(agent.to_string()).or_insert(at);
@@ -1308,6 +1307,7 @@ impl State {
                 .is_none_or(|a| Self::ulid_ts(&a.life) <= rung)
     }
 
+    /// What was rung to `agent` reached a conversation that is over.
     fn forget_rings(&mut self, agent: &str) {
         self.move_rung(agent, MailEvent::Left);
     }
