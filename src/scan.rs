@@ -587,12 +587,21 @@ pub fn stray(
     let age = now - p.started?;
     if age >= STRAY_LEADER_MIN
         && p.pgid
-            .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
+            .is_some_and(|g| g != pid && !procs.0.contains_key(&g) && !group_has_live_job(procs, g))
     {
         return Some("group leader dead");
     }
     let dev = p.args.as_deref().and_then(device_of)?;
     (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
+}
+
+/// A live non-tool member of group `g` (a `make`, a script): the group's job still runs, its
+/// leader was only a `nohup` shell that exited (#157).
+fn group_has_live_job(procs: &Procs, g: u32) -> bool {
+    procs
+        .0
+        .values()
+        .any(|m| m.pgid == Some(g) && !m.zombie && !device_tool(m))
 }
 
 /// An ssh ControlMaster: one ControlPersist backgrounded (ssh retitles it `ssh: <ControlPath>
@@ -2019,6 +2028,7 @@ pub(crate) mod tests {
             None,
             "java is a tool only when maestro's args say so"
         );
+        t.0.remove(&65814); // a live non-tool member would now shield the group (#157)
         let s = |pid, min, table: &Procs| {
             let p = tool(pid, 1, 45872, "xcodebuild", "xcodebuild test", min);
             let mut t = Procs(table.0.clone());
@@ -2057,6 +2067,12 @@ pub(crate) mod tests {
         let mut t4 = Procs(t4.0.clone());
         t4.0.insert(7, p);
         assert_eq!(stray(&t4, 7, None, now), Some("group leader dead"));
+        // #157: a live make in the dead leader's group means the job runs on.
+        let mut t5 = Procs(t4.0.clone());
+        t5.0.insert(8, tool(8, 1, 45872, "make", "make release-gate", 9));
+        assert_eq!(stray(&t5, 7, None, now), None, "live group member");
+        t5.0.get_mut(&8).unwrap().zombie = true;
+        assert_eq!(stray(&t5, 7, None, now), Some("group leader dead"));
     }
 
     #[test]
