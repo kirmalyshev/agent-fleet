@@ -9,6 +9,8 @@ const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 
 
 /// A failed ring is retried at most this often.
 const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// A ring held by a dialog or an unreadable screen this long alerts the recipient's lead (#832).
+const HELD_ALERT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
 /// How long after a queued ring the host waits before it looks for the text on the screen.
 const QUEUE_CHECK: Duration = Duration::from_secs(2);
 
@@ -413,6 +415,37 @@ impl Host {
                             "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
                             msg.to
                         );
+                    }
+                    let since = *ring.held.get_or_insert_with(Instant::now);
+                    if !ring.alerted && since.elapsed() >= HELD_ALERT {
+                        let why = if shown.is_some() {
+                            "dialog open"
+                        } else {
+                            "screen unreadable"
+                        };
+                        // Never a lead outside the tree, as `stuck::tell`.
+                        if let Some(lead) = crate::doctor::escalate(&view.state, to)
+                            .filter(|l| view.state.in_tree(l))
+                            .or_else(|| view.state.coordinator())
+                        {
+                            ring.alerted = true;
+                            self.publish(self.presence(Known::MsgSent(MsgSent {
+                                to: lead.to_string(),
+                                kind: "STALLED".into(),
+                                reference: to.to_string(),
+                                text: format!(
+                                    "{} held {}m: {why}; the {} {} from {} is not rung",
+                                    crate::host::short(to),
+                                    since.elapsed().as_secs() / 60,
+                                    msg.kind,
+                                    msg.reference,
+                                    crate::host::short(&msg.from)
+                                ),
+                                closes: Vec::new(),
+                                group: None,
+                            })))
+                            .await;
+                        }
                     }
                     continue;
                 }
@@ -838,6 +871,9 @@ struct Ring {
     attempts: u32,
     /// The last typing tried: one per `RETRY_AFTER`.
     tried: Option<Instant>,
+    /// Since when a dialog or an unreadable screen has held the ring, and whether its lead was told.
+    held: Option<Instant>,
+    alerted: bool,
 }
 
 impl Ring {
@@ -2236,6 +2272,61 @@ mod tests {
         assert!(fake.prompts.lock().unwrap().is_empty(), "typed unread");
         assert!(fake.keys.lock().unwrap().is_empty(), "keys sent unread");
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
+    }
+
+    /// #832: a ring held past `HELD_ALERT` tells its lead once, naming the cause.
+    #[tokio::test]
+    async fn a_ring_held_by_an_unreadable_screen_alerts_the_lead_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        *fake.unreadable.lock().unwrap() = true;
+        let implementer = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            },
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/a".into(),
+                level: Some(Level::Implementer),
+                lead: Some("agent:h/s/lead".into()),
+                domain: None,
+            }),
+        );
+        for e in [coordinator_role("agent:h/s/lead"), implementer, tell("OK")] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        let alerts = || {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::MsgSent(m)) if m.kind == "STALLED" => Some(m.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // The held ring is retried after `RETRY_AFTER`, and alerts once `HELD_ALERT` has passed.
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !alerts().is_empty()).await, "no alert");
+        tokio::time::sleep(RETRY_AFTER * 2).await;
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let a = alerts();
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert!(a[0].contains("screen unreadable"), "{}", a[0]);
     }
 
     async fn not_rung_over_a_dialog_until_it_closes(status: &str) {
