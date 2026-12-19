@@ -467,7 +467,7 @@ fn review_matches(review: &ReviewState, sha: &str) -> bool {
 
 /// Whether `reviewer` is independent of the work `worker` delivered. A handoff predecessor is
 /// still an implementer of the same work, never newly independent of it.
-fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
+pub(crate) fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
     reviewer != worker
         && open.implementer.as_deref() != Some(reviewer)
         && !open

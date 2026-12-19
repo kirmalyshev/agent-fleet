@@ -514,7 +514,7 @@ pub(crate) fn handoffs(s: &State, host: &str, session: &str) -> Vec<Handoff> {
             .as_ref()
             .is_some_and(|r| r.worker == *worker && same_sha(&r.sha, sha))
             || agent_place(worker) != Some((host, session))
-            || reviewer == worker
+            || !crate::pr_lifecycle::independent_reviewer(open, reviewer, worker)
         {
             continue;
         }
@@ -1839,7 +1839,20 @@ mod tests {
         pruned.spawns.remove(&spawn_id);
         let mut gone = s.clone();
         gone.agents.remove(&reviewer);
-        for (why, st) in [("blocked", &blocked), ("pruned", &pruned), ("gone", &gone)] {
+        // The table refuses a handoff to an implementer's predecessor: none is written, or the
+        // PR would stay Due, resend every tick and never get its cold spawn.
+        let mut predecessor = s.clone();
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = predecessor.prs.get_mut("o/r#12")
+        else {
+            panic!("open")
+        };
+        open.implementer_predecessors.push(reviewer.clone());
+        for (why, st) in [
+            ("blocked", &blocked),
+            ("pruned", &pruned),
+            ("gone", &gone),
+            ("predecessor", &predecessor),
+        ] {
             assert!(handoffs(st, "h", "s").is_empty(), "{why}");
             assert_eq!(oks(st, &r).len(), 1, "{why}: the cold spawn is still due");
         }
