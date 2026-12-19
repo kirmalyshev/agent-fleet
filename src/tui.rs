@@ -2444,6 +2444,7 @@ mod tests {
         state.agents.insert(
             "agent:h/s/builder".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -2676,6 +2677,7 @@ mod tests {
         s.agents.insert(
             lead.into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2971,6 +2973,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/builder".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

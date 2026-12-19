@@ -4308,6 +4308,7 @@ console.log("ok");
         h.state.agents.insert(
             "agent:h/s/up".into(),
             crate::state::Agent {
+                bg_job: false,
                 host: "h".into(),
                 kind: Some("claude".into()),
                 pane: Some("1".into()),

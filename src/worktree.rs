@@ -1171,6 +1171,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/c-1".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

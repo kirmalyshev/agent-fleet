@@ -489,6 +489,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -529,6 +530,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/new-1".into(),
             state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

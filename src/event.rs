@@ -674,6 +674,10 @@ pub struct AgentStateChanged {
     /// session's (#455). Absent from older writers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The agent's screen says its own background shell still runs, so a `done` is not a stop
+    /// (#853). Absent from older writers; no writer sets it yet (wire rule, step 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_job: Option<bool>,
 }
 
 /// An agent already up seen again in the same pane (a re-listing after a herdr reconnect): the

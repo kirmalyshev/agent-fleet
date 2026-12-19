@@ -3051,6 +3051,7 @@ profile = "work"
                 mins,
                 "host:h",
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: id.into(),
                     state: st,
                     session: None,
@@ -3795,6 +3796,7 @@ profile = "work"
     fn agent(state: AgentState, worked: bool) -> Agent {
         let now = Utc::now();
         Agent {
+            bg_job: false,
             life: String::new(),
             host: "h".into(),
             kind: Some("devin".into()),
@@ -4693,6 +4695,7 @@ profile = "work"
             state.agents.insert(
                 r.agent.clone(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: Some("devin".into()),
@@ -4839,6 +4842,7 @@ profile = "work"
         s.agents.insert(
             "agent:h/s/root".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
@@ -5223,6 +5227,7 @@ profile = "work"
                 host_actor(),
                 "p",
                 Known::AgentState(crate::event::AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state: AgentState::Working,
                     session: None,
@@ -5235,6 +5240,7 @@ profile = "work"
                 host_actor(),
                 "p",
                 Known::AgentState(crate::event::AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state: AgentState::Done,
                     session: None,
@@ -5388,6 +5394,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state: AgentState::Idle,
                 session: None,
@@ -5400,6 +5407,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state: AgentState::Working,
                 session: None,
@@ -5588,6 +5596,7 @@ profile = "work"
         s.agents.insert(
             "agent:h/s/l1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5603,6 +5612,7 @@ profile = "work"
         s.agents.insert(
             "agent:h/s/l2".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5699,6 +5709,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state: AgentState::Working,
                 session: Some(ses_a.clone()),
@@ -5711,6 +5722,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state: AgentState::Idle,
                 session: Some(ses_a.clone()),
@@ -5957,6 +5969,7 @@ profile = "work"
             s.agents.insert(
                 "agent:h/s/a".into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: Some("devin".into()),
@@ -6190,6 +6203,7 @@ profile = "work"
         s.agents.insert(
             "agent:h/s/stray".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -6329,6 +6343,7 @@ profile = "work"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
@@ -6529,6 +6544,7 @@ profile = "work"
         s.agents.insert(
             "agent:other/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "other".into(),
                 kind: Some("devin".into()),
@@ -6586,6 +6602,7 @@ profile = "work"
         s2.agents.insert(
             "agent:other/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "other".into(),
                 kind: Some("devin".into()),

@@ -592,6 +592,10 @@ pub struct Agent {
     /// program (a host restart) keeps it, unlike `session`.
     #[serde(default)]
     pub life: String,
+    /// Its last accepted state move said its own background shell runs (#853); `ps` shows it
+    /// beside `done`. Every move restates it.
+    #[serde(default)]
+    pub bg_job: bool,
 }
 
 impl Agent {
@@ -1332,6 +1336,7 @@ impl State {
         agent: &str,
         session: Option<&str>,
         state: AgentState,
+        bg_job: Option<bool>,
         ts: DateTime<Utc>,
     ) {
         let was = self.agents.get(agent).map(|a| a.state);
@@ -1342,6 +1347,7 @@ impl State {
         let run = Move::Run {
             session,
             state,
+            bg_job: bg_job == Some(true),
             at: ts,
         };
         if !self.agents.apply(agent, run) {
@@ -1788,11 +1794,11 @@ impl State {
             Known::WorktreeRetiring(_) | Known::WorktreeRetireEnded(_) => {}
             // Only the session it names, when it names one (#455).
             Known::AgentState(d) => {
-                self.agent_state(&d.agent, d.session.as_deref(), d.state, ts);
+                self.agent_state(&d.agent, d.session.as_deref(), d.state, d.bg_job, ts);
             }
             // A heartbeat of the current session only: an older session's is refused (#455).
             Known::AgentSeen(d) => {
-                self.agent_state(&d.agent, Some(&d.session), d.state, ts);
+                self.agent_state(&d.agent, Some(&d.session), d.state, None, ts);
             }
             Known::AgentRenamed(_) | Known::AgentRole(_) => self.fold_org(e, k),
             Known::AgentCleared(d) => {
@@ -3444,6 +3450,61 @@ mod tests {
     }
 
     #[test]
+    fn a_done_agent_with_a_background_shell_shows_it_in_ps_and_an_old_snapshot_loads() {
+        let host = |state, bg_job| {
+            ev(
+                ActorKind::Host,
+                Known::AgentState(AgentStateChanged {
+                    bg_job,
+                    agent: "agent:h/s/a".into(),
+                    state,
+                    session: None,
+                }),
+            )
+            .into_event()
+        };
+        let row = |s: &State| {
+            crate::ui::ps(s, Utc::now(), &Default::default())
+                .lines()
+                .find(|l| l.starts_with("agent:h/s/a"))
+                .unwrap()
+                .to_string()
+        };
+        let mut s = State::default();
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Working)).into_event());
+        s.apply(&host(AgentState::Done, Some(true)));
+        assert!(row(&s).contains("done (bg job)"));
+        s.apply(&host(AgentState::Done, None));
+        assert!(!row(&s).contains("bg job"));
+        s.apply(&host(AgentState::Done, Some(true)));
+        s.apply(&host(AgentState::Working, None));
+        assert!(!s.agents["agent:h/s/a"].bg_job);
+        // An `agent.seen` moves the state too, and restates it.
+        s.apply(&host(AgentState::Done, Some(true)));
+        let session = s.agents["agent:h/s/a"].session.clone();
+        for state in [AgentState::Working, AgentState::Done] {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentSeen(AgentSeen {
+                        agent: "agent:h/s/a".into(),
+                        session: session.clone(),
+                        state,
+                    }),
+                )
+                .into_event(),
+            );
+        }
+        assert!(!row(&s).contains("bg job"), "{}", row(&s));
+        // An older snapshot, without the field, loads.
+        let mut old = serde_json::to_value(&s).unwrap();
+        for a in old["agents"].as_object_mut().unwrap().values_mut() {
+            a.as_object_mut().unwrap().remove("bg_job");
+        }
+        serde_json::from_value::<State>(old).unwrap();
+    }
+
+    #[test]
     fn finished_is_set_by_done_and_cleared_by_new_work() {
         // `doctor::stalled` reads it.
         let at = |secs: i64, body: Known| {
@@ -3455,6 +3516,7 @@ mod tests {
             at(
                 secs,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state,
                     session: None,
@@ -3703,6 +3765,7 @@ mod tests {
         let busy = ev(
             ActorKind::Host,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.clone(),
                 state: AgentState::Working,
                 session: None,
@@ -3858,6 +3921,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: a.clone(),
                     state: AgentState::Working,
                     session: session.map(str::to_string),
@@ -4631,6 +4695,7 @@ mod tests {
         };
         let state = |st| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: st,
                 session: None,
@@ -4726,6 +4791,7 @@ mod tests {
         };
         let state = |st| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: st,
                 session: None,
@@ -4826,6 +4892,7 @@ mod tests {
         };
         let st = |state| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state,
                 session: None,
@@ -4887,6 +4954,7 @@ mod tests {
         };
         let st = |state| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state,
                 session: None,
@@ -5573,6 +5641,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: a,
                     state: AgentState::Working,
                     session: None,

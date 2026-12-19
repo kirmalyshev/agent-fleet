@@ -664,6 +664,7 @@ mod tests {
         s.agents.insert(
             "b".into(),
             crate::state::Agent {
+                bg_job: false,
                 host: "h".into(),
                 kind: None,
                 pane: None,

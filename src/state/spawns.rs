@@ -1547,6 +1547,7 @@ mod tests {
         let mut later = ev(
             ActorKind::Host,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/other".into(),
                 state: AgentState::Idle,
                 session: None,
@@ -1584,6 +1585,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1674,6 +1676,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1727,6 +1730,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -1799,6 +1803,7 @@ mod tests {
                 )
         };
         let live = || Agent {
+            bg_job: false,
             life: String::new(),
             host: "h".into(),
             kind: None,
@@ -2354,6 +2359,7 @@ mod tests {
         s.agents.insert(
             b.agent.clone(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

@@ -104,6 +104,8 @@ pub enum Move<'a> {
     Run {
         session: Option<&'a str>,
         state: AgentState,
+        /// Its screen says its own background shell runs (#853); every move restates it.
+        bg_job: bool,
         at: DateTime<Utc>,
     },
     Usage {
@@ -166,6 +168,7 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
                 })
                 .map_or_else(|| session.to_string(), |a| a.life.clone());
             Some(Up(Agent {
+                bg_job: false,
                 life,
                 host: host.to_string(),
                 kind: kind
@@ -191,8 +194,17 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
                 session: session.to_string(),
             }))
         }
-        (Some(Up(a)), Move::Run { session, state, at }) if same(a, *session) => {
+        (
+            Some(Up(a)),
+            Move::Run {
+                session,
+                state,
+                bg_job,
+                at,
+            },
+        ) if same(a, *session) => {
             let mut a = a.clone();
+            a.bg_job = *bg_job;
             match state {
                 AgentState::Working => {
                     a.worked = Some(*at);
@@ -487,6 +499,7 @@ mod tests {
 
     fn agent() -> Agent {
         Agent {
+            bg_job: false,
             life: String::new(),
             host: "h".into(),
             kind: None,
@@ -690,6 +703,7 @@ mod tests {
                     Move::Run {
                         session,
                         state: AgentState::Working,
+                        bg_job: false,
                         at: t(2),
                     },
                 ));
@@ -826,6 +840,7 @@ mod tests {
             Move::Run {
                 session: None,
                 state: AgentState::Working,
+                bg_job: false,
                 at: t(1),
             },
         );

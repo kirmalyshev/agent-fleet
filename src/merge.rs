@@ -2258,6 +2258,7 @@ esac
         state.agents.insert(
             worker.into(),
             crate::state::Agent {
+                bg_job: false,
                 host: "h".into(),
                 kind: None,
                 pane: None,

@@ -1199,6 +1199,7 @@ mod tests {
             "w",
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: None,
@@ -2136,6 +2137,7 @@ mod tests {
         s.agents.insert(
             new.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

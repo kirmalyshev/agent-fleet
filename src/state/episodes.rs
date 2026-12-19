@@ -2108,6 +2108,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state,
                     session: None,
@@ -2599,6 +2600,7 @@ mod tests {
             pane: None,
         }));
         let idle = host(Known::AgentState(AgentStateChanged {
+            bg_job: None,
             agent: a.clone(),
             state: AgentState::Idle,
             session: None,
@@ -2959,6 +2961,7 @@ mod tests {
             60,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(s2.clone()),
@@ -2976,6 +2979,7 @@ mod tests {
             65,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Idle,
                 session: Some(s2.clone()),
@@ -3307,6 +3311,7 @@ mod tests {
             35,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Done,
                 session: Some(ses.clone()),
@@ -3376,6 +3381,7 @@ mod tests {
             57,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(ses.clone()),
@@ -3389,6 +3395,7 @@ mod tests {
             58,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Done,
                 session: Some(ses.clone()),
@@ -3416,6 +3423,7 @@ mod tests {
             60,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(ses),
@@ -3577,6 +3585,7 @@ mod tests {
             15,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(s2.clone()),
@@ -3668,6 +3677,7 @@ mod tests {
             35,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(s4.clone()),
@@ -3782,6 +3792,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let agent = |host: &str| crate::state::Agent {
+            bg_job: false,
             life: String::new(),
             host: host.into(),
             kind: Some("devin".into()),
