@@ -3824,7 +3824,7 @@ mod tests {
         let unproven = by_lead
             .values()
             .flat_map(|r| r.kept.iter())
-            .any(|(_, _, w)| w.starts_with("unproven"));
+            .any(|(_, _, w)| w.contains("unreadable process"));
         assert!(
             !wt.exists() || unproven,
             "the dwell over, the tree goes: {by_lead:?}"
@@ -3952,7 +3952,10 @@ mod tests {
         );
         // Another test's process may be unreadable for a moment: the sweep then keeps the
         // tree, fail closed, and says so.
-        let unproven = rep.kept.iter().any(|(_, _, w)| w.starts_with("unproven"));
+        let unproven = rep
+            .kept
+            .iter()
+            .any(|(_, _, w)| w.contains("unreadable process"));
         assert!(
             (!wt2.exists() && rep.removed.iter().any(|l| l.contains("own-wt"))) || unproven,
             "this session's forgotten marker still orphans: {rep:?}"
