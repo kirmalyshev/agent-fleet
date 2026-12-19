@@ -281,7 +281,9 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
             s.agents.away_since(agent).is_some()
                 && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result().is_some())
         }
-        Life::Unknown | Life::Requested { .. } | Life::Up | Life::Down { .. } => false,
+        Life::Unknown | Life::Requested { .. } | Life::Up | Life::Retiring | Life::Down { .. } => {
+            false
+        }
     }
 }
 
