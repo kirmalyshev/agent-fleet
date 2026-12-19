@@ -825,8 +825,20 @@ pub fn legacy_proof_permits(
     match s.proof(host, pid) {
         None => true,
         Some(p) if p.kept().is_some_and(|k| !s.keep_live(k, now)) => true,
+        // An ended attempt's tombstone says nothing about a process that started since.
+        Some(crate::state::ProcProof {
+            state: crate::proof::ProofState::Unproved { last_started },
+            ..
+        }) if live_started.is_some() && *last_started != live_started => true,
         Some(p) => crate::proof::may_kill(Some(p), live_started).is_ok(),
     }
+}
+
+/// Whether `<host>:<pid>` holds only an `Unproved` tombstone. Doctor has no live start to
+/// tell it from the tombstoned attempt's successor, so it defers to `kill`'s live check.
+fn tombstoned(s: &State, host: &str, pid: u32) -> bool {
+    s.proof(host, pid)
+        .is_some_and(|p| matches!(p.state, crate::proof::ProofState::Unproved { .. }))
 }
 
 /// Pids on `host` that doctor proves orphaned. A repo's main checkout is never included:
@@ -860,7 +872,7 @@ pub fn killable(
             let started = s
                 .proof(host, *pid)
                 .and_then(crate::state::ProcProof::started);
-            legacy_proof_permits(s, host, *pid, started, now)
+            tombstoned(s, host, *pid) || legacy_proof_permits(s, host, *pid, started, now)
         })
         .map(|(pid, dir, evidence_at)| {
             (
@@ -1145,8 +1157,11 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
                     let started = s
                         .proof(&p.host, **pid)
                         .and_then(crate::state::ProcProof::started);
-                    legacy_proof_permits(s, &p.host, **pid, started, now)
+                    tombstoned(s, &p.host, **pid)
+                        || legacy_proof_permits(s, &p.host, **pid, started, now)
                 })
+                // `killable` and `kill` drop a group record with no process-table read time.
+                .filter(|_| p.read_at.is_some())
                 .map(u32::to_string)
                 .collect();
             let kill = if pids.is_empty() {
@@ -2835,6 +2850,46 @@ mod tests {
                 && f.detail.contains("which way?")),
             "{f:?}"
         );
+    }
+
+    /// #602: a tombstone vetoes only its own attempt; a group record with no `read_at` gets
+    /// no kill line, as `killable` and `kill` drop it.
+    #[test]
+    fn a_tombstone_vetoes_only_its_attempt_and_no_read_at_no_kill_line() {
+        use crate::event::WorktreeProcs;
+        use crate::state::Procs;
+        let now = Utc::now();
+        let t0 = now - Duration::hours(3);
+        let mut s = State::default();
+        s.insert_test_tombstone("h", 41, Some(t0), now);
+        assert!(legacy_proof_permits(
+            &s,
+            "h",
+            41,
+            Some(t0 + Duration::hours(1)),
+            now
+        ));
+        assert!(!legacy_proof_permits(&s, "h", 41, Some(t0), now));
+        assert!(!legacy_proof_permits(&s, "h", 41, None, now));
+        s.worktree_procs.insert(
+            worktree_key("h", "/w/gone"),
+            Procs {
+                procs: WorktreeProcs {
+                    host: "h".into(),
+                    path: "/w/gone".into(),
+                    procs: 1,
+                    rss_kb: 1024,
+                    cpu_pct: 1,
+                    names: vec!["bun".into()],
+                    pids: vec![42],
+                    orphaned: true,
+                    read_at: None,
+                },
+                ts: now,
+            },
+        );
+        let f = findings(&s, now);
+        assert!(!f[0].detail.contains("kill"), "{}", f[0].detail);
     }
 
     #[test]
