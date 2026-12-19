@@ -586,6 +586,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 if let Some(owner) = known.owner_of(&task) {
                     bail!("{task} is held by {owner}; --queued records only a task nobody owns");
                 }
+                if let Some(t) = known.tasks.get(&task)
+                    && t.state().is_terminal()
+                {
+                    bail!(
+                        "{task} is {:?}; --queued cannot reopen a finished task (assign it with `task add --to <agent>` to reclaim it)",
+                        t.state()
+                    );
+                }
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
                 println!("{task} queued, no owner");
                 return Ok(());
