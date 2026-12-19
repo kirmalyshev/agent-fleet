@@ -1715,6 +1715,46 @@ pub async fn guarded(
     }
 }
 
+/// For a removal that stays its caller's own (the TUI `x`, `dev clean`, the pre-spawn stale
+/// sweep): the retire locks, held while the caller removes `wt`, once `assess` finds no real
+/// uncommitted change. `Ok(None)`: the tree is already gone. `hook`: the caller's own script
+/// judges the tree, as a `retire` script does for `read`. Err is the line to show (#120).
+pub async fn hold(
+    checkout: &Path,
+    wt: &str,
+    base: &str,
+    hook: bool,
+    wait: Duration,
+) -> std::result::Result<Option<(Held, Held)>, String> {
+    let tree = Path::new(wt);
+    if !tree.exists() {
+        return Ok(None);
+    }
+    let patches = PathBuf::new(); // unused: no decision is made here
+    let plan = Plan {
+        checkout,
+        script: hook.then_some(".agent-fleet/hook"),
+        base,
+        patches: &patches,
+        decide_cmd: "agent-fleet retire --worktree <path>",
+        cache: &[],
+        extra: &[],
+        merged: &none_merged,
+        reviewer: false,
+        transcripts: &[],
+        protect: None,
+        agent: None,
+    };
+    let held = locks(checkout, tree, wait)
+        .await
+        .map_err(|e| format!("{e:#}; nothing removed"))?;
+    match assess(&plan, wt, None) {
+        Ready::Go => Ok(Some(held)),
+        Ready::Gone | Ready::Kept => Ok(None),
+        Ready::Refused(why) => Err(why),
+    }
+}
+
 // ---------- `agent-fleet retire`, on the agent's host ----------
 
 /// What a retire on this host needs: the CLI fills it from its own process, the host from its

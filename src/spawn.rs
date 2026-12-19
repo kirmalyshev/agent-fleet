@@ -400,7 +400,19 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
         }
     }
     if let Some(p) = &stale {
-        let _ = git(checkout, &["worktree", "remove", "--force", p]).await;
+        // Locked and judged by `retire::hold` like every removal; a refusal keeps the tree (#120).
+        match crate::retire::hold(checkout, p, "origin/main", false, crate::retire::HOST_WAIT).await
+        {
+            Ok(held) => {
+                if held.is_some() {
+                    let _ = git(checkout, &["worktree", "remove", "--force", p]).await;
+                }
+            }
+            Err(why) => {
+                eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
+                return false;
+            }
+        }
     }
     let _ = git(checkout, &["worktree", "prune"]).await;
     let _ = git(checkout, &["branch", "-D", branch]).await;

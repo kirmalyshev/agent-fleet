@@ -1105,7 +1105,23 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
 /// else `git worktree remove` (which refuses uncommitted or untracked files). `Err` is the line
 /// to show.
 pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
-    let out = match hook(repo) {
+    // Locked, and refused over real uncommitted changes, as every other removal (#120).
+    let hook = hook(repo);
+    let base = crate::fleet_config::load_in(Path::new(repo), None)
+        .map_or_else(|_| "origin/main".into(), |(c, _)| c.base);
+    let Some(_held) = crate::retire::hold(
+        Path::new(repo),
+        path,
+        &base,
+        hook.is_some(),
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(|why| format!("refused: {why}"))?
+    else {
+        return Ok(());
+    };
+    let out = match hook {
         Some(h) => {
             tokio::process::Command::new(h)
                 .args(["retire", path])
@@ -2219,6 +2235,38 @@ mod tests {
         fn host(&self) -> String {
             "h".into()
         }
+    }
+
+    #[tokio::test]
+    async fn x_refuses_a_tree_with_uncommitted_work_and_removes_a_clean_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        let g = |d: &Path, a: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(a)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{a:?}");
+        };
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q", "-b", "main"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        g(
+            &repo,
+            &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("work.txt"), "x").unwrap();
+        let (r, w) = (repo.to_str().unwrap(), wt.to_str().unwrap());
+        let e = retire(r, w).await.unwrap_err();
+        assert!(e.starts_with("refused") && wt.exists(), "{e}");
+        std::fs::remove_file(wt.join("work.txt")).unwrap();
+        retire(r, w).await.unwrap();
+        assert!(!wt.exists());
     }
 
     #[tokio::test]
