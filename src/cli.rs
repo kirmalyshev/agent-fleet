@@ -692,6 +692,22 @@ fn parse_window(s: &str) -> Result<i64, String> {
 pub(crate) enum ApiCmd {
     /// Print the JSON Schema of events and state.
     Schema,
+    /// Print the state folded from the last `--days` days of the event log at `db`, as JSON. Opens
+    /// the log read-only.
+    Fold {
+        db: PathBuf,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
+    /// Fold the log at `db` with this binary and with `--against` (main's), print the state paths
+    /// that differ (never values) and exit non-zero if any do. For the merge gate.
+    Replay {
+        db: PathBuf,
+        #[arg(long)]
+        against: PathBuf,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
 }
 
 #[derive(Subcommand)]
