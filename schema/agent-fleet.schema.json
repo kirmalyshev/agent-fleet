@@ -2983,6 +2983,11 @@
               "const": "manual",
               "description": "`agent-fleet handoff` asked for it.",
               "type": "string"
+            },
+            {
+              "const": "release",
+              "description": "The implementer was released at READY (#566) and a review of its PR found work: the fix\nagent continues in its tree. Read by every build before any writer writes it.",
+              "type": "string"
             }
           ]
         },
@@ -9591,6 +9596,11 @@
             {
               "const": "manual",
               "description": "`agent-fleet handoff` asked for it.",
+              "type": "string"
+            },
+            {
+              "const": "release",
+              "description": "The implementer was released at READY (#566) and a review of its PR found work: the fix\nagent continues in its tree. Read by every build before any writer writes it.",
               "type": "string"
             }
           ]
