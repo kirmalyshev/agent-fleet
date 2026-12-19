@@ -201,6 +201,41 @@ pub fn devin_hooks(s: &State, host: &str, home: &std::path::Path) -> Option<Find
     })
 }
 
+/// A devin hears a mid-turn tell only through a PostToolUse `agent-fleet hook mail` (#578). One
+/// working in a directory whose project settings and `home`'s configs lack it is deaf until its
+/// turn ends; one finding per such directory. Only this host's agents, whose cwd is on this disk.
+pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Finding> {
+    let wired = |dir: &std::path::Path, files: &[&str]| {
+        files
+            .iter()
+            .filter_map(|f| std::fs::read(dir.join(f)).ok())
+            .filter_map(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .any(|v| v["hooks"]["PostToolUse"].to_string().contains("hook mail"))
+    };
+    let user = wired(
+        home,
+        &[".config/devin/config.json", ".claude/settings.json"],
+    );
+    let dirs: std::collections::BTreeSet<&str> = s
+        .agents
+        .values()
+        .filter(|a| a.host == host && a.kind.as_deref() == Some("devin"))
+        .filter_map(|a| a.usage.as_ref()?.cwd.as_deref())
+        .collect();
+    dirs.into_iter()
+        .filter(|d| !user && !wired(std::path::Path::new(d), &[".claude/settings.json"]))
+        .map(|d| {
+            finding(
+                "hooks",
+                format!("{host}:{d}"),
+                "no PostToolUse `agent-fleet hook mail` in the project's .claude/settings.json: \
+                 a devin here gets a tell only when its turn ends; add the hook there"
+                    .into(),
+            )
+        })
+        .collect()
+}
+
 /// The attribution invariant's self-check (#449): a process a live agent's marker owns must
 /// never reach an ORPHAN finding — its own env's, or any ancestor's, up to init. When the
 /// proof got through anyway, the line says "fleet bug" instead of offering the kill — an
@@ -5037,5 +5072,42 @@ mod tests {
         assert!(devin_hooks(&s, "other", home.path()).is_none());
         wire("agent-fleet hook signal || true");
         assert!(devin_hooks(&s, "h", home.path()).is_none());
+    }
+
+    #[test]
+    fn a_devin_in_a_repo_without_hook_mail_is_reported() {
+        let mut s = State::default();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap().to_string();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            Agent {
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                usage: Some(crate::state::Usage {
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some(cwd),
+                    ts: Utc::now(),
+                }),
+                session: String::new(),
+                life: String::new(),
+            },
+        );
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(devin_mail_hooks(&s, "h", home.path()).len(), 1);
+        assert!(devin_mail_hooks(&s, "other", home.path()).is_empty());
+        let c = dir.path().join(".claude");
+        std::fs::create_dir_all(&c).unwrap();
+        let v =
+            serde_json::json!({ "hooks": { "PostToolUse": ["agent-fleet hook mail || true"] } });
+        std::fs::write(c.join("settings.json"), v.to_string()).unwrap();
+        assert!(devin_mail_hooks(&s, "h", home.path()).is_empty());
     }
 }
