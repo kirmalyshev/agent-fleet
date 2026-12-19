@@ -975,6 +975,32 @@ host = ["rule-a", "rule-b"]
         assert!(e.contains("host pin-host is over its spawn limits"), "{e}");
     }
 
+    /// #1077: a 4-day-old "week 100%" whose reset has passed proves nothing about the new window.
+    #[test]
+    fn a_stale_full_reading_past_its_reset_does_not_count_as_free() {
+        let now = Utc::now();
+        let four_days = chrono::Duration::days(4);
+        let quota = |read_at| crate::state::Quota {
+            windows: vec![crate::event::QuotaWindow {
+                name: "week".into(),
+                used_pct: 100.0,
+                resets_at: Some(now - chrono::Duration::hours(2)),
+            }],
+            plan: None,
+            exhausted: false,
+            read_at,
+            ts: now,
+            exhausted_since: None,
+        };
+        let mut s = State::default();
+        s.quotas.insert("h:codex".into(), quota(now - four_days));
+        let why = quota_block_reason(&s, "h", "codex", now).expect("held");
+        assert!(why.contains("predates its reset"), "{why}");
+        s.quotas
+            .insert("h:codex".into(), quota(now - chrono::Duration::hours(1)));
+        assert_eq!(quota_block_reason(&s, "h", "codex", now), None);
+    }
+
     #[test]
     fn a_claude_profile_envs_quota_is_separate_from_the_stock_accounts() {
         let src = r#"
