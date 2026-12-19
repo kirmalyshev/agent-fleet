@@ -3260,7 +3260,7 @@ mod tests {
         // #503: any host's result closed any spawn, first one wins.
         let mut s = State::default();
         let request: SpawnRequested = serde_json::from_value(serde_json::json!({
-            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "name": "dv-1", "agent": "agent:g/s/dv-1", "host": "h", "session": "s", "repo": "r",
             "branch": "b", "profile": "p", "brief": "x", "why": "t"
         }))
         .unwrap();
@@ -3277,7 +3277,7 @@ mod tests {
             })
         };
         s.apply(
-            &from("host:g", result("agent:h/s/dv-1"))
+            &from("host:g", result("agent:g/s/dv-1"))
                 .re(&id)
                 .into_event(),
         );
@@ -3288,14 +3288,21 @@ mod tests {
                 .into_event(),
         );
         assert!(s.spawns[&id].result().is_none(), "another agent");
-        // #883: the host may spell its own agent's host part otherwise than the request did.
+        // #883: a third host's id is no answer; only the answering host's own spelling is.
         s.apply(
-            &from("host:h", result("agent:h2/s/dv-1"))
+            &from("host:h", result("agent:x/s/dv-1"))
+                .re(&id)
+                .into_event(),
+        );
+        assert!(s.spawns[&id].result().is_none(), "a third host's id");
+        // The host may spell its own agent's host part otherwise than the request did.
+        s.apply(
+            &from("host:h", result("agent:h/s/dv-1"))
                 .re(&id)
                 .into_event(),
         );
         assert!(s.spawns[&id].result().is_some_and(|r| r.ok));
-        assert!(s.spawned.contains("agent:h/s/dv-1"));
+        assert!(s.spawned.contains("agent:g/s/dv-1"));
     }
 
     #[test]

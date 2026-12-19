@@ -736,7 +736,10 @@ impl State {
             .spawns
             .get(id)
             .is_some_and(|s| {
-                crate::agent_id::same_slot(&d.agent, &s.request.agent)
+                // A host can only truthfully name its own agents (#883).
+                (d.agent == s.request.agent
+                    || (crate::agent_id::same_slot(&d.agent, &s.request.agent)
+                        && crate::agent_id::agent_host(&d.agent) == Some(s.request.host.as_str())))
                     && (by == format!("host:{}", s.request.host)
                         || self.answered_for_silent_host(s, by, d, at))
             })
