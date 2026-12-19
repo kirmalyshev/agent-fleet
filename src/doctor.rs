@@ -2865,14 +2865,20 @@ mod tests {
         let t0 = now - Duration::hours(3);
         let mut s = State::default();
         s.insert_test_tombstone("h", 41, Some(t0), now);
-        assert!(legacy_proof_permits(
+        // Written at `now`: a start after it is a newer process; the tombstone's own start and
+        // a stepped-clock near start are not, nor is a tombstone with no recorded start.
+        let live = |l| legacy_proof_permits(&s, "h", 41, l, now);
+        assert!(live(Some(now + Duration::seconds(1))));
+        assert!(!live(Some(t0 + Duration::seconds(1))));
+        assert!(!live(Some(t0)));
+        s.insert_test_tombstone("h", 44, None, now);
+        assert!(!legacy_proof_permits(
             &s,
             "h",
-            41,
-            Some(t0 + Duration::hours(1)),
+            44,
+            Some(now + Duration::hours(1)),
             now
         ));
-        assert!(!legacy_proof_permits(&s, "h", 41, Some(t0), now));
         assert!(!legacy_proof_permits(&s, "h", 41, None, now));
         s.worktree_procs.insert(
             worktree_key("h", "/w/gone"),
