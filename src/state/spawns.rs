@@ -398,17 +398,16 @@ impl State {
         }
     }
 
-    /// The newest agent whose successful spawn replaced `agent`, written by the host it names.
-    /// The replaced incarnation's own handoff state is the proof: an ok answer to a request
+    /// The newest agent whose successful spawn replaced `agent`. Who requested it does not
+    /// matter (a manual handoff is requested by the caller, #709): the host's ok answer and
+    /// the replaced incarnation's own handoff state is the proof: an ok answer to a request
     /// that never opened that handoff moves no implementer.
     pub(super) fn successful_replacement_spawn_of(&self, agent: &str) -> Option<&Spawn> {
         self.spawns
             .values()
             .filter(|sp| {
-                sp.by == format!("host:{}", sp.request.host)
-                    && self
-                        .current_handoff_target(sp)
-                        .is_some_and(|(_, target)| target.request.agent == agent)
+                self.current_handoff_target(sp)
+                    .is_some_and(|(_, target)| target.request.agent == agent)
             })
             .max_by_key(|sp| sp.since)
     }
@@ -1822,6 +1821,20 @@ mod tests {
         s.apply(&at(60, up()));
         s.apply(&at(61, down("pane closed")));
         assert!(!s.spawns.contains_key("sp"));
+    }
+
+    #[test]
+    fn a_manual_handoff_requested_by_the_caller_moves_the_implementer() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let mut replacement = handoff_req_ev(b, a);
+        replacement.actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/lead".into(),
+        };
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let s = State::fold([&target, &replacement, &ok]);
+        assert_eq!(s.successful_replacement_of(a), Some(b));
     }
 
     #[test]
