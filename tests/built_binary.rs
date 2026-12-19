@@ -1074,7 +1074,23 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
         r#"{{"id":"01J0000000000000000000000A","v":1,"type":"agent.up","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{{"agent":"agent:h/s/t-1","host":"h","state":"idle"}}}}"#
     );
     let db = h.join("hub.db");
-    log(&db, &[("01J0000000000000000000000A", "agent.up", &up)]);
+    // A root coordinator t-1 and an implementer t-2 under it: t-1's broadcast reaches t-2.
+    let up2 = up.replace("t-1", "t-2").replace("000A", "000C");
+    let role2 = format!(
+        r#"{{"id":"01J0000000000000000000000D","v":1,"type":"agent.role","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{{"agent":"agent:h/s/t-2","level":"implementer","lead":"agent:h/s/t-1"}}}}"#
+    );
+    let role = format!(
+        r#"{{"id":"01J0000000000000000000000B","v":1,"type":"agent.role","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{{"agent":"agent:h/s/t-1","level":"root-coordinator"}}}}"#
+    );
+    log(
+        &db,
+        &[
+            ("01J0000000000000000000000A", "agent.up", &up),
+            ("01J0000000000000000000000B", "agent.role", &role),
+            ("01J0000000000000000000000C", "agent.up", &up2),
+            ("01J0000000000000000000000D", "agent.role", &role2),
+        ],
+    );
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -1150,6 +1166,35 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
     )
     .1;
     assert!(state.contains(r#""kind":"NOTE""#), "sent as NOTE: {state}");
+    // A broadcast of an accepted kind reaches the agent that is up, upper-cased.
+    let out = bin(&[
+        "--hub",
+        &hub,
+        "--host-name",
+        "h",
+        "--as",
+        "agent:h/s/t-1",
+        "broadcast",
+        "--all",
+        "gO",
+        "r",
+        "hi",
+    ])
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = http(
+        &addr,
+        "GET",
+        std::fs::read_to_string(&token).unwrap().trim(),
+        "",
+    )
+    .1;
+    assert!(state.contains(r#""kind":"GO""#), "broadcast as GO: {state}");
 }
 
 /// #608: offline, `dep add` on a task the replica and the spool both lack is refused up front

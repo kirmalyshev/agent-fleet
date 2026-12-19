@@ -2517,6 +2517,24 @@ mod tests {
     /// #456 point 8: every named kind reads back as itself, no spelling is listed twice, and a
     /// free-form kind still reads, as `Other`, classified as nothing.
     #[test]
+    fn pr_phase_table_lists_every_legal_move() {
+        use PrPhase::*;
+        // docs/STATE-MACHINES.md: open and draft move freely, closed may reopen, merged is
+        // terminal; the written list of what is refused is the three moves out of merged.
+        let all = [Open, Draft, Merged, Closed];
+        let refused = [(Merged, Open), (Merged, Draft), (Merged, Closed)];
+        for from in all {
+            for to in all {
+                assert_eq!(
+                    from.may_become(to),
+                    !refused.contains(&(from, to)),
+                    "{from:?}->{to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tell_kinds_parse_from_their_wire_spelling_and_an_unknown_one_still_reads() {
         let mut seen = std::collections::BTreeSet::new();
         for (k, wire) in TellKind::NAMED {
@@ -2551,6 +2569,7 @@ mod tests {
             "HELD",
             "HANDOFF?",
             "orphan-pr",
+            "CHECKS",
         ] {
             let refused = TellKind::named(fleet).unwrap_err();
             assert!(!refused.contains(&format!(" {fleet} ")), "{refused}");
