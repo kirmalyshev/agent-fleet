@@ -1105,6 +1105,10 @@ impl State {
             })
         };
         let mut visible_roles = up.clone();
+        // The board names an open ask's lead, so the asker's role stays visible.
+        for a in self.asks.values().filter_map(|a| a.open()) {
+            visible_roles.insert(a.by.clone());
+        }
         for t in tasks.values() {
             if let Some(owner) = t.owner_or_last_owner() {
                 visible_roles.insert(owner.into());

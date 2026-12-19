@@ -307,6 +307,12 @@ const boardPath = () => openState["all:tasks"] ? "/board?all=1" : "/board";
 // polls can still answer out of order, but they can never pair one answer's body with another's ETag.
 const boardIfNoneMatch = (data, dataPath, path, etag) => data && etag && dataPath === path ? etag : null;
 const boardReplyState = (current, path, reply) => ({ data: reply.body, dataPath: path, etags: reply.etag ? { ...current.etags, [path]: reply.etag } : Object.fromEntries(Object.entries(current.etags).filter(([k]) => k !== path)) });
+// The Inbox holds only asks from a host or an implementation lead or higher (State::inbox); an
+// implementer's ask waits for whom `slow::ask_target` told: its lead when up, else the root.
+const waitsFor = (s, by, r = s.roles?.[by], up = id => id && s.agents?.[id],
+  root = Object.keys(s.roles || {}).find(id => s.roles[id].level === "root-coordinator" && up(id))) =>
+  !by || by.startsWith("host:") || (r && r.level !== "implementer") ? "the principal"
+    : short(up(r?.lead) ? r.lead : root || "the coordinator");
 const boardAllTasksClickTarget = dataPath => dataPath !== "/board?all=1";
 
 async function getBoard(path) {
@@ -912,10 +918,10 @@ function render() {
   const waits = [
     ...Object.entries(s.episodes || {}).filter(([id, stop]) => stop.program?.cause === "question" && s.agents[id])
       .map(([id, stop]) => ({ who: id, since: stop.program.since, text: stop.program.detail || "" })),
-    ...Object.entries(s.asks || {}).map(([id, a]) => ({ who: a.by || id, since: a.since, text: a.question })),
+    ...Object.entries(s.asks || {}).map(([id, a]) => ({ who: a.by || id, since: a.since, text: a.question, by: a.by })),
   ];
   for (const w of waits) alerts.unshift(
-    `<div class="banner warn">${ICON.alert}<div><b>waiting for the principal</b> · <span class="mono">${esc(short(w.who))}</span>, ${ago(w.since)}<div class="sub">${esc(w.text)}</div></div></div>`);
+    `<div class="banner warn">${ICON.alert}<div><b>waiting for ${esc(waitsFor(s, w.by))}</b> · <span class="mono">${esc(short(w.who))}</span>, ${ago(w.since)}<div class="sub">${esc(w.text)}</div></div></div>`);
   if (err) alerts.unshift(`<div class="banner warn">${ICON.alert}<div><b>Showing data from ${ago(new Date(loadedAt).toISOString())} ago.</b><div class="sub">${esc(err)} Retrying every 3 seconds.</div></div></div>`);
   const body = { inbox: inboxTab, kanban: kanbanTab, tree: treeTab, agents: agentsTab, worktrees: worktreesTab, tasks: tasksTab, resources: resourcesTab, findings: findingsTab, doorbells: doorbellsTab, hosts: hostsTab }[tab](s);
   app.innerHTML = shell(n, statsBar, body, alerts);
