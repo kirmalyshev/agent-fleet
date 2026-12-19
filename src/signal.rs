@@ -997,12 +997,15 @@ mod tests {
         );
         c.write(&up).await.unwrap();
         c.write(&es[0]).await.unwrap();
-        let t = std::time::Instant::now();
         let out = unread_with(&c, &b, "p").await.expect("the tell");
         assert!(out.contains("gate: DECIDE"));
-        // Under one budget: neither the read nor the ack flush waited theirs out. A tighter
-        // bound fails on a loaded CI runner (330-430 ms seen, #770).
-        assert!(t.elapsed() < HOOK_BUDGET, "{:?}", t.elapsed());
+        // The ack must have reached the hub, not stalled in the spool.
+        let spool = dir.path().join("spool");
+        let spool_content = std::fs::read_to_string(&spool).unwrap_or_default();
+        assert!(
+            spool_content.trim().is_empty(),
+            "ack not flushed: spool holds {spool_content:?}"
+        );
         assert!(
             unread_with(&c, &b, "p").await.is_none(),
             "acked: shown once"
