@@ -686,6 +686,10 @@ once it has a `hub` file. For an instance whose hub is on another machine, write
 hand: one line, the hub's URL. `agent-fleet instances` lists them, and `agent-fleet tui --all`
 shows them all on one screen.
 
+A spawn does not cross instances: `spawn --host <h>` refuses a host this instance's hub has no
+report of (#736). To move work to a host of another instance, run the spawn from a lead of that
+instance (`--instance <name>`).
+
 **Several machines.** Run one hub. Bind it to an address the other machines reach, plus
 loopback (`--listen 127.0.0.1:7710 --listen <address>:7710`); it refuses `0.0.0.0`. On each other
 machine run a host with `AGENT_FLEET_HUB=http://<address>:7710` and a token file: a copy of the
