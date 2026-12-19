@@ -967,7 +967,7 @@ pub struct Waits {
     /// Past `exit`, how long the swap still waits for a session with no exit dialog up to leave:
     /// one that leaves later empties the pane, and the new session must start then.
     pub gone: Duration,
-    /// Between tries of the start.
+    /// Between tries of the start, and between looks at a pane the old session has not left.
     pub retry: Duration,
     /// For herdr to see the new session in a pane a try found busy with it.
     pub seen: Duration,
@@ -1140,6 +1140,10 @@ async fn leave(
             Ok(got) if running_agent(&got).is_none() => return Ok(()),
             Ok(_) => failed = None,
             Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
+            // A closed pane never gets its old session back to leave: fail now, not after 24 h.
+            Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
+                bail!("{pane} is closed; no new session started: {e:#}")
+            }
             Err(e) => {
                 let e = format!("{e:#}");
                 if failed.as_ref() != Some(&e) {
@@ -2784,6 +2788,8 @@ mod tests {
         unseen: Mutex<usize>,
         /// Every read after the start fails.
         blind: bool,
+        /// The pane was closed: `agent.get` answers `pane_not_found`.
+        closed: bool,
         /// `pane.process_info` reads that still find a command in the pane's foreground (the old
         /// claude winding down) before its shell is back (#458).
         winding_down: Mutex<usize>,
@@ -2795,6 +2801,9 @@ mod tests {
         /// `agent.get`: after `/exit`, an error while `errors` lasts; `agent_not_found` once the
         /// old session has left, as herdr answers for a pane at its shell.
         fn get(&self) -> serde_json::Value {
+            if self.closed {
+                return json!({ "error": { "code": "pane_not_found", "message": "pane w:1 not found" } });
+            }
             let up = self
                 .started
                 .lock()
@@ -3253,6 +3262,28 @@ mod tests {
         );
         assert!(err.contains("herdr's last answer"), "{err}");
         assert!(err.contains("try again"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_pane_fails_the_exit_wait_at_once() {
+        let closed = Pane {
+            closed: true,
+            ..Pane::default()
+        };
+        let (_d, _fake, sock, _) = rig(closed, 0).await;
+        // The default waits are 25 h: only an early bail ends this inside the timeout.
+        let waits = Waits {
+            exit: Duration::from_secs(3600),
+            ..FAST
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            leave(&sock, "w:1", &waits, None, None),
+        )
+        .await
+        .expect("no wait on a closed pane")
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("is closed"), "{err:#}");
     }
 
     #[tokio::test]

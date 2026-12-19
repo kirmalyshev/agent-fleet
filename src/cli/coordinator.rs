@@ -957,6 +957,8 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         bail!("{e:#}; progress in {}", log_path.display());
     }
     rotate::read_handover(&dir, std::time::SystemTime::now())?;
+    // A bad fleet.toml refuses here, before the old session is told to end its turn.
+    setup::coordinator_model(&dir)?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
