@@ -1888,7 +1888,7 @@ impl Host {
                 std::slice::from_ref(&root),
                 "host load",
                 &by,
-                "HELD",
+                "INFO",
                 &key,
                 &text,
                 &group,

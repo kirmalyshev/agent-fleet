@@ -4757,6 +4757,28 @@ mod tests {
     }
 
     #[test]
+    fn the_hub_accepts_a_hosts_held_by_load_tell_to_the_coordinator() {
+        let tell = Known::MsgSent(MsgSent {
+            to: "agent:h/s/root".into(),
+            kind: "INFO".into(),
+            reference: "held:h:sim:3:1".into(),
+            text: "t".into(),
+            closes: Vec::new(),
+            group: None,
+        });
+        let e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            tell,
+        )
+        .into_event();
+        assert_eq!(State::default().refuses_stale_ring(&e), None);
+    }
+
+    #[test]
     fn a_host_ring_is_refused_for_an_agent_down_working_or_in_an_older_stretch() {
         let t0: DateTime<Utc> = "2026-11-22T10:00:00Z".parse().unwrap();
         let min = |m| t0 + chrono::Duration::minutes(m);
