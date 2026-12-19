@@ -633,13 +633,7 @@ impl Host {
         let gone: BTreeSet<String> = sw
             .attr
             .keys()
-            .chain(
-                state
-                    .retires
-                    .values()
-                    .filter(|r| r.request.host == self.cfg.host)
-                    .map(|r| &r.request.agent),
-            )
+            .chain(state.retires_on(&self.cfg.host).map(|r| &r.request.agent))
             .filter(|a| crate::sweep::retired(state, a))
             .cloned()
             .collect();
@@ -691,9 +685,7 @@ impl Host {
         sw.told = sw.schedule.told().iter().cloned().collect();
         // The newest retire this host answered: its leftovers are swept soon, not next day.
         let retired = state
-            .retires
-            .values()
-            .filter(|r| r.request.host == self.cfg.host)
+            .retires_on(&self.cfg.host)
             .filter(|r| r.removed())
             .map(|r| r.since.timestamp())
             .max();

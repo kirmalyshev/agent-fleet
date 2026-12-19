@@ -528,10 +528,7 @@ pub(crate) fn handoffs(s: &State, host: &str, session: &str) -> Vec<Handoff> {
                     AgentState::Idle | AgentState::Working | AgentState::Done
                 )
         });
-        let retiring = s
-            .retires
-            .values()
-            .any(|r| r.request.agent == *reviewer && r.open());
+        let retiring = s.retire_open(reviewer);
         // The spawn that made the reviewer for this PR, while its record lasts.
         let Some((spawn, sp, spawned_at)) = s.spawns.iter().find_map(|(id, sp)| {
             let (_, slug2, pr2, at) = made_parts(&sp.request.why).filter(|_| made(sp))?;

@@ -2124,10 +2124,7 @@ pub fn worn_out<'a>(
                 // Finished work, a merged PR, or a retire under way is nobody's to continue.
                 && !task_closed(s, id)
                 && !merged(s, events, id)
-                && !s
-                    .retires
-                    .values()
-                    .any(|r| &r.request.agent == *id && r.open())
+                && !s.retire_open(id)
         })
         .map(|(id, _)| id)
         .collect()
