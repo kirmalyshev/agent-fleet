@@ -280,12 +280,12 @@ pub fn due(
         // #212: the root has nobody above to ring. Idle past `stale_min` with open tasks, it is
         // woken itself with a turn naming them, once per idle stretch (the ring memory).
         if lead.is_none() && level == Some(Level::RootCoordinator) {
-            let open: Vec<_> = s
+            let mut open: Vec<_> = s
                 .tasks
                 .values()
                 .filter(|t| !t.state().is_terminal())
-                .map(|t| t.title.as_str())
                 .collect();
+            open.sort_by_key(|t| t.since);
             if idle >= stale
                 && !open.is_empty()
                 && s.idle.get(id).is_none_or(|e| e.ring().at().is_none())
@@ -295,7 +295,22 @@ pub fn due(
                     Act::Ring {
                         to: id.clone(),
                         kind: "WAKE",
-                        text: format!("idle with {} open task(s): {}", open.len(), open.join("; ")),
+                        text: {
+                            // The text is typed into the pane as one line: name the 3 oldest.
+                            let shown: Vec<_> =
+                                open.iter().take(3).map(|t| t.title.as_str()).collect();
+                            let more = open.len().saturating_sub(3);
+                            format!(
+                                "idle with {} open task(s): {}{}",
+                                open.len(),
+                                shown.join("; "),
+                                if more > 0 {
+                                    format!(" and {more} more")
+                                } else {
+                                    String::new()
+                                }
+                            )
+                        },
                     },
                 ));
             }
@@ -2574,6 +2589,23 @@ mod tests {
         };
         assert_eq!((to.as_str(), *kind), (root, "WAKE"));
         assert!(text.contains("1 open"), "{text}");
+        for i in 0..5 {
+            s.tasks.insert(
+                format!("task:p/n{i}"),
+                crate::state::task_for_test(
+                    "p",
+                    &format!("n{i}"),
+                    crate::event::TaskState::Working,
+                    Some("agent:h/s/a".into()),
+                    t0() + Duration::minutes(i + 1),
+                ),
+            );
+        }
+        let got = wake(&s, 30);
+        let Act::Ring { text, .. } = &got[0].1 else {
+            panic!("{got:?}")
+        };
+        assert_eq!(text, "idle with 6 open task(s): t; n0; n1 and 3 more");
         rung(&mut s, root, t0() + Duration::minutes(30));
         assert!(wake(&s, 90).is_empty(), "once per idle stretch");
     }
