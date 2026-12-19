@@ -1215,6 +1215,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
             })),
         ))
         .await
@@ -1332,6 +1333,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
             })),
         );
         report.ts = Utc::now() - chrono::Duration::minutes(30);

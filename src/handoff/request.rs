@@ -391,7 +391,9 @@ fn within(dir: &str, tree: &str) -> bool {
 }
 
 /// Whether `tree` on `host` is live: on the host itself the disk says; elsewhere the host's
-/// scan does, once two scans ran since `landed` (before that it cannot tell: `None`).
+/// scan does. A host that reports its scan time (`host.health.scanned_at`, #801) is judged by
+/// it: gone once a scan began after `landed` and the tree is not in it. An older host cannot
+/// say, so two scan periods since `landed` stand in. Before either: `None`, it cannot tell.
 fn tree_live(
     state: &State,
     host: &str,
@@ -404,6 +406,9 @@ fn tree_live(
     }
     if scanned_tree(state, host, tree).is_some() {
         return Some(true);
+    }
+    if let Some(at) = state.hosts.get(host).and_then(|h| h.scanned_at) {
+        return (at > landed).then_some(false);
     }
     let scanned = chrono::Duration::from_std(2 * crate::host::SCAN_EVERY)
         .is_ok_and(|d| Utc::now() - landed > d);
@@ -1298,6 +1303,30 @@ mod tests {
         let mut young = sp.clone();
         young.set_answered_for_test(Some(Utc::now()));
         handoff_tree(&s, &young, &mut r, &Tree::Recorded, false).unwrap();
+    }
+
+    /// #801: a host that reports its scan time proves the tree gone as soon as a scan began after
+    /// the spawn landed, inside the first scan window; a scan from before cannot tell.
+    #[test]
+    fn a_reported_scan_time_closes_the_first_scan_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, _live, _gone, sp, mut s) = gone_tree(dir.path());
+        let mut young = sp.clone();
+        let landed = Utc::now() - chrono::Duration::seconds(30);
+        young.set_answered_for_test(Some(landed));
+        let mut r = handed(&s, &young);
+        let mut host = crate::spawn::tests::machine_host(0.0);
+        host.scanned_at = Some(landed - chrono::Duration::seconds(5));
+        s.hosts.insert("h".into(), host.clone());
+        handoff_tree(&s, &young, &mut r, &Tree::Recorded, false).unwrap();
+
+        host.scanned_at = Some(landed + chrono::Duration::seconds(5));
+        s.hosts.insert("h".into(), host);
+        let e = handoff_tree(&s, &young, &mut r, &Tree::Recorded, false).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("is gone, so nothing was requested"),
+            "{e:#}"
+        );
     }
 
     /// #779 I2/I3: `--worktree` takes only a live tree a fleet spawn of the repo made, that no

@@ -694,6 +694,7 @@ mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: Utc::now(),
             started: None,
         };

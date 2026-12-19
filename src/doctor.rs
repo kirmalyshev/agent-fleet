@@ -2453,6 +2453,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             },
@@ -2505,6 +2506,7 @@ mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now - Duration::minutes(ago_min),
             started: None,
         };
@@ -2577,6 +2579,7 @@ mod tests {
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now,
             started: None,
         };
@@ -2634,6 +2637,7 @@ mod tests {
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
             },
@@ -2708,6 +2712,7 @@ mod tests {
             commit: Some("aaa".into()),
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now - reported_ago,
             started: None,
         };
@@ -2763,6 +2768,7 @@ mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
         };
@@ -3273,6 +3279,7 @@ mod tests {
                 commit: commit.map(str::to_string),
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now - Duration::minutes(age),
                 started: None,
             };
@@ -3314,6 +3321,7 @@ mod tests {
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             };
@@ -4675,6 +4683,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             },

@@ -762,6 +762,11 @@ pub struct HostHealth {
     /// record of it. Absent from an older host, whose agents the hub does not rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renames: Option<bool>,
+    /// When the host's last worktree scan began, sent after that scan's `worktree.state` and
+    /// `worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent
+    /// from an older host; no writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_at: Option<DateTime<Utc>>,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;
