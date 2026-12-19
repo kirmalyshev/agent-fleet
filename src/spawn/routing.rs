@@ -233,6 +233,9 @@ impl std::fmt::Display for OverLimits {
 
 impl std::error::Error for OverLimits {}
 
+/// Load per core within which hosts count as equal, so spawns do not flip between them (#738).
+const LOAD_MARGIN: f64 = 0.1;
+
 /// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
 pub const SPAWN_DISK: u64 = 5_000_000_000;
 
@@ -312,7 +315,7 @@ fn choose_host(
         Some(d) => vec![d.clone()],
         None => host_pressure(cfg, state, &preferred),
     };
-    if preferred_pressure.is_empty() {
+    if preferred_pressure.is_empty() && matches!(rule, HostRule::Strict(_)) {
         return Ok(preferred);
     }
     if let (Some(d), HostRule::Strict(_)) = (&down, rule) {
@@ -338,17 +341,17 @@ fn choose_host(
     let HostRule::Open { allowed, .. } = rule else {
         unreachable!()
     };
-    let mut candidates = allowed.clone();
-    candidates.sort_by_key(|h| {
-        state
-            .hosts
-            .get(h)
-            .map(|x| (x.load5_per_core().unwrap_or(f64::MAX) * 1000.0) as i64)
-            .unwrap_or(i64::MAX)
-    });
+    // Every host the rule allows that is under its limits competes on 5-minute load per core
+    // (#738); list order breaks ties within `LOAD_MARGIN`. Missing measurements never condemn
+    // the preferred host, so it counts as idle; an alternate must have machine stats.
+    let load_of = |h: &str| state.hosts.get(h).and_then(|x| x.load5_per_core());
+    let mut eligible: Vec<(String, f64)> = Vec::new();
+    if preferred_pressure.is_empty() {
+        eligible.push((preferred.clone(), load_of(&preferred).unwrap_or(0.0)));
+    }
     let fresh = chrono::Duration::minutes(3);
-    for host in candidates {
-        let Some(h) = state.hosts.get(&host) else {
+    for host in allowed {
+        let Some(h) = state.hosts.get(host) else {
             continue;
         };
         if Utc::now() - h.ts > fresh || h.machine.is_none() {
@@ -359,20 +362,39 @@ fn choose_host(
         if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
             continue;
         }
-        let pressure = host_pressure(cfg, state, &host);
+        let pressure = host_pressure(cfg, state, host);
         if !pressure.is_empty() {
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
             continue;
         }
-        if let Some(reason) = quota_gate(cfg, state, &host, kind, Utc::now()) {
+        if let Some(reason) = quota_gate(cfg, state, host, kind, Utc::now()) {
             why.push(format!("{host} skipped: {reason}"));
             continue;
         }
-        why.push(format!(
-            "{preferred} skipped: {}; rerouted to {host}",
-            preferred_pressure.join("; ")
-        ));
-        return Ok(host);
+        eligible.push((host.clone(), load_of(host).unwrap_or(f64::MAX)));
+    }
+    let lightest = eligible.iter().map(|(_, l)| *l).fold(f64::MAX, f64::min);
+    if let Some((host, load)) = eligible.iter().find(|(_, l)| *l <= lightest + LOAD_MARGIN) {
+        let loads: Vec<String> = eligible
+            .iter()
+            .map(|(h, l)| format!("{h} {l:.2}/core"))
+            .collect();
+        if preferred_pressure.is_empty() {
+            why.push(format!(
+                "load5 per core [{}]: {host} wins at {load:.2}",
+                loads.join(", ")
+            ));
+            if *host != preferred {
+                why.push(format!("rerouted to {host}"));
+            }
+        } else {
+            why.push(format!(
+                "{preferred} skipped: {}; rerouted to {host} (load5 per core [{}])",
+                preferred_pressure.join("; "),
+                loads.join(", ")
+            ));
+        }
+        return Ok(host.clone());
     }
     if let Some(d) = down {
         bail!("{d}; no allowed host can take it");
@@ -790,6 +812,19 @@ host = [\"laptop\", \"backup\"]",
         let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
         assert_eq!(d.host, "backup");
         assert!(d.why.contains("rerouted to backup"), "{}", d.why);
+
+        // Both under their limits: the less loaded takes it (#738); a near tie keeps list order;
+        // a host over its limits never wins, however light the other is.
+        s.hosts
+            .insert("laptop".into(), host(4.0, 8, 50_000_000_000));
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup", "{}", d.why);
+        s.hosts
+            .insert("laptop".into(), host(1.5, 8, 50_000_000_000));
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "laptop", "within the margin: {}", d.why);
+        s.hosts
+            .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
 
         // A rule that names one host still means that host: it refuses instead of moving.
         let strict_src = CFG.replace(
