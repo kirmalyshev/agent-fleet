@@ -3257,6 +3257,20 @@ mod tests {
             !t.pr_states.contains_key(&key),
             "a closed PR's is pruned a day on"
         );
+        // #855: an open PR nobody re-observed for a month (its repository disconnected, its
+        // lookup failing) ends; a younger open one stands.
+        let mut u = State::default();
+        u.apply(&obs(20, PrPhase::Open, PrChecks::Pass));
+        let other = |days: i64| {
+            let mut e = obs(20 + days * 24 * 60, PrPhase::Open, PrChecks::Pass);
+            e.body = later.body.clone();
+            e
+        };
+        u.apply(&other(29));
+        assert!(u.pr_states.contains_key(&key), "29 days: kept");
+        u.apply(&other(31));
+        assert!(!u.pr_states.contains_key(&key), "31 days: ended");
+        assert_eq!(u.pr_states.len(), 1, "the PR just observed stands");
         let mut snapshot = serde_json::to_value(&s).unwrap();
         snapshot.as_object_mut().unwrap().remove("pr_states");
         let old: State = serde_json::from_value(snapshot).unwrap();

@@ -347,6 +347,9 @@ pub enum EarlyQueueKind {
 /// reducer has no clock).
 pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
+/// How long an open PR's last `pr.state` stands unrefreshed (#855).
+pub const PR_OPEN_KEPT: chrono::Duration = chrono::Duration::days(30);
+
 impl State {
     /// Whether `by` is the host of a spawn of `agent` that replaces `old` (#474): it may move
     /// `old`'s tasks to `agent`.

@@ -2813,12 +2813,15 @@ impl State {
         }
         self.context_dropped
             .retain(|_, c| e.ts - c.at <= CONTEXT_DROPPED_KEPT);
-        // A merged or closed PR's last observation is kept a day; an open one while it stands.
+        // A merged or closed PR's last observation is kept a day; an open one a month: its tick
+        // writes only a change, so a stable PR is re-observed (as new) once a month, while one of
+        // a disconnected repository or whose lookup keeps failing ends (#855).
         self.pr_states.retain(|_, o| {
-            matches!(
+            let open = matches!(
                 o.state.state,
                 crate::event::PrPhase::Open | crate::event::PrPhase::Draft
-            ) || e.ts - o.at <= SPAWN_KEPT
+            );
+            e.ts - o.at <= if open { PR_OPEN_KEPT } else { SPAWN_KEPT }
         });
         self.early_spawn_results.retain(|_, answers| {
             answers.retain(|answer| e.ts - answer.at <= SPAWN_KEPT);

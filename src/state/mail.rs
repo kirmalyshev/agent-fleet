@@ -870,6 +870,18 @@ impl State {
         v
     }
 
+    /// An unread STOP or HOLD (the merge brake, #855) whose ref is `repo#pr`, to `me` or a role
+    /// it holds (what `agent-fleet read` shows and releases): the oldest.
+    pub fn unread_brake(&self, repo: &str, pr: u64, me: &str) -> Option<(&String, &Msg)> {
+        let target = format!("{repo}#{pr}");
+        self.queued()
+            .map(|(id, m)| (id, &m.msg))
+            .filter(|(_, m)| m.to == me || self.recipient(&m.to) == Some(me))
+            .filter(|(_, m)| matches!(m.kind.as_str(), "STOP" | "HOLD"))
+            .filter(|(_, m)| m.reference.eq_ignore_ascii_case(&target))
+            .min_by_key(|(id, m)| (m.since, *id))
+    }
+
     /// Whether the last ring of the tell `id` is proven taken by `me` (#811): rung to `me`, not
     /// to another holder of its role.
     pub fn taken(&self, id: &str, me: &str) -> bool {
@@ -3412,6 +3424,49 @@ mod tests {
         );
         assert!(!plan.held.contains("human"), "a human's tell goes direct");
         assert!(plan.digest.is_some());
+    }
+
+    /// #855: an unread STOP or HOLD on a PR is the merge brake; a read one, another PR's or
+    /// another kind is not.
+    #[test]
+    fn an_unread_stop_or_hold_on_the_pr_is_the_brake() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let me = s.coordinator().unwrap().to_string();
+        assert!(s.unread_brake("owner/repo", 1, &me).is_none());
+        for (id, kind) in [("note", "NOTE"), ("stop", "STOP")] {
+            let (id, m) = relay(id, "agent:h/s/worker", kind, "x", now);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        }
+        assert_eq!(
+            s.unread_brake("Owner/Repo", 1, &me)
+                .map(|(id, _)| id.as_str()),
+            Some("stop")
+        );
+        assert!(s.unread_brake("owner/repo", 2, &me).is_none(), "another PR");
+        assert!(
+            s.unread_brake("owner/repo", 1, "agent:h/s/other").is_none(),
+            "mail to the root is not the brake of another agent"
+        );
+        let mut hold = relay("hold", "agent:h/s/worker", "HOLD", "x", now).1;
+        hold.reference = "owner/repo#2".into();
+        s.mail.insert("hold".into(), crate::tell::Mail::sent(hold));
+        assert_eq!(
+            s.unread_brake("owner/repo", 2, &me)
+                .map(|(id, _)| id.as_str()),
+            Some("hold")
+        );
+        assert!(s.move_mail(
+            "stop",
+            crate::tell::MailEvent::Read {
+                by: COORDINATOR,
+                at: now
+            }
+        ));
+        assert!(
+            s.unread_brake("owner/repo", 1, &me).is_none(),
+            "read: the brake is released"
+        );
     }
 
     /// A rotation nudge joins the root's digest; `rotate_acks` reads its original id.
