@@ -80,7 +80,8 @@ impl Seat {
 /// `owner`, else of `pid` — a dead `owner` is no holder while the `pid` file's process
 /// lives. `cwd` and `scope` files describe the holder. Waiters are files in
 /// `<dir>.waiting/`, named `<unix seconds>.<pid>`, with the pid, scope and cwd on their
-/// first three lines. A waiter whose process is gone does not count.
+/// first three lines and, when written, the process start on the fourth. A waiter whose
+/// process is gone, or is not the one that started then, does not count.
 pub fn read_lock(dir: &Path) -> Lock {
     let file = |name: &str| dir.join(name);
     let pid_in = |name: &str| line(&file(name), 0).and_then(|l| l.parse::<u32>().ok());
@@ -135,7 +136,11 @@ pub fn read_lock(dir: &Path) -> Lock {
                 .and_then(|n| n.split('.').next()?.parse::<i64>().ok())
                 .and_then(|t| DateTime::from_timestamp(t, 0))
                 .or_else(|| mtime(&p))?;
-            alive(pid).then(|| Seat::Waiting {
+            // A ticket with a recorded start (the 4th line) binds the process attempt: a
+            // reused pid started at another time is not the waiter. No record: aliveness.
+            let was = line(&p, 3).and_then(|s| s.parse::<i64>().ok());
+            let same = was.is_none_or(|w| started_of(pid).is_some_and(|n| n.timestamp() == w));
+            (alive(pid) && same).then(|| Seat::Waiting {
                 pid,
                 started: started_of(pid),
                 scope: line(&p, 1),
@@ -305,6 +310,19 @@ mod tests {
             (me, Some("perf.sh"), Some("/w/b"))
         );
         assert_eq!(w.since().timestamp(), 1_700_000_000);
+
+        // a ticket whose recorded start is not the live process's: the pid was reused
+        let now = started_of(me).unwrap().timestamp();
+        std::fs::write(
+            q.join("1700000001.3"),
+            format!("{me}\nx\n/w\n{}\n", now - 100),
+        )
+        .unwrap();
+        std::fs::write(q.join("1700000002.4"), format!("{me}\nx\n/w\n{now}\n")).unwrap();
+        let ws = read_lock(&dir).waiting;
+        assert_eq!(ws.len(), 2, "the reused-pid ticket is dropped: {ws:?}");
+        std::fs::remove_file(q.join("1700000001.3")).unwrap();
+        std::fs::remove_file(q.join("1700000002.4")).unwrap();
 
         assert_eq!(
             lock_changes(None, &held),
