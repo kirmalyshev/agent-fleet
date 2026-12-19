@@ -24,6 +24,9 @@ pub enum Why {
     Worn,
     /// `agent-fleet handoff` asked for it.
     Manual,
+    /// The implementer was released at READY (#566) and a review of its PR found work: the fix
+    /// agent continues in its tree. Read by every build before any writer writes it.
+    Release,
 }
 
 /// Where replacing this spawn's agent stands.
@@ -337,6 +340,27 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    /// #566: `release` is read by every build before any writer writes it; like quota and
+    /// worn it opens a handoff from nothing, and a lead's suggestion is not overruled by it.
+    #[test]
+    fn a_release_why_reads_and_obeys_the_same_table_as_the_automatic_ones() {
+        assert_eq!(
+            serde_json::from_str::<Why>("\"release\"").unwrap(),
+            Why::Release
+        );
+        assert_eq!(serde_json::to_string(&Why::Release).unwrap(), "\"release\"");
+        let open = next(&Handoff::None, &request("sp1", Why::Release)).unwrap();
+        assert!(matches!(
+            open,
+            Handoff::Requested {
+                why: Why::Release,
+                ..
+            }
+        ));
+        let suggested = next(&Handoff::None, &Input::Suggest { at: at() }).unwrap();
+        assert!(next(&suggested, &request("sp2", Why::Release)).is_none());
     }
 
     #[test]
