@@ -28,7 +28,5 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "0.9"
-ulid = "1"
-
-[dev-dependencies]
 tempfile = "3"
+ulid = "1"

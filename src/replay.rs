@@ -110,13 +110,20 @@ fn walk(
     }
 }
 
-/// Folds the log with this binary and with `against` over the same window (`since_ms`, fixed
-/// once by the caller), prints the differing shapes and returns how many places differ.
+/// Folds one snapshot of the log with this binary and with `against` over the same window
+/// (`since_ms`, fixed once by the caller), prints the differing shapes and returns how many places differ.
 pub fn replay(db: &Path, since_ms: u64, against: &Path) -> Result<usize> {
-    let mine = fold(db, since_ms)?;
+    // A live hub keeps appending: both folds read one consistent copy (#1100). The copy is
+    // removed with `scratch` when this returns.
+    let scratch = tempfile::tempdir().context("make a scratch dir for the log copy")?;
+    let copy = scratch.path().join("log.db");
+    Store::open_readonly(db)?
+        .snapshot_into(&copy)
+        .context("copy the log")?;
+    let mine = fold(&copy, since_ms)?;
     let out = Command::new(against)
         .args(["api", "fold", "--since-ms", &since_ms.to_string()])
-        .arg(db)
+        .arg(&copy)
         .output()
         .with_context(|| format!("run {}", against.display()))?;
     ensure!(
@@ -247,5 +254,49 @@ mod tests {
         replay(&db, 1234, &p).unwrap();
         let got = std::fs::read_to_string(&args).unwrap();
         assert!(got.starts_with("api fold --since-ms 1234 "), "{got}");
+    }
+
+    #[test]
+    fn both_folds_read_one_copy_that_later_appends_miss_and_that_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = log(dir.path());
+        let seen = dir.path().join("seen");
+        let p = dir.path().join("fake");
+        crate::write_script(
+            &p,
+            &format!(
+                "#!/bin/sh\necho \"$5\" > '{}'\necho '{{}}'\n",
+                seen.display()
+            ),
+        );
+        replay(&db, 0, &p).unwrap();
+        let copy = std::path::PathBuf::from(std::fs::read_to_string(&seen).unwrap().trim());
+        assert_ne!(copy, db);
+        assert!(!copy.exists(), "the copy is removed afterwards");
+        // The copy is a snapshot: an append to the live log after it is not in it.
+        let snap = dir.path().join("snap.db");
+        Store::open_readonly(&db)
+            .unwrap()
+            .snapshot_into(&snap)
+            .unwrap();
+        let e = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            },
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: "late".into(),
+                url: None,
+            }),
+        )
+        .task("task:p/late")
+        .into_event();
+        Store::open(&db).unwrap().append(&e).unwrap();
+        assert_eq!(
+            fold(&snap, 0).unwrap()["tasks"].as_object().unwrap().len(),
+            3
+        );
+        assert_eq!(fold(&db, 0).unwrap()["tasks"].as_object().unwrap().len(), 4);
     }
 }
