@@ -130,6 +130,10 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
+    /// When the last worktree scan that every repository answered began, set once that scan's
+    /// `worktree.state` and `worktree.gone` events are published: `host.health` sends it, so
+    /// a reader finds a tree missing from the fold gone (#801).
+    scanned_at: Mutex<Option<DateTime<Utc>>>,
     /// What is in each herdr pane. `PaneStore` hands out one ordered write permit at a time:
     /// a report is applied whole before the next one moves a pane (#535).
     panes: PaneStore,
@@ -334,6 +338,7 @@ impl Host {
             replica: Mutex::new(replica),
             view: Mutex::default(),
             retiring_live: Mutex::default(),
+            scanned_at: Mutex::default(),
             panes: PaneStore::default(),
             sessions,
             next_epoch: AtomicU64::new(1),
@@ -729,6 +734,7 @@ impl Host {
             let cached = breakdown.lock().unwrap().clone();
             let agents = self.panes.read().agents().count() as u32;
             let behind_since = self.behind_since();
+            let scanned_at = *self.scanned_at.lock().unwrap();
             let checkouts = self.cfg.checkouts_now().ok();
             let repos = checkouts.iter().flat_map(|c| c.keys().cloned()).collect();
             // Unread repositories prove nothing either way: the field stays absent (#489).
@@ -759,7 +765,7 @@ impl Host {
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(true),
-                scanned_at: None,
+                scanned_at,
             }))))
             .await;
         }
@@ -860,8 +866,13 @@ impl Host {
         let state = &view.state;
         let known = &state.worktrees;
         let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
+        let scan_began = Utc::now();
         let (repo_list, all, named, unanswered, herdr) =
             self.scan_worktrees(repos, state, known, mine, clones).await;
+        // A repo that did not answer proves none of its trees gone: the time stands still.
+        if unanswered.is_empty() {
+            *self.scanned_at.lock().unwrap() = Some(scan_began);
+        }
         let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
             Path::new(d).try_exists().ok()
         });
@@ -3411,6 +3422,25 @@ pub(crate) mod tests {
             })
             .expect("a usage sample");
         assert_eq!(usage.session.as_deref(), Some(session.as_str()));
+    }
+
+    /// #801: a scan that every repository answered leaves its start time for `host.health`.
+    #[tokio::test]
+    async fn a_scan_records_when_it_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        assert!(host.scanned_at.lock().unwrap().is_none());
+        let before = Utc::now();
+        host.scan_once(
+            &mut HashMap::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Sweeps::load(dir.path()),
+        )
+        .await
+        .unwrap();
+        let at = host.scanned_at.lock().unwrap().expect("a scan time");
+        assert!(at >= before && at <= Utc::now());
     }
 
     /// #262: a scan where herdr could not list a pane's processes judges no hog, so a stale
