@@ -829,6 +829,16 @@ mod tests {
         assert_eq!(handoff_moves(&s, &r).tasks, [task]);
     }
 
+    /// #746: the skew window is five minutes before the incarnation: an orphan released
+    /// exactly at its edge is unknown work; one second earlier is provably earlier.
+    #[test]
+    fn the_skew_window_boundary_is_unknown_inside_and_absent_outside() {
+        let (s, r, task) = crate::spawn::tests::earlier_orphan_state(300);
+        assert_eq!(handoff_moves(&s, &r).unknown, [task]);
+        let (s, r, _) = crate::spawn::tests::earlier_orphan_state(301);
+        assert!(handoff_moves(&s, &r).unknown.is_empty());
+    }
+
     /// An orphan belongs to the incarnation that released it. A same-id later incarnation's
     /// handoff does not gather work an earlier one left behind.
     #[test]
