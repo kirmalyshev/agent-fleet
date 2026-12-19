@@ -1509,7 +1509,7 @@ the host re-reads it each minute.
 - `[chores.watch.<name>]` (#543; the writer of `watch.reported`): `log` (a file, `~/…` ok) with `bad` (text), or `unit` (a
   systemd user unit) alone; `on`: only that host reports it. Checked each minute; the host writes only a change of
   (ok, line). A log is not ok while its last non-empty line holds `bad` (a missing log is ok); a unit while its
-  ActiveState is `failed`. A failed read reports nothing. Doctor shows a not-ok watch as a `watch` finding.
+  ActiveState is `failed`. A failed read reports nothing. Set it only after every host serving the repo runs this build: an older host refuses the whole fleet.toml (`[chores]` refuses unknown fields). Doctor shows a not-ok watch as a `watch` finding.
 - `[sweep]` (the machine's fleet.toml only; #428): standing cargo target caches under `~/.cache`.
   While the host's free disk is under `target_cache_free_gb` (default 15), the disk sweep
   removes each direct child directory of the cache root whose name matches `target_cache_globs`
