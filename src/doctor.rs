@@ -464,7 +464,8 @@ pub fn browser_tabs(port: u16) -> Option<Vec<(String, String)>> {
 }
 
 /// `browser`: page tabs in the shared browser while no chrome-devtools-mcp process is up on
-/// this machine. Every opener of a tab is gone, so the tab outlived it. CDP gives a tab no
+/// this machine and the process table shows the automation browser on `port` (argv has
+/// `--remote-debugging-port=<port>` and `--user-data-dir=`). Every opener of a tab is gone, so the tab outlived it. CDP gives a tab no
 /// owner and no age, so while one MCP process is up no tab is called an orphan, and nothing is
 /// closed: the finding carries the command that closes it.
 pub fn browser_findings(
@@ -473,19 +474,28 @@ pub fn browser_findings(
     host: &str,
     port: u16,
 ) -> Vec<Finding> {
-    let mcp_up = procs.0.values().any(|p| {
-        !p.zombie
-            && p.args
-                .as_deref()
-                .is_some_and(|a| a.contains("chrome-devtools-mcp"))
+    let argv = |p: &&crate::scan::Proc| !p.zombie;
+    let flag = format!("--remote-debugging-port={port}");
+    // Only the automation browser itself: a person's own browser has no such pair of flags.
+    let ours = procs.0.values().filter(argv).any(|p| {
+        p.args
+            .as_deref()
+            .is_some_and(|a| a.split(' ').any(|w| w == flag) && a.contains("--user-data-dir="))
     });
-    if mcp_up {
+    let mcp_up = procs.0.values().filter(argv).any(|p| {
+        p.args
+            .as_deref()
+            .is_some_and(|a| a.contains("chrome-devtools-mcp"))
+    });
+    if !ours || mcp_up {
         return Vec::new();
     }
     let mut out: Vec<Finding> = tabs
         .iter()
         .take(BROWSER_MAX)
         .map(|(id, url)| {
+            // No query or fragment: they carry tokens and session ids.
+            let url = url.split(['?', '#']).next().unwrap_or_default();
             finding(
                 "browser",
                 format!("{host}:browser:{id}"),
@@ -1982,22 +1992,27 @@ mod tests {
     use crate::event::WorktreeState;
     use crate::state::{Usage, worktree_key};
 
-    fn browser_procs(args: Option<&str>) -> crate::scan::Procs {
-        let mut m = std::collections::HashMap::new();
-        m.insert(
-            7,
-            crate::scan::Proc {
-                args: args.map(str::to_string),
-                ..Default::default()
-            },
-        );
-        crate::scan::Procs(m)
+    const BROWSER: &str = "chrome --remote-debugging-port=9222 --user-data-dir=/p";
+
+    fn browser_procs(args: &[&str]) -> crate::scan::Procs {
+        crate::scan::Procs(
+            args.iter()
+                .zip(7..)
+                .map(|(a, pid)| {
+                    let p = crate::scan::Proc {
+                        args: Some(a.to_string()),
+                        ..Default::default()
+                    };
+                    (pid, p)
+                })
+                .collect(),
+        )
     }
 
     #[test]
     fn browser_tabs_are_orphans_only_when_no_mcp_is_up() {
         let tabs = vec![("T1".to_string(), "http://x/".to_string())];
-        let none = browser_procs(Some("node unrelated"));
+        let none = browser_procs(&[BROWSER, "node unrelated"]);
         let got = browser_findings(&tabs, &none, "h", 9222);
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(
@@ -2005,8 +2020,28 @@ mod tests {
                 .detail
                 .ends_with("curl http://127.0.0.1:9222/json/close/T1")
         );
-        let up = browser_procs(Some("node /x/chrome-devtools-mcp --browser-url=y"));
+        let up = browser_procs(&[BROWSER, "node /x/chrome-devtools-mcp --browser-url=y"]);
         assert!(browser_findings(&tabs, &up, "h", 9222).is_empty());
+    }
+
+    #[test]
+    fn a_browser_that_is_not_the_automation_one_gets_no_close_lines() {
+        let tabs = vec![("T1".to_string(), "http://x/p?token=s#frag".to_string())];
+        for argv in [
+            "chrome",
+            "chrome --remote-debugging-port=9222",
+            "chrome --user-data-dir=/p",
+            "chrome --remote-debugging-port=9223 --user-data-dir=/p",
+        ] {
+            assert!(browser_findings(&tabs, &browser_procs(&[argv]), "h", 9222).is_empty());
+        }
+        let got = browser_findings(&tabs, &browser_procs(&[BROWSER]), "h", 9222);
+        assert!(
+            got[0].detail.contains("tab http://x/p outlived"),
+            "{}",
+            got[0].detail
+        );
+        assert!(!got[0].detail.contains("token"));
     }
 
     #[test]
@@ -2014,7 +2049,7 @@ mod tests {
         let tabs: Vec<_> = (0..25)
             .map(|i| (format!("T{i}"), "u".to_string()))
             .collect();
-        let got = browser_findings(&tabs, &browser_procs(None), "h", 9222);
+        let got = browser_findings(&tabs, &browser_procs(&[BROWSER]), "h", 9222);
         assert_eq!(got.len(), BROWSER_MAX + 1);
         assert!(got[BROWSER_MAX].detail.starts_with("5 more"));
     }
