@@ -662,6 +662,9 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 );
             }
             let to = new_slug.as_ref().map(|slug| format!("{project}/{slug}"));
+            if to.as_deref() == Some(id.as_str()) && title.is_none() {
+                bail!("{id} already has that slug: nothing changed");
+            }
             let body = Known::TaskRenamed(event::TaskRenamed {
                 to: to.clone(),
                 title: title.clone(),

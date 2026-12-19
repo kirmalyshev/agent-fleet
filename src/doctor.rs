@@ -160,6 +160,12 @@ pub fn name_mismatches(
                 format!(
                     "herdr still calls {pane} {name}, renamed to {ours}; its host renames it in herdr within a tick, and tries again every 5 minutes"
                 )
+            } else if let Some(why) = s.rename_problem(id, &format!("{prefix}{name}"), pane, Utc::now())
+            {
+                // The hub would refuse the command, so it is not offered (#759).
+                format!(
+                    "herdr calls {pane} {name}, the fleet {ours}; the hub would refuse renaming it to {name}: {why}; the fleet keeps {ours}"
+                )
             } else {
                 format!(
                     "herdr calls {pane} {name}, the fleet {ours}; agent-fleet rename {id} {name} \
@@ -1773,6 +1779,17 @@ mod tests {
         );
         let panes = |n: &str| [("w1:p1".to_string(), Some(n.to_string()))];
         assert!(name_mismatches(&s, "h", "s", &panes("old-1")).is_empty());
+        // No host follows renames: the hub would refuse, so no command is offered (#759).
+        let got = name_mismatches(&s, "h", "s", &panes("new-1"));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].detail.contains("the hub would refuse")
+                && got[0].detail.contains("does not follow renames")
+                && !got[0].detail.contains("agent-fleet rename"),
+            "{}",
+            got[0].detail
+        );
+        s.follows_renames("h");
         let got = name_mismatches(&s, "h", "s", &panes("new-1"));
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(
@@ -1781,6 +1798,16 @@ mod tests {
                 .ends_with("agent-fleet rename agent:h/s/old-1 new-1 moves its task, roles and tells to new-1; until then the fleet keeps old-1"),
             "{}",
             got[0].detail
+        );
+        // A name an earlier agent's records still hold is refused by the hub: no command.
+        s.agents.insert(
+            "agent:h/s/other".into(),
+            s.agents["agent:h/s/old-1"].clone(),
+        );
+        let got = name_mismatches(&s, "h", "s", &panes("other"));
+        assert!(
+            got.iter().all(|f| !f.detail.contains("agent-fleet rename")),
+            "{got:?}"
         );
         // A rename the fleet made that herdr has not taken yet says so, with no command.
         s.renamed
