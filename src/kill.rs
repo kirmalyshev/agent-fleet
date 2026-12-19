@@ -507,6 +507,28 @@ pub fn killed_by(
         .is_some_and(|k| k.agent == agent && Some(k.started) == started)
 }
 
+/// The processes `table` shows at or under `roots`, each with the start the table read: what a
+/// kill of `roots` records (`proc.killed`). A zombie or one with no start proves nothing and is left out.
+pub fn killed_tree(
+    table: &crate::scan::Procs,
+    roots: &std::collections::HashSet<u32>,
+) -> Vec<crate::event::KilledPid> {
+    let mut out: Vec<_> = table
+        .0
+        .iter()
+        .filter(|(pid, p)| !p.zombie && table.under_any(**pid, roots))
+        .filter_map(|(pid, p)| {
+            Some(crate::event::KilledPid {
+                pid: *pid,
+                started: p.started?,
+            })
+        })
+        .collect();
+    out.sort_unstable_by_key(|k| k.pid);
+    out.truncate(crate::event::MAX_KILLED_PIDS);
+    out
+}
+
 /// Every login shell here: argv[0] starts with `-` (`-bash`, `-zsh`), as sshd and terminals
 /// start one for a person. `ps`'s `comm` drops the dash on Linux, so argv is read.
 pub fn login_shells() -> Result<Vec<u32>> {
@@ -991,6 +1013,36 @@ mod tests {
              500 1 herdr
              501 500 zsh",
         )
+    }
+
+    /// #143: a kill records the signalled roots and what ran under them, with starts; a zombie,
+    /// a process with no start and an unrelated process stay out.
+    #[test]
+    fn a_killed_tree_is_the_roots_and_their_live_descendants() {
+        use crate::scan::{Proc, Procs};
+        let t0 = chrono::Utc::now();
+        let p = |ppid, started, zombie| Proc {
+            ppid,
+            started,
+            zombie,
+            ..Default::default()
+        };
+        let table = Procs(
+            [
+                (10, p(1, Some(t0), false)),
+                (11, p(10, Some(t0), false)),
+                (12, p(11, Some(t0), false)),
+                (13, p(10, None, false)),
+                (14, p(10, Some(t0), true)),
+                (20, p(1, Some(t0), false)),
+            ]
+            .into(),
+        );
+        let got: Vec<u32> = killed_tree(&table, &[10].into())
+            .iter()
+            .map(|k| k.pid)
+            .collect();
+        assert_eq!(got, [10, 11, 12]);
     }
 
     const ME: u32 = 105;

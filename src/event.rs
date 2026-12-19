@@ -1473,14 +1473,16 @@ pub struct ProcessDetached {
 
 /// The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids
 /// and every descendant the process table showed just before the signal. A leftover of that
-/// tree that reparented to init is still the actor's own. Readers only until the hub and every
-/// host run this; no writer sends it yet.
+/// tree that reparented to init is still the actor's own. `agent-fleet kill` writes it after it signals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessKilled {
     pub host: String,
     pub pids: Vec<KilledPid>,
 }
+
+/// The most pids one `proc.killed` carries.
+pub const MAX_KILLED_PIDS: usize = 256;
 
 /// One process of a killed tree: `started` pins it against pid reuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

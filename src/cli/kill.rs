@@ -393,6 +393,27 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             t.get(&pid).map_or("?", |p| &p.name)
         );
     }
+    // The record of this kill (#143): the pids signalled, and what ran under them in the table
+    // read before the signal, each with the start that table showed — what they leave behind
+    // when they reparent is this agent's own. Written after the signal; losing it only loses
+    // the later permission, so a failed write is said and the kill stands.
+    let roots: std::collections::HashSet<u32> = pids
+        .iter()
+        .copied()
+        .filter(|p| !failed.contains_key(p))
+        .collect();
+    let tree = kill::killed_tree(&confirmed, &roots);
+    if !tree.is_empty()
+        && let Ok(a) = ctx.me().await
+    {
+        let body = Known::ProcessKilled(ProcessKilled {
+            host: host.clone(),
+            pids: tree,
+        });
+        if let Err(err) = ctx.write(Envelope::new(a, &ctx.cli.project, body)).await {
+            eprintln!("agent-fleet kill: kill not recorded: {err:#}");
+        }
+    }
     if !failed.is_empty() {
         bail!("{} of {} pids not signalled", failed.len(), pids.len());
     }

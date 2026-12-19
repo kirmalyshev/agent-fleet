@@ -1678,7 +1678,7 @@
         },
         "ProcessKilled": {
           "additionalProperties": false,
-          "description": "The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids\nand every descendant the process table showed just before the signal. A leftover of that\ntree that reparented to init is still the actor's own. Readers only until the hub and every\nhost run this; no writer sends it yet.",
+          "description": "The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids\nand every descendant the process table showed just before the signal. A leftover of that\ntree that reparented to init is still the actor's own. `agent-fleet kill` writes it after it signals.",
           "properties": {
             "host": {
               "type": "string"
