@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
     if let Cmd::Api { cmd } = &cli.cmd {
         match cmd {
             ApiCmd::Schema => println!("{}", serde_json::to_string_pretty(&api_schema())?),
-            ApiCmd::Fold { db, days } => println!("{}", replay::fold(db, *days)?),
+            ApiCmd::Fold { db, since_ms } => println!("{}", replay::fold(db, *since_ms)?),
             ApiCmd::Replay { db, days, against } => replay::run_replay(db, *days, against)?,
         }
         return Ok(());
