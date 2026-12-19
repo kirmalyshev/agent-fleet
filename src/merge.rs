@@ -31,6 +31,10 @@ pub struct Config {
     /// The fleet host that runs the merge (and so the gate). Absent: the host the CLI runs on.
     #[serde(default)]
     pub host: Option<String>,
+    /// Refuse a PR whose head does not contain the base's tip (#595). Set it only once every
+    /// host runs a binary that knows the key: an older one refuses the whole table.
+    #[serde(default)]
+    pub up_to_date: bool,
 }
 
 /// The profiles' review routing in fleet.toml, parsed without validating the rest of the file:
@@ -1570,25 +1574,28 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     }
     // The head's CI proved the head, not its merge with the base as it is now: two PRs green on
     // their own can break each other (#595). So the base must not have moved past the head.
-    let st = gh(
-        a.gh,
-        &[
-            "api",
-            &format!("repos/{}/compare/{}...{head}", a.repo, pr.base),
-            "--jq",
-            ".status",
-        ],
-        &[],
-    )
-    .await
-    .with_context(|| format!("#{n}: cannot tell whether the head contains {}", pr.base))?;
-    if !matches!(st.trim(), "ahead" | "identical") {
-        bail!(
-            "#{n}: {} moved since the head ({}); update the branch from {} and let its checks run again",
-            pr.base,
-            st.trim(),
-            pr.base
-        );
+    // The base can still move between this read and `gh pr merge`; the check narrows the window.
+    if cfg.merge.up_to_date {
+        let st = gh(
+            a.gh,
+            &[
+                "api",
+                &format!("repos/{}/compare/{}...{head}", a.repo, pr.base),
+                "--jq",
+                ".status",
+            ],
+            &[],
+        )
+        .await
+        .with_context(|| format!("#{n}: cannot tell whether the head contains {}", pr.base))?;
+        if !matches!(st.trim(), "ahead" | "identical") {
+            bail!(
+                "#{n}: {} moved since the head ({}); update the branch from {} and let its checks run again",
+                pr.base,
+                st.trim(),
+                pr.base
+            );
+        }
     }
     // Again right before the merge: the gate takes minutes, and a push, a verdict or a fresh
     // READY written meanwhile must still stop it.
@@ -3519,6 +3526,11 @@ prefix = \"s-\"
     async fn a_base_that_moved_past_the_head_refuses() {
         for st in ["diverged", "behind"] {
             let f = Fake::new();
+            f.put(
+                "fleet.toml",
+                &(std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap()
+                    + "[merge]\nup_to_date = true\n"),
+            );
             f.put("base_compare", &format!("{st}\n"));
             let (r, _) = f.run(H, None).await;
             let e = format!("{:#}", r.unwrap_err());
@@ -3526,6 +3538,14 @@ prefix = \"s-\"
             assert!(!f.calls().contains("pr merge"));
         }
         let f = Fake::new();
+        f.put("base_compare", "diverged\n");
+        assert!(f.run(H, None).await.0.is_ok(), "off by default");
+        let f = Fake::new();
+        f.put(
+            "fleet.toml",
+            &(std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap()
+                + "[merge]\nup_to_date = true\n"),
+        );
         f.put("base_compare", "identical\n");
         assert!(f.run(H, None).await.0.is_ok());
     }

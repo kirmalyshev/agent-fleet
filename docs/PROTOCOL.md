@@ -2869,7 +2869,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
 
 1. The base branch's `.agent-fleet/fleet.toml` (read through `gh api`, so a PR cannot change its
    own gate) gives `[merge]`: `gate`, a script path in the repository, and `host`, the fleet host
-   that runs the merge. Only GitHub's 404 means no file (then: no gate, this host); any other
+   that runs the merge; `up_to_date = true` (default false) refuses a head that does not contain
+   the base's tip, and is set only once every host runs a binary that knows it. Only GitHub's 404 means no file (then: no gate, this host); any other
    read error refuses.
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
    `merge.result` (75 min); that host runs every step below itself, each request in its own
