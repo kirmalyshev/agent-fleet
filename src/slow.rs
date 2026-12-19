@@ -882,13 +882,8 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             prs: prs_of(s, &r.agent, Some(&r.why)),
         });
     }
-    // A claude reviewer refused up front (#585) holds the same cause; the host's next health
-    // that no longer lists the repository clears it.
+    // A claude reviewer refused up front (#585) holds the same cause; the fold drops it.
     for (key, r) in &s.review_trust {
-        if trusted_since(s, &r.host, &r.repo, r.since) {
-            continue;
-        }
-        let pr = key.split_once(' ').map_or("", |(_, p)| p);
         out.entry(format!("claude-trust@{}", r.host))
             .or_default()
             .held
@@ -896,7 +891,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                 agent: key,
                 since: r.since,
                 repo: Some(&r.repo),
-                prs: vec![pr.to_string()],
+                prs: vec![r.pr.clone()],
             });
     }
     for (id, st) in &s.episodes {
@@ -2698,7 +2693,7 @@ mod tests {
             Known::MsgSent(MsgSent {
                 to: LEAD.into(),
                 kind: "BLOCKED".into(),
-                reference: "review-trust@h o/r#7".into(),
+                reference: "review-trust@h o/r o/r#7".into(),
                 text: "Claude Code would ask to trust o/r on h".into(),
                 closes: Vec::new(),
                 group: None,
@@ -2725,6 +2720,66 @@ mod tests {
             matches!(&got[..], [Step::Withdraw { ask, .. }] if ask == "esc1"),
             "{got:?}"
         );
+    }
+
+    fn trust_tell(id: &str, mins: i64, from: &str) -> Event {
+        let mut e = event(
+            id,
+            mins,
+            "s",
+            Known::MsgSent(MsgSent {
+                to: LEAD.into(),
+                kind: "BLOCKED".into(),
+                reference: "review-trust@h o/r o/r#7".into(),
+                text: "Claude Code would ask to trust o/r on h".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        e.actor.id = from.into();
+        e
+    }
+
+    #[test]
+    fn a_review_trust_tell_counts_only_from_the_host_it_names() {
+        let mut log = fixture();
+        log.push(trust_tell("rt", 1, "host:other"));
+        assert!(fold(&log).review_trust.is_empty());
+        log.push(trust_tell("rt2", 2, "host:h"));
+        assert_eq!(fold(&log).review_trust.len(), 1);
+    }
+
+    #[test]
+    fn a_review_trust_entry_leaves_the_state_when_the_host_trusts_or_the_pr_ends() {
+        let mut log = fixture();
+        log.push(health("h0", 0, &["o/r"]));
+        log.push(trust_tell("rt", 1, "host:h"));
+        assert_eq!(fold(&log).review_trust.len(), 1);
+        let mut trusted = log.clone();
+        trusted.push(health("h1", 5, &[]));
+        assert!(fold(&trusted).review_trust.is_empty());
+        for (phase, open) in [
+            (crate::event::PrPhase::Open, true),
+            (crate::event::PrPhase::Merged, false),
+            (crate::event::PrPhase::Closed, false),
+        ] {
+            let mut l = log.clone();
+            l.push(event(
+                "pr",
+                5,
+                "s",
+                Known::PrState(crate::event::PrState {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    state: phase,
+                    head: None,
+                    checks: None,
+                    review: None,
+                    mergeable: None,
+                }),
+            ));
+            assert_eq!(!fold(&l).review_trust.is_empty(), open, "{phase:?}");
+        }
     }
 
     #[test]

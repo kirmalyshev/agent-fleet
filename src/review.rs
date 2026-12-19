@@ -170,7 +170,7 @@ pub struct Skip {
     /// The `<owner/repo>`, `<pr>` a due review is for, when there is one: `serve` tells or logs
     /// nothing until GitHub calls that PR open (#610).
     pub pr: Option<(String, u64)>,
-    /// `<host> <repo>#<pr>` when the skip is a claude reviewer refused for an untrusted folder:
+    /// `<host> <repo> <pr slug>#<pr>` when the skip is a claude reviewer refused for an untrusted folder:
     /// the tell's ref is then `TRUST_REF@` this, which the fold reads as a held cause (#585).
     pub trust: Option<String>,
 }
@@ -842,7 +842,7 @@ fn want(
             .filter(|p| *p != w.host)
             .unwrap_or(&w.host);
         if untrusted(s, &prof.kind, on, opened_repo) {
-            sk.trust = Some(format!("{on} {opened_repo}#{pr}"));
+            sk.trust = Some(format!("{on} {opened_repo} {slug}#{pr}"));
         }
         sk
     })?;

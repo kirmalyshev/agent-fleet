@@ -50,7 +50,10 @@ pub const TRUST_REF: &str = "review-trust";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReviewTrust {
     pub host: String,
+    /// The repository Claude Code would ask about.
     pub repo: String,
+    /// The PR under review, as `<owner/repo>#<n>` (its repository may be the parent's).
+    pub pr: String,
     pub since: DateTime<Utc>,
 }
 
