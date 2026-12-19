@@ -21,14 +21,25 @@ pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         None if up.is_empty() => bail!("no host has reported in the last 3 minutes"),
         None => up,
     };
-    // Any agent may ask; a shell outside a pane asks as this machine's host.
+    // Any agent may ask; a shell outside a pane asks as this machine's host. In a pane a failed
+    // identity lookup is an error: the ask must not be written as the host (#527).
+    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
     let by = match ctx.me().await {
         Ok(a) => a,
+        Err(e) if in_pane => return Err(e),
         Err(_) => Actor {
             kind: ActorKind::Host,
             id: format!("host:{}", ctx.host_name()),
         },
     };
+    if let Some(wait) = crate::sweep::ask_floor_left(&s, host.as_deref(), now) {
+        bail!(
+            "a sweep was asked {} s ago; ask again in {} s (the floor is {} min)",
+            crate::sweep::ASK_FLOOR.as_secs() - wait.as_secs(),
+            wait.as_secs(),
+            crate::sweep::ASK_FLOOR.as_secs() / 60
+        );
+    }
     let body = Known::SweepRequested(crate::event::SweepRequested { host: host.clone() });
     let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
     eprintln!("asked {}; waiting for the sweep", hosts.join(", "));

@@ -1192,6 +1192,28 @@ pub fn asked_of(
         .collect()
 }
 
+/// The least gap between two asked sweeps of a host: a looping agent would otherwise keep one
+/// running all the time (#527).
+pub const ASK_FLOOR: Duration = Duration::from_secs(5 * 60);
+
+/// How much of `ASK_FLOOR` is left since the last ask that reaches `host` (`None`: every host),
+/// or `None` when the floor has passed.
+pub fn ask_floor_left(
+    s: &State,
+    host: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let floor = chrono::Duration::from_std(ASK_FLOOR).ok()?;
+    s.disk_sweeps
+        .values()
+        // An ask reaches `host` if either names the other's host or one of them is for all.
+        .filter(|a| host.is_none() || a.host.is_none() || a.host.as_deref() == host)
+        .map(|a| a.since + floor - now)
+        .filter(|left| *left > chrono::Duration::zero())
+        .max()
+        .and_then(|left| left.to_std().ok())
+}
+
 /// How long `agent-fleet sweep` waits for the hosts' answers: a sweep runs its GitHub lookups
 /// (20 s each at most) and its repos' and caches' walks first.
 pub const ASK_WAIT: Duration = Duration::from_secs(20 * 60);
@@ -2743,6 +2765,31 @@ mod tests {
             None,
             "a restart is not a daily sweep"
         );
+    }
+
+    #[test]
+    fn asked_sweeps_keep_a_floor_between_them() {
+        let now = chrono::Utc::now();
+        let ask = |host: Option<&str>, ago: i64| crate::state::DiskSweep {
+            by: "agent:h/s/a".into(),
+            since: now - chrono::Duration::seconds(ago),
+            host: host.map(Into::into),
+            results: BTreeMap::new(),
+        };
+        let mut s = State::default();
+        assert_eq!(ask_floor_left(&s, None, now), None);
+        s.disk_sweeps.insert("a".into(), ask(Some("h1"), 60));
+        assert_eq!(
+            ask_floor_left(&s, Some("h1"), now),
+            Some(Duration::from_secs(240))
+        );
+        assert_eq!(ask_floor_left(&s, Some("h2"), now), None, "another host");
+        assert!(
+            ask_floor_left(&s, None, now).is_some(),
+            "all hosts includes h1"
+        );
+        s.disk_sweeps.insert("a".into(), ask(None, 400));
+        assert_eq!(ask_floor_left(&s, Some("h1"), now), None, "floor passed");
     }
 
     #[test]

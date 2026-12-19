@@ -940,6 +940,7 @@ impl Host {
                 (Ok(c), Some(cache)) => {
                     // Asked: no free-space limit on the caches (#226); Docker keeps its own.
                     let asked = c.asked();
+                    let own = c;
                     let c = if why == "asked" { &asked } else { c };
                     // Opt-in, and only for a short Docker disk; its kept lines are told
                     // once, like the caches' (#515).
@@ -948,10 +949,12 @@ impl Host {
                         crate::sweep::docker_prune(&mut trep, floor).await;
                     }
                     crate::sweep::sweep_target_caches(cache, c, probe, &mut trep).await;
-                    // Reviewers' private targets in their Claude scratchpads (#484).
+                    // Reviewers' private targets in their Claude scratchpads (#484). An ask does
+                    // not lift their free-space gate: a live reviewer idle an hour would lose
+                    // its build target with room on the disk (#527).
                     crate::sweep::sweep_scratch_targets(
                         &crate::transcripts::scratch_root(),
-                        c,
+                        own,
                         probe,
                         &mut trep,
                     )
