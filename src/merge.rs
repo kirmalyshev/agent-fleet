@@ -252,6 +252,9 @@ pub struct Ask<'a> {
     pub allow_pin_rewind: Option<&'a str>,
     /// `--skip-review`: why a due independent review may be missing.
     pub skip_review: Option<&'a str>,
+    /// Who asked: only an unread STOP or HOLD to it (or a role it holds) brakes the merge
+    /// (#855). `None` has no mail, so no brake.
+    pub caller: Option<&'a str>,
     /// The hub's state: the `review.verdict` the gate reads, reviewer spawns and the READYs
     /// that cause them. `None` means it is unreadable, which refuses the merge unless
     /// `--skip-review` overrides.
@@ -1674,7 +1677,9 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         .into());
     }
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
-    if let Some((id, m)) = a.hub.and_then(|s| s.unread_brake(a.repo, n)) {
+    if let (Some(s), Some(me)) = (a.hub, a.caller)
+        && let Some((id, m)) = s.unread_brake(a.repo, n, me)
+    {
         bail!(
             "#{n}: an unread {} from {} stops this merge ({id}): `agent-fleet read` it, then retry",
             m.kind,
@@ -2067,6 +2072,7 @@ esac
                 sha,
                 allow_pin_rewind: allow,
                 skip_review,
+                caller: Some("agent:h/s/lead"),
                 hub,
                 hub_now,
                 machine: &self.machine,
@@ -2328,6 +2334,15 @@ esac
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        // A STOP to another agent (a retired implementer) does not brake this caller.
+        let mut other = verdict_state(&f.head());
+        let mut stop = tell("lead", "STOP", "wait");
+        if let crate::event::Known::MsgSent(m) = &mut stop {
+            m.to = "agent:h/s/gone".into();
+        }
+        apply_agent(&mut other, "agent:h/s/lead", stop);
+        let (r, _) = f.run_review(&H[..9], None, None, Some(&other)).await;
+        assert!(r.is_ok(), "{r:?}");
         let id = state.queued().next().map(|(id, _)| id.clone()).unwrap();
         let read = crate::event::Envelope::new(
             crate::event::Actor {

@@ -310,6 +310,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     let here = git_toplevel().ok().map(PathBuf::from);
     let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
     let hub = ctx.state().await.ok();
+    let caller = ctx.me().await?.id;
     let hub_now = {
         let client = ctx.client().ok();
         move || {
@@ -330,6 +331,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         sha,
         allow_pin_rewind: allow_pin_rewind.as_deref(),
         skip_review: skip_review.as_deref(),
+        caller: Some(&caller),
         hub: hub.as_ref(),
         hub_now: Some(&hub_now),
         machine: &machine_cfg,
