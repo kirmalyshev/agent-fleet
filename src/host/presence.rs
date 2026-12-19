@@ -828,7 +828,11 @@ impl Host {
         // before the list so no session it names can be newer than the panes it is paired with.
         let hub = self.client.state().await.ok();
         let list = herdr_call(&self.cfg.mux, "agent.list", json!({})).await?;
-        let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
+        // Absence is decided from a well-formed list only: no `agents` array decides nothing.
+        let Some(agents) = list["agents"].as_array() else {
+            bail!("agent.list answered without agents");
+        };
+        let entries: Vec<&Value> = agents.iter().collect();
         // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
         let running: HashSet<&str> = entries
             .iter()
@@ -1102,7 +1106,16 @@ impl Host {
                             .filter_map(|p| Some((p.clone(), r.running(&p)?.epoch)))
                             .collect()
                     };
-                    for (pane, epoch) in self.inventory_keeping(true).await? {
+                    let read = match self.inventory_keeping(true).await {
+                        Ok(r) => r,
+                        // One failed re-read skips a tick; the subscription stays.
+                        Err(e) => {
+                            bump(&self.n.herdr_errors);
+                            eprintln!("agent-fleet host: slow re-read: {e:#}; next tick");
+                            continue;
+                        }
+                    };
+                    for (pane, epoch) in read {
                         // A kept epoch has its watcher; a new generation needs one.
                         if before.get(&pane) != Some(&epoch) {
                             self.watch_pane(pane, epoch);
@@ -1409,6 +1422,39 @@ mod tests {
         renamed["name"] = json!("b");
         *fake.list.lock().unwrap() = vec![renamed];
         assert!(wait("agent:h/s/b").await, "the slow re-read saw the rename");
+        task.abort();
+    }
+
+    /// #725: a slow re-read answered with no agents list decides nothing: the agent stays up and
+    /// the subscription survives to see the next good answer.
+    #[tokio::test]
+    async fn a_malformed_slow_answer_takes_no_agent_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        *fake.list.lock().unwrap() = vec![a_listed()];
+        let task = tokio::spawn(host.clone().presence_loop());
+        while *fake.list_calls.lock().unwrap() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let seen = *fake.list_calls.lock().unwrap();
+        *fake.list_bare.lock().unwrap() = true;
+        // Several slow ticks answered `{}`.
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            *fake.list_calls.lock().unwrap() >= seen + 3,
+            "the slow tick kept reading"
+        );
+        assert!(
+            host.view().unwrap().state.agents["agent:h/s/a"]
+                .pane
+                .is_some()
+        );
+        assert!(up_session(&host).is_some());
+        assert!(!task.is_finished(), "presence_loop is still running");
+        *fake.list_bare.lock().unwrap() = false;
         task.abort();
     }
 
