@@ -42,3 +42,17 @@ Try every state with every event and compare with a list of the legal moves writ
 so a move added by accident fails. Add every new state and event to the test's lists: the
 compiler does not ask for it. Add one test for a late event of an older attempt: the pair
 looks legal, and only the id refuses it.
+
+## In the code
+
+The reference example is not product code. These are:
+
+| Machine | Value | Table | Test of the legal moves |
+|---|---|---|---|
+| A PR's review loop (#454) | `ReviewState` in `src/pr_lifecycle.rs`: `NotRequired`, `Due`, `Requested`, `Running`, `Reviewed`, `Gone`, each with its own data | `pr_lifecycle::next`, the only writer; a move it does not list returns the state unchanged, and `Ended` refuses every event of the ended attempt | `the_review_table_lists_every_legal_move_and_no_other` tries every state with every review event |
+
+The attempt is the sha. A READY at a new sha starts the next attempt from any state (`Due`), and
+`OpenPr.rounds` counts them. A late event of an older attempt does not move the state: a spawn,
+a spawn result, a post or a verdict names its sha (or spawn id), and the table compares it with
+the state's. The reducer only counts; asks and tells that follow from the count or the state
+(the ask after round 3, the host's CHANGES tell) are written by the host after the fold.

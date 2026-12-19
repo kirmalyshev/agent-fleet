@@ -1271,6 +1271,144 @@ mod tests {
         }
     }
 
+    /// docs/STATE-MACHINES.md: every review state against every review event, compared with the
+    /// legal moves written out here, so a move added by accident fails. A pair not listed leaves
+    /// the state as it was. Add a new state or event to both lists.
+    #[test]
+    fn the_review_table_lists_every_legal_move_and_no_other() {
+        const DV: &str = "agent:h/s/dv";
+        const RV: &str = "agent:h/s/rv";
+        let kind = |s: &PrLifecycle| match s {
+            PrLifecycle::Open(o) => match o.review {
+                ReviewState::NotRequired => "NotRequired",
+                ReviewState::Due { .. } => "Due",
+                ReviewState::Requested { .. } => "Requested",
+                ReviewState::Running { .. } => "Running",
+                ReviewState::Reviewed { .. } => "Reviewed",
+                ReviewState::Gone { .. } => "Gone",
+            },
+            PrLifecycle::Ended(_) => "Ended",
+        };
+        let step = |s: &PrLifecycle, e: PrEvent| next("o/r#7", s, &e);
+        let spawn = || PrEvent::ReviewerSpawn {
+            id: "sp".into(),
+            worker: DV.into(),
+            sha: SHA.into(),
+            task: "task:r/rv".into(),
+            reviewer: RV.into(),
+            at: at(2),
+        };
+        let result = |ok| PrEvent::ReviewerSpawnResult {
+            spawn: "sp".into(),
+            ok,
+            agent: RV.into(),
+            error: None,
+            at: at(3),
+        };
+        let posted = || PrEvent::ReviewPosted {
+            sha: SHA.into(),
+            findings: 1,
+            by: RV.into(),
+            at: at(4),
+        };
+        let due = step(&PrLifecycle::default(), ready(DV, SHA, 1, true));
+        let requested = step(&due, spawn());
+        let running = step(&requested, result(true));
+        let reviewed = step(&running, posted());
+        let gone = step(&requested, result(false));
+        let sources = [
+            ("NotRequired", PrLifecycle::default()),
+            ("Due", due),
+            ("Requested", requested),
+            ("Running", running),
+            ("Reviewed", reviewed),
+            ("Gone", gone),
+        ];
+        for (name, state) in &sources {
+            assert_eq!(kind(state), *name, "the fixture for {name}");
+        }
+        type Event = (&'static str, Box<dyn Fn() -> PrEvent>);
+        let events: Vec<Event> = vec![
+            ("ready at a new sha", Box::new(|| ready(DV, OTHER, 9, true))),
+            ("reviewer spawn", Box::new(spawn)),
+            ("spawn ok", Box::new(move || result(true))),
+            ("spawn failed", Box::new(move || result(false))),
+            ("review posted", Box::new(posted)),
+            (
+                "mismatch",
+                Box::new(|| PrEvent::ReviewerMismatch {
+                    by: RV.into(),
+                    at: at(5),
+                }),
+            ),
+            (
+                "task closed",
+                Box::new(|| PrEvent::ReviewerTaskClosed {
+                    task: "task:r/rv".into(),
+                    at: at(5),
+                }),
+            ),
+            (
+                "reviewer retired",
+                Box::new(|| PrEvent::ReviewerRetired {
+                    agent: RV.into(),
+                    at: at(5),
+                }),
+            ),
+            (
+                "reviewer down",
+                Box::new(|| PrEvent::ReviewerDown {
+                    agent: RV.into(),
+                    at: at(5),
+                }),
+            ),
+            (
+                "reviewer up",
+                Box::new(|| PrEvent::ReviewerUp { agent: RV.into() }),
+            ),
+        ];
+        // (from, event, to): every other pair keeps its state.
+        let legal: [(&str, &str, &str); 17] = [
+            ("NotRequired", "ready at a new sha", "Due"),
+            ("Due", "ready at a new sha", "Due"),
+            ("Due", "reviewer spawn", "Requested"),
+            ("Requested", "ready at a new sha", "Due"),
+            ("Requested", "spawn ok", "Running"),
+            ("Requested", "spawn failed", "Gone"),
+            ("Requested", "mismatch", "Due"),
+            ("Requested", "task closed", "Gone"),
+            ("Requested", "reviewer retired", "Gone"),
+            ("Running", "ready at a new sha", "Due"),
+            ("Running", "spawn failed", "Gone"),
+            ("Running", "review posted", "Reviewed"),
+            ("Running", "mismatch", "Due"),
+            ("Running", "task closed", "Gone"),
+            ("Running", "reviewer retired", "Gone"),
+            ("Reviewed", "ready at a new sha", "Due"),
+            ("Gone", "ready at a new sha", "Due"),
+        ];
+        for (from, state) in &sources {
+            for (name, event) in &events {
+                let to = kind(&step(state, event()));
+                let want = legal
+                    .iter()
+                    .find(|(f, e, _)| f == from && e == name)
+                    .map_or(*from, |(_, _, t)| *t);
+                assert_eq!(to, want, "{from} + {name}");
+            }
+        }
+        // merge.done ends every state.
+        for (from, state) in &sources {
+            let done = PrEvent::MergeDone {
+                sha: SHA.into(),
+                commit: None,
+                skip_review: None,
+                at: at(20),
+            };
+            assert_eq!(kind(&step(state, done)), "Ended", "{from}");
+        }
+    }
+
     /// #883: the reviewer is who the host's answer names, so a post from the host that ran it
     /// counts even when the request named another host.
     #[test]
