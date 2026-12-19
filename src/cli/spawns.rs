@@ -149,10 +149,16 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 Some(n) => format!("{repo}#{n}"),
                 None => repo.clone(),
             };
+            let args = queued::kept_args(
+                std::env::args().skip(1),
+                &ctx.cli.instance,
+                &ctx.cli.project,
+            );
             match queued::admit(
                 &state,
                 &ctx.host_name(),
                 &target_ref,
+                &args,
                 issue_n.is_some(),
                 Utc::now(),
             ) {
@@ -165,11 +171,6 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 }
                 Ok(None) => {}
             }
-            let args = queued::kept_args(
-                std::env::args().skip(1),
-                &ctx.cli.instance,
-                &ctx.cli.project,
-            );
             let dir = std::env::current_dir()?.display().to_string();
             let reason = format!("{e:#}");
             let body = Known::SpawnQueued(SpawnQueued {
