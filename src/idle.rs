@@ -1825,6 +1825,42 @@ mod tests {
         assert!(matches!(rings[0].1, Act::Ring { kind: "HELD", .. }));
     }
 
+    /// #1069: a BLOCKED question the lead has answered (it told the agent since) is no hold:
+    /// no HELD with the same question text.
+    #[test]
+    fn a_blocked_question_the_lead_answered_is_not_rung_as_held() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.tasks.insert(
+            "t1".into(),
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        s.blockers.insert(
+            "b1".into(),
+            crate::state::Blocker {
+                task: Some("t1".into()),
+                what: "scope question".into(),
+                owner: Some("agent:h/s/lead".into()),
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+                by: "agent:h/s/a".into(),
+                since: t0(),
+            },
+        );
+        assert!(crate::doctor::held(&s, "agent:h/s/a").is_some());
+        s.told
+            .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
+        assert!(crate::doctor::held(&s, "agent:h/s/a").is_none());
+    }
+
     /// #183: a hold with a wake time rings nobody before it; at it the agent is told once, and
     /// the lead hears `HELD` only if the agent is still idle after.
     #[test]
