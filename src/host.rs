@@ -1709,7 +1709,13 @@ impl Host {
         // minutes make a report; automatic stopping stays narrower than the report — every
         // member must carry a proof, then the same identity-checked TERM/KILL path as a
         // worktree sweep stops exactly those processes.
-        let hot = crate::hog::hot_groups(procs, before, gap, &hog_owned);
+        let mut hot = crate::hog::hot_groups(procs, before, gap, &hog_owned);
+        if !hot.is_empty() {
+            let uids = crate::hog::uids();
+            // SAFETY: getuid only reads the process's real user id.
+            let own = unsafe { libc::getuid() };
+            hot.retain(|h| !crate::hog::foreign_group(h, &uids, own));
+        }
         let qualified = hogwatch.scan(&hot, now);
         let mut active: HashSet<u32> = HashSet::new();
         let homes: Vec<(String, String)> = state

@@ -210,6 +210,33 @@ pub fn hot_groups(procs: &Procs, before: &Procs, gap_ms: u64, owned: &HashSet<u3
     out
 }
 
+/// pid → uid from `ps -axo pid=,uid=` (the same on Linux and macOS). Empty when `ps` fails, so
+/// nothing is dismissed as another user's.
+pub fn uids() -> HashMap<u32, u32> {
+    std::process::Command::new("ps")
+        .args(["-axo", "pid=,uid="])
+        .output()
+        .map(|o| parse_uids(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_uids(s: &str) -> HashMap<u32, u32> {
+    s.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Whether every member runs as a uid other than `own`: an OS daemon or another user's job is
+/// not the fleet's to report (#263). A member with no known uid keeps the group reported.
+pub fn foreign_group(hot: &Hot, uids: &HashMap<u32, u32>, own: u32) -> bool {
+    hot.pids
+        .iter()
+        .all(|p| uids.get(p).is_some_and(|&u| u != own))
+}
+
 /// The root-first parent chain of `pid`, as `name(pid)` entries. Stops at a missing parent or
 /// a cycle rather than inventing ancestry.
 pub fn chain(procs: &Procs, pid: u32) -> Vec<String> {
@@ -355,6 +382,27 @@ mod tests {
         assert!(
             hot_groups(&now, &before, 1_000, &owned).is_empty(),
             "one owned member makes the whole group the owner's job"
+        );
+    }
+
+    #[test]
+    fn a_group_wholly_owned_by_another_uid_is_not_reported() {
+        let uids = parse_uids("  1     0\n 100     0\n 101 1000\n 200     0\n");
+        let mut h = hot(200);
+        assert!(
+            foreign_group(&h, &uids, 1000),
+            "a uid-0 group at 90% is the OS's"
+        );
+        h.pids = vec![100, 101];
+        assert!(
+            !foreign_group(&h, &uids, 1000),
+            "one member of ours keeps it"
+        );
+        h.pids = vec![300];
+        assert!(!foreign_group(&h, &uids, 1000), "an unknown uid keeps it");
+        assert!(
+            !foreign_group(&hot(200), &uids, 0),
+            "root's own groups stay"
         );
     }
 
