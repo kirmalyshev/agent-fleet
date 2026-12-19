@@ -297,6 +297,7 @@ Description=agent-fleet hub
 
 [Service]
 ExecStart=%h/.cargo/bin/agent-fleet hub
+Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=2
 
@@ -329,7 +330,9 @@ loginctl enable-linger "$USER"         # keep them running when you are logged o
 included. launchd does not expand `~` and its `PATH` is short, so give full paths and the `PATH`
 that holds `cargo`, `git` and `gh`. Save as `~/Library/LaunchAgents/agent-fleet.host.plist`
 (replace `/Users/you`, and take the socket and session from `herdr session list`), then `launchctl load ~/Library/LaunchAgents/agent-fleet.host.plist`. A hub
-plist is the same with `hub` as the only argument and its own `Label`.
+plist is the same with `hub` as the only argument and its own `Label`, and it needs the same
+`PATH`: the hub runs `gh` to read a PR's head, and without it every verdict is refused (#634).
+The hub warns at start when it cannot run `gh`.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>

@@ -236,6 +236,83 @@ pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Fi
         .collect()
 }
 
+/// `review-capacity` (#565): a repository whose implementer profiles (those its rules name, of a
+/// kind that cannot run review subagents: not claude) have
+/// no reviewer configured, or whose reviewer candidates cannot all start now: no seat under the
+/// `cap`, no quota, or Claude Code untrusted on every live host that connects the repository. One
+/// reason per candidate. A candidate pinned to a host is judged there only.
+pub fn review_capacity(
+    s: &State,
+    repo: &str,
+    cfg: &crate::spawn::FleetConfig,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    // Claude workers run review subagents themselves: they need no reviewer profile.
+    let implementers: std::collections::BTreeSet<&String> = cfg
+        .rules
+        .iter()
+        .flat_map(|r| &r.profile)
+        .filter(|p| cfg.profiles.get(*p).is_some_and(|p| p.kind != "claude"))
+        .collect();
+    let candidates: std::collections::BTreeSet<&String> = implementers
+        .iter()
+        .filter_map(|p| cfg.profiles.get(*p))
+        .flat_map(|p| &p.review)
+        .collect();
+    let hosts: Vec<&String> = s
+        .hosts
+        .iter()
+        .filter(|(_, h)| now - h.ts <= HOST_LIVE && h.repos.iter().any(|r| r == repo))
+        .map(|(n, _)| n)
+        .collect();
+    if implementers.is_empty() {
+        return None;
+    }
+    let detail = if candidates.is_empty() {
+        "no implementer profile has a `review` candidate: a READY gets no independent reviewer"
+            .to_string()
+    } else {
+        let mut why = Vec::new();
+        for rv in &candidates {
+            let Some(prof) = cfg.profiles.get(*rv) else {
+                continue;
+            };
+            let kind = crate::spawn::quota_kind(prof);
+            if let Some(c) = prof
+                .cap
+                .filter(|c| crate::spawn::profile_load(s, rv, repo) >= *c as usize)
+            {
+                why.push(format!("{rv}: at cap {c}"));
+                continue;
+            }
+            let on: Vec<&String> = match &prof.host {
+                Some(p) => vec![p],
+                None => hosts.clone(),
+            };
+            let blocked: Vec<String> = on
+                .iter()
+                .filter_map(|h| {
+                    crate::spawn::quota_block_reason(s, h, &kind, now)
+                        .or_else(|| {
+                            crate::review::untrusted(s, &kind, h, repo)
+                                .then(|| format!("Claude Code untrusted for {repo}"))
+                        })
+                        .map(|r| format!("{r} on {h}"))
+                })
+                .collect();
+            if on.is_empty() {
+                why.push(format!("{rv}: no live host connects {repo}"));
+            } else if blocked.len() == on.len() {
+                why.push(format!("{rv}: {}", blocked.join("; ")));
+            } else {
+                return None;
+            }
+        }
+        format!("no reviewer candidate can start now: {}", why.join("; "))
+    };
+    Some(finding("review-capacity", repo, detail))
+}
+
 /// The attribution invariant's self-check (#449): a process a live agent's marker owns must
 /// never reach an ORPHAN finding — its own env's, or any ancestor's, up to init. When the
 /// proof got through anyway, the line says "fleet bug" instead of offering the kill — an
@@ -5254,5 +5331,69 @@ mod tests {
             serde_json::json!({ "hooks": { "PostToolUse": ["agent-fleet hook mail || true"] } });
         std::fs::write(c.join("settings.json"), v.to_string()).unwrap();
         assert!(devin_mail_hooks(&s, "h", home.path()).is_empty());
+    }
+
+    /// #565: a repository with no reviewer configured, and one whose candidates are all out of
+    /// quota, are named with the reason per candidate; one with a candidate that can start is not.
+    #[test]
+    fn review_capacity_names_a_repo_with_no_reviewer_or_none_that_can_start() {
+        use crate::spawn::tests::{cfg, machine_host};
+        let now = Utc::now();
+        let toml = |review: &str| {
+            format!(
+                r#"
+session = "s"
+brief = "b.md"
+[profiles.sonnet]
+kind = "claude"
+prefix = "s-"
+[profiles.codex]
+kind = "codex"
+prefix = "cx-"
+[profiles.devin]
+kind = "devin"
+prefix = "dv-"
+{review}
+[[rules]]
+profile = "devin"
+"#
+            )
+        };
+        let mut s = State::default();
+        let mut h = machine_host(0.1);
+        h.repos = vec!["o/r".into()];
+        h.ts = now;
+        s.hosts.insert("h".into(), h);
+
+        // A claude-only repository reviews itself with subagents: no finding.
+        let claude_only =
+            cfg(&toml("").replace("profile = \"devin\"", "profile = \"sonnet\"")).unwrap();
+        assert!(review_capacity(&s, "o/r", &claude_only, now).is_none());
+        let none = cfg(&toml("")).unwrap();
+        let f = review_capacity(&s, "o/r", &none, now).unwrap();
+        assert_eq!((f.kind, f.subject.as_str()), ("review-capacity", "o/r"));
+        assert!(
+            f.detail.contains("no implementer profile has a `review`"),
+            "{}",
+            f.detail
+        );
+
+        let c = cfg(&toml(r#"review = ["codex", "sonnet"]"#)).unwrap();
+        assert!(review_capacity(&s, "o/r", &c, now).is_none());
+        let out = |exhausted| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now),
+        };
+        s.quotas.insert("h:codex".into(), out(true));
+        // One candidate left: still capacity.
+        assert!(review_capacity(&s, "o/r", &c, now).is_none());
+        s.quotas.insert("h:claude".into(), out(true));
+        let d = review_capacity(&s, "o/r", &c, now).unwrap().detail;
+        assert!(d.contains("codex: codex quota exhausted on h"), "{d}");
+        assert!(d.contains("sonnet: claude quota exhausted on h"), "{d}");
     }
 }

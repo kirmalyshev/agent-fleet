@@ -127,6 +127,19 @@ pub struct FleetConfig {
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
+    /// `[review]`: how far implementation may run ahead of review (#565).
+    #[serde(default)]
+    pub review: ReviewLimits,
+}
+
+/// `[review]` in fleet.toml.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewLimits {
+    /// A new implementer spawn for the repository is queued while this many of its PRs wait for
+    /// a review (flow state `Ready` or `InReview`). Absent: no limit.
+    #[serde(default)]
+    pub max_waiting: Option<usize>,
 }
 
 /// `retire` in fleet.toml: `retire = "scripts/x.sh"` sets only the hook; a `[retire]` table
