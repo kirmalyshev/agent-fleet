@@ -628,7 +628,8 @@ impl State {
             return None;
         };
         let replaces = d.replaces.as_deref()?;
-        let Some((_, target)) = self.replacement_target(replaces) else {
+        // As the fold resolves it: by the request's time, not the latest incarnation.
+        let Some((_, target)) = self.replacement_target_before(replaces, e.ts) else {
             return Some(format!("handoff target {replaces} has no spawn record"));
         };
         let input = crate::handoff::Input::Request {
@@ -752,9 +753,13 @@ impl State {
     /// incarnation. A down of another session is refused before this is called, and a pane the
     /// handoff did not name never closes it (#640).
     pub(super) fn close_handed_off(&mut self, agent: &str, pane: &str) {
-        for sp in self.spawns.values_mut() {
+        // `pane` is the agent's recorded pane, which may have moved since its spawn result: for
+        // the agent's current incarnation that pane is the one `finish_up` closed.
+        let current = self.spawn_entry_of(agent).map(|(id, _)| id.clone());
+        for (id, sp) in self.spawns.iter_mut() {
             if sp.request.agent != agent
-                || sp.result().and_then(|r| r.pane.as_deref()) != Some(pane)
+                || (sp.result().and_then(|r| r.pane.as_deref()) != Some(pane)
+                    && current.as_ref() != Some(id))
             {
                 continue;
             }
@@ -2039,6 +2044,67 @@ mod tests {
         s.apply(&at(60, up()));
         s.apply(&at(61, down("pane closed")));
         assert!(!s.spawns.contains_key("sp"));
+    }
+
+    /// #732: the pane `finish_up` closes is the agent's recorded one, which may differ from the
+    /// pane its spawn result named; its down still proves the replaced incarnation closed.
+    #[test]
+    fn a_replaced_agents_down_in_a_moved_pane_still_closes_its_handoff() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let mut target = spawn_req_ev(a, None);
+        target.ts -= chrono::Duration::minutes(1);
+        let mut answer = spawn_result_ev(&target, a, true, None);
+        if let Body::Known(Known::SpawnResult(r)) = &mut answer.body {
+            r.pane = Some("w:1".into());
+        }
+        let replacement = handoff_req_ev(b, a);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: Some("w:2".into()),
+            }),
+        )
+        .into_event();
+        let down = ev(
+            ActorKind::Host,
+            Known::AgentDown(AgentDown {
+                agent: a.into(),
+                reason: Some("pane closed".into()),
+                session: None,
+            }),
+        )
+        .into_event();
+        let s = State::fold([&target, &answer, &replacement, &ok, &up, &down]);
+        assert!(matches!(
+            s.spawns[&target.id].handoff,
+            crate::handoff::Handoff::Replaced {
+                old_closed: true,
+                ..
+            }
+        ));
+    }
+
+    /// #732: the sequencer resolves a legacy agent-id `replaces` as the fold does, by the
+    /// request's time, so a later-stamped respawn sequenced first does not decide it.
+    #[test]
+    fn a_handoff_request_is_judged_against_the_incarnation_the_fold_picks() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let mut first = spawn_req_ev(a, None);
+        first.ts -= chrono::Duration::minutes(2);
+        let request = handoff_req_ev(b, a);
+        let mut respawn = spawn_req_ev(a, None);
+        respawn.ts = request.ts + chrono::Duration::minutes(1);
+        let mut s = State::fold([&first, &respawn]);
+        s.spawns.get_mut(&respawn.id).unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/c".into(),
+            old_closed: false,
+        };
+        assert_eq!(s.refuses_handoff_request(&request), None);
     }
 
     #[test]
