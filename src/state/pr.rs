@@ -155,6 +155,17 @@ impl State {
             .max_by_key(|sp| sp.since)
     }
 
+    /// Whether a spawn that made `agent` a reviewer of `<repo>#<pr>` was already proved ok at
+    /// `at`, at whatever sha it was spawned for. The standing reviewer handed a new sha
+    /// (`review.handoff`, #454) is proved by its earlier spawn, whose text names the old sha;
+    /// the lifecycle reaches `Running` or `Reviewed` at the new sha for it only through that
+    /// host handoff, and it names `agent` alone, so no other agent is proved by it.
+    fn made_reviewer_before(&self, repo: &str, pr: u64, agent: &str, at: DateTime<Utc>) -> bool {
+        self.spawns
+            .values()
+            .any(|sp| sp.request.agent == agent && self.reviews_pr_before(sp, repo, pr, at))
+    }
+
     /// What is missing from the proof that `writer`'s host-made reviewer spawn for
     /// `<repo>#<pr>` at `sha` was ok by `at`, or `None` when it is all there (#1129).
     fn reviewer_spawn_gap(
@@ -308,7 +319,8 @@ impl State {
                     reviewer == writer
                         && same_sha(sha, &d.sha)
                         && *since <= at
-                        && spawn_proved_at_verdict
+                        && (spawn_proved_at_verdict
+                            || self.made_reviewer_before(&d.repo, d.pr, writer, at))
                 }
                 ReviewState::Reviewed {
                     sha,
@@ -319,9 +331,10 @@ impl State {
                     reviewer == writer
                         && same_sha(sha, &d.sha)
                         && *posted <= at
-                        && self
+                        && (self
                             .reviewer_spawn_before(&d.repo, d.pr, &d.sha, *posted)
                             .is_some()
+                            || self.made_reviewer_before(&d.repo, d.pr, writer, *posted))
                 }
                 _ => false,
             }
@@ -515,6 +528,20 @@ impl State {
                         sha: d.sha.clone(),
                         findings: d.findings,
                         by: e.actor.id.clone(),
+                        at: ts,
+                    },
+                ));
+            }
+            // Only a host hands a sha to the standing reviewer (the hub enforces it on the
+            // wire too).
+            Known::ReviewHandoff(d) if e.actor.id.starts_with("host:") => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::ReviewerHandoff {
+                        sha: d.sha.clone(),
+                        reviewer: d.reviewer.clone(),
+                        spawn: d.spawn.clone(),
+                        task: d.task.clone(),
                         at: ts,
                     },
                 ));
@@ -3356,6 +3383,152 @@ mod tests {
             old.pr_states.is_empty(),
             "a snapshot from before the field loads"
         );
+    }
+
+    /// #454: a READY at a new sha while the first reviewer is still up. The host's handoff moves
+    /// the review to Running at the new sha naming that reviewer, and its earlier spawn proves
+    /// its verdict there; nobody else's does. Without the host's handoff (or for another
+    /// reviewer, or from an agent) the review stays Due and today's spawn path runs.
+    #[test]
+    fn a_host_handoff_gives_the_new_sha_to_the_standing_reviewer_and_proves_only_it() {
+        use crate::pr_lifecycle::ReviewState;
+        let (old, new) = (
+            "0123456789abcdef0123456789abcdef01234567",
+            "ffffffffffffffffffffffffffffffffffffffff",
+        );
+        let worker = "agent:h/s/dv-7";
+        let reviewer = format!("agent:h/s/s-rv7-{}", &old[..8]);
+        let mut s = State::default();
+        s.apply(&ready_by(worker, "o/r", 7, old));
+        let name = format!("s-rv7-{}", &old[..8]);
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!("{worker} READY o/r#7 at {}; profile devin has review = \"sonnet\"", &old[..8])
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        s.apply(&crate::state::tests::spawn_answer(
+            "h",
+            &spawn_id,
+            SpawnResult {
+                agent: reviewer.clone(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            },
+        ));
+        s.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: old.into(),
+                    findings: 1,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Reviewed { .. }
+        ));
+        s.apply(&ready_by(worker, "o/r", 7, new));
+        let open = s.open_pr("o/r", 7).unwrap();
+        assert!(matches!(open.review, ReviewState::Due { .. }));
+        assert_eq!(open.last_reviewer.as_deref(), Some(reviewer.as_str()));
+        let handoff = |by: ActorKind, id: &str, who: &str| {
+            let mut e = ev(
+                by,
+                Known::ReviewHandoff(crate::event::ReviewHandoff {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: new.into(),
+                    reviewer: who.into(),
+                    spawn: spawn_id.clone(),
+                    task: "task:p/rv".into(),
+                }),
+            );
+            e.actor.id = id.into();
+            e.into_event()
+        };
+        // Fallback: an agent's handoff, or one naming another reviewer, moves nothing.
+        for e in [
+            handoff(ActorKind::Agent, "agent:h/s/a", &reviewer),
+            handoff(ActorKind::Host, "host:h", "agent:h/s/other"),
+        ] {
+            let mut f = s.clone();
+            f.apply(&e);
+            assert!(matches!(
+                f.open_pr("o/r", 7).unwrap().review,
+                ReviewState::Due { .. }
+            ));
+        }
+        s.apply(&handoff(ActorKind::Host, "host:h", &reviewer));
+        let open = s.open_pr("o/r", 7).unwrap();
+        let ReviewState::Running {
+            sha, reviewer: r, ..
+        } = &open.review
+        else {
+            panic!("not running: {:?}", open.review)
+        };
+        assert_eq!((sha.as_str(), r), (new, &reviewer));
+        // A verdict by the standing reviewer at the new sha counts; another agent's does not.
+        let mut by_other = s.clone();
+        by_other.apply(&verdict_by_agent("agent:h/s/other", new));
+        assert!(
+            matches!(
+                by_other.verdict_of("o/r", 7),
+                Some(crate::pr_lifecycle::VerdictState::Refused { .. })
+            ),
+            "{:?}",
+            by_other.verdict_of("o/r", 7)
+        );
+        s.apply(&verdict_by_agent(&reviewer, new));
+        assert!(
+            matches!(
+                s.verdict_of("o/r", 7),
+                Some(crate::pr_lifecycle::VerdictState::Ready { by, .. }) if *by == reviewer
+            ),
+            "{:?}",
+            s.verdict_of("o/r", 7)
+        );
+        // Its post at the new sha counts too.
+        s.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: new.into(),
+                    findings: 0,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Reviewed { findings: 0, .. }
+        ));
+    }
+
+    fn verdict_by_agent(agent: &str, sha: &str) -> Event {
+        let mut e = ev(
+            ActorKind::Agent,
+            Known::ReviewVerdict(ReviewVerdict {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                verdict: crate::event::Verdict::Ready,
+                at_head: None,
+            }),
+        );
+        e.actor.id = agent.into();
+        e.into_event()
     }
 
     #[test]

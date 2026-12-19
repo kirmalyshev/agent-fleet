@@ -2077,6 +2077,45 @@
           ],
           "type": "object"
         },
+        "ReviewHandoff": {
+          "additionalProperties": false,
+          "description": "A host hands a PR's new sha to the reviewer that already reviewed it (#454): the reviewer is\nstill up, so it reviews the delta instead of a cold spawn. The lifecycle moves a `Due`\nreview at `sha` to `Running` naming `reviewer`; the earlier ok spawn `spawn` is its proof.",
+          "properties": {
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "reviewer": {
+              "description": "The standing reviewer's agent id.",
+              "type": "string"
+            },
+            "sha": {
+              "description": "The new head sha (7 to 40 hex digits) the reviewer now reviews.",
+              "type": "string"
+            },
+            "spawn": {
+              "description": "The earlier spawn that made `reviewer` for this PR, and its task.",
+              "type": "string"
+            },
+            "task": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "sha",
+            "reviewer",
+            "spawn",
+            "task"
+          ],
+          "type": "object"
+        },
         "ReviewPosted": {
           "additionalProperties": false,
           "description": "The independent reviewer's report on a PR at a sha. The PR comment is the human-readable\ntrail; this event is the durable evidence the merge gate reads.",
@@ -4007,6 +4046,22 @@
             },
             "type": {
               "const": "review.posted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ReviewHandoff"
+            },
+            "type": {
+              "const": "review.handoff",
               "type": "string"
             }
           },
@@ -6230,6 +6285,13 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "last_reviewer": {
+              "description": "The reviewer of the attempt a new READY replaced, while it may still review the delta:\nthe host hands it the new sha (`review.handoff`, #454). Cleared when that attempt was\n`Gone` or the reviewer retired.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "merge": {
               "$ref": "#/$defs/MergeState",

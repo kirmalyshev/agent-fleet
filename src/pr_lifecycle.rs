@@ -73,6 +73,11 @@ pub struct OpenPr {
     /// reducer only counts. Zero on a state written before the field.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rounds: u32,
+    /// The reviewer of the attempt a new READY replaced, while it may still review the delta:
+    /// the host hands it the new sha (`review.handoff`, #454). Cleared when that attempt was
+    /// `Gone` or the reviewer retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewer: Option<String>,
     #[serde(default)]
     pub verdict: VerdictState,
     #[serde(default)]
@@ -376,6 +381,14 @@ pub enum PrEvent {
         by: String,
         at: DateTime<Utc>,
     },
+    /// A host handed the due sha to the standing reviewer (#454).
+    ReviewerHandoff {
+        sha: String,
+        reviewer: String,
+        spawn: String,
+        task: String,
+        at: DateTime<Utc>,
+    },
     Verdict {
         sha: String,
         verdict: crate::event::Verdict,
@@ -619,6 +632,13 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
             };
             if reopen {
                 remember_review(open);
+                match &open.review {
+                    ReviewState::Requested { reviewer: r, .. }
+                    | ReviewState::Running { reviewer: r, .. }
+                    | ReviewState::Reviewed { by: r, .. } => open.last_reviewer = Some(r.clone()),
+                    ReviewState::Gone { .. } => open.last_reviewer = None,
+                    ReviewState::NotRequired | ReviewState::Due { .. } => {}
+                }
                 open.rounds += 1;
                 open.review_posts.retain(|post| post.at >= evidence.at);
                 open.review = ReviewState::Due {
@@ -1059,7 +1079,42 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             };
             open.review = ReviewState::Gone { sha, why, at: *at };
         }
+        PrEvent::ReviewerHandoff {
+            sha,
+            reviewer,
+            spawn,
+            task,
+            at,
+        } => {
+            if let ReviewState::Due {
+                sha: due,
+                worker,
+                since,
+            } = &open.review
+                && same_sha(due, sha)
+                && at >= since
+                && open.last_reviewer.as_deref() == Some(reviewer.as_str())
+                && open
+                    .ready
+                    .as_ref()
+                    .is_some_and(|r| r.worker == *worker && same_sha(&r.sha, due))
+                && independent_reviewer(&open, reviewer, worker)
+            {
+                open.review = ReviewState::Running {
+                    sha: due.clone(),
+                    worker: worker.clone(),
+                    spawn: spawn.clone(),
+                    task: task.clone(),
+                    reviewer: reviewer.clone(),
+                    since: *at,
+                    down_since: None,
+                };
+            }
+        }
         PrEvent::ReviewerRetired { agent, at } => {
+            if open.last_reviewer.as_deref() == Some(agent.as_str()) {
+                open.last_reviewer = None;
+            }
             let (sha, why) = match &open.review {
                 ReviewState::Requested { sha, reviewer, .. }
                 | ReviewState::Running { sha, reviewer, .. }
@@ -1365,6 +1420,18 @@ mod tests {
             (
                 "reviewer up",
                 Box::new(|| PrEvent::ReviewerUp { agent: RV.into() }),
+            ),
+            // No standing reviewer in these fixtures: refused from every state (its legal move,
+            // Due to Running, is tested at the State level).
+            (
+                "reviewer handoff",
+                Box::new(|| PrEvent::ReviewerHandoff {
+                    sha: SHA.into(),
+                    reviewer: RV.into(),
+                    spawn: "sp".into(),
+                    task: "task:r/rv".into(),
+                    at: at(5),
+                }),
             ),
         ];
         // (from, event, to): every other pair keeps its state.

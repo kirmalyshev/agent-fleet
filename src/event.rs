@@ -318,6 +318,8 @@ pub enum Known {
     ReviewVerdict(ReviewVerdict),
     #[serde(rename = "review.posted")]
     ReviewPosted(ReviewPosted),
+    #[serde(rename = "review.handoff")]
+    ReviewHandoff(ReviewHandoff),
     #[serde(rename = "agent.unmanaged")]
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
@@ -1935,6 +1937,24 @@ pub struct ReviewPosted {
     pub findings: u64,
 }
 
+/// A host hands a PR's new sha to the reviewer that already reviewed it (#454): the reviewer is
+/// still up, so it reviews the delta instead of a cold spawn. The lifecycle moves a `Due`
+/// review at `sha` to `Running` naming `reviewer`; the earlier ok spawn `spawn` is its proof.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewHandoff {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The new head sha (7 to 40 hex digits) the reviewer now reviews.
+    pub sha: String,
+    /// The standing reviewer's agent id.
+    pub reviewer: String,
+    /// The earlier spawn that made `reviewer` for this PR, and its task.
+    pub spawn: String,
+    pub task: String,
+}
+
 /// `agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and
 /// restart when the pulled commits change the binary; a host's own timer asks only itself, with
 /// `host`.
@@ -2160,6 +2180,7 @@ impl Known {
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
             Self::ReviewPosted(_) => "review.posted",
+            Self::ReviewHandoff(_) => "review.handoff",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
@@ -2220,6 +2241,7 @@ impl Known {
             | Self::RetireResult(_)
             | Self::TreesResult(_)
             | Self::MergeResult(_)
+            | Self::ReviewHandoff(_)
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_)
             | Self::SweepResult(_) => &[Host],
@@ -2423,6 +2445,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
     let evidence_sha = match &e.body {
         Known::ReviewVerdict(v) => Some((e.body.type_name(), v.sha.as_str())),
         Known::ReviewPosted(r) => Some((e.body.type_name(), r.sha.as_str())),
+        Known::ReviewHandoff(r) => Some((e.body.type_name(), r.sha.as_str())),
         _ => None,
     };
     if let Some((kind, sha)) = evidence_sha
