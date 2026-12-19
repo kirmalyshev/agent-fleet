@@ -197,6 +197,18 @@ pub(crate) enum Cmd {
         #[arg(long)]
         pid: Option<u32>,
     },
+    /// Declare that this agent waits on something outside its tasks (its lead rings it HELD, not
+    /// IDLE). Replaces its earlier wait; it lapses once the agent works again.
+    Wait {
+        /// What it waits for. Omit with --clear.
+        reason: Option<String>,
+        /// The condition or time that ends it.
+        #[arg(long)]
+        until: Option<String>,
+        /// End its declared wait.
+        #[arg(long, conflicts_with_all = ["reason", "until"])]
+        clear: bool,
+    },
     /// Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's
     /// daemons and anything above them, your own ancestors and other agents' processes; kills
     /// only your own processes, orphans `doctor` proved, and processes the watch reported hung

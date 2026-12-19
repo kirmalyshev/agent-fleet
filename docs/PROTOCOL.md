@@ -1251,7 +1251,7 @@ state, `doctor` puts it in the `hung`/`stalled` detail, and the push names it to
 | `account` | `agent.signal` `account` — billing, hold or auth; no retry cures it. |
 | `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. Also a known blocking startup screen (codex's hook review, Claude's folder trust) on an agent of that program that never worked, in place of `waiting`, `unknown` or a plain `permission`: the one screen read that decides a cause; `detail` names who must act. A never-worked codex agent herdr reports `done` (its fresh screen) is read for it too. |
 | `resource` | its worktree holds or queues for a resource: "waiting for sim behind the e2e run, ~21m". A legitimate wait, never `hung` or `stalled`. |
-| `held` | its open task is deliberately held: an open `blocker.raised` (with `what`/`owner`/`unblocks_when`) or an unfinished `task.dep`. |
+| `held` | its open task is deliberately held: an open `blocker.raised` (with `what`/`owner`/`unblocks_when`) or an unfinished `task.dep`; or the agent's own `agent-fleet wait <reason> [--until <text>]` (#254): a `blocker.raised` with no task and no owner, raised by the agent itself, replaced by its next `wait`, ended by `wait --clear`, and lapsed once the agent is seen working more than 2 min after it. |
 | `waiting` | idle after it worked, no signal (finished, or asked something). |
 | `unknown` | none of the above — including a spawned agent that never reached `working`. |
 

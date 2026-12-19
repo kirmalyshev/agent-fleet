@@ -581,7 +581,27 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             return Some(format!("held: waits for {dep}"));
         }
     }
-    None
+    declared_wait(s, id)
+}
+
+/// How long after a declared wait the agent may still be seen working before the wait counts as
+/// over: the turn that raised it is still ending.
+const WAIT_GRACE: Duration = Duration::minutes(2);
+
+/// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the agent
+/// itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
+pub fn declared_wait(s: &State, id: &str) -> Option<String> {
+    let worked = s.agents.get(id).and_then(|a| a.worked);
+    let b = s
+        .blockers
+        .values()
+        .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
+        .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
+        .max_by_key(|b| b.since)?;
+    Some(match &b.unblocks_when {
+        Some(w) => format!("held: {} · until {w}", b.what),
+        None => format!("held: {}", b.what),
+    })
 }
 
 /// A "~21m" or "ETA 3h" in a hold's scope, as a duration.
@@ -4512,6 +4532,28 @@ mod tests {
             !f.iter()
                 .any(|x| x.kind == "stalled" && x.subject == "agent:h/s/held")
         );
+        // #254: a wait the agent declares with no task holds it; working again lapses it.
+        let me = "agent:h/s/lead";
+        s.agents
+            .insert(me.into(), agent(AgentState::Idle, h(1), "/w/l", 0, 1024));
+        let mut w = s.blockers["b1"].clone();
+        (w.task, w.what, w.by, w.unblocks_when) = (
+            None,
+            "waits for the review".into(),
+            me.into(),
+            Some("Friday".into()),
+        );
+        s.blockers.insert("b2".into(), w.clone());
+        assert_eq!(
+            held(&s, me).as_deref(),
+            Some("held: waits for the review · until Friday")
+        );
+        w.owner = Some("agent:h/s/boss".into()); // a BLOCKED tell has an owner: not a wait
+        s.blockers.insert("b2".into(), w);
+        assert!(held(&s, me).is_none());
+        s.blockers.get_mut("b2").unwrap().owner = None;
+        s.agents.get_mut(me).unwrap().worked = Some(h(1) + Duration::hours(1));
+        assert!(held(&s, me).is_none(), "it worked since: the wait lapsed");
         // a working agent 1st in the sim queue behind a "~21m" e2e is a legitimate wait
         s.agents.insert(
             "agent:h/s/q".into(),
