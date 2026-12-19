@@ -155,6 +155,33 @@ impl State {
             .max_by_key(|sp| sp.since)
     }
 
+    /// What is missing from the proof that `writer`'s host-made reviewer spawn for
+    /// `<repo>#<pr>` at `sha` was ok by `at`, or `None` when it is all there (#1129).
+    fn reviewer_spawn_gap(
+        &self,
+        repo: &str,
+        pr: u64,
+        sha: &str,
+        writer: &str,
+        at: DateTime<Utc>,
+    ) -> Option<String> {
+        let sha8 = sha[..8.min(sha.len())].to_ascii_lowercase();
+        let sp = self.spawns.values().find(|sp| {
+            let text = self.spawn_text(sp);
+            sp.request.agent == writer
+                && made(sp)
+                && text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()))
+                && text.contains(&sha8)
+        })?;
+        match (sp.result(), sp.answered()) {
+            (Some(r), Some(answered)) if r.ok && answered > at => Some(format!(
+                "the spawn of {writer} answered ok after this verdict was written"
+            )),
+            (Some(r), _) if r.ok => None,
+            _ => Some(format!("the spawn of {writer} has no ok result yet")),
+        }
+    }
+
     /// The profile, repository and lead evidence a worker's spawn and role currently prove for
     /// its durable READY. The lifecycle keeps them because the spawn record prunes first.
     fn ready_context(&self, worker: &str) -> (Option<String>, Option<String>, Option<String>) {
@@ -199,7 +226,11 @@ impl State {
         if let Some(open) = open
             && let Some(reviewer) = open.review.reviewer_named_at(&d.sha)
         {
-            return format!("the lifecycle names {reviewer} as reviewer at this sha");
+            // Naming is not proof: say which half is missing (#1129).
+            return match self.reviewer_spawn_gap(&d.repo, d.pr, &d.sha, reviewer, at) {
+                Some(gap) => gap,
+                None => format!("the lifecycle names {reviewer} as reviewer at this sha"),
+            };
         }
         // A lead or root's hand spawn with the reviewer profile counts as review evidence even
         // though the host-spawned review lifecycle does not own it (#516). Name it by the same
@@ -2447,6 +2478,53 @@ mod tests {
         .into_event();
         result.ts = written - chrono::Duration::milliseconds(1);
         s.apply(&result);
+        let v = kept_verdict(&s);
+        assert_eq!((&v.by, &v.refused), (&reviewer, &None));
+    }
+
+    /// #1129: a host restart spools the reviewer's `spawn.result`, so it folds after the verdict.
+    /// The refusal says which proof is missing and never names the writer as the reviewer; the
+    /// result, once folded with a stamp before the verdict, accepts it.
+    #[test]
+    fn a_refused_reviewer_is_told_which_spawn_proof_is_missing() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (mut s, reviewer, _, spawn_id) = requested_review();
+        let verdict = verdict_by(&reviewer, crate::event::Verdict::Ready, sha);
+        let written = verdict.ts;
+        s.apply(&verdict);
+        let why = kept_verdict(&s).refused.expect("no ok result yet");
+        assert!(why.contains("has no ok result yet"), "{why}");
+        assert!(!why.contains("as reviewer at this sha"), "{why}");
+        let result = |ok: bool, ts| {
+            let mut e = from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok,
+                    pane: None,
+                    worktree: None,
+                    error: (!ok).then(|| "no pane".into()),
+                }),
+            )
+            .re(&spawn_id)
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        // Failed results never prove it.
+        let mut failed = s.clone();
+        failed.apply(&result(false, written - chrono::Duration::seconds(1)));
+        assert!(kept_verdict(&failed).refused.is_some());
+        // An ok result stamped after a verdict is not proof for it, and the refusal says so.
+        let (mut late, _, _, late_spawn) = requested_review();
+        let mut after = result(true, written + chrono::Duration::seconds(5));
+        after.re = Some(late_spawn);
+        late.apply(&after);
+        late.apply(&verdict);
+        let why = kept_verdict(&late).refused.expect("stamped after");
+        assert!(why.contains("answered ok after this verdict"), "{why}");
+        // Folded late but stamped before: accepted.
+        s.apply(&result(true, written - chrono::Duration::seconds(1)));
         let v = kept_verdict(&s);
         assert_eq!((&v.by, &v.refused), (&reviewer, &None));
     }
