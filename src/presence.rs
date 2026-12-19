@@ -28,6 +28,10 @@ pub enum Life {
         at: DateTime<Utc>,
     },
     Up,
+    /// Up, with a retire asked of this life and not answered yet. A re-up of a newer life
+    /// supersedes the retire (it never kills an agent proved alive after the ask), so it reads
+    /// `Up` again.
+    Retiring,
     /// The log knows it ended at `since` — its down, its spawn's failed answer, a boot that
     /// never came up or a request nobody answered — under `DOWN_FOR` ago; it may still return.
     Down {
@@ -47,8 +51,11 @@ impl State {
     /// reading, so a tree and its owner never disagree; a retire is the one fact added here.
     pub fn life(&self, agent: &str, now: DateTime<Utc>) -> Life {
         use crate::tree::Tree;
-        if self.agents.contains_key(agent) {
-            return Life::Up;
+        if let Some(a) = self.agents.get(agent) {
+            let asked = self.retires.values().any(|r| {
+                r.request.agent == agent && r.open() && !r.newer_life(Some(a.life.as_str()))
+            });
+            return if asked { Life::Retiring } else { Life::Up };
         }
         let spawn = crate::spawn::find_spawn(self, agent);
         let tree = crate::tree::tree_of(self, &[agent.to_string()], now);
@@ -564,6 +571,28 @@ mod tests {
             }
         );
         s.agents.insert(a.into(), agent());
+        assert_eq!(s.life(a, now), Life::Up);
+    }
+
+    #[test]
+    fn an_open_retire_of_an_up_life_is_retiring_until_a_newer_life_or_an_answer() {
+        let now = t(100_000);
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.agents.insert(a.into(), agent());
+        let life = s.agents.get(a).unwrap().life.clone();
+        let open = |life: Option<String>| {
+            let mut r = retire(a, t(1));
+            r = crate::state::Retire::requested(r.request, r.by, r.project, r.since, life);
+            r
+        };
+        s.retires.insert("r".into(), open(Some(life.clone())));
+        assert_eq!(s.life(a, now), Life::Retiring);
+        // A re-up of a newer life is the proof of life: the retire no longer reads on it.
+        s.retires.insert("r".into(), open(Some("older".into())));
+        assert_eq!(s.life(a, now), Life::Up);
+        // Answered: not retiring any more.
+        s.retires.insert("r".into(), retire(a, t(1)));
         assert_eq!(s.life(a, now), Life::Up);
     }
 

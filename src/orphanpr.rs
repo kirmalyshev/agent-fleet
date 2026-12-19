@@ -457,7 +457,7 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
         use crate::presence::Life;
         if matches!(
             s.life(id, now),
-            Life::Up | Life::Retired | Life::Gone { .. }
+            Life::Up | Life::Retiring | Life::Retired | Life::Gone { .. }
         ) {
             continue;
         }

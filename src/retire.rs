@@ -3144,7 +3144,7 @@ async fn try_path(
             // Dead since this record, not an earlier life.
             Life::Down { since } | Life::Gone { since } => since >= s.answered().unwrap_or(s.since),
             Life::Retired => true,
-            Life::Unknown | Life::Requested { .. } | Life::Up => false,
+            Life::Unknown | Life::Requested { .. } | Life::Up | Life::Retiring => false,
         }
     };
     if let Some(s) = h.state.spawns.values().find(|s| match s.result() {
