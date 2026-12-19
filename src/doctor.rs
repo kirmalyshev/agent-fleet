@@ -236,7 +236,8 @@ pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Fi
         .collect()
 }
 
-/// `review-capacity` (#565): a repository whose implementer profiles (those its rules name) have
+/// `review-capacity` (#565): a repository whose implementer profiles (those its rules name, of a
+/// kind that cannot run review subagents: not claude) have
 /// no reviewer configured, or whose reviewer candidates cannot all start now: no seat under the
 /// `cap`, no quota, or Claude Code untrusted on every live host that connects the repository. One
 /// reason per candidate. A candidate pinned to a host is judged there only.
@@ -246,8 +247,13 @@ pub fn review_capacity(
     cfg: &crate::spawn::FleetConfig,
     now: DateTime<Utc>,
 ) -> Option<Finding> {
-    let implementers: std::collections::BTreeSet<&String> =
-        cfg.rules.iter().flat_map(|r| &r.profile).collect();
+    // Claude workers run review subagents themselves: they need no reviewer profile.
+    let implementers: std::collections::BTreeSet<&String> = cfg
+        .rules
+        .iter()
+        .flat_map(|r| &r.profile)
+        .filter(|p| cfg.profiles.get(*p).is_some_and(|p| p.kind != "claude"))
+        .collect();
     let candidates: std::collections::BTreeSet<&String> = implementers
         .iter()
         .filter_map(|p| cfg.profiles.get(*p))
@@ -5196,15 +5202,15 @@ brief = "b.md"
 [profiles.sonnet]
 kind = "claude"
 prefix = "s-"
-{review}
 [profiles.codex]
 kind = "codex"
 prefix = "cx-"
 [profiles.devin]
 kind = "devin"
 prefix = "dv-"
+{review}
 [[rules]]
-profile = "sonnet"
+profile = "devin"
 "#
             )
         };
@@ -5214,6 +5220,10 @@ profile = "sonnet"
         h.ts = now;
         s.hosts.insert("h".into(), h);
 
+        // A claude-only repository reviews itself with subagents: no finding.
+        let claude_only =
+            cfg(&toml("").replace("profile = \"devin\"", "profile = \"sonnet\"")).unwrap();
+        assert!(review_capacity(&s, "o/r", &claude_only, now).is_none());
         let none = cfg(&toml("")).unwrap();
         let f = review_capacity(&s, "o/r", &none, now).unwrap();
         assert_eq!((f.kind, f.subject.as_str()), ("review-capacity", "o/r"));
@@ -5223,7 +5233,7 @@ profile = "sonnet"
             f.detail
         );
 
-        let c = cfg(&toml(r#"review = ["codex", "devin"]"#)).unwrap();
+        let c = cfg(&toml(r#"review = ["codex", "sonnet"]"#)).unwrap();
         assert!(review_capacity(&s, "o/r", &c, now).is_none());
         let out = |exhausted| crate::state::Quota {
             windows: vec![],
@@ -5236,9 +5246,9 @@ profile = "sonnet"
         s.quotas.insert("h:codex".into(), out(true));
         // One candidate left: still capacity.
         assert!(review_capacity(&s, "o/r", &c, now).is_none());
-        s.quotas.insert("h:devin".into(), out(true));
+        s.quotas.insert("h:claude".into(), out(true));
         let d = review_capacity(&s, "o/r", &c, now).unwrap().detail;
         assert!(d.contains("codex: codex quota exhausted on h"), "{d}");
-        assert!(d.contains("devin: devin quota exhausted on h"), "{d}");
+        assert!(d.contains("sonnet: claude quota exhausted on h"), "{d}");
     }
 }

@@ -2137,7 +2137,8 @@ counted from the fold): `agent-fleet spawn` queues it like a load refusal (`spaw
 count. Reviewer spawns (the host's, at READY) and leads are not held. `doctor` reports
 `review-capacity` for a connected repository whose implementer profiles (those its rules name) have
 no `review` candidate, or whose candidates all lack a seat, quota or trust on every live host that
-connects it, with the reason per candidate.
+connects it, with the reason per candidate; a claude implementer profile needs no reviewer (it runs review subagents) and is not counted.
+fleet.toml refuses unknown keys, so an older binary cannot read a file with `[review]`: set it only after the hub and every host run a build that knows it.
 
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
 `[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch (an up agent's, or the last
