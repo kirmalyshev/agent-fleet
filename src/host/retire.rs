@@ -3244,8 +3244,8 @@ mod tests {
             // #661: the background `bash -c` execs into the fake shell a moment later; under
             // load the sweep could read it still as `bash` and stop it as a stranger's process.
             for _ in 0..500 {
-                let argv = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-                if argv.starts_with(b"-zsh\0") {
+                let argv = scan::args_of(pid).ok().flatten().unwrap_or_default();
+                if argv.starts_with("-zsh") {
                     return pid;
                 }
                 std::thread::sleep(Duration::from_millis(10));
