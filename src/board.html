@@ -697,6 +697,8 @@ function bindInbox(app) {
   });
 }
 
+// A column paints its oldest KCAP cards; Queued runs to hundreds and a full build costs the first paint (#774).
+const KCAP = 50;
 function kanbanTab(s) {
   const all = kanbanCards(s).filter(c => match(c.id, c.t?.title, c.who, c.reason, c.q?.request.target, c.q?.request.host, s.agents[c.who]?.host));
   const by = col => all.filter(c => c.col === col).sort((x, y) => Date.parse(x.since) - Date.parse(y.since));
@@ -706,7 +708,7 @@ function kanbanTab(s) {
     // once, and a closed column should not put their cards in the DOM.
     const lazy = col === "done";
     return `<details class="kcol col-${col}" ${det("k:" + col, col !== "done")}${lazy ? " data-lazy" : ""}><summary><span>${esc(label)}</span><span class="n">${cs.length}</span>${ICON.chev}</summary>
-      <div class="kcards">${lazy && !openState["k:" + col] ? "" : cs.map(kanbanCard).join("") || `<div class="kempty">–</div>`}</div></details>`;
+      <div class="kcards">${lazy && !openState["k:" + col] ? "" : cs.slice(0, openState["more:" + col] ? Infinity : KCAP).map(kanbanCard).join("") || `<div class="kempty">–</div>`}${cs.length > KCAP && !openState["more:" + col] && !(lazy && !openState["k:" + col]) ? `<button class="linkbtn" data-more="${col}">show all ${cs.length}</button>` : ""}</div></details>`;
   });
   const owner = by("owner");
   // The group's cards build on open: a retired fleet leaves hundreds, and a closed group pays none.
@@ -974,6 +976,7 @@ function bind(focused, caret) {
     const filled = [...d.children].some(c => c.tagName !== "SUMMARY" && (c.childElementCount || c.textContent.trim()));
     if (d.dataset.lazy != null && filled !== d.open) render();
   });
+  app.querySelectorAll("[data-more]").forEach(b => b.onclick = () => { openState["more:" + b.dataset.more] = true; render(); });
   app.querySelectorAll("[data-all]").forEach(b => b.onclick = () => { openState["all:" + b.dataset.all] = boardAllTasksClickTarget(dataPath); refresh(); });
   const q = document.getElementById("q");
   bindInbox(app);
