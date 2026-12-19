@@ -946,7 +946,7 @@ pub struct JobSession {
 /// How long a `run --detach` record stays: a long job runs days; a record whose host is
 /// down cannot be cleared, so it ages out instead of pinning a pgid forever.
 /// How long a `tree.claim` stays named in a retire answer.
-const TREE_CLAIM_KEPT: chrono::Duration = chrono::Duration::days(30);
+pub(super) const TREE_CLAIM_KEPT: chrono::Duration = chrono::Duration::days(30);
 pub const DETACHED_KEPT: chrono::Duration = chrono::Duration::days(7);
 
 /// An agent program the host's scan saw outside every herdr pane tree.
@@ -2409,18 +2409,7 @@ impl State {
                     }
                 }
             }
-            // A claim counts only from the agent it names; the latest claim of a path wins.
-            Known::TreeClaim(c) => {
-                if e.actor.kind == crate::event::ActorKind::Agent && e.actor.id == c.agent {
-                    self.tree_claims.insert(
-                        format!("{}:{}", c.host, c.tree),
-                        TreeClaimed {
-                            agent: c.agent.clone(),
-                            since: ts,
-                        },
-                    );
-                }
-            }
+            Known::TreeClaim(_) => self.fold_retire(e, k),
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its
@@ -2768,8 +2757,6 @@ impl State {
         self.agents.expire(e.ts);
         self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
         self.detached.retain(|_, d| e.ts - d.since <= DETACHED_KEPT);
-        self.tree_claims
-            .retain(|_, c| e.ts - c.since <= TREE_CLAIM_KEPT);
         self.proofs.retain(|_, p| {
             !matches!(p.state, crate::proof::ProofState::Unproved { .. })
                 || e.ts - p.at <= PROOF_TOMBSTONE_KEPT
@@ -7128,6 +7115,7 @@ mod tests {
             include_str!("state/episodes.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
+            include_str!("state/retire.rs"),
             include_str!("state/spawns.rs"),
             include_str!("state/tasks.rs"),
         ];
