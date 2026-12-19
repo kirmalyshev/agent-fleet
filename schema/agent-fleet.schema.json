@@ -4585,6 +4585,14 @@
                 "null"
               ]
             },
+            "wake_at": {
+              "description": "When the hold ends (#183): the host tells the agent `WAKE` then; no `HELD` before it.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "what": {
               "type": "string"
             }

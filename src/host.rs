@@ -4135,6 +4135,7 @@ pub(crate) mod tests {
                     what: "sim lock".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid,
                     started: pid.map(|_| t0),
                     by: by.into(),
