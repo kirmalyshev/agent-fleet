@@ -1458,6 +1458,22 @@ mod tests {
         task.abort();
     }
 
+    /// #725: readers of the pane list within the TTL share one `agent.list` call; past it, a new one.
+    #[tokio::test]
+    async fn the_list_is_read_once_within_its_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        *fake.list.lock().unwrap() = vec![a_listed()];
+        let calls = || *fake.list_calls.lock().unwrap();
+        let ttl = Duration::from_millis(300);
+        host.agent_list(ttl).await.unwrap();
+        host.agent_list(ttl).await.unwrap();
+        assert_eq!(calls(), 1, "the second read is the first's answer");
+        tokio::time::sleep(ttl).await;
+        host.agent_list(ttl).await.unwrap();
+        assert_eq!(calls(), 2, "an answer past its TTL is asked again");
+    }
+
     /// A pane that vanishes is taken down for its own incarnation only:
     /// never for the replacement the fold has up elsewhere.
     #[tokio::test]

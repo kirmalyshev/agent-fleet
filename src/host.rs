@@ -144,6 +144,8 @@ pub(crate) struct Host {
     /// Sequences herdr reports. Every row of one inventory carries its sequence; a detection
     /// applied after it carries a newer one, so the older list cannot remove it.
     next_report: AtomicU64,
+    /// The last `agent.list` a reader of the fleet's panes took, and when it was asked (#725).
+    listed: Mutex<Option<(Instant, Value)>>,
     /// Agents that left their pane since the delivery loop's last pass.
     incarnations: Mutex<Incarnations>,
     /// Reads a filesystem's free space (#577): `real_fs`; a test's never short.
@@ -202,6 +204,10 @@ fn bump(c: &AtomicU64) {
 }
 
 /// How often the host reads the locks it watches.
+/// How long one `agent.list` answers the readers of the fleet's panes (`agent_list`): the
+/// stuck, watch and delivery loops ask on their own timers, within one tick of each other. Zero
+/// under test, so a test sees every change; the cache test passes its own.
+const LIST_TTL: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 1_000 });
 const LOCKS_EVERY: Duration = Duration::from_secs(5);
 
 /// A hold or queue seat on the wire, pinned to its process attempt.
@@ -349,6 +355,7 @@ impl Host {
             sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
+            listed: Mutex::default(),
             incarnations: Default::default(),
             fs: if cfg!(test) {
                 crate::sweep::roomy_fs
@@ -595,11 +602,24 @@ impl Host {
         PublishOutcome::Written
     }
 
+    /// herdr's `agent.list`, and when it was asked: the last answer if it is under `ttl` old,
+    /// else a new call. Presence's inventory never reads it: it decides absence and asks itself.
+    async fn agent_list(&self, ttl: Duration) -> Result<(Instant, Value)> {
+        if let Some((at, v)) = &*self.listed.lock().unwrap()
+            && at.elapsed() < ttl
+        {
+            return Ok((*at, v.clone()));
+        }
+        let asked = Instant::now();
+        let list = herdr_call(&self.cfg.mux, "agent.list", json!({})).await?;
+        *self.listed.lock().unwrap() = Some((asked, list.clone()));
+        Ok((asked, list))
+    }
+
     /// Each herdr pane the fleet knows: its agent and the pane's shell pid. A pane herdr cannot
     /// describe is skipped.
     pub(crate) async fn pane_shells(&self) -> Result<Vec<(String, u32)>> {
-        let asked = Instant::now();
-        let list = herdr_call(&self.cfg.mux, "agent.list", json!({})).await?;
+        let (asked, list) = self.agent_list(LIST_TTL).await?;
         let Some(agents) = list["agents"].as_array() else {
             bail!("agent.list answered without agents");
         };
