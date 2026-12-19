@@ -5,6 +5,7 @@
 # AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>. Use it as `[merge] gate = "scripts/merge-gate.sh"` in
 # the machine fleet.toml of the merging host (the repository has no fleet.toml gate of its own).
 # It builds in one warm worktree, `merge-gate.result` next to the checkout, with its own target/.
+# It first runs scripts/lint-agents.sh (#1053) on the merge result.
 # Tests named in merge-gate.known-failures (this script's own directory, so base branch content)
 # are skipped: host-specific failures that pass in CI.
 # With AGENT_FLEET_REPLAY_DB=<event log> set and a PR that touches the reducer or the event types
@@ -50,6 +51,11 @@ skip=
 while IFS= read -r t; do
     case $t in ''|'#'*) ;; *) skip="$skip --skip $t" ;; esac
 done < "$here/merge-gate.known-failures"
+
+# AGENTS.md rules (#1053), by the base's own script so a PR cannot weaken its check. The merge
+# result's diff against the base tip is the PR's change.
+step "lint-agents"
+AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents tripped on the merge result"
 
 step "cargo build"
 cargo build || fail "cargo build failed on the merge result"
