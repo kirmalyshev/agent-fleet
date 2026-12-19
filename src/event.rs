@@ -2450,7 +2450,10 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "ask.raised `cause` is a host's escalation: only a host sets it".into(),
         ));
     }
-    if e.body.needs_task() && e.task.is_none() && !escalation {
+    // An agent's own `wait` (#254) is a blocker on no task and no owner.
+    let wait = matches!(&e.body, Known::BlockerRaised(b) if b.owner.is_none())
+        && e.actor.kind == ActorKind::Agent;
+    if e.body.needs_task() && e.task.is_none() && !escalation && !wait {
         return Err(Reject::BadRequest(format!(
             "{} needs `task`",
             e.body.type_name()

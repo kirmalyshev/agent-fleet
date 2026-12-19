@@ -807,6 +807,7 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
             unblocks_when: until.clone(),
             pid: None,
             started: None,
+            wake_at: None,
         };
         ctx.write(Envelope::new(
             me,
