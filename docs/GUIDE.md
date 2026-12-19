@@ -959,7 +959,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks. The root gets the same text once a day as `DIGEST` |
 | `stats` | Scorecard per routing profile (or agent program): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
-| `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise |
+| `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
 | `state` | The folded state |
 | `ui` | The board in the browser (live, every status), or with --text here |
