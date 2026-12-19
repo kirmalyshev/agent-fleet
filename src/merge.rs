@@ -877,6 +877,12 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+/// The contents API URL of `path` at `base`: the path percent-encoded (keeping `/`), so a `?`,
+/// `#`, `%` or `&` in it cannot corrupt the query or the `ref` that pins the lookup.
+fn contents_url(repo: &str, path: &str, base: &str) -> String {
+    format!("repos/{repo}/contents/{}?ref={}", enc(path), enc(base))
+}
+
 /// Every submodule pin the PR moves must move forward from the base branch's: the base's pin
 /// is an ancestor of the PR's. A pin that cannot be proved forward is refused like a rewind.
 async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
@@ -903,7 +909,7 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
                 a.pr
             );
         };
-        let at_base = format!("repos/{}/contents/{path}?ref={}", a.repo, enc(base));
+        let at_base = contents_url(a.repo, &path, base);
         // A `-1 +1` patch is a pin the merge base had: one the base branch lacks (removed there,
         // or a token that cannot read it) is not provably forward, so it refuses too.
         let main = gh(
@@ -3984,6 +3990,14 @@ prefix = \"s-\"
         );
         let full = "brief = \"b.md\"\n[merge]\ngate = \"g.sh\"\n[profiles.x]\nkind = \"claude\"\n[[rules]]\nprofile = \"x\"\n";
         crate::spawn::FleetConfig::parse(full).expect("spawn reads a fleet.toml with [merge]");
+    }
+
+    #[test]
+    fn the_contents_url_encodes_a_path_with_query_significant_characters() {
+        assert_eq!(
+            contents_url("o/r", "vendor/a?b#c%d&ref=x", "main"),
+            "repos/o/r/contents/vendor/a%3Fb%23c%25d%26ref%3Dx?ref=main"
+        );
     }
 
     #[test]
