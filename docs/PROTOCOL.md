@@ -1486,6 +1486,7 @@ coordinator, so a check is sent once, and it takes the most sensitive `chain_min
   an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
   while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
   `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
+  `review-rounds:<repo>#<pr>` — a PR on its 4th review round or later (#454), held by its implementer —
   `quota:<program>`). Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
   agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that

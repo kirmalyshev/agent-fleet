@@ -925,6 +925,28 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             prs: prs_of(s, id, sp.map(|sp| sp.request.why.as_str())),
         });
     }
+    // #454: a PR on its 4th review round or later is too wide for the loop: a person decides
+    // whether to split it or respawn its implementer. One card per PR; it clears with the PR.
+    for (pr, life) in &s.prs {
+        let crate::pr_lifecycle::PrLifecycle::Open(o) = life else {
+            continue;
+        };
+        let (Some(ready), Some(who)) = (&o.ready, &o.implementer) else {
+            continue;
+        };
+        let Some(a) = s.agents.get(who) else { continue };
+        if o.rounds > REVIEW_ROUNDS {
+            out.entry(format!("review-rounds:{pr}@{}", a.host))
+                .or_default()
+                .held
+                .push(Held {
+                    agent: who,
+                    since: ready.at,
+                    repo: ready.repo.as_deref(),
+                    prs: vec![pr.clone()],
+                });
+        }
+    }
     for (key, card) in &mut out {
         let (kind, host) = key.rsplit_once('@').unwrap_or((key, ""));
         let mut repos: Vec<&str> = card.held.iter().filter_map(|h| h.repo).collect();
@@ -961,6 +983,15 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                     "on {host}, answer the picker in the pane of {agents}, or give its profile an on_quota fallback"
                 ),
             ),
+            "review-rounds" => (
+                format!(
+                    "{program} is in review round {}: too wide to converge",
+                    rounds(s, program)
+                ),
+                format!(
+                    "split {program} or respawn its implementer; answer here, the host raises another ask on the next round"
+                ),
+            ),
             "login" => (
                 format!("{program} is logged out"),
                 format!("on {host}, run `{program}` and sign in again"),
@@ -976,6 +1007,16 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
         };
     }
     out
+}
+
+/// Review rounds after which a PR raises an ask: round 3 means the PR is too wide (#454).
+const REVIEW_ROUNDS: u32 = 3;
+
+fn rounds(s: &State, pr: &str) -> u32 {
+    match s.prs.get(pr) {
+        Some(crate::pr_lifecycle::PrLifecycle::Open(o)) => o.rounds,
+        _ => 0,
+    }
 }
 
 /// What the escalation of `card` asks: the cause, then its cost now.
@@ -2635,6 +2676,71 @@ mod tests {
         }))
         .unwrap();
         event(id, mins, "s", Known::HostHealth(Box::new(d)))
+    }
+
+    /// #454: the 4th review round of a PR raises one ask on the root's host; the 3rd does not;
+    /// the ask goes when the PR ends.
+    #[test]
+    fn a_fourth_review_round_raises_one_ask_and_the_ask_goes_with_the_pr() {
+        use crate::pr_lifecycle::{OpenPr, PrLifecycle, Ready};
+        let mut s = fold(&fixture());
+        let open = |rounds| {
+            PrLifecycle::Open(Box::new(OpenPr {
+                implementer: Some(WORKER.into()),
+                ready: Some(Ready {
+                    sha: "a".repeat(40),
+                    worker: WORKER.into(),
+                    profile: None,
+                    repo: Some("o/r".into()),
+                    lead: None,
+                    at: at(0),
+                }),
+                rounds,
+                ..OpenPr::default()
+            }))
+        };
+        let cfg = Config::default();
+        s.prs.insert("o/r#7".into(), open(3));
+        assert!(
+            escalations(&s, "h", at(60), &cfg).is_empty(),
+            "round 3 only"
+        );
+        s.prs.insert("o/r#7".into(), open(4));
+        assert!(
+            escalations(&s, "h", at(10), &cfg).is_empty(),
+            "held under escalate_min"
+        );
+        assert!(
+            escalations(&s, "elsewhere", at(60), &cfg).is_empty(),
+            "root's host only"
+        );
+        let got = escalations(&s, "h", at(60), &cfg);
+        let [
+            Step::Raise {
+                cause, question, ..
+            },
+        ] = &got[..]
+        else {
+            panic!("{got:?}")
+        };
+        assert_eq!(cause, "review-rounds:o/r#7@h");
+        assert!(
+            question.contains("round 4") && question.contains("o/r#7"),
+            "{question}"
+        );
+        let mut log = fixture();
+        log.push(raised("esc", 60, &got[0]));
+        let mut s2 = fold(&log);
+        s2.prs.insert("o/r#7".into(), open(4));
+        assert!(
+            escalations(&s2, "h", at(90), &cfg).is_empty(),
+            "one open ask per PR"
+        );
+        s2.prs.remove("o/r#7");
+        assert!(
+            matches!(&escalations(&s2, "h", at(90), &cfg)[..], [Step::Withdraw { ask, .. }] if ask == "esc"),
+            "the ask goes with the PR"
+        );
     }
 
     #[test]
