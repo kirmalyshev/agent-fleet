@@ -49,6 +49,7 @@ mod sweep;
 mod tell;
 mod tick;
 mod tmpdir;
+mod top;
 mod transcripts;
 mod tree;
 mod tui;
@@ -492,6 +493,7 @@ async fn main() -> Result<()> {
             }
             print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
         }
+        Cmd::Top => print!("{}", top::run(&ctx.state().await?, &ctx.host_name())),
         Cmd::SelfUpdate => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.
