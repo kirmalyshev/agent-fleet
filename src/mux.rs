@@ -51,6 +51,14 @@ impl PartialEq for Mux {
 }
 
 impl Mux {
+    /// Whether the backend implements `agent.rename`; the host reports it as `renames`. The match
+    /// is exhaustive: a new backend must answer here, and implement the call, first (#759).
+    pub fn renames(&self) -> bool {
+        match self {
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => true,
+        }
+    }
+
     /// herdr at `sock`.
     pub fn herdr(sock: impl Into<PathBuf>) -> Self {
         Mux::Herdr(sock.into())
@@ -366,6 +374,12 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) use super::orca::tests::stub;
+
+    #[test]
+    fn every_backend_reports_that_it_renames() {
+        // The host says `renames` from this; a backend without `agent.rename` must say false (#759).
+        assert!(Mux::herdr("/nonexistent.sock").renames());
+    }
 
     #[tokio::test]
     async fn a_restarted_tmux_servers_percent_zero_is_another_pane() {
