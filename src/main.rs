@@ -677,6 +677,11 @@ async fn main() -> Result<()> {
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance)
+                && let Ok(c) = setup::registered(&d)
+            {
+                f.extend(doctor::stale_fleet_toml_findings(&c));
+            }
             f.extend(doctor::target_findings(
                 &state,
                 &ctx.host_name(),
