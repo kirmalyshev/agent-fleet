@@ -165,7 +165,10 @@ impl State {
     /// The tree `agent`'s latest answered-ok spawn on `host` names, with the fleet-made proof
     /// and the holder that keeps it from being retired.
     fn retire_tree(&self, agent: &str, host: &str) -> Option<RetireTree<'_>> {
-        let ok = |s: &Spawn| s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone());
+        // A failed answer that names a tree is one the spawn's undo could not remove (#196):
+        // the tree is still the fleet's, so retire reaches it. No writer sends one yet (the
+        // wire rule: readers first); a failed answer without a tree names nothing.
+        let ok = |s: &Spawn| s.result().and_then(|r| r.worktree.clone());
         let (mine, tree) = self
             .spawns
             .values()

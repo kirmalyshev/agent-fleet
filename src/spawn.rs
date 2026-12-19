@@ -3701,6 +3701,36 @@ profile = "devin"
         // and h2's agent holding the same string does not hold h1's tree
         assert!(s.retire_target("agent:h1/s/m", "h1").is_some());
     }
+    /// #196: a failed spawn whose undo left its tree answers with that tree; retire reaches it.
+    /// A failed answer with no tree (every writer today) names nothing.
+    #[test]
+    fn retire_target_reaches_the_tree_a_failed_spawn_left() {
+        let mut left = answered(req(None), "agent:h/s/a", "/w/a", 0);
+        left.set_result_for_test(Some(SpawnResult {
+            agent: "agent:h/s/a".into(),
+            ok: false,
+            pane: None,
+            worktree: Some("/w/a".into()),
+            error: Some("agent.wait: agent_not_running".into()),
+        }));
+        let s = state_with(vec![left]);
+        assert_eq!(
+            s.retire_target("agent:h/s/a", "h"),
+            Some(("o/r".into(), "/w/a".into(), Some(7)))
+        );
+        let mut bare = answered(req(None), "agent:h/s/b", "/w/b", 0);
+        bare.set_result_for_test(Some(SpawnResult {
+            agent: "agent:h/s/b".into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("x".into()),
+        }));
+        assert_eq!(
+            state_with(vec![bare]).retire_target("agent:h/s/b", "h"),
+            None
+        );
+    }
     #[test]
     fn retire_target_skips_a_tree_the_fleet_did_not_make() {
         // spawned into an existing directory (a main checkout, say): nobody here made it
