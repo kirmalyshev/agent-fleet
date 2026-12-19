@@ -142,6 +142,10 @@ impl Serialize for Task {
     }
 }
 
+/// Appended to a refusal for a missing `re`: the writer is a build from before task attempts (#606).
+const NEEDS_RE_HINT: &str =
+    "; the writer predates task attempts: update it (writers first, the hub last), then retry";
+
 const LEGACY_ASSIGNMENT: &str = "legacy-assignment";
 
 const LEGACY_UNKNOWN_OWNER: &str = "unknown";
@@ -597,9 +601,15 @@ impl State {
             if strict_attempts && e.re.is_none() && attempt.is_some_and(|a| a != LEGACY_ASSIGNMENT)
             {
                 return Err(if release {
-                    "the release must name the current assignment".into()
+                    format!(
+                        "the release must name the current assignment{}",
+                        NEEDS_RE_HINT
+                    )
                 } else {
-                    "the state change must name the current assignment".into()
+                    format!(
+                        "the state change must name the current assignment{}",
+                        NEEDS_RE_HINT
+                    )
                 });
             }
             if !Self::current_attempt(e, current) {
@@ -640,7 +650,10 @@ impl State {
                             && self.takes_over(&d.agent, last_owner, actor)
                             && e.re.is_none()
                         {
-                            Err("the takeover must name the current assignment".into())
+                            Err(format!(
+                                "the takeover must name the current assignment{}",
+                                NEEDS_RE_HINT
+                            ))
                         } else if e.re.as_deref().is_some_and(|re| re != assignment) {
                             Err("the claim names an older assignment".into())
                         } else {
@@ -675,7 +688,10 @@ impl State {
                             && assignment != LEGACY_ASSIGNMENT
                             && e.re.is_none()
                         {
-                            Err("the takeover must name the current assignment".into())
+                            Err(format!(
+                                "the takeover must name the current assignment{}",
+                                NEEDS_RE_HINT
+                            ))
                         } else if e.re.as_deref().is_some_and(|re| re != assignment) {
                             Err("the takeover names an older assignment".into())
                         } else {
@@ -1887,7 +1903,9 @@ mod tests {
         };
         assert_eq!(
             s.refuses_task_event(&takeover(None)).as_deref(),
-            Some("the takeover must name the current assignment")
+            Some(&*format!(
+                "the takeover must name the current assignment{NEEDS_RE_HINT}"
+            ))
         );
         assert_eq!(s.refuses_task_event(&takeover(Some(&first_id))), None);
     }
