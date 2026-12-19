@@ -694,18 +694,31 @@ impl<'a> Tick<'a> {
     }
 
     /// A `cargo` with no child waits on a target directory's build lock (#589). Cargo takes
-    /// that lock before it spawns `rustc`, so another cargo or compiler on the machine that
-    /// used CPU this interval may hold it: a resource wait, not a hang. When that holder
-    /// stops, the waiter is judged as any other.
-    // ponytail: the holder is any busy cargo/rustc, not the one whose lock file is held;
-    // read the lock file's holder if a wait on an unrelated build is ever seen spared.
+    /// that lock before it spawns `rustc`, so another cargo or compiler in the same worktree
+    /// that used CPU this interval may hold it: a resource wait, not a hang. Target dirs are
+    /// per tree (#590), so a compiler elsewhere holds nothing it waits on, and a waiter with
+    /// no known cwd has no proof. When the holder stops, the waiter is judged as any other.
+    // ponytail: the holder is any busy cargo/rustc in the tree, not the one whose lock file is
+    // held; read the lock file's holder if a wait on another build in one tree is seen spared.
     fn build_lock_holder(&self, pid: u32) -> Option<u32> {
-        if self.now.0[&pid].name != "cargo" || !self.kids(pid).is_empty() {
+        let waiter = &self.now.0[&pid];
+        if waiter.name != "cargo" || !self.kids(pid).is_empty() {
             return None;
         }
+        let root = waiter.cwd.as_deref()?;
+        let within =
+            |a: &str, b: &str| a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
         self.now.0.iter().find_map(|(&q, p)| {
             let compiler = ["cargo", "rustc", "clippy-driver"].contains(&p.name.as_str());
-            (q != pid && compiler && !p.zombie && self.used(q).saturating_mul(100) > self.ms)
+            let same_tree = p
+                .cwd
+                .as_deref()
+                .is_some_and(|c| within(c, root) || within(root, c));
+            (q != pid
+                && compiler
+                && !p.zombie
+                && same_tree
+                && self.used(q).saturating_mul(100) > self.ms)
                 .then_some(q)
         })
     }
@@ -2366,21 +2379,32 @@ mod tests {
     #[test]
     fn a_cargo_waiting_on_a_busy_cargo_build_is_not_hung_but_a_lone_one_is() {
         // #589: `cargo test` blocked on the target's build lock has no child and 0% CPU while
-        // another tree's rustc compiles. Beside a busy compiler it works; alone it hangs.
-        let run = |rustc_cpu: &dyn Fn(i64) -> u64| {
+        // another tree's rustc compiles. Beside a busy compiler in its tree it works; else it hangs.
+        let run = |rustc_cwd: &str, rustc_cpu: &dyn Fn(i64) -> u64| {
             let mut w = Watch::default();
             let mut last = vec![];
             for m in [0, 2, 4, 6] {
                 let mut t = tree(&[(30, SHELL, "cargo", "cargo test", 0, 20)]);
                 t.0.extend(table(&[(60, 1, "rustc", "rustc --crate-name x", rustc_cpu(m), 20)]).0);
+                t.0.get_mut(&30).unwrap().cwd = Some("/w/a".into());
+                t.0.get_mut(&60).unwrap().cwd = Some(rustc_cwd.into());
                 last = w.step(t, at(m), &seen());
             }
             last
         };
-        let v = run(&|m| m as u64 * 60_000);
+        let busy = |m: i64| m as u64 * 60_000;
+        let v = run("/w/a/sub", &busy);
         assert_eq!(verdict(&v, 30), Some(&Verdict::Working), "{v:#?}");
-        let v = run(&|_| 0);
-        assert!(matches!(verdict(&v, 30), Some(Verdict::Hung(_))), "{v:#?}");
+        let v = run("/w/b", &busy);
+        assert!(
+            matches!(verdict(&v, 30), Some(Verdict::Hung(_))),
+            "another tree: {v:#?}"
+        );
+        let v = run("/w/a", &|_| 0);
+        assert!(
+            matches!(verdict(&v, 30), Some(Verdict::Hung(_))),
+            "idle holder: {v:#?}"
+        );
     }
 
     #[test]
