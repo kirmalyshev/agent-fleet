@@ -849,7 +849,20 @@ async fn run_spawn(
             // squash-merged) never starts on that branch: this spawn takes the first free
             // `<branch>-N` from the base. The old branch is left alone: it may hold unique work.
             let renamed;
-            let r = if !handoff && has(format!("refs/remotes/origin/{}", r.branch)).await {
+            // A local-only branch with work no remote holds is just as much an earlier agent's
+            // (retire keeps local branches); one with none is `reclaim`'s to rebuild.
+            let local_work = async {
+                has(format!("refs/heads/{}", r.branch)).await
+                    && git(
+                        &checkout,
+                        &["log", "--format=%h", &r.branch, "--not", "--remotes"],
+                    )
+                    .await
+                    .is_ok_and(|l| !l.trim().is_empty())
+            };
+            let r = if !handoff
+                && (has(format!("refs/remotes/origin/{}", r.branch)).await || local_work.await)
+            {
                 let mut n = 2;
                 let free = loop {
                     let b = format!("{}-{n}", r.branch);
@@ -11633,6 +11646,56 @@ profile = "devin"
         let create = &got.iter().find(|(m, _)| m == "worktree.create").unwrap().1;
         assert_eq!(create["branch"], "dv-7-3", "{create}");
         assert_eq!(create["base"], "origin/main", "{create}");
+    }
+
+    #[tokio::test]
+    async fn a_local_branch_holding_unpushed_work_is_not_reused() {
+        // #1155: retire keeps the earlier agent's local branch.
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        for args in [
+            vec!["branch", "dv-7"],
+            vec!["checkout", "-q", "dv-7"],
+            vec![
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "old work",
+            ],
+            vec!["checkout", "-q", "main"],
+        ] {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let (host, stub) = run(
+            dir.path(),
+            &[(
+                "worktree.create",
+                vec![created(co.join("wt").to_str().unwrap())],
+            )],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        let got = stub.calls.lock().unwrap().clone();
+        let create = &got.iter().find(|(m, _)| m == "worktree.create").unwrap().1;
+        assert_eq!(create["branch"], "dv-7-2", "{create}");
     }
 
     #[tokio::test]
