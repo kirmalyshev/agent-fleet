@@ -144,6 +144,24 @@ pub async fn limited_in_group(
     run(cmd, limit, false).await
 }
 
+/// SIGKILL to every live descendant of `pid`, found by parent links. A caller-group child has no
+/// group of its own to killpg; its grandchildren would be orphaned (#234).
+/// ponytail: a descendant already reparented to init (double fork) is out of reach.
+fn kill_descendants(pid: u32) {
+    let Ok(t) = super::table() else { return };
+    let mut found = vec![pid];
+    let mut i = 0;
+    while i < found.len() {
+        let parent = found[i];
+        found.extend(t.iter().filter(|(_, p)| p.ppid == parent).map(|(&k, _)| k));
+        i += 1;
+    }
+    for d in found.into_iter().skip(1) {
+        // SAFETY: kill only sends a signal.
+        unsafe { libc::kill(d as i32, libc::SIGKILL) };
+    }
+}
+
 async fn run(
     mut cmd: tokio::process::Command,
     limit: std::time::Duration,
@@ -153,23 +171,42 @@ async fn run(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    let child = cmd.spawn().context("spawn")?;
+    let mut child = cmd.spawn().context("spawn")?;
+    let pid = child.id();
     // Only a child in its own group has a group to kill.
-    let mut group = GroupKill::new(child.id().filter(|_| grouped));
-    match tokio::time::timeout(limit, child.wait_with_output()).await {
+    let mut group = GroupKill::new(pid.filter(|_| grouped));
+    // The child stays ours while the timer runs: a timeout needs it alive to find its descendants.
+    let collect = async {
+        use tokio::io::AsyncReadExt;
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let (ro, re) = tokio::join!(so.read_to_end(&mut o), se.read_to_end(&mut e));
+        ro.context("stdout")?;
+        re.context("stderr")?;
+        let status = child.wait().await.context("wait")?;
+        Ok::<_, anyhow::Error>(std::process::Output {
+            status,
+            stdout: o,
+            stderr: e,
+        })
+    };
+    match tokio::time::timeout(limit, collect).await {
         Ok(out) => {
             group.0 = None; // reaped: the pid may be recycled
-            Ok(out.context("wait")?)
+            out
         }
         Err(_) => {
             group.fire();
+            if let (false, Some(pid)) = (grouped, pid) {
+                kill_descendants(pid);
+            }
             bail!(
                 "timed out after {}s, {} killed",
                 limit.as_secs(),
                 if grouped {
                     "its process group"
                 } else {
-                    "the child"
+                    "the child and its descendants"
                 }
             )
         }
@@ -262,6 +299,37 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         panic!("the grandchild outlived a dropped limited call");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_in_group_call_kills_the_childs_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("grandchild");
+        let script = dir.path().join("hook.sh");
+        crate::write_script(
+            &script,
+            &format!("#!/bin/sh\nsleep 60 & echo $! > {}\nwait\n", mark.display()),
+        );
+        let e = limited_in_group(
+            tokio::process::Command::new(&script),
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("timed out"), "{e:#}");
+        let pid: i32 = std::fs::read_to_string(&mark)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..50 {
+            // SAFETY: kill(0) sends no signal, it only probes.
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the grandchild outlived a timed-out hook");
     }
 
     #[tokio::test]
