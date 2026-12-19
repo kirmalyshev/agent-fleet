@@ -1673,6 +1673,21 @@ impl Host {
                 .0
                 .get(&d.pid)
                 .is_some_and(|p| p.started == Some(d.started));
+            // The host's check of a new record (#483): the leader alive at its start and, where
+            // its environment reads, marked for the record's agent. One not yet confirmable is
+            // tried again next scan.
+            if !d.confirmed && scan::detached_confirmable(procs, d, scan::env_mark) {
+                self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
+                    host: self.cfg.host.clone(),
+                    pid: d.pid,
+                    agent: d.agent.clone(),
+                    cmd: None,
+                    started: Some(d.started),
+                    sid: None,
+                    confirmed: true,
+                })))
+                .await;
+            }
             if !alive && !scan::after_read(d.started, read_at) {
                 self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
                     host: self.cfg.host.clone(),
