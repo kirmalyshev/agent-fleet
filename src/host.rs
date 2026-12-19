@@ -1709,14 +1709,19 @@ impl Host {
         // minutes make a report; automatic stopping stays narrower than the report — every
         // member must carry a proof, then the same identity-checked TERM/KILL path as a
         // worktree sweep stops exactly those processes.
-        let mut hot = crate::hog::hot_groups(procs, before, gap, &hog_owned);
-        if !hot.is_empty() {
+        let hot = crate::hog::hot_groups(procs, before, gap, &hog_owned);
+        // A foreign group is reported (one info line) but never told about or stopped.
+        let foreign: HashSet<u32> = if hot.is_empty() {
+            HashSet::new()
+        } else {
             let uids = crate::hog::uids();
             // SAFETY: getuid only reads the process's real user id.
             let own = unsafe { libc::getuid() };
-            // ponytail: dropped, not yet reported as `foreign`; the writer ships in the PR after readers do (wire rule).
-            hot.retain(|h| !crate::hog::foreign_group(h, procs, &uids, own));
-        }
+            hot.iter()
+                .filter(|h| crate::hog::foreign_group(h, procs, &uids, own))
+                .map(|h| h.pgid)
+                .collect()
+        };
         let qualified = hogwatch.scan(&hot, now);
         let mut active: HashSet<u32> = HashSet::new();
         let homes: Vec<(String, String)> = state
@@ -1737,9 +1742,13 @@ impl Host {
                 since: Some(hog.since),
                 stopped: None,
                 stopped_at: None,
-                foreign: false,
+                foreign: foreign.contains(&hog.pgid),
             };
+            let skip = report.foreign;
             self.publish(self.presence(Known::ProcessHog(report))).await;
+            if skip {
+                continue;
+            }
             // A hog that is all strays in one live agent's tree is its owner's to stop: tell
             // it once, with the line it may run. Nothing here widens what kill may do.
             if let Some(owner) = crate::hog::live_owner(&hog, procs, proved, &homes)
@@ -4343,5 +4352,59 @@ pub(crate) mod tests {
                 scan::stop_identified(&[l], scan::GRACE).await.unwrap();
             }
         }
+    }
+
+    /// A hot group run from an OS path is published with `foreign` set and never stopped, even
+    /// with an orphan proof on its member. A real `sleep` in its own process group.
+    #[tokio::test]
+    async fn a_foreign_hot_group_is_reported_as_foreign_and_never_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", "nohup sleep 600 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut mine = scan::Procs::read().0.get(&pid).expect("child").clone();
+        let started = mine.started.expect("child start");
+        mine.pgid = Some(pid);
+        mine.cpu_ms = 900;
+        mine.args = Some("/System/Library/CoreServices/daemon".into());
+        let mut before = mine.clone();
+        before.cpu_ms = 0;
+        let procs = scan::Procs([(pid, mine)].into());
+        let before = scan::Procs([(pid, before)].into());
+        let (host, ..) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let now = chrono::Utc::now();
+        let mut watch = crate::hog::Watch::default();
+        let hot = crate::hog::hot_groups(&procs, &before, 1000, &HashSet::new());
+        for ago in [20, 10] {
+            watch.scan(&hot, now - chrono::Duration::minutes(ago));
+        }
+        let proved = HashMap::from([(pid, "worktree deleted".to_string())]);
+        let view = host.view().unwrap();
+        host.judge_hogs(
+            &procs,
+            &before,
+            1000,
+            HashSet::new(),
+            &mut watch,
+            now,
+            &proved,
+            &view.state,
+        )
+        .await;
+        let view = host.view().unwrap();
+        let state = &view.state;
+        let h = state.hogs.values().next().expect("reported");
+        assert!(h.group.foreign && h.stopped().is_none());
+        let alive = scan::Procs::read().0.get(&pid).is_some_and(|p| !p.zombie);
+        assert!(alive, "a foreign group is never stopped");
+        let l = scan::Leftover {
+            pid,
+            started: Some(started),
+            command: "sleep 600".into(),
+        };
+        scan::stop_identified(&[l], scan::GRACE).await.unwrap();
     }
 }
