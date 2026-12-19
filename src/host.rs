@@ -517,7 +517,7 @@ impl Host {
         Some(pane.clone())
     }
 
-    fn agent_id(&self, name: &str) -> String {
+    pub(crate) fn agent_id(&self, name: &str) -> String {
         format!("agent:{}/{}/{}", self.cfg.host, self.cfg.session, name)
     }
 

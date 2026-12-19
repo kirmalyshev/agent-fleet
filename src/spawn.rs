@@ -1780,7 +1780,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     };
     let e = host
         .presence(Known::SpawnResult(SpawnResult {
-            agent: r.agent.clone(),
+            agent: host.agent_id(crate::agent_id::short(&r.agent)),
             ok: true,
             pane: Some(pane),
             worktree: Some(worktree),
@@ -1890,7 +1890,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
         Ok(done) => {
             let result = || {
                 host.presence(Known::SpawnResult(SpawnResult {
-                    agent: r.agent.clone(),
+                    agent: host.agent_id(crate::agent_id::short(&r.agent)),
                     ok: true,
                     pane: Some(done.pane.clone()),
                     worktree: Some(done.worktree.clone()),
