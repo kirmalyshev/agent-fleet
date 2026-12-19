@@ -758,7 +758,7 @@ impl Host {
                 stats: Some(self.stats()),
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
-                renames: Some(true),
+                renames: Some(self.cfg.mux.renames()),
             }))))
             .await;
         }
