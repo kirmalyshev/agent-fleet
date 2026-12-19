@@ -17,6 +17,10 @@ use crate::state::State;
 pub const EVERY: std::time::Duration = std::time::Duration::from_secs(120);
 /// Younger processes are not classified: a command that short is not stuck.
 pub const MIN_AGE: Duration = Duration::minutes(2);
+/// A tool shell that held a connection this recently is still a network wait (#92): longer than
+/// the longest common poll interval.
+const NET_GRACE: Duration = Duration::minutes(5);
+
 /// Idle this many ticks in a row is hung.
 pub const HUNG_TICKS: u32 = 2;
 /// A wait this long is reported: nothing waits more than 30 min.
@@ -130,6 +134,9 @@ pub struct Seen {
 pub struct Watch {
     prev: Option<(Procs, DateTime<Utc>)>,
     idle: HashMap<(u32, Option<DateTime<Utc>>), u32>,
+    /// A tool shell → when a connection was last seen in its tree: a poller (`gh pr checks
+    /// --watch --interval 60`) holds one only around each poll, so one sample can miss it (#92).
+    net: HashMap<(u32, Option<DateTime<Utc>>), DateTime<Utc>>,
     /// The last step only remembered its table: it classified nothing.
     fresh: bool,
 }
@@ -150,17 +157,26 @@ impl Watch {
         else {
             (self.prev, self.fresh) = (Some((now, at)), true);
             self.idle.clear();
+            self.net.clear();
             return Vec::new();
         };
         self.fresh = false;
         let ms = (at - then).num_milliseconds().max(1) as u64;
         let mut t = Tick::new(&now, &before, then, at, ms, seen, &self.idle);
+        let mut net = HashMap::new();
         for (agent, apid) in &seen.agents {
             for &shell in t.kids(*apid).to_vec().iter() {
                 if SHELLS.contains(&now.0[&shell].name.as_str()) {
                     // A tool shell runs one command; a connection anywhere in it (`gh … --watch
                     // | tail`) makes all of it a network wait, not classified, its streaks ended.
+                    let key = (shell, now.0[&shell].started);
                     if now.tree(shell).iter().any(|p| seen.connected.contains(p)) {
+                        net.insert(key, at);
+                    } else if let Some(last) = self.net.get(&key).filter(|l| at - **l <= NET_GRACE)
+                    {
+                        net.insert(key, *last);
+                    }
+                    if net.contains_key(&key) {
                         t.skip(shell);
                         continue;
                     }
@@ -218,6 +234,7 @@ impl Watch {
                 });
             }
         }
+        self.net = net;
         let (mut out, mut next, visited) = (t.out, t.next, t.visited);
         // A live process this tick did not walk (its pane unreadable) keeps its streak.
         for (k, n) in &self.idle {
@@ -4288,6 +4305,26 @@ mod tests {
                 assert_eq!(verdict(&v, pid), None, "pid {pid} at {m}");
             }
         }
+    }
+
+    #[test]
+    fn a_poller_between_polls_is_not_hung_but_a_long_miss_is() {
+        let mut w = Watch::default();
+        let mut s = seen();
+        s.output_at = Some([(32, at(-4))].into());
+        s.connected.insert(31);
+        w.step(pipeline(), at(0), &s);
+        w.step(pipeline(), at(2), &s);
+        s.connected.clear();
+        for m in [4, 6] {
+            let v = w.step(pipeline(), at(m), &s);
+            assert_eq!(verdict(&v, 31), None, "between polls at {m}");
+        }
+        for m in [8, 10, 12] {
+            w.step(pipeline(), at(m), &s);
+        }
+        let v = w.step(pipeline(), at(14), &s);
+        assert!(matches!(verdict(&v, 30), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
     #[test]

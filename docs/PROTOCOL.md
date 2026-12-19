@@ -2325,8 +2325,9 @@ group, claimed by the record's owner, plus the proved orphans, each claimed by t
 agent whose worktree it runs in. A process under 2 minutes old or with no start time is not
 classified, nor is one with a listening TCP socket (a server it keeps) or `mcp` in a non-flag word of its argv (an
 MCP server started through a shell), or anything under them. Nor is a command with an
-established TCP connection anywhere under its shell (a network wait such as `gh pr checks
---watch | tail`: a poller and its pipe readers sit at 0% CPU between polls). Each gets one state:
+established TCP connection anywhere under its shell, now or at a tick within the last 5 minutes
+(a network wait such as `gh pr checks --watch --interval 60 | tail`: a poller and its pipe
+readers sit at 0% CPU between polls, and holds a connection only around each poll). Each gets one state:
 
 - `working`: over 1% CPU over the interval, its stdout/stderr file changed, a child started
   since the last tick, a device tool other than `simctl bootstatus` (`xcodebuild`, `maestro`,
