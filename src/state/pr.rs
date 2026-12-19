@@ -317,7 +317,11 @@ impl State {
     /// spawn replayed later (its READY folded late) gets them again through the same table.
     fn reviewer_fold_evidence(&self, sp: &Spawn) -> Vec<crate::pr_lifecycle::PrEvent> {
         use crate::pr_lifecycle::PrEvent;
-        let agent = &sp.request.agent;
+        // The lifecycle names the agent the answer names (#883), so its evidence keys on it.
+        let agent = sp
+            .result()
+            .filter(|r| r.ok && crate::event::is_agent_id(&r.agent))
+            .map_or(&sp.request.agent, |r| &r.agent);
         let mut out = Vec::new();
         if let Some(at) = self.agents.away_since(agent) {
             out.push(PrEvent::ReviewerDown {
@@ -441,6 +445,7 @@ impl State {
                             PrEvent::ReviewerSpawnResult {
                                 spawn: e.id.clone(),
                                 ok: result.ok,
+                                agent: result.agent,
                                 error: result.error,
                                 at: sp.answered().unwrap_or(ts),
                             },
@@ -465,6 +470,7 @@ impl State {
                         PrEvent::ReviewerSpawnResult {
                             spawn: re.clone(),
                             ok: d.ok,
+                            agent: d.agent.clone(),
                             error: d.error.clone(),
                             at: ts,
                         },
@@ -808,6 +814,7 @@ impl State {
                             &PrEvent::ReviewerSpawnResult {
                                 spawn: id,
                                 ok: result.ok,
+                                agent: result.agent,
                                 error: result.error,
                                 at: sp.answered().unwrap_or(sp.since),
                             },
@@ -2191,6 +2198,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -2495,6 +2503,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,

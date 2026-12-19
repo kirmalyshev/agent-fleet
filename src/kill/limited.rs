@@ -14,6 +14,83 @@ pub async fn limited(
     run(cmd, limit, true).await
 }
 
+/// `limited` for a sync caller (a `spawn_blocking` job, a CLI path): `cmd` in its own process
+/// group, stdin null, both pipes drained on threads, the whole group killed past `limit` (#925).
+/// `prs_with` and `worktree::git` share it, so the two bounded runs stay in step.
+pub fn limited_sync(
+    mut cmd: std::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut child = cmd
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn")?;
+    let drain = |mut p: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = p.read_to_end(&mut v);
+            v
+        })
+    };
+    let o = drain(Box::new(child.stdout.take().unwrap()));
+    let e = drain(Box::new(child.stderr.take().unwrap()));
+    let start = std::time::Instant::now();
+    // Backoff: a git read of a few ms must not wait out a fixed tick.
+    let mut tick = std::time::Duration::from_millis(1);
+    let status = loop {
+        if let Some(s) = child.try_wait().context("wait")? {
+            break s;
+        }
+        if start.elapsed() > limit {
+            // The group, not just the child: its children hold the pipes open.
+            // SAFETY: kill(2) on the child's own process group.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "timed out after {}s, its process group killed",
+                limit.as_secs()
+            )
+        }
+        std::thread::sleep(tick);
+        tick = (tick * 2).min(std::time::Duration::from_millis(50));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: o.join().unwrap_or_default(),
+        stderr: e.join().unwrap_or_default(),
+    })
+}
+
+/// Kills a process group on drop: `kill_on_drop` reaches the direct child only, so a dropped
+/// `limited` future (a cancelled caller) would orphan the child's own children (#234).
+/// Disarmed once the child is reaped, so a recycled pid is never signalled.
+struct GroupKill(Option<i32>);
+
+impl GroupKill {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid.map(|p| p as i32))
+    }
+    fn fire(&mut self) {
+        if let Some(pid) = self.0.take() {
+            // SAFETY: kill only sends a signal; the negative pid is the child's own
+            // process group, never another tree's.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
 /// `limited`, but each of the child's stdout and stderr is truncated at `cap` bytes: a
 /// runaway writer cannot fill the host's memory.
 pub async fn limited_cap(
@@ -28,7 +105,7 @@ pub async fn limited_cap(
         .stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn().context("spawn")?;
-    let pid = child.id();
+    let mut group = GroupKill::new(child.id());
     let collect = async {
         let mut stdout = child.stdout.take().unwrap().take(cap);
         let mut stderr = child.stderr.take().unwrap().take(cap);
@@ -37,6 +114,7 @@ pub async fn limited_cap(
         ro.context("stdout")?;
         re.context("stderr")?;
         let status = child.wait().await.context("wait")?;
+        group.0 = None; // reaped: the pid may be recycled
         Ok(std::process::Output {
             status,
             stdout: o,
@@ -46,11 +124,7 @@ pub async fn limited_cap(
     match tokio::time::timeout(limit, collect).await {
         Ok(out) => out,
         Err(_) => {
-            if let Some(pid) = pid {
-                // SAFETY: kill only sends a signal; the negative pid is the child's own
-                // process group, never another tree's.
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            }
+            group.fire();
             bail!(
                 "timed out after {}s, its process group killed",
                 limit.as_secs()
@@ -80,15 +154,15 @@ async fn run(
         .stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     let child = cmd.spawn().context("spawn")?;
-    let pid = child.id();
+    // Only a child in its own group has a group to kill.
+    let mut group = GroupKill::new(child.id().filter(|_| grouped));
     match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(out) => Ok(out.context("wait")?),
+        Ok(out) => {
+            group.0 = None; // reaped: the pid may be recycled
+            Ok(out.context("wait")?)
+        }
         Err(_) => {
-            if grouped && let Some(pid) = pid {
-                // SAFETY: kill only sends a signal; the negative pid is the child's own
-                // process group, never another tree's.
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            }
+            group.fire();
             bail!(
                 "timed out after {}s, {} killed",
                 limit.as_secs(),
@@ -105,6 +179,20 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limited_sync_kills_the_group_past_the_limit_and_returns_output_before_it() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "sleep 30 & wait"]);
+        let t = std::time::Instant::now();
+        let e = limited_sync(c, std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(format!("{e:#}").contains("timed out"), "{e:#}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "echo hi"]);
+        let o = limited_sync(c, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hi");
+    }
 
     #[tokio::test]
     async fn a_timed_out_limited_call_kills_the_childs_whole_process_group() {
@@ -144,6 +232,36 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         panic!("the backgrounded grandchild outlived its process group");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_limited_call_kills_the_childs_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("grandchild");
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("sleep 30 & echo $! > {}; wait", mark.display()));
+        // The caller gives up (a Ctrl-C handler, a cancelled select): the future is dropped.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            limited(cmd, std::time::Duration::from_secs(60)),
+        )
+        .await;
+        let pid: i32 = std::fs::read_to_string(&mark)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..50 {
+            // SAFETY: kill(0) sends no signal, it only probes.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the grandchild outlived a dropped limited call");
     }
 
     #[tokio::test]

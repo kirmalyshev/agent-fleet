@@ -15,7 +15,7 @@ mod hook;
 mod limited;
 
 pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal};
-pub(crate) use limited::{limited, limited_cap, limited_in_group};
+pub(crate) use limited::{limited, limited_cap, limited_in_group, limited_sync};
 
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -182,6 +182,19 @@ pub fn test_daemon(
     };
     if !matches!(fleet_subcommand(args), Some("hub" | "host")) {
         return false;
+    }
+    // #800: a hub on its own `--db` inside a per-agent ground serves no instance's hub file
+    // (`hub_file_for`), whatever data dir its environment spells: it is that agent's throwaway.
+    // Only an absolute db outside every registered data dir proves it.
+    if fleet_subcommand(args) == Some("hub")
+        && let Some(db) = flag_value(args, "--db").filter(|d| Path::new(d).is_absolute())
+    {
+        let db = crate::scan::real(db);
+        if own.iter().any(|g| crate::scan::inside(&db, g))
+            && !registered.iter().any(|(_, d)| crate::scan::inside(&db, d))
+        {
+            return true;
+        }
     }
     let instance = flag_value(args, "--instance")
         .map(str::to_string)
@@ -491,6 +504,42 @@ pub struct Homes {
     /// The caller's declared role: a domain-lead or the root-coordinator may kill a proven
     /// orphan whose cwd is in no worktree recorded for another agent, as `keep` already allows.
     pub level: Option<crate::event::Level>,
+}
+
+/// Whether `pid`, started at `started`, is a leftover of a tree `agent` itself killed (#143): the
+/// `proc.killed` record names this attempt and this agent.
+pub fn killed_by(
+    killed: &std::collections::BTreeMap<String, crate::state::KilledProc>,
+    host: &str,
+    agent: &str,
+    pid: u32,
+    started: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    killed
+        .get(&format!("{host}:{pid}"))
+        .is_some_and(|k| k.agent == agent && Some(k.started) == started)
+}
+
+/// The processes `table` shows at or under `roots`, each with the start the table read: what a
+/// kill of `roots` records (`proc.killed`). A zombie or one with no start proves nothing and is left out.
+pub fn killed_tree(
+    table: &crate::scan::Procs,
+    roots: &std::collections::HashSet<u32>,
+) -> Vec<crate::event::KilledPid> {
+    let mut out: Vec<_> = table
+        .0
+        .iter()
+        .filter(|(pid, p)| !p.zombie && table.under_any(**pid, roots))
+        .filter_map(|(pid, p)| {
+            Some(crate::event::KilledPid {
+                pid: *pid,
+                started: p.started?,
+            })
+        })
+        .collect();
+    out.sort_unstable_by_key(|k| k.pid);
+    out.truncate(crate::event::MAX_KILLED_PIDS);
+    out
 }
 
 /// Every login shell here: argv[0] starts with `-` (`-bash`, `-zsh`), as sshd and terminals
@@ -979,6 +1028,36 @@ mod tests {
         )
     }
 
+    /// #143: a kill records the signalled roots and what ran under them, with starts; a zombie,
+    /// a process with no start and an unrelated process stay out.
+    #[test]
+    fn a_killed_tree_is_the_roots_and_their_live_descendants() {
+        use crate::scan::{Proc, Procs};
+        let t0 = chrono::Utc::now();
+        let p = |ppid, started, zombie| Proc {
+            ppid,
+            started,
+            zombie,
+            ..Default::default()
+        };
+        let table = Procs(
+            [
+                (10, p(1, Some(t0), false)),
+                (11, p(10, Some(t0), false)),
+                (12, p(11, Some(t0), false)),
+                (13, p(10, None, false)),
+                (14, p(10, Some(t0), true)),
+                (20, p(1, Some(t0), false)),
+            ]
+            .into(),
+        );
+        let got: Vec<u32> = killed_tree(&table, &[10].into())
+            .iter()
+            .map(|k| k.pid)
+            .collect();
+        assert_eq!(got, [10, 11, 12]);
+    }
+
     const ME: u32 = 105;
 
     #[test]
@@ -1210,6 +1289,35 @@ mod tests {
         assert!(why.contains("another agent"), "{why}");
         // And the watch and the sweep still never signal one.
         assert!(never_killable(&t, 601).is_some());
+    }
+
+    /// #800: a hub on its own `--db` inside a per-agent ground is that agent's throwaway even
+    /// when its data dir is the default's; a db outside every ground or inside a registered
+    /// data dir, a relative db, and the instance's own hub stay refused.
+    #[test]
+    fn a_hub_on_a_db_in_the_callers_ground_is_a_test_daemon() {
+        let registered = vec![("default".to_string(), "/srv/af".to_string())];
+        let env = |k: &str| (k == "AGENT_FLEET_HOME").then(|| "/srv/af".to_string());
+        let own = vec!["/cache/dv-1".to_string()];
+        let test =
+            |args: &str| test_daemon("agent-fleet", Some(args), &registered, &env, &[], &own);
+        assert!(test(
+            "agent-fleet hub --db /cache/dv-1/bench/hub.db --listen 127.0.0.1:8871"
+        ));
+        assert!(test("agent-fleet hub --db=/cache/dv-1/bench/hub.db"));
+        assert!(!test("agent-fleet hub"));
+        assert!(!test("agent-fleet hub --db /cache/dv-2/hub.db"));
+        assert!(!test("agent-fleet hub --db bench/hub.db"));
+        assert!(!test("agent-fleet host --db /cache/dv-1/hub.db"));
+        let inside = vec![("default".to_string(), "/cache/dv-1".to_string())];
+        assert!(!test_daemon(
+            "agent-fleet",
+            Some("agent-fleet hub --db /cache/dv-1/hub.db"),
+            &inside,
+            &env,
+            &[],
+            &own
+        ));
     }
 
     /// #840: the proof reads real paths. A temp path that is a symlink to a registered dir

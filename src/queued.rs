@@ -683,6 +683,7 @@ mod tests {
         s.agents.insert(
             "agent:box/s/me".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "box".into(),
                 kind: None,
@@ -826,6 +827,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             },
@@ -901,6 +903,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now - Duration::minutes(5),
                 started: None,
             },

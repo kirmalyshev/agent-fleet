@@ -101,6 +101,14 @@ impl Store {
         })
     }
 
+    /// One consistent copy of the log at `dest` (must not exist): `VACUUM INTO` reads a single
+    /// snapshot even while a writer appends in WAL mode.
+    pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
+        self.conn
+            .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
@@ -262,6 +270,16 @@ impl Store {
         };
         let mut stmt = self.conn.prepare_cached(self.tail_sql)?;
         let rows = stmt.query_map(params![from, limit as i64], |r| r.get::<_, String>(0))?;
+        rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
+    }
+
+    /// The events whose id is `min_id` or later, in log order: a ULID is its millisecond time
+    /// first, so a window of the log is one index range, not the whole table.
+    pub fn since_id(&self, min_id: &str) -> Result<Vec<Event>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT json FROM events WHERE id >= ?1 ORDER BY seq")?;
+        let rows = stmt.query_map([min_id], |r| r.get::<_, String>(0))?;
         rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
     }
 

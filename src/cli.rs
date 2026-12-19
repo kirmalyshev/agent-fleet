@@ -104,6 +104,31 @@ pub(crate) enum Cmd {
         #[arg(long)]
         stuck_act: bool,
     },
+    /// Linux, run as root once per host: keep the host's token where its agents cannot read
+    /// it (#547). Needs `--token-file` (the host's own minted `host:<name>` token) and `--hub`
+    /// (the hub's address, pinned in the unit). Copies the token to a root-owned 0600 file and
+    /// this binary to a root-owned path, writes a system unit that runs the host as `--user`;
+    /// starts nothing. The arguments after `--` are `agent-fleet host`'s.
+    HostInstall {
+        #[arg(long)]
+        user: String,
+        #[arg(last = true)]
+        host_args: Vec<String>,
+    },
+    /// What the unit `host-install` writes runs as root: seals the root-owned token in a new
+    /// session keyring, drops to `--user`, and execs `agent-fleet <args>`.
+    #[command(hide = true)]
+    HostLaunch {
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, default_value = crate::hostseal::SEALED)]
+        sealed: PathBuf,
+        /// The user's `agent-fleet`, exec'd after the privilege drop.
+        #[arg(long)]
+        exe: PathBuf,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Protocol metadata.
     Api {
         #[command(subcommand)]
@@ -111,6 +136,8 @@ pub(crate) enum Cmd {
     },
     /// What every agent is doing.
     Ps,
+    /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
+    Top,
     /// Every host that is up pulls `main` in the clone its binary was built from, rebuilds and
     /// restarts when the pulled commits change the binary, and prints the commit each one then
     /// runs. A dirty clone or one not on `main` refuses.
@@ -193,9 +220,25 @@ pub(crate) enum Cmd {
         /// The condition that clears it.
         #[arg(long)]
         until: Option<String>,
+        /// When the hold ends (HH:MM today, or RFC 3339): the host tells you `WAKE` then, and
+        /// your lead hears `HELD` only if you are still idle after it.
+        #[arg(long, value_parser = parse_until)]
+        wake_at: Option<DateTime<Utc>>,
         /// A local process it waits on (a lock holder): resolved once that process is gone.
         #[arg(long)]
         pid: Option<u32>,
+    },
+    /// Declare that this agent waits on something outside its tasks (its lead rings it HELD, not
+    /// IDLE). Replaces its earlier wait; it lapses once the agent works again.
+    Wait {
+        /// What it waits for. Omit with --clear.
+        reason: Option<String>,
+        /// The condition or time that ends it.
+        #[arg(long)]
+        until: Option<String>,
+        /// End its declared wait.
+        #[arg(long, conflicts_with_all = ["reason", "until"])]
+        clear: bool,
     },
     /// Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's
     /// daemons and anything above them, your own ancestors and other agents' processes; kills
@@ -452,6 +495,14 @@ pub(crate) enum Cmd {
         /// The agent's name.
         name: String,
     },
+    /// Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its
+    /// answer, and removes nothing on the claim. Only an agent may claim, for itself.
+    ClaimTree {
+        /// The host the tree is on.
+        host: String,
+        /// The tree's absolute path on that host.
+        tree: String,
+    },
     /// Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the
     /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
     /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
@@ -495,7 +546,7 @@ pub(crate) enum Cmd {
     /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
     /// still `sha`, a due independent reviewer has written `review.posted` (unless
     /// `--skip-review <reason>` overrides), no submodule pin moves backwards, and the
-    /// repository's gate (`[merge] gate` in the base branch's fleet.toml) or else its required
+    /// repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required
     /// checks pass (a required check cancelled before any step of its job ran is re-run once per
     /// merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host`
     /// names the host it runs on, asked through the hub.
@@ -579,6 +630,10 @@ pub(crate) enum Cmd {
         /// Fleet vitals instead of the scorecard.
         #[arg(long)]
         log: bool,
+        /// Per project instead: READY to merged lead time (7 days), PRs waiting for review now,
+        /// idle seat-hours today.
+        #[arg(long, conflicts_with_all = ["log", "wakes"])]
+        flow: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -670,6 +725,22 @@ fn parse_window(s: &str) -> Result<i64, String> {
 pub(crate) enum ApiCmd {
     /// Print the JSON Schema of events and state.
     Schema,
+    /// Print the state folded from the events at or after `--since-ms` (unix ms; the whole log
+    /// by default) of the event log at `db`, as JSON. Opens the log read-only.
+    Fold {
+        db: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        since_ms: u64,
+    },
+    /// Fold the log at `db` with this binary and with `--against` (main's), print the state paths
+    /// that differ (never values) and exit non-zero if any do. For the merge gate.
+    Replay {
+        db: PathBuf,
+        #[arg(long)]
+        against: PathBuf,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
 }
 
 #[derive(Subcommand)]

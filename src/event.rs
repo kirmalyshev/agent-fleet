@@ -330,6 +330,10 @@ pub enum Known {
     ProcessUnkept(ProcessUnkept),
     #[serde(rename = "proc.detached")]
     ProcessDetached(ProcessDetached),
+    #[serde(rename = "tree.claim")]
+    TreeClaim(TreeClaim),
+    #[serde(rename = "proc.killed")]
+    ProcessKilled(ProcessKilled),
     #[serde(rename = "proc.hog")]
     ProcessHog(ProcessHog),
     #[serde(rename = "proc.hung")]
@@ -672,6 +676,10 @@ pub struct AgentStateChanged {
     /// session's (#455). Absent from older writers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The agent's screen says its own background shell still runs, so a `done` is not a stop
+    /// (#853). Absent from older writers; no writer sets it yet (wire rule, step 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_job: Option<bool>,
 }
 
 /// An agent already up seen again in the same pane (a re-listing after a herdr reconnect): the
@@ -762,6 +770,11 @@ pub struct HostHealth {
     /// record of it. Absent from an older host, whose agents the hub does not rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renames: Option<bool>,
+    /// When the host's last worktree scan began, sent after that scan's `worktree.state` and
+    /// `worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent
+    /// from an older host; no writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_at: Option<DateTime<Utc>>,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;
@@ -1150,6 +1163,10 @@ pub struct BlockerRaised {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblocks_when: Option<String>,
+    /// When the hold ends, as an instant (#183). Readers only for now: no writer sets it until
+    /// the hub and every host read it, so an older binary never meets the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at: Option<DateTime<Utc>>,
     /// A process on the raiser's host the block waits on (a lock holder). That host resolves
     /// the blocker once the pid is gone or no longer started at `started`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1407,7 +1424,7 @@ pub struct ProcessKept {
     /// The process's start time: the keep dies with the process it named.
     pub started: DateTime<Utc>,
     /// The start's boot identity (boot id and ticks): a wall-clock step cannot move it.
-    /// Readers use it; no writer sets it yet.
+    /// `agent-fleet keep` sets it from the same process-table read as `started` (Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<crate::proof::BootStart>,
     /// Where the process ran when declared. Descendant cover walks parentage instead:
@@ -1460,6 +1477,40 @@ pub struct ProcessDetached {
     pub confirmed: bool,
 }
 
+/// A worktree an agent made on `host` — often not its own host, over ssh — claimed as its own
+/// (#884). Only the agent it names writes it, and it names, never proves: retire lists the
+/// claimed trees in its answer and removes nothing on a claim. `agent-fleet claim-tree` writes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TreeClaim {
+    pub agent: String,
+    /// The host the tree is on.
+    pub host: String,
+    /// The tree's absolute path on `host`.
+    pub tree: String,
+}
+
+/// The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids
+/// and every descendant the process table showed just before the signal. A leftover of that
+/// tree that reparented to init is still the actor's own. `agent-fleet kill` writes it after it signals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessKilled {
+    pub host: String,
+    pub pids: Vec<KilledPid>,
+}
+
+/// The most pids one `proc.killed` carries.
+pub const MAX_KILLED_PIDS: usize = 256;
+
+/// One process of a killed tree: `started` pins it against pid reuse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KilledPid {
+    pub pid: u32,
+    pub started: DateTime<Utc>,
+}
+
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
 /// least 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both
 /// absent clears the report; `stopped` records what the host's kill path did to a group every
@@ -1492,6 +1543,10 @@ pub struct ProcessHog {
     pub stopped: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<DateTime<Utc>>,
+    /// Every member runs as another uid or from an OS path: `doctor` gives it one info line, not
+    /// a hog finding (#263).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
 }
 
 /// Why an agent on the writer's host is stopped, read off its screen. Sent when the cause
@@ -2111,6 +2166,8 @@ impl Known {
             Self::ProcessKept(_) => "proc.kept",
             Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
+            Self::TreeClaim(_) => "tree.claim",
+            Self::ProcessKilled(_) => "proc.killed",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
             Self::AgentStuck(_) => "agent.stuck",
@@ -2170,6 +2227,8 @@ impl Known {
             Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
+            | Self::TreeClaim(_)
+            | Self::ProcessKilled(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
             | Self::RotateStarted(_) => &[Agent],
@@ -2393,6 +2452,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::ProcessHung(h) => h.agent.iter().collect(),
         Known::ProcessKept(k) => vec![&k.agent],
         Known::ProcessDetached(d) => vec![&d.agent],
+        Known::TreeClaim(c) => vec![&c.agent],
         Known::AgentSignal(s) => vec![&s.agent],
         _ => vec![],
     };
@@ -2418,7 +2478,10 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "ask.raised `cause` is a host's escalation: only a host sets it".into(),
         ));
     }
-    if e.body.needs_task() && e.task.is_none() && !escalation {
+    // An agent's own `wait` (#254) is a blocker on no task and no owner.
+    let wait = matches!(&e.body, Known::BlockerRaised(b) if b.owner.is_none())
+        && e.actor.kind == ActorKind::Agent;
+    if e.body.needs_task() && e.task.is_none() && !escalation && !wait {
         return Err(Reject::BadRequest(format!(
             "{} needs `task`",
             e.body.type_name()
@@ -2618,6 +2681,20 @@ mod tests {
             serde_json::to_value(&legacy).unwrap(),
             serde_json::json!({"host": "h", "outcome": {"status": "failed", "error": ""}})
         );
+    }
+
+    #[test]
+    fn a_blocker_reads_the_old_shape_and_wake_at_stays_absent_when_unset() {
+        let old: BlockerRaised =
+            serde_json::from_value(serde_json::json!({"what": "w", "unblocks_when": "19:00"}))
+                .unwrap();
+        assert!(old.wake_at.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("wake_at"));
+        let new: BlockerRaised = serde_json::from_value(
+            serde_json::json!({"what": "w", "wake_at": "2025-01-01T19:00:00Z"}),
+        )
+        .unwrap();
+        assert!(new.wake_at.is_some());
     }
 
     #[test]

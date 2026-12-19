@@ -2271,6 +2271,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
             })),
         ))
         .await
@@ -2314,6 +2315,7 @@ mod tests {
                     what: "waiting on a review".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),

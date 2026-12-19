@@ -33,6 +33,8 @@ A full `cargo test` then fails in `this_test_binary_was_built_from_this_tree`; a
 A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in the tree's
 `.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
 
+`scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902); CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
+
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each
 worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DEV.md#this-repositorys-own-devtoml)):
 
@@ -100,6 +102,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
+| `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
 | `src/host/delivery.rs` | The host's tell delivery: the delivery loop and each tell's ring, the rings kept across a restart (`unseen-rings.json`), the pane mailbox and `hook mail`, retransmits (`MAX_RINGS`, `retransmit_after`), dead-letter ids, the doorbell text. |
 | `src/host/disk.rs` | The host's disk breakdown: the roots it measures (worktrees and declared caches, never the rest of home, never a root on another mount than home), `dust` over them within one budget (`DUST_TIMEOUT`), the order roots are measured in, and the split of cache use into each agent's own dirs; and the disk sweep: `sweep_once` (attribution; a sweep when asked, daily, or short on disk), the job it runs off the scan loop (`run_sweep`, `SweepJob`, `SweepDone`), a repo's own `[sweep] clean` (`run_repo_cleans`), and what it keeps between scans (`Sweeps`). |
 | `src/host/presence.rs` | The host's presence: each herdr pane's agent coming up (`agent_up`, a birth or a resume), listed, back at its shell (and its lead told), adopted, renamed (`RENAME_RETRY`) and going down, with its hand-over; the sessions each agent ran (`sessions.json`); and the inventory, the pane watch, `observe` and the presence loop that feed them. |
@@ -114,6 +117,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |
 | `src/scan/locks.rs` | Lock directories (`host --lock`): holder and waiter seats, their diff, a dead owner's orphans. |
+| `src/held.rs` | A run held by host load (#246): the `held` scope marker on a lock seat, the 5 min threshold, and the coordinator tell text naming the busiest worktrees. |
 | `src/heavy.rs` | The machine-wide heavy-job queue (`run --heavy`): the `[heavy]` config, the ticket and running-mark lock-dir layout, and the flock-guarded admission rule. |
 | `src/scan/open_files.rs` | What a process has open or stands in: the `lsof` or `/proc` probe, the wait for a tree to come free, each process's cwd. |
 | `src/scan/stop.rs` | Stopping a proved process attempt or a recorded group, refused for a protected pid. |
@@ -125,11 +129,12 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle` and `still_waiting` passes. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
-| `src/stuck.rs` | Why a stuck agent is stuck, read off its screen, and the once-per-episode actions. The host's `stuck` pass (stall pushes and escalations, worn-out and lead handoffs) and its never-started pass `handoffs`. |
+| `src/stuck.rs` | Why a stuck agent is stuck, read off its screen (and, for agy and devin, off the program's own log: `agy_logs`, `devin_logs`), and the once-per-episode actions. The host's `stuck` pass (stall pushes and escalations, worn-out and lead handoffs) and its never-started pass `handoffs`. |
 | `src/stall.rs` | One up agent's folded stall push/escalation ladder (`Classified -> Pushed -> Escalated`) and never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or `Started`), keyed by full agent id and session. |
 | `src/cache.rs` | Legacy agent-named cache dirs under `~/.cache`: spawn-proof attribution, sizing and removal only when no process has one open. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/tree.rs` | A worktree's ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
+| `src/top.rs` | `top`: this host's process table by owner and kind (agent CLI, MCP server by name, browser, dev server, tests, build, other), resident memory summed; unowned processes last. Read locally, nothing on the wire (#245). |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
@@ -166,8 +171,10 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/ui.rs`, `src/board.html` | Text views and the browser board. |
 | `src/tui.rs` | The operator's screen. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
+| `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
 | `src/scorecard.rs` | `stats`: the per-profile scorecard (speed, quality, predictability), pure over the event log. |
 | `build.rs` | Embeds the commit the binary is built from. |
+| `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084); `merge-gate.known-failures` lists the #740 tests it skips. With `AGENT_FLEET_REPLAY_DB` set on the merging host, a PR touching the reducer or event types also gets `agent-fleet api replay` of that log against the base tip's build (#1052); a changed fold refuses unless the PR body has a `replay: expected` line. |
 | `tests/` | Tests that run the built binary, the README diagram check, and the [state machine example](docs/STATE-MACHINES.md). |
 | `docs/images/` | Screenshots, and the README's animated diagrams: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. |
 

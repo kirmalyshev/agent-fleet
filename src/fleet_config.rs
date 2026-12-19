@@ -114,7 +114,8 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
-    /// branch through `gh`, never from this copy, so a PR cannot change its own gate.
+    /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
+    /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
     #[serde(default)]
     #[allow(dead_code)]
     pub merge: crate::merge::Config,
@@ -127,6 +128,19 @@ pub struct FleetConfig {
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
+    /// `[review]`: how far implementation may run ahead of review (#565).
+    #[serde(default)]
+    pub review: ReviewLimits,
+}
+
+/// `[review]` in fleet.toml.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewLimits {
+    /// A new implementer spawn for the repository is queued while this many of its PRs wait for
+    /// a review (flow state `Ready` or `InReview`). Absent: no limit.
+    #[serde(default)]
+    pub max_waiting: Option<usize>,
 }
 
 /// `retire` in fleet.toml: `retire = "scripts/x.sh"` sets only the hook; a `[retire]` table
@@ -250,7 +264,7 @@ pub struct Profile {
     /// Live agents of this profile for this repo; absent = no cap.
     #[serde(default)]
     pub cap: Option<u32>,
-    /// Used when this profile is at cap or out of quota, and for a handoff.
+    /// Used when this profile is out of quota, and for a handoff. At cap a spawn waits for a seat; it never walks the fallback (#297).
     #[serde(default)]
     pub fallback: Option<String>,
     /// Used when this profile's kind is out of quota and the reset is too far out to wait;
@@ -271,9 +285,11 @@ pub struct Profile {
     #[serde(default = "browser_on")]
     pub browser: bool,
     /// For a worker that cannot run review subagents: at its `READY <slug>#<pr> ... <sha>` the
-    /// host spawns one reviewer of this profile for that PR and sha (`review::due`).
-    #[serde(default)]
-    pub review: Option<String>,
+    /// host spawns one reviewer of this profile for that PR and sha (`review::due`). A list names
+    /// candidates in order: the first that is not the author's profile and has a seat, quota and
+    /// trust on the author's host takes it (#564).
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub review: Vec<String>,
     /// A reviewer of this profile normally gets a light tree at the PR's commit with no
     /// provisioning: it only reads the diff. `true` runs the repository's ready hook in that
     /// tree anyway, for a repository whose review must build or run the gates (#713).
@@ -310,7 +326,7 @@ pub(crate) fn handmade_review_note(
         || cfg
             .profiles
             .values()
-            .any(|profile| profile.review.as_deref() == Some(reviewer_profile))
+            .any(|profile| profile.review.iter().any(|r| r == reviewer_profile))
     {
         return None;
     }
@@ -332,7 +348,8 @@ pub struct Rule {
     #[serde(deserialize_with = "one_or_many")]
     pub profile: Vec<String>,
     /// The host to spawn on, or several hosts the rule allows [default: the host running the CLI].
-    /// A list routes away from one whose machine load or free disk is over the fleet's limits.
+    /// A list takes the host under the fleet's load and disk limits with the lowest 5-minute
+    /// load per core; list order breaks ties within 0.1 per core (#738).
     #[serde(default, deserialize_with = "one_or_many")]
     pub host: Vec<String>,
     /// The `agent.role` level declared for the new agent [default: implementer].
@@ -340,7 +357,7 @@ pub struct Rule {
     pub level: Option<Level>,
 }
 
-fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged, expecting = "a profile name or a list of profile names")]
     enum OneOrMany {
@@ -496,12 +513,13 @@ impl FleetConfig {
                     line_of(src, &format!("fallback = \"{f}\""))
                 );
             }
-            if let Some(r) = &p.review
-                && !self.profiles.contains_key(r)
-            {
+            for r in &p.review {
+                if self.profiles.contains_key(r) {
+                    continue;
+                }
                 bail!(
                     "fleet.toml: profile {name:?} names an unknown review profile {r:?}{}",
-                    line_of(src, &format!("review = \"{r}\""))
+                    line_of(src, &format!("\"{r}\""))
                 );
             }
             if let Some(o) = &p.on_quota

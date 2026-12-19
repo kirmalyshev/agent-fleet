@@ -79,8 +79,8 @@ const SHARED_BY_ALL: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
-    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `bug`.
+    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
+    /// `queued`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -199,6 +199,118 @@ pub fn devin_hooks(s: &State, host: &str, home: &std::path::Path) -> Option<Find
                 .into(),
         )
     })
+}
+
+/// A devin hears a mid-turn tell only through a PostToolUse `agent-fleet hook mail` (#578). One
+/// working in a directory whose project settings and `home`'s configs lack it is deaf until its
+/// turn ends; one finding per such directory. Only this host's agents, whose cwd is on this disk.
+pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Finding> {
+    let wired = |dir: &std::path::Path, files: &[&str]| {
+        files
+            .iter()
+            .filter_map(|f| std::fs::read(dir.join(f)).ok())
+            .filter_map(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .any(|v| v["hooks"]["PostToolUse"].to_string().contains("hook mail"))
+    };
+    let user = wired(
+        home,
+        &[".config/devin/config.json", ".claude/settings.json"],
+    );
+    let dirs: std::collections::BTreeSet<&str> = s
+        .agents
+        .values()
+        .filter(|a| a.host == host && a.kind.as_deref() == Some("devin"))
+        .filter_map(|a| a.usage.as_ref()?.cwd.as_deref())
+        .collect();
+    dirs.into_iter()
+        .filter(|d| !user && !wired(std::path::Path::new(d), &[".claude/settings.json"]))
+        .map(|d| {
+            finding(
+                "hooks",
+                format!("{host}:{d}"),
+                "no PostToolUse `agent-fleet hook mail` in the project's .claude/settings.json: \
+                 a devin here gets a tell only when its turn ends; add the hook there"
+                    .into(),
+            )
+        })
+        .collect()
+}
+
+/// `review-capacity` (#565): a repository whose implementer profiles (those its rules name, of a
+/// kind that cannot run review subagents: not claude) have
+/// no reviewer configured, or whose reviewer candidates cannot all start now: no seat under the
+/// `cap`, no quota, or Claude Code untrusted on every live host that connects the repository. One
+/// reason per candidate. A candidate pinned to a host is judged there only.
+pub fn review_capacity(
+    s: &State,
+    repo: &str,
+    cfg: &crate::spawn::FleetConfig,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    // Claude workers run review subagents themselves: they need no reviewer profile.
+    let implementers: std::collections::BTreeSet<&String> = cfg
+        .rules
+        .iter()
+        .flat_map(|r| &r.profile)
+        .filter(|p| cfg.profiles.get(*p).is_some_and(|p| p.kind != "claude"))
+        .collect();
+    let candidates: std::collections::BTreeSet<&String> = implementers
+        .iter()
+        .filter_map(|p| cfg.profiles.get(*p))
+        .flat_map(|p| &p.review)
+        .collect();
+    let hosts: Vec<&String> = s
+        .hosts
+        .iter()
+        .filter(|(_, h)| now - h.ts <= HOST_LIVE && h.repos.iter().any(|r| r == repo))
+        .map(|(n, _)| n)
+        .collect();
+    if implementers.is_empty() {
+        return None;
+    }
+    let detail = if candidates.is_empty() {
+        "no implementer profile has a `review` candidate: a READY gets no independent reviewer"
+            .to_string()
+    } else {
+        let mut why = Vec::new();
+        for rv in &candidates {
+            let Some(prof) = cfg.profiles.get(*rv) else {
+                continue;
+            };
+            let kind = crate::spawn::quota_kind(prof);
+            if let Some(c) = prof
+                .cap
+                .filter(|c| crate::spawn::profile_load(s, rv, repo) >= *c as usize)
+            {
+                why.push(format!("{rv}: at cap {c}"));
+                continue;
+            }
+            let on: Vec<&String> = match &prof.host {
+                Some(p) => vec![p],
+                None => hosts.clone(),
+            };
+            let blocked: Vec<String> = on
+                .iter()
+                .filter_map(|h| {
+                    crate::spawn::quota_block_reason(s, h, &kind, now)
+                        .or_else(|| {
+                            crate::review::untrusted(s, &kind, h, repo)
+                                .then(|| format!("Claude Code untrusted for {repo}"))
+                        })
+                        .map(|r| format!("{r} on {h}"))
+                })
+                .collect();
+            if on.is_empty() {
+                why.push(format!("{rv}: no live host connects {repo}"));
+            } else if blocked.len() == on.len() {
+                why.push(format!("{rv}: {}", blocked.join("; ")));
+            } else {
+                return None;
+            }
+        }
+        format!("no reviewer candidate can start now: {}", why.join("; "))
+    };
+    Some(finding("review-capacity", repo, detail))
 }
 
 /// The attribution invariant's self-check (#449): a process a live agent's marker owns must
@@ -371,6 +483,36 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
     out
 }
 
+/// `fleet-toml`: a connected checkout whose `.agent-fleet/fleet.toml` has no local edit but
+/// differs from the default branch's (`origin/HEAD`, as of the last fetch): the host reads the
+/// working tree, so the change on the default branch does nothing until the checkout is pulled (#258).
+pub fn stale_fleet_toml_findings(
+    checkouts: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Vec<Finding> {
+    const F: &str = ".agent-fleet/fleet.toml";
+    checkouts
+        .iter()
+        .filter_map(|(repo, dir)| {
+            let git = |a: &[&str]| crate::worktree::git(dir, a);
+            let base = git(&["rev-parse", "--abbrev-ref", "origin/HEAD"])?;
+            let theirs = git(&["show", &format!("{base}:{F}")])?;
+            let ours = std::fs::read_to_string(dir.join(F)).ok()?;
+            // A local edit is the operator's own; only a plain lag is stale.
+            let edited = git(&["status", "--porcelain", "--", F]).is_none_or(|s| !s.is_empty());
+            (theirs.trim() != ours.trim() && !edited).then(|| {
+                finding(
+                    "fleet-toml",
+                    repo,
+                    format!(
+                        "{F} in {} differs from {base}; the host reads the checkout: pull it",
+                        dir.display()
+                    ),
+                )
+            })
+        })
+        .collect()
+}
+
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
 pub const TARGET_MAX: u64 = 5 << 30;
 
@@ -432,6 +574,89 @@ pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
         .collect()
 }
 
+/// The debug port of the shared browser agents drive through chrome-devtools-mcp.
+pub const BROWSER_PORT: u16 = 9222;
+/// Tabs named one by one; the rest are counted.
+const BROWSER_MAX: usize = 20;
+
+/// The page tabs of the browser on `port`, as `(target id, url)`. `None` when nothing answers:
+/// a machine without that browser has nothing to report.
+pub fn browser_tabs(port: u16) -> Option<Vec<(String, String)>> {
+    use std::io::{Read, Write};
+    let t = std::time::Duration::from_secs(2);
+    let mut c = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), t).ok()?;
+    c.set_read_timeout(Some(t)).ok()?;
+    c.write_all(b"GET /json/list HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .ok()?;
+    let mut raw = String::new();
+    c.read_to_string(&mut raw).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.split_once("\r\n\r\n")?.1).ok()?;
+    Some(
+        v.as_array()?
+            .iter()
+            .filter(|t| t["type"] == "page")
+            .filter_map(|t| {
+                Some((
+                    t["id"].as_str()?.to_string(),
+                    t["url"].as_str()?.to_string(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// `browser`: page tabs in the shared browser while no chrome-devtools-mcp process is up on
+/// this machine and the process table shows the automation browser on `port` (argv has
+/// `--remote-debugging-port=<port>` and `--user-data-dir=`). Every opener of a tab is gone, so the tab outlived it. CDP gives a tab no
+/// owner and no age, so while one MCP process is up no tab is called an orphan, and nothing is
+/// closed: the finding carries the command that closes it.
+pub fn browser_findings(
+    tabs: &[(String, String)],
+    procs: &crate::scan::Procs,
+    host: &str,
+    port: u16,
+) -> Vec<Finding> {
+    let argv = |p: &&crate::scan::Proc| !p.zombie;
+    let flag = format!("--remote-debugging-port={port}");
+    // Only the automation browser itself: a person's own browser has no such pair of flags.
+    let ours = procs.0.values().filter(argv).any(|p| {
+        p.args
+            .as_deref()
+            .is_some_and(|a| a.split(' ').any(|w| w == flag) && a.contains("--user-data-dir="))
+    });
+    let mcp_up = procs.0.values().filter(argv).any(|p| {
+        p.args
+            .as_deref()
+            .is_some_and(|a| a.contains("chrome-devtools-mcp"))
+    });
+    if !ours || mcp_up {
+        return Vec::new();
+    }
+    let mut out: Vec<Finding> = tabs
+        .iter()
+        .take(BROWSER_MAX)
+        .map(|(id, url)| {
+            // No query or fragment: they carry tokens and session ids.
+            let url = url.split(['?', '#']).next().unwrap_or_default();
+            finding(
+                "browser",
+                format!("{host}:browser:{id}"),
+                format!(
+                    "tab {url} outlived its agent (no chrome-devtools-mcp is up); close it: curl http://127.0.0.1:{port}/json/close/{id}"
+                ),
+            )
+        })
+        .collect();
+    if tabs.len() > BROWSER_MAX {
+        out.push(finding(
+            "browser",
+            format!("{host}:browser"),
+            format!("{} more tabs not listed", tabs.len() - BROWSER_MAX),
+        ));
+    }
+    out
+}
+
 /// `cache`: each cache directory directly under this machine's cache root whose name a
 /// successful spawn record proves is an agent's (`<name>`, `<name>-…` or `<name>.…`), whose
 /// agent is down, with its size. Live agents' caches are their own business; ambiguous short
@@ -441,7 +666,8 @@ pub fn cache_finding(e: &crate::cache::Entry, suffix: &str) -> Finding {
         "cache",
         &e.agent,
         format!(
-            "{} in {}; agent down{suffix}",
+            "{}{} in {}; agent down{suffix}",
+            if e.exact { "" } else { "at least " },
             mb(e.bytes / 1024),
             e.path.display()
         ),
@@ -449,10 +675,16 @@ pub fn cache_finding(e: &crate::cache::Entry, suffix: &str) -> Finding {
 }
 
 pub fn cache_findings(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
-    crate::cache::entries_in(s, host, root)
-        .iter()
-        .filter(|e| !crate::cache::in_use(s, &e.agent))
-        .map(|e| cache_finding(e, ""))
+    let unreadable =
+        crate::cache::unreadable(root).map(|why| finding("cache", root.display().to_string(), why));
+    unreadable
+        .into_iter()
+        .chain(
+            crate::cache::entries_in(s, host, root)
+                .iter()
+                .filter(|e| !crate::cache::in_use(s, &e.agent))
+                .map(|e| cache_finding(e, "")),
+        )
         .collect()
 }
 
@@ -497,19 +729,28 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
 /// `doctor --apply`'s cache step: remove each down agent's attributed cache directory only
 /// after the process probe proves nothing has it open; report what happened in the finding.
 pub async fn cache_apply(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
-    let mut out = Vec::new();
+    let mut out: Vec<Finding> = crate::cache::unreadable(root)
+        .map(|why| finding("cache", root.display().to_string(), why))
+        .into_iter()
+        .collect();
     for e in crate::cache::entries_in(s, host, root) {
         if crate::cache::in_use(s, &e.agent) {
             continue;
         }
         let suffix = match crate::cache::remove_unused(&e.path).await {
-            Ok(Some(f)) if f.unseen.is_empty() => "; removed".to_string(),
             Ok(Some(f)) => {
-                let pids: Vec<String> = f.unseen.iter().map(u32::to_string).collect();
-                format!(
-                    "; removed (pids {} unreadable, not checked)",
-                    pids.join(" ")
-                )
+                let mut notes = Vec::new();
+                if !f.exact {
+                    notes.push("size understated, part unreadable".to_string());
+                }
+                if !f.unseen.is_empty() {
+                    let pids: Vec<String> = f.unseen.iter().map(u32::to_string).collect();
+                    notes.push(format!("pids {} unreadable, not checked", pids.join(" ")));
+                }
+                match notes.is_empty() {
+                    true => "; removed".to_string(),
+                    false => format!("; removed ({})", notes.join("; ")),
+                }
             }
             Ok(None) => "; left in use".to_string(),
             Err(err) => format!("; not removed: {err}"),
@@ -546,7 +787,13 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             continue;
         }
         for b in s.blockers.values() {
-            if b.task.as_deref() == Some(tid) {
+            // #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned
+            // by the recipient) is answered once the lead told it something since; that is no
+            // hold, so the lead is not rung HELD with the question it already answered.
+            let answered = b.by == id
+                && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
+                && s.told.get(id).is_some_and(|t| *t > b.since);
+            if b.task.as_deref() == Some(tid) && !answered {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
@@ -565,7 +812,27 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             return Some(format!("held: waits for {dep}"));
         }
     }
-    None
+    declared_wait(s, id)
+}
+
+/// How long after a declared wait the agent may still be seen working before the wait counts as
+/// over: the turn that raised it is still ending.
+const WAIT_GRACE: Duration = Duration::minutes(2);
+
+/// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the agent
+/// itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
+pub fn declared_wait(s: &State, id: &str) -> Option<String> {
+    let worked = s.agents.get(id).and_then(|a| a.worked);
+    let b = s
+        .blockers
+        .values()
+        .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
+        .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
+        .max_by_key(|b| b.since)?;
+    Some(match &b.unblocks_when {
+        Some(w) => format!("held: {} · until {w}", b.what),
+        None => format!("held: {}", b.what),
+    })
 }
 
 /// A "~21m" or "ETA 3h" in a hold's scope, as a duration.
@@ -1251,6 +1518,19 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         if !active && !stopped {
             continue;
         }
+        if d.foreign {
+            out.push(finding(
+                "foreign",
+                key.clone(),
+                format!(
+                    "{}% CPU over {}, group {}: another user's or the OS's, not the fleet's",
+                    d.cpu_pct.unwrap_or(0),
+                    procs(d.procs),
+                    d.pgid
+                ),
+            ));
+            continue;
+        }
         let chain = if d.chain.is_empty() {
             "parent chain unknown".to_string()
         } else {
@@ -1641,7 +1921,16 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             }
             continue;
         }
-        for w in r.waiting.iter().filter(|w| now - w.since >= QUEUED) {
+        for w in r.waiting.iter().filter(|w| crate::held::is_held(w)) {
+            if now - w.since >= crate::held::AFTER {
+                out.push(finding("held", key, hold(now, w)));
+            }
+        }
+        for w in r
+            .waiting
+            .iter()
+            .filter(|w| now - w.since >= QUEUED && !crate::held::is_held(w))
+        {
             let behind = r
                 .holder
                 .as_ref()
@@ -1765,6 +2054,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/old-1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1827,6 +2117,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/known".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1863,6 +2154,68 @@ mod tests {
     use super::*;
     use crate::event::WorktreeState;
     use crate::state::{Usage, worktree_key};
+
+    const BROWSER: &str = "chrome --remote-debugging-port=9222 --user-data-dir=/p";
+
+    fn browser_procs(args: &[&str]) -> crate::scan::Procs {
+        crate::scan::Procs(
+            args.iter()
+                .zip(7..)
+                .map(|(a, pid)| {
+                    let p = crate::scan::Proc {
+                        args: Some(a.to_string()),
+                        ..Default::default()
+                    };
+                    (pid, p)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn browser_tabs_are_orphans_only_when_no_mcp_is_up() {
+        let tabs = vec![("T1".to_string(), "http://x/".to_string())];
+        let none = browser_procs(&[BROWSER, "node unrelated"]);
+        let got = browser_findings(&tabs, &none, "h", 9222);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0]
+                .detail
+                .ends_with("curl http://127.0.0.1:9222/json/close/T1")
+        );
+        let up = browser_procs(&[BROWSER, "node /x/chrome-devtools-mcp --browser-url=y"]);
+        assert!(browser_findings(&tabs, &up, "h", 9222).is_empty());
+    }
+
+    #[test]
+    fn a_browser_that_is_not_the_automation_one_gets_no_close_lines() {
+        let tabs = vec![("T1".to_string(), "http://x/p?token=s#frag".to_string())];
+        for argv in [
+            "chrome",
+            "chrome --remote-debugging-port=9222",
+            "chrome --user-data-dir=/p",
+            "chrome --remote-debugging-port=9223 --user-data-dir=/p",
+        ] {
+            assert!(browser_findings(&tabs, &browser_procs(&[argv]), "h", 9222).is_empty());
+        }
+        let got = browser_findings(&tabs, &browser_procs(&[BROWSER]), "h", 9222);
+        assert!(
+            got[0].detail.contains("tab http://x/p outlived"),
+            "{}",
+            got[0].detail
+        );
+        assert!(!got[0].detail.contains("token"));
+    }
+
+    #[test]
+    fn browser_findings_bound_the_listed_tabs() {
+        let tabs: Vec<_> = (0..25)
+            .map(|i| (format!("T{i}"), "u".to_string()))
+            .collect();
+        let got = browser_findings(&tabs, &browser_procs(&[BROWSER]), "h", 9222);
+        assert_eq!(got.len(), BROWSER_MAX + 1);
+        assert!(got[BROWSER_MAX].detail.starts_with("5 more"));
+    }
 
     #[test]
     fn a_respawning_lead_is_still_addressed_and_only_a_dead_one_escalates() {
@@ -1974,6 +2327,7 @@ mod tests {
 
     fn agent(state: AgentState, since: DateTime<Utc>, cwd: &str, cpu: u32, rss_kb: u64) -> Agent {
         Agent {
+            bg_job: false,
             life: String::new(),
             host: "h".into(),
             kind: None,
@@ -2417,6 +2771,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_cache_root_is_a_finding_not_a_clean_bill() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&root).is_err(); // false as root: modes are ignored
+        let s = State::default();
+        let f = cache_findings(&s, "h", &root);
+        let apply = cache_apply(&s, "h", &root).await;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unreadable {
+            for f in [f, apply] {
+                assert_eq!(f.len(), 1);
+                assert!(f[0].detail.contains("could not read"), "{}", f[0].detail);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn cache_apply_leaves_a_cache_whose_agent_is_being_respawned() {
         let now = Utc::now();
         let d = tempfile::tempdir().unwrap();
@@ -2480,6 +2854,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             },
@@ -2532,6 +2907,7 @@ mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now - Duration::minutes(ago_min),
             started: None,
         };
@@ -2604,6 +2980,7 @@ mod tests {
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now,
             started: None,
         };
@@ -2661,6 +3038,7 @@ mod tests {
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
             },
@@ -2735,6 +3113,7 @@ mod tests {
             commit: Some("aaa".into()),
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now - reported_ago,
             started: None,
         };
@@ -2790,6 +3169,7 @@ mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
         };
@@ -2864,6 +3244,7 @@ mod tests {
         s.agents.insert(
             a.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -3300,6 +3681,7 @@ mod tests {
                 commit: commit.map(str::to_string),
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now - Duration::minutes(age),
                 started: None,
             };
@@ -3341,6 +3723,7 @@ mod tests {
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             };
@@ -3458,6 +3841,33 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_group_is_one_info_line_and_no_hog() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.hogs.insert(
+            "h:200".into(),
+            crate::state::Hog {
+                group: crate::state::HogGroup {
+                    host: "h".into(),
+                    pgid: 200,
+                    procs: 1,
+                    pids: vec![200],
+                    cpu_pct: Some(90),
+                    chain: vec![],
+                    started: None,
+                    since: Some(now - Duration::minutes(16)),
+                    foreign: true,
+                },
+                phase: crate::state::HogPhase::Hot,
+                ts: now,
+            },
+        );
+        let f = findings(&s, now);
+        assert_eq!(f.iter().filter(|f| f.kind == "foreign").count(), 1);
+        assert!(f.iter().all(|f| f.kind != "hog"), "no hog finding");
+    }
+
+    #[test]
     fn a_hog_is_a_finding_with_its_parent_chain_and_stop_status() {
         let now = Utc::now();
         let mut s = State::default();
@@ -3477,6 +3887,7 @@ mod tests {
                     ],
                     started: Some(now - Duration::minutes(30)),
                     since: Some(now - Duration::minutes(16)),
+                    foreign: false,
                 },
                 phase: crate::state::HogPhase::Hot,
                 ts: now,
@@ -4219,6 +4630,34 @@ mod tests {
     }
 
     #[test]
+    fn a_held_admission_seat_is_held_after_five_minutes_not_queued() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let seat = |scope: &str, mins| Hold {
+            pid: 3,
+            started: None,
+            cwd: Some("/w/b".into()),
+            scope: Some(scope.into()),
+            since: now - Duration::minutes(mins),
+        };
+        let put = |s: &mut State, h: Hold| {
+            s.resources.insert(
+                worktree_key("h", "sim"),
+                crate::state::Resource {
+                    host: "h".into(),
+                    resource: "sim".into(),
+                    holder: None,
+                    waiting: vec![h],
+                },
+            );
+        };
+        put(&mut s, seat("held load 97.0 > 60", 4));
+        assert!(findings(&s, now).is_empty());
+        put(&mut s, seat("held load 97.0 > 60", 12));
+        assert_eq!(kinds(&findings(&s, now)), vec![("held", "h:sim")]);
+    }
+
+    #[test]
     fn a_role_finding_when_the_lead_is_down() {
         use crate::state::Role;
         let now = Utc::now();
@@ -4311,6 +4750,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -4409,6 +4849,49 @@ mod tests {
     }
 
     #[test]
+    fn a_checkout_behind_the_default_branch_fleet_toml_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let sh = |d: &std::path::Path, a: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(a)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{a:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let (origin, co, other) = (t.path().join("o"), t.path().join("c"), t.path().join("p"));
+        std::fs::create_dir(&origin).unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        let put = |d: &std::path::Path, body: &str| {
+            std::fs::create_dir_all(d.join(".agent-fleet")).unwrap();
+            std::fs::write(d.join(".agent-fleet/fleet.toml"), body).unwrap();
+        };
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "p"]);
+        put(&other, "a = 1\n");
+        sh(&other, &["add", "."]);
+        sh(&other, &["commit", "-qm", "one"]);
+        sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "c"]);
+        let repos = std::collections::BTreeMap::from([("o/r".to_string(), co.clone())]);
+        assert!(stale_fleet_toml_findings(&repos).is_empty());
+        put(&other, "a = 2\n");
+        sh(&other, &["commit", "-qam", "two"]);
+        sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+        sh(&co, &["fetch", "-q", "origin"]);
+        let f = stale_fleet_toml_findings(&repos);
+        assert_eq!(kinds(&f), vec![("fleet-toml", "o/r")], "{f:#?}");
+        // A local edit is the operator's own.
+        put(&co, "a = 3\n");
+        assert!(stale_fleet_toml_findings(&repos).is_empty());
+    }
+
+    #[test]
     fn a_quiet_fleet_has_no_findings() {
         let now = Utc::now();
         let mut s = State::default();
@@ -4448,6 +4931,7 @@ mod tests {
                 what: "waits for the perf run".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "agent:h/s/x".into(),
@@ -4468,6 +4952,28 @@ mod tests {
             !f.iter()
                 .any(|x| x.kind == "stalled" && x.subject == "agent:h/s/held")
         );
+        // #254: a wait the agent declares with no task holds it; working again lapses it.
+        let me = "agent:h/s/lead";
+        s.agents
+            .insert(me.into(), agent(AgentState::Idle, h(1), "/w/l", 0, 1024));
+        let mut w = s.blockers["b1"].clone();
+        (w.task, w.what, w.by, w.unblocks_when) = (
+            None,
+            "waits for the review".into(),
+            me.into(),
+            Some("Friday".into()),
+        );
+        s.blockers.insert("b2".into(), w.clone());
+        assert_eq!(
+            held(&s, me).as_deref(),
+            Some("held: waits for the review · until Friday")
+        );
+        w.owner = Some("agent:h/s/boss".into()); // a BLOCKED tell has an owner: not a wait
+        s.blockers.insert("b2".into(), w);
+        assert!(held(&s, me).is_none());
+        s.blockers.get_mut("b2").unwrap().owner = None;
+        s.agents.get_mut(me).unwrap().worked = Some(h(1) + Duration::hours(1));
+        assert!(held(&s, me).is_none(), "it worked since: the wait lapsed");
         // a working agent 1st in the sim queue behind a "~21m" e2e is a legitimate wait
         s.agents.insert(
             "agent:h/s/q".into(),
@@ -4702,6 +5208,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             },
@@ -4839,5 +5346,107 @@ mod tests {
         assert!(devin_hooks(&s, "other", home.path()).is_none());
         wire("agent-fleet hook signal || true");
         assert!(devin_hooks(&s, "h", home.path()).is_none());
+    }
+
+    #[test]
+    fn a_devin_in_a_repo_without_hook_mail_is_reported() {
+        let mut s = State::default();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap().to_string();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            Agent {
+                bg_job: false,
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                usage: Some(crate::state::Usage {
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some(cwd),
+                    ts: Utc::now(),
+                }),
+                session: String::new(),
+                life: String::new(),
+            },
+        );
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(devin_mail_hooks(&s, "h", home.path()).len(), 1);
+        assert!(devin_mail_hooks(&s, "other", home.path()).is_empty());
+        let c = dir.path().join(".claude");
+        std::fs::create_dir_all(&c).unwrap();
+        let v =
+            serde_json::json!({ "hooks": { "PostToolUse": ["agent-fleet hook mail || true"] } });
+        std::fs::write(c.join("settings.json"), v.to_string()).unwrap();
+        assert!(devin_mail_hooks(&s, "h", home.path()).is_empty());
+    }
+
+    /// #565: a repository with no reviewer configured, and one whose candidates are all out of
+    /// quota, are named with the reason per candidate; one with a candidate that can start is not.
+    #[test]
+    fn review_capacity_names_a_repo_with_no_reviewer_or_none_that_can_start() {
+        use crate::spawn::tests::{cfg, machine_host};
+        let now = Utc::now();
+        let toml = |review: &str| {
+            format!(
+                r#"
+session = "s"
+brief = "b.md"
+[profiles.sonnet]
+kind = "claude"
+prefix = "s-"
+[profiles.codex]
+kind = "codex"
+prefix = "cx-"
+[profiles.devin]
+kind = "devin"
+prefix = "dv-"
+{review}
+[[rules]]
+profile = "devin"
+"#
+            )
+        };
+        let mut s = State::default();
+        let mut h = machine_host(0.1);
+        h.repos = vec!["o/r".into()];
+        h.ts = now;
+        s.hosts.insert("h".into(), h);
+
+        // A claude-only repository reviews itself with subagents: no finding.
+        let claude_only =
+            cfg(&toml("").replace("profile = \"devin\"", "profile = \"sonnet\"")).unwrap();
+        assert!(review_capacity(&s, "o/r", &claude_only, now).is_none());
+        let none = cfg(&toml("")).unwrap();
+        let f = review_capacity(&s, "o/r", &none, now).unwrap();
+        assert_eq!((f.kind, f.subject.as_str()), ("review-capacity", "o/r"));
+        assert!(
+            f.detail.contains("no implementer profile has a `review`"),
+            "{}",
+            f.detail
+        );
+
+        let c = cfg(&toml(r#"review = ["codex", "sonnet"]"#)).unwrap();
+        assert!(review_capacity(&s, "o/r", &c, now).is_none());
+        let out = |exhausted| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now),
+        };
+        s.quotas.insert("h:codex".into(), out(true));
+        // One candidate left: still capacity.
+        assert!(review_capacity(&s, "o/r", &c, now).is_none());
+        s.quotas.insert("h:claude".into(), out(true));
+        let d = review_capacity(&s, "o/r", &c, now).unwrap().detail;
+        assert!(d.contains("codex: codex quota exhausted on h"), "{d}");
+        assert!(d.contains("sonnet: claude quota exhausted on h"), "{d}");
     }
 }

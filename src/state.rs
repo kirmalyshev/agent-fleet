@@ -25,7 +25,7 @@ mod asks;
 mod episodes;
 mod mail;
 mod org;
-mod pr;
+pub(crate) mod pr;
 mod proofs;
 mod retire;
 mod spawns;
@@ -187,11 +187,20 @@ pub struct State {
     /// Detached groups `run --detach` started, keyed `<host>:<leader pid>` — the group id.
     #[serde(default)]
     pub detached: BTreeMap<String, Detached>,
+    /// Trees an agent claimed with `tree.claim` (#884), keyed `<host>:<path>`. A name for
+    /// retire's answer, never a proof a tree may go.
+    #[serde(default)]
+    pub tree_claims: BTreeMap<String, TreeClaimed>,
     /// The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the
     /// group's record clears, so a job that left its group and hides its environment is still
     /// its agent's; dropped on that agent's `agent.down`.
     #[serde(default)]
     pub job_sessions: BTreeMap<String, JobSession>,
+    /// Processes an agent's `kill` signalled, with their descendants (`proc.killed`, #143), keyed
+    /// `<host>:<pid>`: their leftovers are that agent's own. Dropped on its `agent.down`; at most
+    /// `MAX_KILLED`, oldest first out.
+    #[serde(default)]
+    pub killed: BTreeMap<String, KilledProc>,
     /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
     #[serde(default)]
     pub hogs: BTreeMap<String, Hog>,
@@ -299,6 +308,9 @@ pub struct Host {
     /// Its last `host.health` said it follows `agent-fleet rename` (#711).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renames: bool,
+    /// When its last worktree scan began, as its last `host.health` said (#801).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_at: Option<DateTime<Utc>>,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -584,6 +596,10 @@ pub struct Agent {
     /// program (a host restart) keeps it, unlike `session`.
     #[serde(default)]
     pub life: String,
+    /// Its last accepted state move said its own background shell runs (#853); `ps` shows it
+    /// beside `done`. Every move restates it.
+    #[serde(default)]
+    pub bg_job: bool,
 }
 
 impl Agent {
@@ -649,6 +665,9 @@ pub enum QuotaState {
     /// An `exhausted` read too old to believe: claude/codex refresh only while used, so it
     /// must not block spawning forever.
     Stale,
+    /// A full window whose reset has passed, read before that reset: the reading says nothing
+    /// about the new window (#1077). Not out, but not proven free either.
+    Unknown,
 }
 
 impl Quota {
@@ -660,6 +679,10 @@ impl Quota {
             .any(|w| w.used_pct >= 100.0 && w.resets_at.is_some_and(|r| r > now))
         {
             QuotaState::OutByWindow { since }
+        } else if self.windows.iter().any(|w| {
+            w.used_pct >= 100.0 && w.resets_at.is_some_and(|r| r <= now && self.read_at < r)
+        }) {
+            QuotaState::Unknown
         } else if !self.exhausted {
             QuotaState::Ok
         } else if now - self.read_at <= QUOTA_STALE {
@@ -682,7 +705,7 @@ impl Quota {
             QuotaState::OutByWindow { since } | QuotaState::OutByFlag { since } => {
                 since.is_none_or(|t| idle_since >= t)
             }
-            QuotaState::Ok | QuotaState::Stale => false,
+            QuotaState::Ok | QuotaState::Stale | QuotaState::Unknown => false,
         }
     }
 
@@ -898,6 +921,24 @@ pub struct Detached {
     pub confirmed: bool,
 }
 
+/// A process an agent's kill took down, pinned by its start (#143).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct KilledProc {
+    pub agent: String,
+    pub started: DateTime<Utc>,
+    pub since: DateTime<Utc>,
+}
+
+/// How many killed processes the state remembers.
+pub const MAX_KILLED: usize = 512;
+
+/// A `tree.claim` fold: the agent that said a tree is its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TreeClaimed {
+    pub agent: String,
+    pub since: DateTime<Utc>,
+}
+
 /// The session a detached job started in (#470).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct JobSession {
@@ -908,6 +949,8 @@ pub struct JobSession {
 
 /// How long a `run --detach` record stays: a long job runs days; a record whose host is
 /// down cannot be cleared, so it ages out instead of pinning a pgid forever.
+/// How long a `tree.claim` stays named in a retire answer.
+pub(super) const TREE_CLAIM_KEPT: chrono::Duration = chrono::Duration::days(30);
 pub const DETACHED_KEPT: chrono::Duration = chrono::Duration::days(7);
 
 /// An agent program the host's scan saw outside every herdr pane tree.
@@ -1243,7 +1286,9 @@ impl State {
         let event = match d.kind.as_str() {
             "UNMANAGED" => None,
             _ if a.state == AgentState::Working || !a.is_stretch(re) => return,
-            "HELD" => Some(RingEvent::HostHeld {
+            // A `WAKE` to the agent is the ring's own record: it is not sent twice, and the
+            // lead's `HELD` waits its base gap after it, so it is rung only if still idle (#183).
+            "HELD" | "WAKE" => Some(RingEvent::HostHeld {
                 at: ts,
                 text: &d.text,
             }),
@@ -1264,6 +1309,39 @@ impl State {
         }
     }
 
+    /// #742: whether the hub must refuse a host's `IDLE`/`HELD`/`UNMANAGED` ring or rule-made
+    /// retire ask: the fold's own guards (`host_ring`, `retire.requested`), run before the
+    /// append. The host decides on a snapshot; a down it has not folded yet (or another
+    /// process wrote) must not still queue a tell to the lead. Runs under the hub lock.
+    pub fn refuses_stale_ring(&self, e: &Event) -> Option<String> {
+        use crate::event::Body;
+        if e.actor.kind != ActorKind::Host {
+            return None;
+        }
+        let Body::Known(k) = &e.body else {
+            return None;
+        };
+        let (agent, ends_on_work) = match k {
+            Known::MsgSent(d) if ["IDLE", "HELD", "WAKE"].contains(&d.kind.as_str()) => {
+                (&d.reference, true)
+            }
+            Known::MsgSent(d) if d.kind == "UNMANAGED" => (&d.reference, false),
+            Known::RetireRequested(d)
+                if matches!(
+                    d.rule.as_deref(),
+                    Some(AUTO_RETIRE_RULE | TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+                ) =>
+            {
+                (&d.agent, true)
+            }
+            _ => return None,
+        };
+        let stale = self.agents.get(agent).is_none_or(|a| {
+            ends_on_work && (a.state == AgentState::Working || !a.is_stretch(e.re.as_deref()))
+        });
+        stale.then(|| format!("{agent} is not up in the stretch this ring was decided for"))
+    }
+
     /// An up agent's new state (`agent.state`, `agent.seen`). Only `agent.up` brings an agent
     /// in: a late state change never revives a downed one.
     fn agent_state(
@@ -1271,6 +1349,7 @@ impl State {
         agent: &str,
         session: Option<&str>,
         state: AgentState,
+        bg_job: Option<bool>,
         ts: DateTime<Utc>,
     ) {
         let was = self.agents.get(agent).map(|a| a.state);
@@ -1281,6 +1360,7 @@ impl State {
         let run = Move::Run {
             session,
             state,
+            bg_job: bg_job == Some(true),
             at: ts,
         };
         if !self.agents.apply(agent, run) {
@@ -1727,11 +1807,11 @@ impl State {
             Known::WorktreeRetiring(_) | Known::WorktreeRetireEnded(_) => {}
             // Only the session it names, when it names one (#455).
             Known::AgentState(d) => {
-                self.agent_state(&d.agent, d.session.as_deref(), d.state, ts);
+                self.agent_state(&d.agent, d.session.as_deref(), d.state, d.bg_job, ts);
             }
             // A heartbeat of the current session only: an older session's is refused (#455).
             Known::AgentSeen(d) => {
-                self.agent_state(&d.agent, Some(&d.session), d.state, ts);
+                self.agent_state(&d.agent, Some(&d.session), d.state, None, ts);
             }
             Known::AgentRenamed(_) | Known::AgentRole(_) => self.fold_org(e, k),
             Known::AgentCleared(d) => {
@@ -1776,6 +1856,7 @@ impl State {
                 }
                 self.first_cwd.remove(&d.agent);
                 self.job_sessions.retain(|_, j| j.agent != d.agent);
+                self.killed.retain(|_, k| k.agent != d.agent);
                 self.episode_move(&d.agent, EpisodeInput::Gone);
                 self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                 self.never_started_move(&d.agent, None, crate::stall::NeverStartedInput::Gone);
@@ -1879,6 +1960,7 @@ impl State {
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
                         renames: d.renames == Some(true),
+                        scanned_at: d.scanned_at,
                         ts,
                         started: d
                             .stats
@@ -2042,7 +2124,9 @@ impl State {
                             w.rung = true;
                         }
                     }
-                    ActorKind::Host if ["IDLE", "HELD", "UNMANAGED"].contains(&d.kind.as_str()) => {
+                    ActorKind::Host
+                        if ["IDLE", "HELD", "UNMANAGED", "WAKE"].contains(&d.kind.as_str()) =>
+                    {
                         self.host_ring(d, e.re.as_deref(), ts);
                     }
                     ActorKind::Host
@@ -2302,6 +2386,36 @@ impl State {
             Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
                 self.fold_proofs(e, k)
             }
+            // A killed tree: the killing agent's own record, from its own host only; a later
+            // record of a key replaces it (a reused pid).
+            Known::ProcessKilled(d) => {
+                if e.actor.kind == crate::event::ActorKind::Agent
+                    && agent_host(&e.actor.id) == Some(d.host.as_str())
+                {
+                    for p in &d.pids {
+                        self.killed.insert(
+                            format!("{}:{}", d.host, p.pid),
+                            KilledProc {
+                                agent: e.actor.id.clone(),
+                                started: p.started,
+                                since: ts,
+                            },
+                        );
+                    }
+                    while self.killed.len() > MAX_KILLED {
+                        let Some(old) = self
+                            .killed
+                            .iter()
+                            .min_by_key(|(_, k)| k.since)
+                            .map(|(key, _)| key.clone())
+                        else {
+                            break;
+                        };
+                        self.killed.remove(&old);
+                    }
+                }
+            }
+            Known::TreeClaim(_) => self.fold_retire(e, k),
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its
@@ -2999,7 +3113,8 @@ mod tests {
             (false, 100.0, None, 0, Ok),
             (true, 50.0, None, 30, OutByFlag { since }),
             (true, 50.0, None, 31, Stale),
-            (true, 100.0, Some(-5), 31, Stale),
+            (true, 100.0, Some(-5), 31, Unknown),
+            (false, 100.0, Some(-5), 5760, Unknown),
         ] {
             assert_eq!(
                 q(exhausted, pct, resets, age).state_at(now),
@@ -3173,7 +3288,7 @@ mod tests {
         // #503: any host's result closed any spawn, first one wins.
         let mut s = State::default();
         let request: SpawnRequested = serde_json::from_value(serde_json::json!({
-            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "name": "dv-1", "agent": "agent:g/s/dv-1", "host": "h", "session": "s", "repo": "r",
             "branch": "b", "profile": "p", "brief": "x", "why": "t"
         }))
         .unwrap();
@@ -3190,7 +3305,7 @@ mod tests {
             })
         };
         s.apply(
-            &from("host:g", result("agent:h/s/dv-1"))
+            &from("host:g", result("agent:g/s/dv-1"))
                 .re(&id)
                 .into_event(),
         );
@@ -3201,13 +3316,21 @@ mod tests {
                 .into_event(),
         );
         assert!(s.spawns[&id].result().is_none(), "another agent");
+        // #883: a third host's id is no answer; only the answering host's own spelling is.
+        s.apply(
+            &from("host:h", result("agent:x/s/dv-1"))
+                .re(&id)
+                .into_event(),
+        );
+        assert!(s.spawns[&id].result().is_none(), "a third host's id");
+        // The host may spell its own agent's host part otherwise than the request did.
         s.apply(
             &from("host:h", result("agent:h/s/dv-1"))
                 .re(&id)
                 .into_event(),
         );
         assert!(s.spawns[&id].result().is_some_and(|r| r.ok));
-        assert!(s.spawned.contains("agent:h/s/dv-1"));
+        assert!(s.spawned.contains("agent:g/s/dv-1"));
     }
 
     #[test]
@@ -3341,6 +3464,61 @@ mod tests {
     }
 
     #[test]
+    fn a_done_agent_with_a_background_shell_shows_it_in_ps_and_an_old_snapshot_loads() {
+        let host = |state, bg_job| {
+            ev(
+                ActorKind::Host,
+                Known::AgentState(AgentStateChanged {
+                    bg_job,
+                    agent: "agent:h/s/a".into(),
+                    state,
+                    session: None,
+                }),
+            )
+            .into_event()
+        };
+        let row = |s: &State| {
+            crate::ui::ps(s, Utc::now(), &Default::default())
+                .lines()
+                .find(|l| l.starts_with("agent:h/s/a"))
+                .unwrap()
+                .to_string()
+        };
+        let mut s = State::default();
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Working)).into_event());
+        s.apply(&host(AgentState::Done, Some(true)));
+        assert!(row(&s).contains("done (bg job)"));
+        s.apply(&host(AgentState::Done, None));
+        assert!(!row(&s).contains("bg job"));
+        s.apply(&host(AgentState::Done, Some(true)));
+        s.apply(&host(AgentState::Working, None));
+        assert!(!s.agents["agent:h/s/a"].bg_job);
+        // An `agent.seen` moves the state too, and restates it.
+        s.apply(&host(AgentState::Done, Some(true)));
+        let session = s.agents["agent:h/s/a"].session.clone();
+        for state in [AgentState::Working, AgentState::Done] {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentSeen(AgentSeen {
+                        agent: "agent:h/s/a".into(),
+                        session: session.clone(),
+                        state,
+                    }),
+                )
+                .into_event(),
+            );
+        }
+        assert!(!row(&s).contains("bg job"), "{}", row(&s));
+        // An older snapshot, without the field, loads.
+        let mut old = serde_json::to_value(&s).unwrap();
+        for a in old["agents"].as_object_mut().unwrap().values_mut() {
+            a.as_object_mut().unwrap().remove("bg_job");
+        }
+        serde_json::from_value::<State>(old).unwrap();
+    }
+
+    #[test]
     fn finished_is_set_by_done_and_cleared_by_new_work() {
         // `doctor::stalled` reads it.
         let at = |secs: i64, body: Known| {
@@ -3352,6 +3530,7 @@ mod tests {
             at(
                 secs,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state,
                     session: None,
@@ -3600,6 +3779,7 @@ mod tests {
         let busy = ev(
             ActorKind::Host,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.clone(),
                 state: AgentState::Working,
                 session: None,
@@ -3755,6 +3935,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: a.clone(),
                     state: AgentState::Working,
                     session: session.map(str::to_string),
@@ -4072,6 +4253,113 @@ mod tests {
         assert!(
             s.job_sessions.is_empty(),
             "a's record is no newer than itself"
+        );
+    }
+
+    /// #143: a killed tree is the killing agent's own record, from its own host only, and ends with
+    /// the agent; a state or event written before `proc.killed` still reads.
+    #[test]
+    fn a_killed_tree_is_recorded_for_the_killing_agent_on_its_host() {
+        use crate::event::{KilledPid, ProcessKilled};
+        let t0 = Utc::now() - chrono::Duration::minutes(5);
+        let kill = |kind, host: &str| {
+            ev(
+                kind,
+                Known::ProcessKilled(ProcessKilled {
+                    host: host.into(),
+                    pids: vec![KilledPid {
+                        pid: 7,
+                        started: t0,
+                    }],
+                }),
+            )
+        };
+        let mut s = State::default();
+        s.apply(&kill(ActorKind::Host, "h").into_event());
+        s.apply(&kill(ActorKind::Agent, "other").into_event());
+        assert!(s.killed.is_empty(), "only an agent of that host writes it");
+        s.apply(&kill(ActorKind::Agent, "h").into_event());
+        assert_eq!(s.killed["h:7"].agent, "agent:h/s/a");
+        assert!(crate::kill::killed_by(
+            &s.killed,
+            "h",
+            "agent:h/s/a",
+            7,
+            Some(t0)
+        ));
+        let b = "agent:h/s/b";
+        assert!(!crate::kill::killed_by(&s.killed, "h", b, 7, Some(t0)));
+        let later = Some(t0 + chrono::Duration::seconds(1));
+        assert!(!crate::kill::killed_by(
+            &s.killed,
+            "h",
+            "agent:h/s/a",
+            7,
+            later
+        ));
+        // A state saved before the field existed loads with it empty.
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("killed");
+        let old: State = serde_json::from_value(old).unwrap();
+        assert!(old.killed.is_empty());
+        // The event type, as written, reads back.
+        let wire = r#"{"host":"h","pids":[{"pid":7,"started":"2026-01-01T00:00:00Z"}]}"#;
+        assert_eq!(
+            serde_json::from_str::<ProcessKilled>(wire).unwrap().pids[0].pid,
+            7
+        );
+        s.apply(&up_ev("agent:h/s/a"));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/s/a".into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.killed.is_empty(), "gone with its agent");
+    }
+
+    /// #884: a tree an agent claims on another host is folded only from that agent, and retire
+    /// names it from every host but its own.
+    #[test]
+    fn a_tree_claim_names_a_remote_tree_only_from_its_agent() {
+        use crate::event::TreeClaim;
+        let a = "agent:h/s/a";
+        let claim = |kind, who: &str, host: &str| {
+            ev(
+                kind,
+                Known::TreeClaim(TreeClaim {
+                    agent: who.into(),
+                    host: host.into(),
+                    tree: "/w/t".into(),
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&claim(ActorKind::Host, a, "k"));
+        assert!(s.tree_claims.is_empty(), "a host cannot claim for an agent");
+        s.apply(&claim(ActorKind::Agent, a, "k"));
+        assert_eq!(
+            s.claimed_elsewhere(a, "h", Utc::now()),
+            vec!["k:/w/t".to_string()]
+        );
+        assert!(
+            s.claimed_elsewhere(a, "k", Utc::now()).is_empty(),
+            "on its own host it is no news"
+        );
+        assert!(
+            s.claimed_elsewhere("agent:h/s/b", "h", Utc::now())
+                .is_empty()
+        );
+        let late = Utc::now() + TREE_CLAIM_KEPT + chrono::Duration::days(1);
+        assert!(
+            s.claimed_elsewhere(a, "h", late).is_empty(),
+            "an old claim is no news"
         );
     }
 
@@ -4461,6 +4749,7 @@ mod tests {
         };
         let state = |st| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: st,
                 session: None,
@@ -4556,6 +4845,7 @@ mod tests {
         };
         let state = |st| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: st,
                 session: None,
@@ -4607,6 +4897,28 @@ mod tests {
     }
 
     #[test]
+    fn the_hub_accepts_a_hosts_held_by_load_tell_to_the_coordinator() {
+        let tell = Known::MsgSent(MsgSent {
+            to: "agent:h/s/root".into(),
+            kind: "INFO".into(),
+            reference: "held:h:sim:3:1".into(),
+            text: "t".into(),
+            closes: Vec::new(),
+            group: None,
+        });
+        let e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            tell,
+        )
+        .into_event();
+        assert_eq!(State::default().refuses_stale_ring(&e), None);
+    }
+
+    #[test]
     fn a_host_ring_is_refused_for_an_agent_down_working_or_in_an_older_stretch() {
         let t0: DateTime<Utc> = "2026-11-22T10:00:00Z".parse().unwrap();
         let min = |m| t0 + chrono::Duration::minutes(m);
@@ -4634,6 +4946,7 @@ mod tests {
         };
         let st = |state| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state,
                 session: None,
@@ -4695,6 +5008,7 @@ mod tests {
         };
         let st = |state| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state,
                 session: None,
@@ -5381,6 +5695,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: a,
                     state: AgentState::Working,
                     session: None,
@@ -5659,6 +5974,7 @@ mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -5695,6 +6011,7 @@ mod tests {
                     commit: Some(commit.into()),
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                     stats: None,
                 })),
             );
@@ -5994,6 +6311,7 @@ mod tests {
                     commit: Some(commit.into()),
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                     stats: None,
                 })),
             );
@@ -6043,6 +6361,7 @@ mod tests {
                     commit: Some("aaa".into()),
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                     stats: None,
                 })),
             );
@@ -6097,6 +6416,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
                 stats: None,
             })),
         )
@@ -6113,6 +6433,7 @@ mod tests {
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now,
             started: None,
         };
@@ -6187,6 +6508,7 @@ mod tests {
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
                 stats: None,
             })),
         )
@@ -6261,6 +6583,7 @@ mod tests {
             commit: Some("abc".into()),
             behind_since: None,
             renames: None,
+            scanned_at: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());
@@ -6872,6 +7195,7 @@ mod tests {
             include_str!("state/episodes.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
+            include_str!("state/retire.rs"),
             include_str!("state/spawns.rs"),
             include_str!("state/tasks.rs"),
         ];

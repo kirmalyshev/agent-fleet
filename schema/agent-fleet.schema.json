@@ -246,6 +246,13 @@
             "agent": {
               "type": "string"
             },
+            "bg_job": {
+              "description": "The agent's screen says its own background shell still runs, so a `done` is not a stop\n(#853). Absent from older writers; no writer sets it yet (wire rule, step 1).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "session": {
               "description": "The session (`agent.up` event id) this state belongs to; the fold refuses another\nsession's (#455). Absent from older writers.",
               "type": [
@@ -572,6 +579,14 @@
                 "null"
               ]
             },
+            "wake_at": {
+              "description": "When the hold ends, as an instant (#183). Readers only for now: no writer sets it until\nthe hub and every host read it, so an older binary never meets the field.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "what": {
               "type": "string"
             }
@@ -893,6 +908,14 @@
               },
               "type": "array"
             },
+            "scanned_at": {
+              "description": "When the host's last worktree scan began, sent after that scan's `worktree.state` and\n`worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent\nfrom an older host; no writer sends it yet (wire phase 1).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "stats": {
               "anyOf": [
                 {
@@ -1000,6 +1023,26 @@
             "pid",
             "name",
             "reason"
+          ],
+          "type": "object"
+        },
+        "KilledPid": {
+          "additionalProperties": false,
+          "description": "One process of a killed tree: `started` pins it against pid reuse.",
+          "properties": {
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pid",
+            "started"
           ],
           "type": "object"
         },
@@ -1436,6 +1479,10 @@
                 "null"
               ]
             },
+            "foreign": {
+              "description": "Every member runs as another uid or from an OS path: `doctor` gives it one info line, not\na hog finding (#263).",
+              "type": "boolean"
+            },
             "host": {
               "type": "string"
             },
@@ -1611,7 +1658,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The start's boot identity (boot id and ticks): a wall-clock step cannot move it.\nReaders use it; no writer sets it yet."
+              "description": "The start's boot identity (boot id and ticks): a wall-clock step cannot move it.\n`agent-fleet keep` sets it from the same process-table read as `started` (Linux)."
             },
             "started": {
               "description": "The process's start time: the keep dies with the process it named.",
@@ -1637,6 +1684,26 @@
             "agent",
             "why",
             "started"
+          ],
+          "type": "object"
+        },
+        "ProcessKilled": {
+          "additionalProperties": false,
+          "description": "The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids\nand every descendant the process table showed just before the signal. A leftover of that\ntree that reparented to init is still the actor's own. `agent-fleet kill` writes it after it signals.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "pids": {
+              "items": {
+                "$ref": "#/$defs/KilledPid"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "host",
+            "pids"
           ],
           "type": "object"
         },
@@ -2604,6 +2671,29 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "TreeClaim": {
+          "additionalProperties": false,
+          "description": "A worktree an agent made on `host` — often not its own host, over ssh — claimed as its own\n(#884). Only the agent it names writes it, and it names, never proves: retire lists the\nclaimed trees in its answer and removes nothing on a claim. `agent-fleet claim-tree` writes it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "host": {
+              "description": "The host the tree is on.",
+              "type": "string"
+            },
+            "tree": {
+              "description": "The tree's absolute path on `host`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "host",
+            "tree"
+          ],
           "type": "object"
         },
         "TreesRequested": {
@@ -4025,6 +4115,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/TreeClaim"
+            },
+            "type": {
+              "const": "tree.claim",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProcessKilled"
+            },
+            "type": {
+              "const": "proc.killed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ProcessHog"
             },
             "type": {
@@ -4264,6 +4386,11 @@
       "$defs": {
         "Agent": {
           "properties": {
+            "bg_job": {
+              "default": false,
+              "description": "Its last accepted state move said its own background shell runs (#853); `ps` shows it\nbeside `done`. Every move restates it.",
+              "type": "boolean"
+            },
             "finished": {
               "description": "When its state last became `done`; cleared on the next `working`. An agent that\nfinished its turn and sits idle is parked awaiting work, not stalled.",
               "format": "date-time",
@@ -4508,6 +4635,14 @@
               ]
             },
             "unblocks_when": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "wake_at": {
+              "description": "When the hold ends (#183): the host tells the agent `WAKE` then; no `HELD` before it.",
+              "format": "date-time",
               "type": [
                 "string",
                 "null"
@@ -5213,6 +5348,14 @@
               },
               "type": "array"
             },
+            "scanned_at": {
+              "description": "When its last worktree scan began, as its last `host.health` said (#801).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "started": {
               "description": "When the host process started: that report's time less its `uptime_s`.",
               "format": "date-time",
@@ -5316,6 +5459,28 @@
             "agent",
             "by",
             "why",
+            "started",
+            "since"
+          ],
+          "type": "object"
+        },
+        "KilledProc": {
+          "description": "A process an agent's kill took down, pinned by its start (#143).",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "started": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
             "started",
             "since"
           ],
@@ -6511,6 +6676,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "foreign": {
+              "description": "Every member runs as another uid or from an OS path: `doctor` gives it one info line, not\na hog finding (#263).",
+              "type": "boolean"
             },
             "host": {
               "type": "string"
@@ -8924,6 +9093,23 @@
             }
           ]
         },
+        "TreeClaimed": {
+          "description": "A `tree.claim` fold: the agent that said a tree is its own.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "since"
+          ],
+          "type": "object"
+        },
         "TreesRequested": {
           "additionalProperties": false,
           "description": "A retire asks each other up host to take the trees the retired agent left there (its gates\nrun on another host over ssh): linked worktrees of any clone of `repo` that host knows, whose\ndirectory name is the agent's (`cache::tree_owner`).",
@@ -9754,6 +9940,14 @@
           "description": "The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the\ngroup's record clears, so a job that left its group and hides its environment is still\nits agent's; dropped on that agent's `agent.down`.",
           "type": "object"
         },
+        "killed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/KilledProc"
+          },
+          "default": {},
+          "description": "Processes an agent's `kill` signalled, with their descendants (`proc.killed`, #143), keyed\n`<host>:<pid>`: their leftovers are that agent's own. Dropped on its `agent.down`; at most\n`MAX_KILLED`, oldest first out.",
+          "type": "object"
+        },
         "last": {
           "description": "Id of the last event folded in.",
           "type": [
@@ -10017,6 +10211,14 @@
           },
           "default": {},
           "description": "When anyone but a host last told each agent anything: new work after a `MERGED`, so\n`auto_retire` waits for a fresh report. Gone when the agent goes down.",
+          "type": "object"
+        },
+        "tree_claims": {
+          "additionalProperties": {
+            "$ref": "#/$defs/TreeClaimed"
+          },
+          "default": {},
+          "description": "Trees an agent claimed with `tree.claim` (#884), keyed `<host>:<path>`. A name for\nretire's answer, never a proof a tree may go.",
           "type": "object"
         },
         "turns": {

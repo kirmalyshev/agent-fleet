@@ -973,6 +973,15 @@ impl Host {
                 }
                 _ => {}
             }
+            // Reviewers' full clones in their scratchpads (#511): idle clones with nothing
+            // unpushed go whatever the free space.
+            crate::sweep::sweep_scratch_clones(
+                &crate::transcripts::scratch_root(),
+                probe,
+                crate::sweep::real_pr_head,
+                &mut trep,
+            )
+            .await;
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
             // grace waited for, until the disk is back above it.
             let floor = !job.floor_short.is_empty();
@@ -1032,7 +1041,7 @@ impl Host {
                         // Each dead agent's trees are its lead's to hear about (#456); the
                         // coordinator's share (no lead) joins the host-wide report.
                         let mut by_lead = BTreeMap::new();
-                        self.retire_dead(&mut by_lead, &made, after, floor, &crate::retire::gh_prs)
+                        self.retire_dead(&mut by_lead, &made, after, floor, crate::retire::gh_prs)
                             .await;
                         let split = split_dead(by_lead);
                         rep.absorb(split.own);
@@ -1667,7 +1676,7 @@ mod tests {
         host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
             .await;
         assert!(sw.job.running(), "asked: a sweep at once");
-        for _ in 0..500 {
+        for _ in 0..6000 {
             if sw.job.finished() {
                 break;
             }
@@ -1727,7 +1736,7 @@ mod tests {
             async move {
                 host.sweep_once(&mut sw2, &none, &[], &BTreeMap::new(), &state)
                     .await;
-                for _ in 0..500 {
+                for _ in 0..6000 {
                     if !sw2.job.running() || sw2.job.finished() {
                         break;
                     }
@@ -1829,6 +1838,7 @@ mod tests {
             state.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,

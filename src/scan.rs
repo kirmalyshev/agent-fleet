@@ -587,12 +587,21 @@ pub fn stray(
     let age = now - p.started?;
     if age >= STRAY_LEADER_MIN
         && p.pgid
-            .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
+            .is_some_and(|g| g != pid && !procs.0.contains_key(&g) && !group_has_live_job(procs, g))
     {
         return Some("group leader dead");
     }
     let dev = p.args.as_deref().and_then(device_of)?;
     (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
+}
+
+/// A live non-tool member of group `g` (a `make`, a script): the group's job still runs, its
+/// leader was only a `nohup` shell that exited (#157).
+fn group_has_live_job(procs: &Procs, g: u32) -> bool {
+    procs
+        .0
+        .values()
+        .any(|m| m.pgid == Some(g) && !m.zombie && !device_tool(m))
 }
 
 /// An ssh ControlMaster: one ControlPersist backgrounded (ssh retitles it `ssh: <ControlPath>
@@ -1234,6 +1243,22 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
     p.pgid
         .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
         && parent.is_none_or(|x| x.zombie)
+}
+
+/// Whether the live table still shows `pid` as part of an orphan tree: it is reparented itself,
+/// or it runs under a reparented process that is itself a proof root in `roots` (#547). Every
+/// proof kind `kill` accepts starts from a reparented process, so a proof a same-uid agent
+/// forged for a process that is attached to a shell or a pane fails here.
+pub fn in_live_orphan_tree(procs: &Procs, roots: &HashSet<u32>, pid: u32) -> bool {
+    reparented(procs, pid)
+        || procs.under_any(
+            pid,
+            &roots
+                .iter()
+                .copied()
+                .filter(|&r| reparented(procs, r))
+                .collect(),
+        )
 }
 
 /// The floor for the worktree proofs, as `STRAY_LEADER_MIN`'s: long enough that a process
@@ -2019,6 +2044,7 @@ pub(crate) mod tests {
             None,
             "java is a tool only when maestro's args say so"
         );
+        t.0.remove(&65814); // a live non-tool member would now shield the group (#157)
         let s = |pid, min, table: &Procs| {
             let p = tool(pid, 1, 45872, "xcodebuild", "xcodebuild test", min);
             let mut t = Procs(table.0.clone());
@@ -2057,6 +2083,12 @@ pub(crate) mod tests {
         let mut t4 = Procs(t4.0.clone());
         t4.0.insert(7, p);
         assert_eq!(stray(&t4, 7, None, now), Some("group leader dead"));
+        // #157: a live make in the dead leader's group means the job runs on.
+        let mut t5 = Procs(t4.0.clone());
+        t5.0.insert(8, tool(8, 1, 45872, "make", "make release-gate", 9));
+        assert_eq!(stray(&t5, 7, None, now), None, "live group member");
+        t5.0.get_mut(&8).unwrap().zombie = true;
+        assert_eq!(stray(&t5, 7, None, now), Some("group leader dead"));
     }
 
     #[test]
@@ -2556,6 +2588,26 @@ pub(crate) mod tests {
                 "tmux: server",
                 "zsh"
             ]
+        );
+    }
+
+    #[test]
+    fn a_proof_holds_only_for_a_process_still_in_a_live_orphan_tree() {
+        // 20 hangs off init; 21 runs under it; 30 is a person's program under a pane shell
+        // that sits under a (reparented) herdr server, which is no proof root.
+        let t = Procs(HashMap::from([
+            (20, proc(1, 0, "/w", false)),
+            (21, proc(20, 0, "/w", false)),
+            (10, proc(1, 0, "/w", false)),
+            (11, proc(10, 0, "/w", false)),
+            (30, proc(11, 0, "/w", false)),
+        ]));
+        let roots = HashSet::from([20, 21, 30]);
+        assert!(in_live_orphan_tree(&t, &roots, 20), "itself reparented");
+        assert!(in_live_orphan_tree(&t, &roots, 21), "under a proof root");
+        assert!(
+            !in_live_orphan_tree(&t, &roots, 30),
+            "attached to a live parent, its reparented ancestor proves nothing"
         );
     }
 

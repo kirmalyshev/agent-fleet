@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{FleetConfig, REQUEST_MAX_AGE, quota_kind};
@@ -233,10 +233,13 @@ impl std::fmt::Display for OverLimits {
 
 impl std::error::Error for OverLimits {}
 
+/// Load per core within which hosts count as equal, so spawns do not flip between them (#738).
+const LOAD_MARGIN: f64 = 0.1;
+
 /// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
 pub const SPAWN_DISK: u64 = 5_000_000_000;
 
-fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
+pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
     let Some(h) = state.hosts.get(host) else {
         return Vec::new();
     };
@@ -255,6 +258,41 @@ fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
         ));
     }
     out
+}
+
+/// `quota_block_reason`, except that an `Unknown` quota (#1077) lets one probe spawn through:
+/// the first of that kind on the host after the reset. Its use refreshes the reading; the rest
+/// wait for it. Without a probe nothing would use the account and the hold would never end.
+/// A probe that failed to start does not count.
+pub(crate) fn quota_gate(
+    cfg: &FleetConfig,
+    state: &State,
+    host: &str,
+    kind: &str,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let reason = quota_block_reason(state, host, kind, now)?;
+    let q = state.quotas.get(&format!("{host}:{kind}"))?;
+    if q.state_at(now) != crate::state::QuotaState::Unknown {
+        return Some(reason);
+    }
+    let reset = q
+        .windows
+        .iter()
+        .filter(|w| w.used_pct >= 100.0)
+        .filter_map(|w| w.resets_at)
+        .filter(|r| *r <= now)
+        .max()?;
+    let probing = state.spawns.values().any(|sp| {
+        sp.request.host == host
+            && sp.since > reset
+            && sp.result().is_none_or(|r| r.ok)
+            && cfg
+                .profiles
+                .get(&sp.request.profile)
+                .is_some_and(|p| quota_kind(p) == kind)
+    });
+    probing.then(|| format!("{reason}; one probe spawn is running"))
 }
 
 /// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
@@ -277,7 +315,7 @@ fn choose_host(
         Some(d) => vec![d.clone()],
         None => host_pressure(cfg, state, &preferred),
     };
-    if preferred_pressure.is_empty() {
+    if preferred_pressure.is_empty() && matches!(rule, HostRule::Strict(_)) {
         return Ok(preferred);
     }
     if let (Some(d), HostRule::Strict(_)) = (&down, rule) {
@@ -303,17 +341,17 @@ fn choose_host(
     let HostRule::Open { allowed, .. } = rule else {
         unreachable!()
     };
-    let mut candidates = allowed.clone();
-    candidates.sort_by_key(|h| {
-        state
-            .hosts
-            .get(h)
-            .map(|x| (x.load5_per_core().unwrap_or(f64::MAX) * 1000.0) as i64)
-            .unwrap_or(i64::MAX)
-    });
+    // Every host the rule allows that is under its limits competes on 5-minute load per core
+    // (#738); list order breaks ties within `LOAD_MARGIN`. Missing measurements never condemn
+    // the preferred host, so it counts as idle; an alternate must have machine stats.
+    let load_of = |h: &str| state.hosts.get(h).and_then(|x| x.load5_per_core());
+    let mut eligible: Vec<(String, f64)> = Vec::new();
+    if preferred_pressure.is_empty() {
+        eligible.push((preferred.clone(), load_of(&preferred).unwrap_or(0.0)));
+    }
     let fresh = chrono::Duration::minutes(3);
-    for host in candidates {
-        let Some(h) = state.hosts.get(&host) else {
+    for host in allowed {
+        let Some(h) = state.hosts.get(host) else {
             continue;
         };
         if Utc::now() - h.ts > fresh || h.machine.is_none() {
@@ -324,20 +362,39 @@ fn choose_host(
         if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
             continue;
         }
-        let pressure = host_pressure(cfg, state, &host);
+        let pressure = host_pressure(cfg, state, host);
         if !pressure.is_empty() {
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
             continue;
         }
-        if let Some(reason) = quota_block_reason(state, &host, kind, Utc::now()) {
+        if let Some(reason) = quota_gate(cfg, state, host, kind, Utc::now()) {
             why.push(format!("{host} skipped: {reason}"));
             continue;
         }
-        why.push(format!(
-            "{preferred} skipped: {}; rerouted to {host}",
-            preferred_pressure.join("; ")
-        ));
-        return Ok(host);
+        eligible.push((host.clone(), load_of(host).unwrap_or(f64::MAX)));
+    }
+    let lightest = eligible.iter().map(|(_, l)| *l).fold(f64::MAX, f64::min);
+    if let Some((host, load)) = eligible.iter().find(|(_, l)| *l <= lightest + LOAD_MARGIN) {
+        let loads: Vec<String> = eligible
+            .iter()
+            .map(|(h, l)| format!("{h} {l:.2}/core"))
+            .collect();
+        if preferred_pressure.is_empty() {
+            why.push(format!(
+                "load5 per core [{}]: {host} wins at {load:.2}",
+                loads.join(", ")
+            ));
+            if *host != preferred {
+                why.push(format!("rerouted to {host}"));
+            }
+        } else {
+            why.push(format!(
+                "{preferred} skipped: {}; rerouted to {host} (load5 per core [{}])",
+                preferred_pressure.join("; "),
+                loads.join(", ")
+            ));
+        }
+        return Ok(host.clone());
     }
     if let Some(d) = down {
         bail!("{d}; no allowed host can take it");
@@ -359,8 +416,30 @@ fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<St
     })
 }
 
-/// Pick the rule (or the `--profile` override), then walk fallbacks past a profile at `cap` or
-/// out of quota on the target host, and apply the target host's machine-pressure limits.
+/// Agents of `profile` in `repo` that are up, plus its spawn requests still pending, on every
+/// host: what its `cap` counts.
+pub(crate) fn profile_load(state: &State, profile: &str, repo: &str) -> usize {
+    let live = state
+        .agents
+        .keys()
+        .filter_map(|a| state.spawn_of(a))
+        .filter(|s| s.request.profile == profile && s.request.repo == repo)
+        .count();
+    let pending = state
+        .spawns
+        .values()
+        .filter(|s| {
+            s.result().is_none()
+                && s.request.profile == profile
+                && s.request.repo == repo
+                && Utc::now() - s.since <= REQUEST_MAX_AGE
+        })
+        .count();
+    live + pending
+}
+
+/// Pick the rule (or the `--profile` override), then walk fallbacks past a profile out of
+/// quota on the target host (at `cap` it waits for a seat), and apply the target host's machine-pressure limits.
 pub fn decide(
     cfg: &FleetConfig,
     issue: &Issue,
@@ -436,28 +515,26 @@ pub fn decide(
         }
     };
     let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
-    let load = |profile: &str| {
-        let live = state
-            .agents
-            .keys()
-            .filter_map(|a| state.spawn_of(a))
-            .filter(|s| s.request.profile == profile && s.request.repo == issue.repo)
-            .count();
-        let pending = state
-            .spawns
-            .values()
-            .filter(|s| {
-                s.result().is_none()
-                    && s.request.profile == profile
-                    && s.request.repo == issue.repo
-                    && Utc::now() - s.since <= REQUEST_MAX_AGE
-            })
-            .count();
-        live + pending
-    };
+    // Review backlog (#565): queued like a load refusal, retried until a merge or review drains
+    // it. Reviewers never come through here; leads are not implementers.
+    if level == Level::Implementer
+        && let Some(max) = cfg.review.max_waiting
+        && let Some(w) = crate::flow::waiting(state, Utc::now()).get(&issue.repo)
+        && w.len() >= max
+    {
+        let prs: Vec<String> = w.iter().map(|w| format!("#{}", w.pr)).collect();
+        return Err(OverLimits(format!(
+            "review backlog {}/{max}: {}",
+            w.len(),
+            prs.join(" ")
+        ))
+        .into());
+    }
+    let load = |profile: &str| profile_load(state, profile, &issue.repo);
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
-        quota_block_reason(
+        quota_gate(
+            cfg,
             state,
             &host,
             &quota_kind(&cfg.profiles[profile]),
@@ -694,6 +771,7 @@ mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: Utc::now(),
             started: None,
         };
@@ -734,6 +812,19 @@ host = [\"laptop\", \"backup\"]",
         let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
         assert_eq!(d.host, "backup");
         assert!(d.why.contains("rerouted to backup"), "{}", d.why);
+
+        // Both under their limits: the less loaded takes it (#738); a near tie keeps list order;
+        // a host over its limits never wins, however light the other is.
+        s.hosts
+            .insert("laptop".into(), host(4.0, 8, 50_000_000_000));
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup", "{}", d.why);
+        s.hosts
+            .insert("laptop".into(), host(1.5, 8, 50_000_000_000));
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "laptop", "within the margin: {}", d.why);
+        s.hosts
+            .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
 
         // A rule that names one host still means that host: it refuses instead of moving.
         let strict_src = CFG.replace(
@@ -955,6 +1046,91 @@ host = ["rule-a", "rule-b"]
         assert!(e.contains("host pin-host is over its spawn limits"), "{e}");
     }
 
+    /// #1077: a 4-day-old "week 100%" whose reset has passed proves nothing about the new window.
+    #[test]
+    fn a_stale_full_reading_past_its_reset_does_not_count_as_free() {
+        let now = Utc::now();
+        let four_days = chrono::Duration::days(4);
+        let quota = |read_at| crate::state::Quota {
+            windows: vec![crate::event::QuotaWindow {
+                name: "week".into(),
+                used_pct: 100.0,
+                resets_at: Some(now - chrono::Duration::hours(2)),
+            }],
+            plan: None,
+            exhausted: false,
+            read_at,
+            ts: now,
+            exhausted_since: None,
+        };
+        let mut s = State::default();
+        s.quotas.insert("h:codex".into(), quota(now - four_days));
+        let why = quota_block_reason(&s, "h", "codex", now).expect("held");
+        assert!(why.contains("predates its reset"), "{why}");
+        s.quotas
+            .insert("h:codex".into(), quota(now - chrono::Duration::hours(1)));
+        assert_eq!(quota_block_reason(&s, "h", "codex", now), None);
+    }
+
+    /// #1077: holding for good would stop a single-profile rule, since only use refreshes a
+    /// reading. The first spawn after the reset is the probe; the second waits.
+    #[test]
+    fn one_probe_spawn_passes_an_unknown_quota_and_the_next_is_held() {
+        let c = cfg("session = \"s\"\nbrief = \"b.md\"\n[profiles.codex]\nkind = \"codex\"\nprefix = \"x-\"\n[[rules]]\nprofile = \"codex\"\n").unwrap();
+        let now = Utc::now();
+        let reset = now - chrono::Duration::hours(2);
+        let mut s = State::default();
+        s.quotas.insert(
+            "h:codex".into(),
+            crate::state::Quota {
+                windows: vec![crate::event::QuotaWindow {
+                    name: "week".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(reset),
+                }],
+                plan: None,
+                exhausted: false,
+                read_at: now - chrono::Duration::days(4),
+                ts: now,
+                exhausted_since: None,
+            },
+        );
+        assert_eq!(quota_gate(&c, &s, "h", "codex", now), None, "the probe");
+        let req = SpawnRequested {
+            expect: None,
+            name: "p".into(),
+            agent: "agent:h/s/p".into(),
+            host: "h".into(),
+            session: "s".into(),
+            repo: "o/r".into(),
+            issue: None,
+            branch: "b".into(),
+            profile: "codex".into(),
+            brief: String::new(),
+            level: None,
+            lead: None,
+            worktree: None,
+            replaces: None,
+            handoff: None,
+            in_place: false,
+            why: String::new(),
+        };
+        let at = |t| crate::state::Spawn::requested(req.clone(), "a".into(), "o/r".into(), t);
+        s.spawns
+            .insert("old".into(), at(reset - chrono::Duration::hours(1)));
+        assert_eq!(
+            quota_gate(&c, &s, "h", "codex", now),
+            None,
+            "before the reset"
+        );
+        s.spawns
+            .insert("probe".into(), at(now - chrono::Duration::minutes(1)));
+        let why = quota_gate(&c, &s, "h", "codex", now).expect("held");
+        assert!(why.contains("one probe spawn is running"), "{why}");
+        s.quotas.get_mut("h:codex").unwrap().read_at = now;
+        assert_eq!(quota_gate(&c, &s, "h", "codex", now), None, "fresh reading");
+    }
+
     #[test]
     fn a_claude_profile_envs_quota_is_separate_from_the_stock_accounts() {
         let src = r#"
@@ -999,6 +1175,7 @@ profile = "work"
             s.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: Some("devin".into()),
@@ -1193,6 +1370,7 @@ profile = ["devin", "codex", "agy"]
             s.agents.insert(
                 id.clone(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -1416,5 +1594,61 @@ profile = ["devin", "codex", "agy"]
             assert!(!in_place(false, &None, level), "{level}");
         }
         assert!(in_place(true, &None, Level::Implementer), "--in-place");
+    }
+
+    /// #565: the Nth waiting PR queues the next implementer with the backlog as the reason; a
+    /// review or a merge drains it; a lead-level spawn and other repositories are not held.
+    #[test]
+    fn a_review_backlog_queues_the_next_implementer_until_it_drains() {
+        use crate::pr_lifecycle::{OpenPr, PrLifecycle, Ready, ReviewState};
+        let sha = "a".repeat(40);
+        let mut s = State::default();
+        for (n, repo) in [(1, "o/r"), (2, "o/r"), (3, "o/other")] {
+            s.prs.insert(
+                format!("{repo}#{n}"),
+                PrLifecycle::Open(Box::new(OpenPr {
+                    ready: Some(Ready {
+                        sha: sha.clone(),
+                        worker: "w".into(),
+                        profile: None,
+                        repo: None,
+                        lead: None,
+                        at: Utc::now(),
+                    }),
+                    review: ReviewState::Due {
+                        sha: sha.clone(),
+                        worker: "w".into(),
+                        since: Utc::now(),
+                    },
+                    ..Default::default()
+                })),
+            );
+        }
+        let run = |toml: &str, s: &State, level: Option<Level>| {
+            decide(
+                &cfg(toml).unwrap(),
+                &issue("x", &[]),
+                &Overrides {
+                    level,
+                    ..Overrides::default()
+                },
+                s,
+                "h",
+            )
+        };
+        let capped = format!("{CFG}\n[review]\nmax_waiting = 2\n");
+        let e = run(&capped, &s, None).unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+        let reason = e.to_string();
+        assert!(reason.contains("review backlog 2/2: #"), "{reason}");
+        assert!(reason.contains("#1") && reason.contains("#2"), "{reason}");
+        // Reviewers and fixes are not implementer spawns; a lead is no implementer.
+        assert!(run(&capped, &s, Some(Level::ImplementationLead)).is_ok());
+        // No limit, or a limit above the backlog: today's behaviour.
+        assert!(run(CFG, &s, None).is_ok());
+        assert!(run(&format!("{CFG}\n[review]\nmax_waiting = 3\n"), &s, None).is_ok());
+        // One of the two PRs merged: the backlog drains and the spawn goes through.
+        s.prs.remove("o/r#1");
+        assert!(run(&capped, &s, None).is_ok());
     }
 }

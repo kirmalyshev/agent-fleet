@@ -1715,6 +1715,46 @@ pub async fn guarded(
     }
 }
 
+/// For a removal that stays its caller's own (the TUI `x`, `dev clean`, the pre-spawn stale
+/// sweep): the retire locks, held while the caller removes `wt`, once `assess` finds no real
+/// uncommitted change. `Ok(None)`: the tree is already gone. `hook`: the caller's own script
+/// judges the tree, as a `retire` script does for `read`. Err is the line to show (#120).
+pub async fn hold(
+    checkout: &Path,
+    wt: &str,
+    base: &str,
+    hook: bool,
+    wait: Duration,
+) -> std::result::Result<Option<(Held, Held)>, String> {
+    let tree = Path::new(wt);
+    if !tree.exists() {
+        return Ok(None);
+    }
+    let patches = PathBuf::new(); // unused: no decision is made here
+    let plan = Plan {
+        checkout,
+        script: hook.then_some(".agent-fleet/hook"),
+        base,
+        patches: &patches,
+        decide_cmd: "agent-fleet retire --worktree <path>",
+        cache: &[],
+        extra: &[],
+        merged: &none_merged,
+        reviewer: false,
+        transcripts: &[],
+        protect: None,
+        agent: None,
+    };
+    let held = locks(checkout, tree, wait)
+        .await
+        .map_err(|e| format!("{e:#}; nothing removed"))?;
+    match assess(&plan, wt, None) {
+        Ready::Go => Ok(Some(held)),
+        Ready::Gone | Ready::Kept => Ok(None),
+        Ready::Refused(why) => Err(why),
+    }
+}
+
 // ---------- `agent-fleet retire`, on the agent's host ----------
 
 /// What a retire on this host needs: the CLI fills it from its own process, the host from its
@@ -1892,7 +1932,19 @@ fn done(outcome: RetireOutcome, text: impl Into<String>) -> Done {
 /// text of a not-ok `Done`.
 pub async fn run_here(h: &Here<'_>) -> Done {
     match try_here(h).await {
-        Ok(d) => d,
+        Ok(mut d) => {
+            // #884: trees the agent claimed on other hosts are named, never removed on a claim.
+            let there = h
+                .state
+                .claimed_elsewhere(&h.sp.request.agent, h.host, chrono::Utc::now());
+            if d.ok && !there.is_empty() {
+                d.text.push_str(&format!(
+                    "; trees it claims on other hosts: {}",
+                    there.join(", ")
+                ));
+            }
+            d
+        }
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
 }
@@ -2828,6 +2880,12 @@ pub(crate) fn gh_prs(slug: &str) -> Vec<crate::worktree::Pr> {
 pub(crate) struct Attributed {
     pub(crate) holders: Vec<String>,
     pub(crate) record: Option<crate::state::Worktree>,
+    /// #242: doctor's "remove it" proof — a herdr tree, not the main checkout, not borrowed,
+    /// nothing unsaved, every commit in the default branch. It loses nothing, but it names
+    /// no fleet maker, so only the explicit `retire --worktree` reads it; the host's
+    /// automatic sweep reads `record` alone (a person's or another instance's clean tree
+    /// looks the same).
+    pub(crate) clean_in_main: bool,
 }
 
 pub(crate) fn attributed(
@@ -2866,6 +2924,16 @@ pub(crate) fn attributed(
                     .as_deref()
                     .is_some_and(|w| crate::scan::real(w) == wt)
         });
+    let clean_in_main = !given
+        && s.worktrees.values().any(|w| {
+            w.state.host == host
+                && crate::scan::real(&w.state.path) == wt
+                && w.state.herdr
+                && crate::scan::real(&w.state.repo) != wt
+                && w.state.in_main
+                && w.state.unpushed == 0
+                && w.state.dirty == 0
+        });
     let record = s
         .worktrees
         .values()
@@ -2898,7 +2966,11 @@ pub(crate) fn attributed(
                 })
         })
         .cloned();
-    Attributed { holders, record }
+    Attributed {
+        holders,
+        record,
+        clean_in_main,
+    }
 }
 
 async fn try_path(
@@ -2989,6 +3061,11 @@ async fn try_path(
     // What the records add past spawn results and the marker (#903): up holders by their
     // recorded cwds, and the scan's own `worktree.state` when a fleet PR ended on its head.
     let att = attributed(h.state, h.host, &wt, h.prs);
+    // An incarnation a later one replaced (#640) is no holder, only a leftover pane closed
+    // before the tree goes (#691): `superseded` is a positive handoff proof, so the live
+    // current incarnation still refuses.
+    let superseded = superseded_up_in(h.state, h.host, &wt, me.unwrap_or_default());
+    let stale = |id: &str| superseded.iter().any(|(s, _)| *s == id);
     // Nobody up may claim it: not an agent's assigned worktree (its first cwd may sit inside
     // the tree), and no agent's usage puts it inside either — a live agent's tree is refused,
     // whoever made it.
@@ -2996,7 +3073,7 @@ async fn try_path(
         .state
         .assigned_worktrees(h.host)
         .into_iter()
-        .filter(|(who, _)| Some(who.as_str()) != me)
+        .filter(|(who, _)| Some(who.as_str()) != me && !stale(who))
         .find(|(_, t)| {
             t.as_deref().is_some_and(|a| {
                 let a = crate::scan::real(a);
@@ -3010,7 +3087,7 @@ async fn try_path(
         );
     }
     if let Some(who) = h.state.agents.iter().find_map(|(id, a)| {
-        if Some(id.as_str()) == me {
+        if Some(id.as_str()) == me || stale(id) {
             return None;
         }
         a.usage
@@ -3027,7 +3104,11 @@ async fn try_path(
     // A first cwd the fleet wrote names a holder the same way (#903): a pane that came up in
     // the tree, or in a checkout that holds it. `me` is the retiring agent's own claim — the
     // fleet-made proof below, not a refusal.
-    if let Some(who) = att.holders.iter().find(|id| Some(id.as_str()) != me) {
+    if let Some(who) = att
+        .holders
+        .iter()
+        .find(|id| Some(id.as_str()) != me && !stale(id))
+    {
         left!(
             Some(&repo),
             "{wt} is {who}'s worktree, and {who} is up; retire {who} first, then this worktree; nothing removed"
@@ -3093,6 +3174,7 @@ async fn try_path(
     if !spawned
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
         && att.record.is_none()
+        && !att.clean_in_main
     {
         left!(
             Some(&repo),
@@ -3158,6 +3240,17 @@ async fn try_path(
         })
         .unwrap_or_default();
     let retiring = me;
+    if !superseded.is_empty() {
+        if let Some(d) = refused_by(recheck) {
+            return Ok(d);
+        }
+        for (id, pane) in &superseded {
+            let sock = up.and_then(|(_, s)| s);
+            close_pane(id, *pane, sock)
+                .await
+                .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
+        }
+    }
     let plan = Plan {
         checkout: &repo,
         script: cfg.as_ref().and_then(|c| c.retire_script()),
@@ -5110,6 +5203,7 @@ profile = "p"
         s.agents.insert(
             "agent:h/s/dv-1-x".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5558,6 +5652,7 @@ profile = "p"
         s.agents.insert(
             id.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -6008,6 +6103,46 @@ profile = "p"
             !att(&s),
             "the record gone, `given` still holds the tree borrowed"
         );
+    }
+
+    /// #242: a herdr tree that predates the marker, with nothing unsaved and every commit in
+    /// the default branch, is doctor's "remove it": `clean_in_main` — read only by the
+    /// explicit `retire --worktree`, never `record`, which the host's sweep trusts.
+    #[test]
+    fn a_clean_herdr_tree_all_in_main_is_clean_in_main_not_attributed() {
+        let f = fx();
+        let wt = crate::scan::real(f.wt());
+        let now = chrono::Utc::now();
+        let rec = |in_main: bool, unpushed: u32, dirty: u32, herdr: bool| crate::state::Worktree {
+            state: crate::event::WorktreeState {
+                host: "h".into(),
+                path: wt.clone(),
+                repo: f.co.to_string_lossy().into_owned(),
+                branch: Some("old".into()),
+                head: "a".repeat(40),
+                unpushed,
+                dirty,
+                dirty_submodules: 0,
+                files: Vec::new(),
+                last_commit: now,
+                in_main,
+                herdr,
+            },
+            since: now,
+            orphaned: None,
+        };
+        let att = |w| {
+            let mut s = crate::state::State::default();
+            s.worktrees.insert(format!("h:{wt}"), w);
+            let a = attributed(&s, "h", &wt, &|_| vec![]);
+            assert!(a.record.is_none(), "never a maker proof");
+            a.clean_in_main
+        };
+        assert!(att(rec(true, 0, 0, true)));
+        assert!(!att(rec(false, 0, 0, true)), "commits not in main");
+        assert!(!att(rec(true, 1, 0, true)), "unpushed");
+        assert!(!att(rec(true, 0, 1, true)), "dirty");
+        assert!(!att(rec(true, 0, 0, false)), "not under herdr's dir");
     }
 
     /// #903 review: a pane counts as a holder only when its recorded cwd sits inside the
@@ -6473,6 +6608,41 @@ profile = "p"
         let u = unrecorded(&s, "agent:h/s1/t-1", "h").unwrap().unwrap();
         assert_eq!(u.agent, "agent:h/s1/t-1");
         assert_eq!(u.tree, None, "no first cwd names no tree");
+    }
+
+    /// #691: a retire by path counts no superseded incarnation as a holder — its leftover
+    /// pane closes (identity-checked) before the tree goes — while the live current one
+    /// still refuses.
+    #[tokio::test]
+    async fn a_retire_by_path_ignores_a_superseded_up_agent_but_not_the_current_one() {
+        let f = fx();
+        let (old, new) = ("agent:h/s/dv", "agent:h/s/t-1");
+        f.mark(new);
+        let (mut s, _) = spawned_in(&f, old);
+        marked_replaced(&mut s, "agent:h/s/dv-2");
+        add_up(&mut s, new, f.wt());
+        s.first_cwd.insert(new.into(), f.wt().into());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"dv","workspace_id":"w9"}}}"#,
+        );
+        let d = retire_unrecorded(&f, &s, new, &sock).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(!f.wt.exists(), "{}", d.text);
+        assert!(
+            calls.lock().unwrap().iter().any(|c| c == "pane.close"),
+            "{calls:?}"
+        );
+        // Not superseded: the same agent, still the current incarnation, refuses.
+        let f = fx();
+        f.mark(new);
+        let (mut s, _) = spawned_in(&f, old);
+        add_up(&mut s, new, f.wt());
+        s.first_cwd.insert(new.into(), f.wt().into());
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let d = retire_unrecorded(&f, &s, new, &sock).await;
+        assert!(f.wt.exists(), "{}", d.text);
+        assert!(d.text.contains("dv is up"), "{}", d.text);
     }
 
     #[tokio::test]

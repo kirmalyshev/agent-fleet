@@ -749,6 +749,7 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         what,
         owner,
         until,
+        wake_at,
         pid,
     } = &ctx.cli.cmd
     else {
@@ -765,10 +766,57 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         what: what.clone(),
         owner: owner.clone(),
         unblocks_when: until.clone(),
+        wake_at: *wake_at,
         pid: *pid,
         started,
     };
     ctx.task_event(task, Known::BlockerRaised(body)).await?;
+    Ok(())
+}
+
+/// `wait`: one task-less blocker of the agent's own, replacing its earlier one (#254).
+pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
+    let Cmd::Wait {
+        reason,
+        until,
+        clear,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    let reason = match (reason, clear) {
+        (Some(r), false) => Some(r),
+        (None, true) => None,
+        _ => bail!("give a reason, or --clear"),
+    };
+    let me = ctx.me().await?;
+    let s = ctx.client()?.state().await?;
+    for (id, b) in &s.blockers {
+        if b.task.is_none() && b.owner.is_none() && b.by == me.id {
+            let e = Envelope::new(
+                me.clone(),
+                &ctx.cli.project,
+                Known::BlockerResolved(BlockerResolved { note: None }),
+            );
+            ctx.write(e.re(id)).await?;
+        }
+    }
+    if let Some(what) = reason {
+        let body = BlockerRaised {
+            what: what.clone(),
+            owner: None,
+            unblocks_when: until.clone(),
+            pid: None,
+            started: None,
+            wake_at: None,
+        };
+        ctx.write(Envelope::new(
+            me,
+            &ctx.cli.project,
+            Known::BlockerRaised(body),
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -993,6 +1041,7 @@ mod tests {
                     what: "wait".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),
@@ -1218,6 +1267,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
             })),
         ))
         .await
@@ -1335,6 +1385,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
             })),
         );
         report.ts = Utc::now() - chrono::Duration::minutes(30);

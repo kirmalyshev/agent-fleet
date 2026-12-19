@@ -553,7 +553,11 @@ impl Host {
             let a = view.state.agents.get(&old)?;
             (a.pane.as_deref() == Some(pane)).then(|| a.session.clone())
         });
-        if let Some(new) = new.filter(|n| *n != old && !held) {
+        // No session known: the hub has nothing up under `old` in this pane, so there is no
+        // down to write (#574: a down names the session it ends).
+        if let Some(new) = new.filter(|n| *n != old && !held)
+            && session.is_some()
+        {
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 agent: old,
                 reason: Some(format!("adopted as {}", crate::spawn::short(&new))),
@@ -902,8 +906,10 @@ impl Host {
             if at_shell.contains(&agent) {
                 self.publish_cleared(&agent).await;
             }
+            // A legacy record with no session: a down must name one (#574).
+            let Some(session) = session else { continue };
             self.publish(self.presence(Known::AgentDown(AgentDown {
-                session,
+                session: Some(session),
                 agent,
                 reason: Some("gone from herdr".into()),
             })))
@@ -990,6 +996,16 @@ impl Host {
         was: Option<AgentState>,
         state: AgentState,
     ) {
+        // A `done` whose screen shows the agent's own background shell is not a stop (#853).
+        // Read before the lock; an unreadable screen leaves it unset.
+        let bg_job = if state == AgentState::Done {
+            crate::stuck::screen_of(self, pane)
+                .await
+                .is_some_and(|t| crate::stuck::background_shell(&t))
+                .then_some(true)
+        } else {
+            None
+        };
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
         let Some(l) = write.running(pane) else { return };
@@ -998,6 +1014,7 @@ impl Host {
         }
         let logged = self
             .publish(self.presence(Known::AgentState(AgentStateChanged {
+                bg_job,
                 session: Some(l.session.clone()),
                 agent: l.agent.clone(),
                 state,
@@ -1193,6 +1210,54 @@ mod tests {
         match last(&host).body {
             Body::Known(Known::AgentDown(d)) => assert_eq!(d.session.as_deref(), Some(&*session)),
             b => panic!("{b:?}"),
+        }
+    }
+
+    /// #853: a `done` whose screen shows the agent's own background shell says so; without one,
+    /// and for any other state, the field stays unset.
+    #[tokio::test]
+    async fn a_done_with_a_background_shell_on_screen_carries_bg_job() {
+        let box_ = "─".repeat(40);
+        let screen = |footer: &str| format!("⏺ Started it.\n\n{box_}\n❯ \n{box_}\n  {footer}\n");
+        let sent = |host: &Host| match host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .body
+        {
+            Body::Known(Known::AgentState(d)) => d.bg_job,
+            b => panic!("{b:?}"),
+        };
+        for (footer, state, want) in [
+            (
+                "bypass permissions on · 1 shell still running",
+                AgentState::Done,
+                Some(true),
+            ),
+            ("bypass permissions on", AgentState::Done, None),
+            (
+                "bypass permissions on · 1 shell still running",
+                AgentState::Working,
+                None,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _fake, _) = host_on_fake_prog(
+                dir.path(),
+                "idle",
+                "FYI",
+                0,
+                "claude",
+                (&screen(footer), false),
+            )
+            .await;
+            let epoch = host.panes.lock().unwrap()["w:1"].epoch();
+            host.observe("w:1", epoch, state).await;
+            assert_eq!(sent(&host), want, "{footer} {state:?}");
         }
     }
 
@@ -2156,6 +2221,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
         let info = json!({ "name": "b", "agent": "claude", "agent_status": "idle" });
+        let session = up_session(&host).unwrap();
         host.adopted("w:1", &info).await;
         assert_eq!(host.panes.lock().unwrap()["w:1"].agent(), "agent:h/s/b");
         let downs: Vec<_> = host
@@ -2166,13 +2232,44 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|e| match e.body {
-                Body::Known(Known::AgentDown(d)) => Some((d.agent, d.reason)),
+                Body::Known(Known::AgentDown(d)) => Some((d.agent, d.reason, d.session)),
+                _ => None,
+            })
+            .collect();
+        // #574: the down names the session it ends.
+        assert_eq!(
+            downs,
+            [(
+                "agent:h/s/a".to_string(),
+                Some("adopted as b".to_string()),
+                Some(session)
+            )]
+        );
+    }
+
+    /// #574: the down of an agent herdr no longer lists names the session the hub has it in.
+    #[tokio::test]
+    async fn the_down_of_an_unlisted_agent_names_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        let session = up_session(&host).unwrap();
+        *fake.list.lock().unwrap() = Vec::new();
+        host.inventory().await.unwrap();
+        let downs: Vec<_> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::AgentDown(d)) => Some((d.reason, d.session)),
                 _ => None,
             })
             .collect();
         assert_eq!(
             downs,
-            [("agent:h/s/a".to_string(), Some("adopted as b".to_string()))]
+            [(Some("gone from herdr".to_string()), Some(session))]
         );
     }
 

@@ -130,7 +130,7 @@ pub(crate) async fn keep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             why: why.clone(),
             until: *until,
             started,
-            start: None,
+            start: p.start.clone(),
             cwd: Some(cwd),
         }),
     ))

@@ -135,7 +135,7 @@ pub(crate) fn handoff_tell_result(
         )
     } else if !landed {
         format!(
-            "Its start could not be verified, so {old} was left running; its tasks moved to {}. Close {old} once {} is up.",
+            "Its start could not be verified, so {old} was left running; its tasks moved to {}. Once {} is confirmed up, close {old} (`agent-fleet retire {old_agent} --pane-only` closes its pane without its worktree).",
             r.name, r.name
         )
     } else {
@@ -223,7 +223,14 @@ pub fn handoff_request(
         },
         |i| i.to_string(),
     );
-    let name = format!("{}{}", p.prefix, suffix);
+    // A longer prefix than the old one pushes a 32-character name over herdr's limit: cut the
+    // suffix (not an issue number) to fit.
+    let mut name = format!("{}{}", p.prefix, suffix);
+    let cut = name.len() > 32 && name.is_ascii();
+    if cut {
+        name.truncate(32);
+        name.truncate(name.trim_end_matches(['-', '_']).len());
+    }
     // Every handoff (CLI, quota, stuck) comes through here: a name herdr would refuse fails
     // now, not at the host after `spawn.requested` (#338).
     if let Some(why) = name_problem(&name) {
@@ -232,13 +239,16 @@ pub fn handoff_request(
     // A handoff to the agent's own profile is a fresh session of it (#457): the next free
     // `<name>-N`, never the agent it replaces nor one up, down or spawned under that name.
     let id_of = |n: &str| format!("agent:{}/{}/{n}", old.host, cfg.session);
-    let mut name = name;
-    if old.name == name || old.name.starts_with(&format!("{name}-")) {
-        let taken = |id: &str| {
-            id == old.agent
-                || state.life(id, Utc::now()) != crate::presence::Life::Unknown
-                || state.spawns.values().any(|s| s.request.agent == id)
-        };
+    let taken = |id: &str| {
+        id == old.agent
+            || state.life(id, Utc::now()) != crate::presence::Life::Unknown
+            || state.spawns.values().any(|s| s.request.agent == id)
+    };
+    // A cut name can equal another agent's: two long names sharing their first 30 characters.
+    if old.name == name
+        || old.name.starts_with(&format!("{name}-"))
+        || (cut && taken(&id_of(&name)))
+    {
         // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
         // (`cl-a-2` → `cl-a-2-2`): a name cannot tell a generation from an issue number.
         let base = name.as_str();
@@ -391,7 +401,9 @@ fn within(dir: &str, tree: &str) -> bool {
 }
 
 /// Whether `tree` on `host` is live: on the host itself the disk says; elsewhere the host's
-/// scan does, once two scans ran since `landed` (before that it cannot tell: `None`).
+/// scan does. A host that reports its scan time (`host.health.scanned_at`, #801) is judged by
+/// it: gone once a scan began after `landed` and the tree is not in it. An older host cannot
+/// say, so two scan periods since `landed` stand in. Before either: `None`, it cannot tell.
 fn tree_live(
     state: &State,
     host: &str,
@@ -404,6 +416,9 @@ fn tree_live(
     }
     if scanned_tree(state, host, tree).is_some() {
         return Some(true);
+    }
+    if let Some(at) = state.hosts.get(host).and_then(|h| h.scanned_at) {
+        return (at > landed).then_some(false);
     }
     let scanned = chrono::Duration::from_std(2 * crate::host::SCAN_EVERY)
         .is_ok_and(|d| Utc::now() - landed > d);
@@ -829,6 +844,16 @@ mod tests {
         assert_eq!(handoff_moves(&s, &r).tasks, [task]);
     }
 
+    /// #746: the skew window is five minutes before the incarnation: an orphan released
+    /// exactly at its edge is unknown work; one second earlier is provably earlier.
+    #[test]
+    fn the_skew_window_boundary_is_unknown_inside_and_absent_outside() {
+        let (s, r, task) = crate::spawn::tests::earlier_orphan_state(300);
+        assert_eq!(handoff_moves(&s, &r).unknown, [task]);
+        let (s, r, _) = crate::spawn::tests::earlier_orphan_state(301);
+        assert!(handoff_moves(&s, &r).unknown.is_empty());
+    }
+
     /// An orphan belongs to the incarnation that released it. A same-id later incarnation's
     /// handoff does not gather work an earlier one left behind.
     #[test]
@@ -1144,6 +1169,7 @@ mod tests {
         assert!(
             m.text.contains("could not be verified")
                 && m.text.contains("tasks moved to dv-7-2")
+                && m.text.contains("retire agent:h/s/dv-7 --pane-only")
                 && !m.text.contains("no task was moved"),
             "{}",
             m.text
@@ -1288,6 +1314,30 @@ mod tests {
         let mut young = sp.clone();
         young.set_answered_for_test(Some(Utc::now()));
         handoff_tree(&s, &young, &mut r, &Tree::Recorded, false).unwrap();
+    }
+
+    /// #801: a host that reports its scan time proves the tree gone as soon as a scan began after
+    /// the spawn landed, inside the first scan window; a scan from before cannot tell.
+    #[test]
+    fn a_reported_scan_time_closes_the_first_scan_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, _live, _gone, sp, mut s) = gone_tree(dir.path());
+        let mut young = sp.clone();
+        let landed = Utc::now() - chrono::Duration::seconds(30);
+        young.set_answered_for_test(Some(landed));
+        let mut r = handed(&s, &young);
+        let mut host = crate::spawn::tests::machine_host(0.0);
+        host.scanned_at = Some(landed - chrono::Duration::seconds(5));
+        s.hosts.insert("h".into(), host.clone());
+        handoff_tree(&s, &young, &mut r, &Tree::Recorded, false).unwrap();
+
+        host.scanned_at = Some(landed + chrono::Duration::seconds(5));
+        s.hosts.insert("h".into(), host);
+        let e = handoff_tree(&s, &young, &mut r, &Tree::Recorded, false).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("is gone, so nothing was requested"),
+            "{e:#}"
+        );
     }
 
     /// #779 I2/I3: `--worktree` takes only a live tree a fleet spawn of the repo made, that no
@@ -1568,6 +1618,32 @@ mod tests {
         sp.request.name = "dv-1.2".into();
         let e = to(&sp).unwrap_err().to_string();
         assert!(e.contains("herdr wants a lowercase letter first"), "{e}");
+        // A longer new prefix (#1036): the derived name is cut to 32, not refused.
+        sp.request.name = "s-directory-sort-new-options-and".into();
+        sp.request.profile = "sonnet".into();
+        let n = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "devin",
+            "",
+            "",
+            None,
+        )
+        .unwrap()
+        .name;
+        assert_eq!(n, "dv-directory-sort-new-options-an");
+        // Another long name cutting to the same value: its agent holds the cut name, so take -2.
+        let mut other = sp.request.clone();
+        other.name = n.clone();
+        other.agent = format!("agent:{}/{}/{n}", other.host, c.session);
+        let mut st = State::default();
+        st.spawns.insert("x".into(), spawn_of(other));
+        let n2 = handoff_request(&st, &c, dir.path(), &sp, "devin", "", "", None)
+            .unwrap()
+            .name;
+        assert_eq!(n2, "dv-directory-sort-new-options-2");
     }
 
     #[test]

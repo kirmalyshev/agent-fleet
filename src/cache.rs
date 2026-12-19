@@ -62,6 +62,8 @@ pub struct Entry {
     pub agent: String,
     pub path: PathBuf,
     pub bytes: u64,
+    /// False when some file or directory under `path` could not be read: `bytes` is a lower bound.
+    pub exact: bool,
 }
 
 /// The agent name part of `agent:<host>/<session>/<name>`; `None` for a malformed id or one
@@ -134,6 +136,17 @@ pub fn tree_owner(s: &State, dir_name: &str) -> Option<String> {
     claim.next().is_none().then(|| one.to_string())
 }
 
+/// Why `root` cannot be listed, when it exists but cannot be read: doctor says so instead of
+/// showing no `cache` finding, which would read as clean. A missing root is clean.
+pub fn unreadable(root: &Path) -> Option<String> {
+    match std::fs::read_dir(root) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Some(format!("could not read {}: {e}", root.display()))
+        }
+        _ => None,
+    }
+}
+
 fn direct_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(root)
         .into_iter()
@@ -151,6 +164,8 @@ fn direct_dirs(root: &Path) -> Vec<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Freed {
     pub bytes: u64,
+    /// False when `bytes` is a lower bound (part of the tree could not be sized).
+    pub exact: bool,
     pub unseen: Vec<u32>,
 }
 
@@ -188,6 +203,7 @@ pub(crate) async fn remove_unused_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some(Freed {
                 bytes: 0,
+                exact: true,
                 unseen: Vec::new(),
             }));
         }
@@ -211,14 +227,25 @@ pub(crate) async fn remove_unused_with(
     let Some(name) = dir.file_name().and_then(|n| n.to_str()).filter(|_| plain) else {
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
-    let bytes = crate::tmpdir::size(dir);
+    let (bytes, exact) = crate::tmpdir::size_known(dir);
     let first = probe(dir).await?;
     if !first.holders.is_empty() {
         return Ok(None);
     }
     // ponytail: a crash between the move and the removal leaves the dot-dir; nothing names it.
     let aside = dir.with_file_name(format!(".{name}.agent-fleet-removing"));
-    std::fs::rename(dir, &aside).map_err(|e| format!("move {} aside: {e}", dir.display()))?;
+    match std::fs::rename(dir, &aside) {
+        Ok(()) => {}
+        // A concurrent retire or doctor removed it between the stat and the move: done.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some(Freed {
+                bytes,
+                exact,
+                unseen: first.unseen,
+            }));
+        }
+        Err(e) => return Err(format!("move {} aside: {e}", dir.display())),
+    }
     let back = || {
         std::fs::rename(&aside, dir).map_err(|e| {
             format!(
@@ -235,7 +262,13 @@ pub(crate) async fn remove_unused_with(
             unseen.sort_unstable();
             unseen.dedup();
             std::fs::remove_dir_all(&aside)
-                .map(|()| Some(Freed { bytes, unseen }))
+                .map(|()| {
+                    Some(Freed {
+                        bytes,
+                        exact,
+                        unseen,
+                    })
+                })
                 .map_err(|e| format!("remove {}: {e}", aside.display()))
         }
         Ok(_) => back().map(|()| None),
@@ -365,11 +398,12 @@ pub fn entries_in(s: &State, host: &str, root: &Path) -> Vec<Entry> {
     owned_in(s, host, root)
         .into_iter()
         .map(|o| {
-            let bytes = crate::tmpdir::size(&o.path);
+            let (bytes, exact) = crate::tmpdir::size_known(&o.path);
             Entry {
                 agent: o.agent,
                 path: o.path,
                 bytes,
+                exact,
             }
         })
         .collect()
@@ -565,15 +599,16 @@ pub(crate) mod tests {
         std::fs::create_dir(&cache).unwrap();
         let file = cache.join("x");
         std::fs::write(&file, "x").unwrap();
-        // The reader leaves by itself; the removal check runs while its input file is open.
+        // The reader holds the file for the whole probe (the macOS probes queue behind a lock, #1074); the test kills it.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("sleep 2 < '{}'", file.display()))
+            .arg(format!("exec sleep 120 < '{}'", file.display()))
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(remove_unused(&cache).await, Ok(None), "{cache:?}");
         assert!(cache.exists(), "a busy cache is left alone");
+        child.kill().unwrap();
         child.wait().unwrap();
     }
 
@@ -643,6 +678,7 @@ pub(crate) mod tests {
         s.agents.insert(
             "agent:h/two/dv-1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -675,6 +711,7 @@ pub(crate) mod tests {
         s.agents.insert(
             id.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

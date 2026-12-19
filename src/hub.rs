@@ -29,6 +29,7 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::event::{self, ActorKind, Known, Reject};
+use crate::flow;
 use crate::state::{AskState, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
@@ -60,6 +61,8 @@ pub struct Hub {
     board_cache: BTreeMap<String, Bytes>,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
+    /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
+    flow_gate: StatsGate,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
 }
@@ -71,6 +74,8 @@ type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
 
 /// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
 /// answer is never older than one poll.
+/// How long a `/flow` answer is served again (the log fold behind it is not cheap).
+const FLOW_FRESH: Duration = Duration::from_secs(60);
 const STATS_FRESH: Duration = Duration::from_secs(25);
 
 /// The most pictures one ask carries, and the largest picture the hub keeps (#761).
@@ -317,6 +322,7 @@ impl Hub {
             board_cache: BTreeMap::new(),
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
         })
     }
@@ -506,6 +512,11 @@ impl Hub {
         // the fold uses: the sequencer refuses what the table does not list, and a first
         // sighting of a task another open task's issue already covers (#456).
         if let Some(why) = self.state.refuses_task_event(&e.clone().into_event()) {
+            return Err(Reject::Conflict(why));
+        }
+        // #742: a host's ring or rule-made retire ask for an agent that is down, or past the
+        // stretch it was decided for, is refused instead of logged and delivered.
+        if let Some(why) = self.state.refuses_stale_ring(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
         let raw_event = e.clone().into_event();
@@ -1219,6 +1230,13 @@ pub async fn serve(
         db.display(),
         shown.join(", ")
     );
+    // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    if let Err(e) = std::process::Command::new(&gh).arg("--version").output() {
+        eprintln!(
+            "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
+        );
+    }
     if let Some(f) = hub_file {
         std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
@@ -1355,6 +1373,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
         .route("/stats", get(get_stats))
+        .route("/flow", get(get_flow))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route(
@@ -1931,6 +1950,41 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     }
 }
 
+/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
+/// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
+async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
+    let gate = hub.lock().unwrap().flow_gate.clone();
+    // One fold at a time: callers that arrive while it runs wait here and take its answer.
+    let last = gate.lock_owned().await;
+    if let Some((at, _, v)) = &*last
+        && at.elapsed() < FLOW_FRESH
+    {
+        return Json((**v).clone()).into_response();
+    }
+    let r = tokio::task::spawn_blocking(move || {
+        let mut last = last;
+        let now = chrono::Utc::now();
+        let (db, state) = {
+            let h = hub.lock().unwrap();
+            (h.db.clone(), h.state.clone())
+        };
+        let min = flow::window_start_id(now);
+        let events = match db {
+            Some(db) => Store::open_readonly(&db)?.since_id(&min)?,
+            None => hub.lock().unwrap().store.since_id(&min)?,
+        };
+        let v = Arc::new(json!(flow::compute(&events, &state, now)));
+        *last = Some((Instant::now(), 0, v.clone()));
+        Ok::<_, anyhow::Error>(v)
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json((*v).clone()).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// The backlog after the cursor, then live events. Subscribing and reading the backlog happen
 /// under the hub lock, so nothing is missed or sent twice between the two.
 async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Response {
@@ -2452,6 +2506,37 @@ mod tests {
         }
     }
 
+    /// #254: an agent's own `wait` is a blocker on no task and no owner; nothing else goes
+    /// without a task.
+    #[test]
+    fn only_an_agents_ownerless_blocker_may_have_no_task() {
+        let blocker = |kind: ActorKind, owner: Option<&str>| {
+            let e = Envelope::new(
+                Actor {
+                    kind,
+                    id: "agent:h/s/a".into(),
+                },
+                "p",
+                Known::BlockerRaised(BlockerRaised {
+                    what: "the review".into(),
+                    owner: owner.map(Into::into),
+                    unblocks_when: None,
+                    pid: None,
+                    started: None,
+                    wake_at: None,
+                }),
+            );
+            serde_json::to_value(e).unwrap()
+        };
+        let mut h = hub();
+        h.submit(&blocker(ActorKind::Agent, None)).unwrap();
+        assert!(
+            h.submit(&blocker(ActorKind::Agent, Some("agent:h/s/b")))
+                .is_err()
+        );
+        assert!(h.submit(&blocker(ActorKind::Host, None)).is_err());
+    }
+
     #[tokio::test]
     async fn a_clients_at_head_claim_is_replaced_by_the_hubs_observation() {
         let dir = tempfile::tempdir().unwrap();
@@ -2512,6 +2597,93 @@ mod tests {
             }),
         );
         serde_json::to_value(e).unwrap()
+    }
+
+    /// #742: a host's IDLE ring or rule-made retire ask decided before `agent.down` folded is
+    /// refused at the hub; a re-upped incarnation that is idle is still rung.
+    #[test]
+    fn a_ring_for_an_agent_that_went_down_since_is_refused_and_a_reup_is_rung() {
+        let mut h = hub();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let at = |m: u32, e: Envelope<Known>| {
+            let mut v = serde_json::to_value(e).unwrap();
+            v["ts"] = json!(format!("2026-11-22T10:{m:02}:00Z"));
+            v
+        };
+        let up = |who: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: who.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+        };
+        let ring = |re: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::MsgSent(MsgSent {
+                    to: lead.into(),
+                    kind: "IDLE".into(),
+                    reference: a.into(),
+                    text: "a idle".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .re(re)
+        };
+        let retire = |re: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::RetireRequested(crate::event::RetireRequested {
+                    agent: a.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                    replace_lead: None,
+                }),
+            )
+            .re(re)
+        };
+        h.submit(&at(0, up(lead))).unwrap();
+        h.submit(&at(1, up(a))).unwrap();
+        let first = "2026-11-22T10:01:00+00:00";
+        h.submit(&at(
+            2,
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            ),
+        ))
+        .unwrap();
+        // decided for the first incarnation, written after its down folded
+        for e in [ring(first), retire(first)] {
+            let got = h.submit(&at(3, e));
+            assert!(matches!(&got, Err(Reject::Conflict(_))), "{got:?}");
+        }
+        h.submit(&at(4, up(a))).unwrap();
+        // still the first incarnation's ring: refused; the new one's: rung
+        let got = h.submit(&at(5, ring(first)));
+        assert!(matches!(&got, Err(Reject::Conflict(_))), "{got:?}");
+        let second = "2026-11-22T10:04:00+00:00";
+        h.submit(&at(5, ring(second))).unwrap();
+        h.submit(&at(6, retire(second))).unwrap();
     }
 
     /// #456: a tell to an agent the log never knew is refused at send time, and a second
@@ -2614,7 +2786,7 @@ mod tests {
             Known::AgentDown(event::AgentDown {
                 agent: agent.into(),
                 reason: None,
-                session: None,
+                session: Some("up1".into()),
             })
         };
         let me = "agent:a/s/me";
@@ -2628,6 +2800,55 @@ mod tests {
         ));
         let ok = post(&mut h, "host:a", ActorKind::Host, down("agent:a/s/x"));
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    /// #574: a scoped token's `agent.down` must name the session it ends; with one it folds.
+    #[test]
+    fn a_scoped_down_must_name_its_session() {
+        let mut h = hub();
+        let a = Scope::Host("a".into());
+        let post = |h: &mut Hub, body: Known| {
+            let actor = event::Actor {
+                kind: ActorKind::Host,
+                id: "host:a".into(),
+            };
+            let raw = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+            h.submit_as(&raw, &a)
+        };
+        let up = Envelope::new(
+            event::Actor {
+                kind: ActorKind::Host,
+                id: "host:a".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:a/s/x".into(),
+                host: "a".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        );
+        let up_id = h
+            .submit_as(&serde_json::to_value(up).unwrap(), &a)
+            .unwrap()
+            .id;
+        let down = |session: Option<String>| {
+            Known::AgentDown(event::AgentDown {
+                agent: "agent:a/s/x".into(),
+                reason: None,
+                session,
+            })
+        };
+        let got = post(&mut h, down(None));
+        assert!(
+            matches!(&got, Err(Reject::Forbidden(m)) if m.contains("names no session")),
+            "{got:?}"
+        );
+        assert!(h.state.agents.contains_key("agent:a/s/x"), "still up");
+        let got = post(&mut h, down(Some(up_id)));
+        assert!(got.is_ok(), "{got:?}");
+        assert!(!h.state.agents.contains_key("agent:a/s/x"), "folded");
     }
 
     #[test]
@@ -4087,6 +4308,7 @@ console.log("ok");
         h.state.agents.insert(
             "agent:h/s/up".into(),
             crate::state::Agent {
+                bg_job: false,
                 host: "h".into(),
                 kind: Some("claude".into()),
                 pane: Some("1".into()),
@@ -4113,6 +4335,7 @@ console.log("ok");
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: true,
+                scanned_at: None,
                 ts: now,
                 started: Some(now),
             },
@@ -4169,6 +4392,7 @@ console.log("ok");
                 what: "wait".into(),
                 owner: Some("agent:h/s/up".into()),
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "agent:h/s/up".into(),

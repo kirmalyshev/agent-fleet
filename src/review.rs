@@ -1,8 +1,8 @@
 //! An independent reviewer at READY (#369), for a worker that cannot run review subagents: a
 //! profile's `review = "<profile>"` makes its agent's `READY <owner/repo>#<pr> ... <sha>` spawn one
 //! reviewer of that profile for the PR at that sha. It borrows the worker's own worktree when
-//! that tree can hold the PR (#569), including through an initialized submodule checkout at the
-//! PR commit in it (#617), and otherwise gets a fresh worktree of the PR head (#616). The
+//! that tree can hold the PR (#569), and otherwise (a PR of another repository, a submodule's
+//! included, #756) gets a fresh worktree of the PR head (#616). The
 //! reviewer posts one PR comment ending
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), writes the durable `review.posted`, marks
 //! its task done and tells the worker's lead `DONE`; the lead still decides and merges. Once the
@@ -94,11 +94,16 @@ fn prior_attempts(s: &State, _worker: &str, slug: &str, pr: u64, sha: &str) -> u
         }
     }
     // Tasks do not prune when spawns do. A first attempt whose record is gone still occupies
-    // its deterministic task id, so the task titles count as attempts too.
+    // its deterministic task id, so the task titles count as attempts too. So does a task whose
+    // id carries the attempt's name and is finished, whatever its title: assigning a fresh
+    // attempt to that id would collide with it.
     let title = format!("review {slug}#{pr} at {short}");
     for (id, task) in &s.tasks {
-        if task.title == title {
-            prior = prior.max(number(id).unwrap_or(1));
+        match number(id) {
+            // An open one keeps the base name, so `due` sees its task and waits for it.
+            Some(n) if task.title == title || task.state().is_terminal() => prior = prior.max(n),
+            None if task.title == title => prior = prior.max(1),
+            _ => {}
         }
     }
     prior
@@ -396,11 +401,12 @@ pub fn due(
         else {
             continue;
         };
-        let Some(rv) = repo
+        let Some(rvs) = repo
             .cfg
             .profiles
             .get(&profile)
-            .and_then(|p| p.review.as_ref())
+            .map(|p| &p.review)
+            .filter(|r| !r.is_empty())
         else {
             continue;
         };
@@ -429,7 +435,7 @@ pub fn due(
             force_light: open.review_mismatches.iter().any(|s| same_sha(s, due_sha)),
         };
         out.push(
-            want(s, &facts, repos, rv, (&slug, pr, &ready.sha)).map_err(|mut e| {
+            pick(s, &facts, repos, rvs, (&slug, pr, &ready.sha)).map_err(|mut e| {
                 e.pr = Some((slug.clone(), pr));
                 e
             }),
@@ -455,8 +461,7 @@ pub fn due(
             .cfg
             .profiles
             .get(&sp.request.profile)
-            .and_then(|p| p.review.as_ref())
-            .is_none()
+            .is_none_or(|p| p.review.is_empty())
         {
             continue;
         }
@@ -487,9 +492,8 @@ pub(crate) struct Placement {
 }
 
 /// The host and tree a reviewer of `prof` gets. The reviewer borrows the author's tree on the
-/// author's host (#569) only when that tree can hold the PR: same repository, or a different
-/// repository whose initialized submodule checkout inside it the caller proved (#617), and no
-/// host pin. A pin elsewhere, or a PR of another repository without such a checkout, instead
+/// author's host (#569) only when that tree can hold the PR: the same repository, and no host
+/// pin; a submodule checkout inside it is never borrowed (#756). A pin elsewhere, or a PR of another repository, instead
 /// gives the reviewer its own fresh worktree on the pinned or author's host (#616). Claude Code
 /// asks "Is this a project you trust?" in a checkout it was never told to trust, and the fleet
 /// never answers (#487): a claude reviewer goes only where the target host's last `host.health`
@@ -504,7 +508,7 @@ pub(crate) fn reviewer_place(
     let pinned = pin.filter(|p| *p != worker_host);
     let host = pinned.unwrap_or(worker_host).to_string();
     // The light form is the universal fallback (#713): a tree that cannot be borrowed — a pin
-    // elsewhere, another repository without a proven submodule checkout, a missing tree or one
+    // elsewhere, a PR of another repository, a missing tree or one
     // at the wrong commit — never blocks the review; it moves it into the reviewer's own
     // detached worktree at the PR head.
     let fresh = pinned.is_some() || !borrowable_tree;
@@ -516,13 +520,17 @@ pub(crate) fn reviewer_place(
                 "the review profile is pinned to {host}, and {host} has not reported its repositories"
             ));
         };
-        if !report.repos.iter().any(|r| r == checkout_repo) {
+        if !report
+            .repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(checkout_repo))
+        {
             return Err(format!(
                 "the review profile is pinned to {host}, and {host} does not connect {checkout_repo}"
             ));
         }
     }
-    // Slugs compare exactly: the target host finds its checkout by the request's spelling.
+    // Slugs compare as GitHub's do; `want` spells the request as the target host does (#629).
     if untrusted(s, kind, &host, checkout_repo) {
         return Err(format!(
             "Claude Code would ask to trust {checkout_repo} on {host}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
@@ -531,165 +539,73 @@ pub(crate) fn reviewer_place(
     Ok(Placement { host, fresh })
 }
 
+/// A fresh reviewer's host under the machine-pressure limits an implementer's spawn is held to
+/// (#747): the placed host while it is under them (a pin that is over them refuses); else the author's
+/// host, then the least-loaded host that reports fresh stats and connects `repo`. A borrowed
+/// tree stays where it is, and so does a host with no stats (as in `choose_host`). `Err` when
+/// none is under the limits: the next tick asks again.
+fn relieve(
+    s: &State,
+    cfg: &FleetConfig,
+    place: Placement,
+    (kind, quota): (&str, &str),
+    (worker_host, repo, pinned): (&str, &str, bool),
+) -> Result<Placement, String> {
+    let over = crate::spawn::host_pressure(cfg, s, &place.host);
+    if !place.fresh || over.is_empty() {
+        return Ok(place);
+    }
+    // A pin is strict, as in `choose_host`: overload refuses, never reroutes.
+    if pinned {
+        return Err(format!(
+            "host {} (the review profile's pin) is over its spawn limits: {}",
+            place.host,
+            over.join("; ")
+        ));
+    }
+    let now = Utc::now();
+    let mut others: Vec<&String> = s
+        .hosts
+        .iter()
+        .filter(|(h, r)| {
+            **h != place.host
+                && now - r.ts <= crate::spawn::HOST_DOWN_AFTER
+                && r.machine.is_some()
+                && r.repos.iter().any(|x| x.eq_ignore_ascii_case(repo))
+        })
+        .map(|(h, _)| h)
+        .collect();
+    others.sort_by_key(|h| {
+        (
+            **h != worker_host,
+            (s.hosts[*h].load5_per_core().unwrap_or(f64::MAX) * 1000.0) as i64,
+        )
+    });
+    for h in others {
+        if crate::spawn::host_pressure(cfg, s, h).is_empty()
+            && crate::spawn::quota_gate(cfg, s, h, quota, now).is_none()
+            && !untrusted(s, kind, h, repo)
+        {
+            return Ok(Placement {
+                host: h.clone(),
+                fresh: true,
+            });
+        }
+    }
+    Err(format!(
+        "host {} is over its spawn limits ({}) and no other host that connects {repo} is under them",
+        place.host,
+        over.join("; ")
+    ))
+}
+
 /// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
-fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
+pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
     kind == "claude"
         && s.hosts
             .get(host)
             .and_then(|x| x.claude_untrusted.as_ref())
-            .is_some_and(|u| u.iter().any(|r| r == repo))
-}
-
-/// The checkout inside `tree` of the submodule whose repository is `slug`, when `tree` is a
-/// checkout of `parent`. Only an initialized gitlink checkout whose top level is that path and
-/// whose HEAD is `sha` counts: a nested repository the parent's index does not register as this
-/// submodule's gitlink would otherwise pass as the checkout, and a checkout at another commit
-/// would only block the review. Paths escaping the worker's tree are never borrowed; the
-/// canonical path is the one borrowed.
-pub(crate) fn submodule_checkout(
-    tree: &str,
-    parent: &str,
-    slug: &str,
-    sha: &str,
-) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args([
-            "-C",
-            tree,
-            "config",
-            "--file",
-            ".gitmodules",
-            "--get-regexp",
-            r"submodule\..*\.(path|url)",
-        ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let mut paths = BTreeMap::new();
-    let mut urls = BTreeMap::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some((key, value)) = line.split_once(' ') else {
-            continue;
-        };
-        let Some(name) = key.strip_prefix("submodule.") else {
-            continue;
-        };
-        if let Some(name) = name.strip_suffix(".path") {
-            paths.insert(name.to_string(), value.to_string());
-        } else if let Some(name) = name.strip_suffix(".url") {
-            urls.insert(name.to_string(), value.to_string());
-        }
-    }
-    let root = Path::new(tree);
-    let real_root = std::fs::canonicalize(root).ok()?;
-    for (name, rel) in paths {
-        let Some(url) = urls.get(&name) else {
-            continue;
-        };
-        if !crate::merge::github_slug(url, parent).is_some_and(|s| s.eq_ignore_ascii_case(slug)) {
-            continue;
-        }
-        // `git submodule init` copies this key into the tree's config. A directory at the path
-        // without it was never initialized as this submodule, however it got there.
-        let initialized = std::process::Command::new("git")
-            .args([
-                "-C",
-                tree,
-                "config",
-                "--local",
-                "--get",
-                &format!("submodule.{name}.url"),
-            ])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if !initialized {
-            continue;
-        }
-        let rel_path = Path::new(&rel);
-        if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            continue;
-        }
-        let candidate = root.join(rel_path);
-        let Ok(real) = std::fs::canonicalize(&candidate) else {
-            continue;
-        };
-        if real == real_root || !real.starts_with(&real_root) {
-            continue;
-        }
-        // The parent's index must register the path as a gitlink too: `.gitmodules` and a
-        // nested repository alone can be written around any submodule, so they prove nothing.
-        let gitlink = std::process::Command::new("git")
-            .args([
-                "-C",
-                tree,
-                "ls-files",
-                "-s",
-                "-z",
-                "--",
-                &format!(":(top,literal){rel}"),
-            ])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .is_ok_and(|out| {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout)
-                        .split_terminator('\0')
-                        .any(|l| {
-                            l.starts_with("160000 ")
-                                && l.split_once('\t').is_some_and(|(_, path)| path == rel)
-                        })
-            });
-        if !gitlink {
-            continue;
-        }
-        let real_at = real.to_string_lossy().into_owned();
-        let top = std::process::Command::new("git")
-            .args(["-C", &real_at, "rev-parse", "--show-toplevel"])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output();
-        if top.is_ok_and(|top| {
-            top.status.success()
-                && std::fs::canonicalize(String::from_utf8_lossy(&top.stdout).trim())
-                    .is_ok_and(|top| top == real)
-        }) {
-            let head = std::process::Command::new("git")
-                .args(["-C", &real_at, "rev-parse", "HEAD"])
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .output();
-            if head.is_ok_and(|head| {
-                head.status.success()
-                    && String::from_utf8_lossy(&head.stdout)
-                        .trim()
-                        .eq_ignore_ascii_case(sha)
-            }) {
-                return Some(real.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
+            .is_some_and(|u| u.iter().any(|r| r.eq_ignore_ascii_case(repo)))
 }
 
 /// `git rev-parse HEAD` of `tree` is the commit under review: the live spawn-time check the
@@ -728,7 +644,7 @@ Never commit, push, stash, reset or edit anything in this tree; leave `git statu
         )
     } else {
         format!(
-            "You work in {worker}'s own worktree (or the submodule checkout inside it when the PR is in a submodule's repository), which is theirs: they may still be working in it.
+            "You work in {worker}'s own worktree, which is theirs: they may still be working in it.
 
 Never check out, switch, commit, stash, reset or edit anything in this tree; leave `git status` as you found it."
         )
@@ -744,6 +660,166 @@ fn lead_of(s: &State, worker: &str, ready_lead: Option<String>) -> String {
         .unwrap_or_else(|| crate::event::COORDINATOR.into())
 }
 
+/// The reviewer for a READY (#564): the first of the author's profile's `review` candidates that
+/// is not the author's own profile and has a seat under its `cap`, quota and trust on its host
+/// (`want` checks trust and placement). The host is always the author's (#569) unless the
+/// candidate pins one, so there is no host fallback. Each skipped candidate goes into the spawn's
+/// `why`; when none can take it, the one `Skip` names every candidate and its reason, and the
+/// next tick asks again, so a READY of any age keeps retrying while the PR is open at that sha.
+fn pick(
+    s: &State,
+    w: &WorkerFacts,
+    repos: &BTreeMap<String, Repo>,
+    rvs: &[String],
+    target: (&str, u64, &str),
+) -> Result<Want, Skip> {
+    let (slug, pr, sha) = target;
+    let cfg = &repos[&w.repo].cfg;
+    let now = Utc::now();
+    let mut skipped = Vec::new();
+    let mut last: Option<Skip> = None;
+    let mut attempts = 0;
+    let mut trusted_out = 0;
+    for rv in rvs {
+        if *rv == w.profile {
+            skipped.push(format!("{rv} skipped: it is the author's profile"));
+            continue;
+        }
+        let prof = &cfg.profiles[rv];
+        let cap = prof.cap.filter(|c| {
+            crate::spawn::profile_load(s, rv, &w.repo).max(crate::spawn::profile_load(s, rv, slug))
+                >= *c as usize
+        });
+        if let Some(c) = cap {
+            skipped.push(format!("{rv} skipped: at cap {c}"));
+            continue;
+        }
+        let on = prof.host.as_deref().unwrap_or(&w.host);
+        if let Some(reason) =
+            crate::spawn::quota_gate(cfg, s, on, &crate::spawn::quota_kind(prof), now)
+        {
+            skipped.push(format!("{rv} skipped: {reason} on {on}"));
+            continue;
+        }
+        attempts += 1;
+        match want(s, w, repos, rv, target) {
+            Ok(mut ok) => {
+                if !skipped.is_empty() {
+                    ok.request.why = format!("{}; {}", ok.request.why, skipped.join("; "));
+                }
+                return Ok(ok);
+            }
+            Err(sk) => {
+                let reason = sk
+                    .why
+                    .split_once(" not started: ")
+                    .map_or(sk.why.as_str(), |x| x.1);
+                skipped.push(format!("{rv} skipped: {reason}"));
+                trusted_out += usize::from(sk.trust.is_some());
+                last = Some(sk);
+            }
+        }
+    }
+    // One real attempt, the rest never tried: its refusal stands as it was (and keeps the
+    // trust held cause, #585).
+    if attempts == 1 && rvs.len() == 1 {
+        return Err(last.expect("one attempt failed"));
+    }
+    let lead = lead_of(s, &w.id, w.lead.clone());
+    Err(Skip {
+        why: format!(
+            "reviewer for {slug}#{pr} at {} not started: {}",
+            &sha[..sha.len().min(8)],
+            skipped.join("; ")
+        ),
+        tell: Some(lead),
+        pr: None,
+        trust: last
+            .and_then(|l| l.trust)
+            .filter(|_| trusted_out == attempts),
+    })
+}
+
+/// The routing facts of a reviewer profile, as one repository's fleet.toml defines them.
+#[derive(Debug, Clone, Default)]
+pub struct RouteProfile {
+    pub kind: String,
+    pub prefix: String,
+    pub host: Option<String>,
+    pub review_ready: bool,
+}
+
+impl From<&crate::fleet_config::Profile> for RouteProfile {
+    fn from(p: &crate::fleet_config::Profile) -> Self {
+        Self {
+            kind: p.kind.clone(),
+            prefix: p.prefix.clone(),
+            host: p.host.clone(),
+            review_ready: p.review_ready,
+        }
+    }
+}
+
+/// Where a fresh reviewer's worktree goes and which repository's profile spawns it.
+#[derive(Debug, Clone)]
+pub struct Route {
+    /// The repository to spawn in, spelled as the executing host's checkout spells it.
+    pub repo: String,
+    pub profile: RouteProfile,
+}
+
+/// The one place that picks the reviewer's checkout and profile; `want` spawns what it says and
+/// `merge` predicts from it, so the two cannot diverge. A fresh reviewer's worktree is in the
+/// PR's repository when the writer has it loaded with the review profile (the spawn reads the
+/// profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository,
+/// fetching the PR there. `loaded(slug)` is that repository's slug as spelled by the writer's
+/// checkout, with the review profile its config defines; none when it is not connected or its
+/// config did not load. Slugs compare as GitHub's do. None: the worker's repository has no
+/// such profile.
+pub fn route<'a>(
+    s: &State,
+    (worker_host, worker_repo): (&str, &str),
+    pr_repo: &str,
+    loaded: impl Fn(&str) -> Option<(&'a str, RouteProfile)>,
+) -> Option<Route> {
+    let at = loaded(pr_repo);
+    let worker = || loaded(worker_repo);
+    let (mut repo, mut prof) = match at {
+        Some((k, p)) => (k.to_string(), p),
+        None => {
+            let (k, p) = worker()?;
+            (k.to_string(), p)
+        }
+    };
+    // The preference above is for the writing host's checkout. A pinned reviewer runs on its
+    // pin instead; when that host connects the worker's repository but not the PR's, the fresh
+    // worktree belongs in the repository it can actually open and fetches the pull ref there.
+    if let Some(pin) = prof.host.as_deref().filter(|p| *p != worker_host)
+        && !repo.eq_ignore_ascii_case(worker_repo)
+        && let Some(report) = s.hosts.get(pin)
+        && !report.repos.iter().any(|r| r.eq_ignore_ascii_case(&repo))
+        && report
+            .repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(worker_repo))
+    {
+        let (k, p) = worker()?;
+        (repo, prof) = (k.to_string(), p);
+    }
+    // The executing host finds its checkout by the request's exact spelling: use its own.
+    if let Some(own) = s
+        .hosts
+        .get(prof.host.as_deref().unwrap_or(worker_host))
+        .and_then(|h| h.repos.iter().find(|r| r.eq_ignore_ascii_case(&repo)))
+    {
+        repo = own.clone();
+    }
+    Some(Route {
+        repo,
+        profile: prof,
+    })
+}
+
 fn want(
     s: &State,
     w: &WorkerFacts,
@@ -753,52 +829,19 @@ fn want(
 ) -> Result<Want, Skip> {
     let worker = w.id.as_str();
     let repo = &repos[&w.repo];
-    // A different-repository PR can still borrow the worker's tree when the PR repository is an
-    // initialized submodule checkout inside it (#617). A host pin elsewhere cannot use that tree,
-    // so only an unpinned review looks for one.
-    let unpinned = repo
-        .cfg
-        .profiles
-        .get(rv)
-        .is_some_and(|p| p.host.as_deref().filter(|p| *p != w.host).is_none());
-    let borrowed = if unpinned
-        && !w.force_light
-        && !slug.eq_ignore_ascii_case(&w.repo)
-        && let Some((tree, _)) = &w.tree
-    {
-        submodule_checkout(tree, &w.repo, slug, sha)
-    } else {
-        None
-    };
-    // A fresh reviewer's worktree is in the PR's repository when this host has it with the
-    // review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there),
-    // else in the worker's, fetching the PR from its repository. Slugs compare as GitHub's do.
-    // A borrowed submodule checkout needs no fresh tree: the worker repository's config spawns it.
-    let at = if borrowed.is_some() {
-        None
-    } else {
+    // A PR of another repository never borrows a submodule checkout inside the worker's tree
+    // (#756): Claude never trusted that path, so the reviewer stopped at the folder-trust prompt.
+    // It gets a fresh worktree of the PR's own repository instead.
+    let Route {
+        repo: spawn_repo,
+        profile: prof,
+    } = route(s, (&w.host, &w.repo), slug, |k| {
         repos
             .iter()
-            .find(|(k, r)| k.eq_ignore_ascii_case(slug) && r.cfg.profiles.contains_key(rv))
-    };
-    let (mut spawn_repo, mut cfg) = match at {
-        Some((k, r)) => (k.clone(), &r.cfg),
-        None => (w.repo.clone(), &repo.cfg),
-    };
-    let mut prof = cfg.profiles[rv].clone();
-    // The preference above is for the writing host's checkout. A pinned reviewer runs on its
-    // pin instead; when that host connects the worker's repository but not the PR's, the fresh
-    // worktree belongs in the repository it can actually open and fetches the pull ref there.
-    if let Some(pin) = prof.host.as_deref().filter(|p| *p != w.host)
-        && spawn_repo != w.repo
-        && let Some(report) = s.hosts.get(pin)
-        && !report.repos.iter().any(|r| r == &spawn_repo)
-        && report.repos.iter().any(|r| r == &w.repo)
-    {
-        spawn_repo = w.repo.clone();
-        cfg = &repo.cfg;
-        prof = cfg.profiles[rv].clone();
-    }
+            .find(|(r, _)| r.eq_ignore_ascii_case(k))
+            .and_then(|(r, x)| Some((r.as_str(), x.cfg.profiles.get(rv)?.into())))
+    })
+    .expect("due() only wants a reviewer the worker repository's profile names");
     let sha8 = &sha[..sha.len().min(8)];
     let name = reviewer_name(s, &prof.prefix, worker, slug, pr, sha);
     if let Some(why) = name_problem(&name) {
@@ -820,13 +863,9 @@ fn want(
                 .as_ref()
                 .is_some_and(|(tree, _)| tree_at_head(tree, sha))
     } else {
-        borrowed.is_some()
+        false
     };
-    let opened_repo = if borrowed.is_some() {
-        slug
-    } else {
-        spawn_repo.as_str()
-    };
+    let opened_repo = spawn_repo.as_str();
     let place = reviewer_place(
         s,
         (&prof.kind, prof.host.as_deref()),
@@ -846,6 +885,16 @@ fn want(
         }
         sk
     })?;
+    let quota = crate::spawn::quota_kind(&repo.cfg.profiles[rv]);
+    let pinned = prof.host.is_some();
+    let place = relieve(
+        s,
+        &repo.cfg,
+        place,
+        (&prof.kind, &quota),
+        (&w.host, opened_repo, pinned),
+    )
+    .map_err(skip)?;
     let (tree, branch) = if place.fresh {
         (None, name.clone())
     } else {
@@ -853,7 +902,7 @@ fn want(
             .tree
             .clone()
             .ok_or_else(|| skip(format!("{worker} has no worktree of its own to review in")))?;
-        (Some(borrowed.unwrap_or(tree)), branch)
+        (Some(tree), branch)
     };
     let host = place.host;
     let remote = if !place.fresh || slug.eq_ignore_ascii_case(&spawn_repo) {
@@ -963,21 +1012,22 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     if cfg_dir.is_none() {
         let here = load_in(dir, machine).map(|(c, _)| c).ok();
         for (name, p) in cfg.profiles.iter_mut() {
-            let Some(rv) = p.review.clone() else {
-                continue;
-            };
-            if here.as_ref().is_some_and(|h| h.profiles.contains_key(&rv)) {
-                continue;
+            let (kept, missing): (Vec<_>, Vec<_>) = p
+                .review
+                .iter()
+                .cloned()
+                .partition(|rv| here.as_ref().is_some_and(|h| h.profiles.contains_key(rv)));
+            for rv in &missing {
+                note = Some(format!(
+                    "review profile {rv:?} of {name:?} is on {base} but not in the working tree of {}: no reviewer of it until it is pulled",
+                    dir.display()
+                ));
             }
-            p.review = None;
-            note = Some(format!(
-                "review profile {rv:?} of {name:?} is on {base} but not in the working tree of {}: no reviewer until it is pulled",
-                dir.display()
-            ));
+            p.review = kept;
         }
     }
     let brief = match (&cfg.review_brief, &cfg_dir) {
-        _ if cfg.profiles.values().all(|p| p.review.is_none()) => None,
+        _ if cfg.profiles.values().all(|p| p.review.is_empty()) => None,
         (None, _) => None,
         (Some(f), None) => {
             Some(show(f).ok_or_else(|| anyhow!("review_brief: git show {base}:.agent-fleet/{f}"))?)
@@ -1324,6 +1374,26 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placement_compares_slugs_case_insensitively() {
+        let mut s = State::default();
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["O/R"],
+            "claude_untrusted": ["O/R"], "ts": chrono::Utc::now(),
+        });
+        s.hosts
+            .insert("p".into(), serde_json::from_value(host).unwrap());
+        let e = reviewer_place(&s, ("claude", Some("p")), "w", "o/r", false)
+            .err()
+            .unwrap();
+        assert!(
+            e.contains("trust"),
+            "connected despite the spelling, but untrusted: {e}"
+        );
+        let ok = reviewer_place(&s, ("devin", Some("p")), "w", "o/r", false);
+        assert!(ok.is_ok());
+    }
+
     use super::*;
     use crate::event::{Actor, ActorKind, AgentState, AgentUp, Envelope, MsgSent, WorktreeState};
 
@@ -1896,7 +1966,7 @@ mod tests {
     /// `host` reports serving `repos`, Claude Code asking to trust `untrusted` of them.
     fn health(s: &mut State, host: &str, repos: &[&str], untrusted: &[&str]) {
         let d = serde_json::from_value(serde_json::json!({
-            "host": host, "disk_free": 1, "disk_total": 1, "agents": 0,
+            "host": host, "disk_free": 0, "disk_total": 0, "agents": 0,
             "repos": repos, "claude_untrusted": untrusted,
         }))
         .unwrap();
@@ -1953,6 +2023,160 @@ mod tests {
         assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
     }
 
+    const LIST: &str = "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = [\"cx\", \"devin\", \"sonnet\"]\n[profiles.cx]\nkind = \"codex\"\nprefix = \"cx-\"\ncap = 1\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n";
+
+    fn out_of_quota(s: &mut State, kind: &str) {
+        let now = Utc::now();
+        s.quotas.insert(
+            format!("h:{kind}"),
+            crate::state::Quota {
+                windows: Vec::new(),
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now),
+            },
+        );
+    }
+
+    /// #564: the candidates in order; one out of quota, and the author's own profile, are
+    /// skipped and the why line says so.
+    #[test]
+    fn a_candidate_out_of_quota_and_the_authors_profile_are_skipped_and_named() {
+        let mut s = worker("devin");
+        let r = repos(LIST, None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        assert_eq!(oks(&s, &r)[0].request.profile, "cx", "the first takes it");
+        out_of_quota(&mut s, "codex");
+        let got = oks(&s, &r);
+        assert_eq!(got[0].request.profile, "sonnet");
+        let why = &got[0].request.why;
+        assert!(
+            why.contains("cx skipped: codex quota exhausted on h"),
+            "{why}"
+        );
+        assert!(
+            why.contains("devin skipped: it is the author's profile"),
+            "{why}"
+        );
+        assert!(
+            made_parts(why).is_some(),
+            "the lifecycle still reads it: {why}"
+        );
+    }
+
+    /// #1077: an Unknown quota (a full reading taken before its reset passed) lets one probe
+    /// reviewer through; with it running, the next candidate takes the review.
+    #[test]
+    fn an_unknown_quota_lets_one_probe_reviewer_through() {
+        let mut s = worker("devin");
+        let r = repos(&LIST.replace("cap = 1\n", ""), None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        let now = Utc::now();
+        let reset = now - Duration::hours(2);
+        s.quotas.insert(
+            "h:codex".into(),
+            crate::state::Quota {
+                windows: vec![crate::event::QuotaWindow {
+                    name: "week".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(reset),
+                }],
+                plan: None,
+                exhausted: false,
+                read_at: now - Duration::days(4),
+                ts: now,
+                exhausted_since: None,
+            },
+        );
+        assert_eq!(oks(&s, &r)[0].request.profile, "cx", "the probe");
+        let mut req = oks(&s, &r).remove(0).request;
+        req.agent = "agent:h/s/probe".into();
+        s.spawns.insert(
+            "probe".into(),
+            crate::state::Spawn::requested(
+                req,
+                "a".into(),
+                "o/r".into(),
+                now - Duration::minutes(1),
+            ),
+        );
+        let got = oks(&s, &r);
+        assert_eq!(got[0].request.profile, "sonnet");
+        let why = &got[0].request.why;
+        assert!(
+            why.contains(
+                "cx skipped: codex quota reading predates its reset; one probe spawn is running"
+            ),
+            "{why}"
+        );
+    }
+
+    /// #564: none can take it: one BLOCKED naming every candidate, asked again each tick (the
+    /// READY's age does not matter), nothing spawned twice, and a freed candidate then spawns.
+    #[test]
+    fn with_every_candidate_blocked_the_lead_hears_once_and_the_next_tick_asks_again() {
+        let mut s = worker("devin");
+        let r = repos(LIST, None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        out_of_quota(&mut s, "codex");
+        out_of_quota(&mut s, "claude");
+        let blocked = |s: &State| {
+            let mut got = due(s, "h", "s", &r);
+            assert_eq!(got.len(), 1);
+            got.remove(0).unwrap_err()
+        };
+        let e = blocked(&s);
+        for part in ["cx skipped", "devin skipped", "sonnet skipped"] {
+            assert!(e.why.contains(part), "{}", e.why);
+        }
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+        assert_eq!(
+            blocked(&s).why,
+            e.why,
+            "the same words, so `serve` tells once"
+        );
+        // An hour on, still due.
+        for p in s.prs.values_mut() {
+            if let crate::pr_lifecycle::PrLifecycle::Open(o) = p
+                && let Some(r) = o.ready.as_mut()
+            {
+                r.at -= Duration::hours(2);
+            }
+        }
+        blocked(&s);
+        s.quotas.remove("h:claude");
+        assert_eq!(oks(&s, &r).len(), 1, "one reviewer, once");
+    }
+
+    /// #564: a candidate at its `cap` has no seat.
+    #[test]
+    fn a_candidate_at_its_cap_is_skipped() {
+        let mut s = worker("devin");
+        let r = repos(LIST, None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        // A pending request of the candidate's profile holds its one seat.
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "cx-1", "agent": "agent:h/s/cx-1", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "cx-1", "profile": "cx", "brief": "", "why": "t"
+        }))
+        .unwrap();
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/lead",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        let got = oks(&s, &r);
+        assert_eq!(got[0].request.profile, "sonnet", "{:?}", got[0].request.why);
+        assert!(
+            got[0].request.why.contains("cx skipped: at cap 1"),
+            "{}",
+            got[0].request.why
+        );
+    }
+
     /// A pinned host must be known to connect the checkout the spawn will ask it for; otherwise
     /// the request can only fail there, so the lead hears why instead (#616).
     #[test]
@@ -1973,6 +2197,64 @@ mod tests {
             .remove(0)
             .unwrap_err();
         assert!(e.why.contains("h2 has not reported"), "{e:?}");
+    }
+
+    /// #747: a fresh reviewer is held to the same machine-pressure limits as an implementer: an
+    /// overloaded host fails over to a host under them, and with none the lead hears why.
+    #[test]
+    fn a_fresh_reviewer_on_an_overloaded_host_fails_over() {
+        let load = |s: &mut State, h: &str, l: f64| {
+            health(s, h, &["o/r"], &[]);
+            s.hosts.get_mut(h).unwrap().machine = crate::spawn::tests::machine_host(l).machine;
+        };
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        load(&mut s, "h", 100.0);
+        load(&mut s, "h2", 0.1);
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.host, "h2");
+        load(&mut s, "h2", 100.0);
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
+        assert!(e.why.contains("over its spawn limits"), "{e:?}");
+        load(&mut s, "h", 0.1);
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.host, "h");
+    }
+
+    /// #747: a pinned reviewer never leaves its pin: over the limits it is skipped.
+    #[test]
+    fn a_pinned_reviewer_on_an_overloaded_host_is_skipped_not_rerouted() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        for (h, l) in [("h", 0.1), ("h2", 100.0)] {
+            health(&mut s, h, &["o/r"], &[]);
+            let m = crate::spawn::tests::machine_host(l);
+            let x = s.hosts.get_mut(h).unwrap();
+            (x.machine, x.disk_free, x.disk_total) = (m.machine, m.disk_free, m.disk_total);
+        }
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("pin) is over its spawn limits"), "{e:?}");
+    }
+
+    /// #747: a pin that names the author's own host is still a pin: no failover off it.
+    #[test]
+    fn a_reviewer_pinned_to_the_author_s_host_is_skipped_when_it_is_overloaded() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        for (h, l) in [("h", 100.0), ("h2", 0.1)] {
+            health(&mut s, h, &["o/r"], &[]);
+            let m = crate::spawn::tests::machine_host(l);
+            let x = s.hosts.get_mut(h).unwrap();
+            (x.machine, x.disk_free, x.disk_total) = (m.machine, m.disk_free, m.disk_total);
+        }
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("pin) is over its spawn limits"), "{e:?}");
     }
 
     /// A READY naming another repository's PR (a submodule's, say) cannot borrow the author's
@@ -2020,11 +2302,10 @@ mod tests {
         );
     }
 
-    /// #617: when the different-repository PR is already an initialized submodule checkout in
-    /// the worker's tree, the reviewer borrows that checkout instead of making a fresh tree. The
-    /// worker repository still spawns it, even when the submodule's repository is connected too.
+    /// #756: a PR in a submodule's repository never borrows the checkout inside the worker's
+    /// tree (Claude never trusted that path): the reviewer gets a fresh worktree.
     #[test]
-    fn a_ready_for_a_pr_in_a_worktree_submodule_uses_that_checkout() {
+    fn a_ready_for_a_pr_in_a_worktree_submodule_gets_a_fresh_reviewer() {
         let (_d, tree, sub, sha) = submodule_tree();
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
@@ -2045,9 +2326,8 @@ mod tests {
         );
 
         let w = due(&s, "h", "s", &rr).remove(0).unwrap();
-        assert_eq!(w.request.repo, "o/super", "the worker repository's config");
         assert_eq!(w.request.host, "h");
-        assert_eq!(
+        assert_ne!(
             w.request.worktree.as_deref(),
             Some(
                 std::fs::canonicalize(&sub)
@@ -2055,24 +2335,10 @@ mod tests {
                     .to_string_lossy()
                     .as_ref()
             ),
-            "the submodule checkout holding the PR commit"
+            "never the submodule checkout"
         );
-        assert_eq!(
-            w.request.branch, "dv-7",
-            "the author's branch, no fresh one"
-        );
-        assert!(
-            w.request.brief.contains("own worktree")
-                && !w.request.brief.contains("your own light review worktree"),
-            "{}",
-            w.request.brief
-        );
-
-        // The trust check is for the submodule repository the reviewer opens, not the parent
-        // repository whose fleet.toml spawns it.
-        health(&mut s, "h", &["o/super", "o/sub"], &["o/sub"]);
-        let e = due(&s, "h", "s", &rr).remove(0).unwrap_err();
-        assert!(e.why.contains("trust o/sub on h"), "{e:?}");
+        assert!(w.request.worktree.is_none(), "a fresh worktree of its own");
+        assert_ne!(w.request.branch, "dv-7", "not the author's branch");
     }
 
     /// A usable borrowed checkout is at the PR commit. At any other HEAD the reviewer falls
@@ -2129,113 +2395,6 @@ mod tests {
     /// The resolver never follows a submodule path out of the worker's tree, and even a nested
     /// repository inside the parent is no checkout until the parent's index registers its gitlink.
     #[test]
-    fn a_submodule_checkout_stays_inside_the_tree_and_is_its_own_repository() {
-        let d = tempfile::tempdir().unwrap();
-        let tree = d.path().join("tree");
-        let outside = d.path().join("outside");
-        for x in [&tree, &outside] {
-            std::fs::create_dir_all(x).unwrap();
-            sh(x, &["init", "-q", "-b", "main"]);
-        }
-        std::fs::create_dir_all(tree.join("src/plain")).unwrap();
-        sh(&tree.join("src/plain"), &["init", "-q", "-b", "main"]);
-        std::fs::write(
-            tree.join(".gitmodules"),
-            "[submodule \"root\"]\n\tpath = .\n\turl = https://github.com/o/sub.git\n[submodule \"out\"]\n\tpath = ../outside\n\turl = https://github.com/o/sub.git\n[submodule \"plain\"]\n\tpath = src/plain\n\turl = https://github.com/o/sub.git\n",
-        )
-        .unwrap();
-        for name in ["root", "out", "plain"] {
-            sh(
-                &tree,
-                &[
-                    "config",
-                    &format!("submodule.{name}.url"),
-                    "https://github.com/o/sub.git",
-                ],
-            );
-        }
-        // A gitlink below the path is not a gitlink at the path: without an exact index match
-        // this ordinary nested repository would masquerade as the submodule.
-        sh(
-            &tree,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000,0123456789012345678901234567890123456789,src/plain/nested",
-            ],
-        );
-        assert_eq!(
-            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
-            None
-        );
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, tree.join("link")).unwrap();
-            std::fs::write(
-                tree.join(".gitmodules"),
-                "[submodule \"link\"]\n\tpath = link\n\turl = https://github.com/o/sub.git\n",
-            )
-            .unwrap();
-            sh(
-                &tree,
-                &[
-                    "config",
-                    "submodule.link.url",
-                    "https://github.com/o/sub.git",
-                ],
-            );
-            sh(
-                &tree,
-                &[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    "160000,0123456789012345678901234567890123456789,link",
-                ],
-            );
-            assert_eq!(
-                submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
-                None,
-                "a symlink out of the worker's tree is not borrowed"
-            );
-        }
-    }
-
-    /// `.gitmodules` and a gitlink alone do not initialize the checkout: without the tree's own
-    /// `submodule.<name>.url` (`git submodule init` ran), the nested repository is not borrowed.
-    #[test]
-    fn a_submodule_checkout_never_initialized_is_not_borrowed() {
-        let d = tempfile::tempdir().unwrap();
-        let tree = d.path().join("tree");
-        let sub = tree.join("src/platform");
-        std::fs::create_dir_all(&sub).unwrap();
-        sh(&tree, &["init", "-q", "-b", "main"]);
-        sh(&sub, &["init", "-q", "-b", "main"]);
-        std::fs::write(
-            tree.join(".gitmodules"),
-            "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
-        )
-        .unwrap();
-        sh(
-            &tree,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000,0123456789012345678901234567890123456789,src/platform",
-            ],
-        );
-        assert_eq!(
-            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
-            None
-        );
-    }
-
-    /// A pinned cross-repository review falls back to the worker's repository when the pinned
-    /// host connects that but not the PR's: the worktree only needs somewhere to fetch the ref.
-    #[test]
     fn a_pinned_cross_repository_review_uses_a_repository_its_host_connects() {
         let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
         let mut s = worker("devin");
@@ -2260,6 +2419,30 @@ mod tests {
             "{}",
             w.request.brief
         );
+    }
+
+    /// #623: the reviewer's profile is the PR repository's when this host has it loaded, else the
+    /// worker's repository's. `merge` predicts from the same `route`; its test says the same.
+    #[test]
+    fn the_reviewer_profile_is_the_pr_repositorys_when_loaded_else_the_workers() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        let mut r = repos(TOML, None);
+        let w = oks(&s, &r).remove(0);
+        assert!(w.request.name.starts_with("s-"), "{}", w.request.name);
+        assert_eq!(w.request.repo, "o/r");
+        r.insert(
+            "other/repo".into(),
+            Repo {
+                cfg: FleetConfig::parse(&TOML.replace("prefix = \"s-\"", "prefix = \"p-\""))
+                    .unwrap(),
+                brief: None,
+                dir: std::path::PathBuf::new(),
+            },
+        );
+        let w = oks(&s, &r).remove(0);
+        assert!(w.request.name.starts_with("p-"), "{}", w.request.name);
+        assert_eq!(w.request.repo, "other/repo");
     }
 
     /// When this host connects the PR's own repository and that fleet.toml knows the reviewer,
@@ -2356,6 +2539,41 @@ mod tests {
             reviewer_name(&s, "s-", "agent:h/s/dv-7-2", "o/r", 12, SHA),
             "s-rv12-01234567-r2",
             "the PR and sha have one review attempt chain; a handoff must not reuse the first name"
+        );
+    }
+
+    #[test]
+    fn a_task_holding_the_attempts_id_counts_whatever_its_title() {
+        let mut s = State::default();
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            Known::TaskCreated(TaskCreated {
+                title: "Review O/R#12 at 01234567".into(),
+                url: None,
+            }),
+        );
+        e.task = Some("task:r/s-rv12-01234567".into());
+        s.apply(&e.into_event());
+        let mut done = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            Known::TaskState(crate::event::TaskStateChanged {
+                state: crate::event::TaskState::Completed,
+            }),
+        );
+        done.task = Some("task:r/s-rv12-01234567".into());
+        s.apply(&done.into_event());
+        assert_eq!(
+            reviewer_name(&s, "s-", "agent:h/s/dv-7", "o/r", 12, SHA),
+            "s-rv12-01234567-r2",
+            "a task with the first attempt's id, in another title form, is not free"
         );
     }
 
@@ -3035,7 +3253,7 @@ mod tests {
         let (repo, note) = load(&co, None).unwrap();
         assert_eq!(note, None);
         assert!(
-            repo.cfg.profiles["devin"].review.is_some(),
+            !repo.cfg.profiles["devin"].review.is_empty(),
             "the base branch's"
         );
         assert_eq!(repo.brief.as_deref(), Some("base @@SLUG@@"));
@@ -3048,7 +3266,7 @@ mod tests {
         sh(&co, &["remote", "remove", "origin"]);
         let (repo, note) = load(&co, None).unwrap();
         assert!(
-            repo.cfg.profiles["devin"].review.is_none(),
+            repo.cfg.profiles["devin"].review.is_empty(),
             "the working tree's"
         );
         assert!(note.is_some_and(|n| n.contains("working tree")));
@@ -3071,7 +3289,7 @@ mod tests {
         // The working tree predates the opus profile: the host's spawn could not start it.
         std::fs::write(co.join(".agent-fleet/fleet.toml"), TOML).unwrap();
         let (repo, note) = load(&co, None).unwrap();
-        assert!(repo.cfg.profiles["devin"].review.is_none());
+        assert!(repo.cfg.profiles["devin"].review.is_empty());
         let n = note.unwrap();
         assert!(n.contains("\"opus\"") && n.contains("pull"), "{n}");
     }

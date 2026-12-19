@@ -558,7 +558,7 @@ impl State {
     }
 
     /// `from` is `agent`'s recorded lead, or the coordinator when it has none.
-    pub(super) fn is_lead_of(&self, from: &str, agent: &str) -> bool {
+    pub(crate) fn is_lead_of(&self, from: &str, agent: &str) -> bool {
         let lead = self.roles.get(agent).and_then(|r| r.lead.as_deref());
         lead == Some(from) || (lead.is_none() && self.coordinator() == Some(from))
     }

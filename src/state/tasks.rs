@@ -438,6 +438,9 @@ pub struct Blocker {
     pub what: String,
     pub owner: Option<String>,
     pub unblocks_when: Option<String>,
+    /// When the hold ends (#183): the host tells the agent `WAKE` then; no `HELD` before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at: Option<DateTime<Utc>>,
     /// The process it waits on, on the raiser's host, and when that process started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -1095,6 +1098,7 @@ impl State {
                         what: d.what.clone(),
                         owner: d.owner.clone(),
                         unblocks_when: d.unblocks_when.clone(),
+                        wake_at: d.wake_at,
                         pid: d.pid,
                         started: d.started,
                         by: e.actor.id.clone(),
@@ -2403,6 +2407,7 @@ mod tests {
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
             }))
@@ -2565,6 +2570,7 @@ mod tests {
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
             }))

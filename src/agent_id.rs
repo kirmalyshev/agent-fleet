@@ -16,9 +16,27 @@ pub(crate) fn agent_prefix(host: &str, session: &str) -> String {
     format!("agent:{host}/{session}/")
 }
 
+/// Whether two ids name the same session and name, whatever their host part: the id a host's
+/// `spawn.result` names for the agent it ran may spell the host otherwise than the request (#883).
+pub(crate) fn same_slot(a: &str, b: &str) -> bool {
+    let rest = |id: &str| {
+        id.strip_prefix("agent:")?
+            .split_once('/')
+            .map(|(_, r)| r.to_string())
+    };
+    a == b || rest(a).is_some_and(|r| rest(b).is_some_and(|q| q == r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_slot_ignores_only_the_host_part() {
+        assert!(same_slot("agent:h/s/n", "agent:h2/s/n"));
+        assert!(!same_slot("agent:h/s/n", "agent:h/s2/n"));
+        assert!(!same_slot("agent:h/s/n", "agent:h/s/m"));
+    }
 
     #[test]
     fn short_is_the_last_path_part_of_every_id_shape() {
