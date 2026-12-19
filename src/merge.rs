@@ -35,10 +35,6 @@ pub struct Config {
     /// host runs a binary that knows the key: an older one refuses the whole table.
     #[serde(default)]
     pub up_to_date: bool,
-    /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
-    /// in place of the machine-wide keys. A repository's file refuses it.
-    #[serde(default)]
-    pub repos: BTreeMap<String, Config>,
 }
 
 /// The profiles' review routing in fleet.toml, parsed without validating the rest of the file:
@@ -95,14 +91,6 @@ fn review_config_of(src: &str) -> Result<ReviewConfig> {
 
 /// The `[merge]` table of a fleet.toml's text; the rest of the file is not this command's.
 pub fn config_of(src: &str) -> Result<Config> {
-    let c = file_merge(src)?;
-    if !c.repos.is_empty() {
-        bail!("[merge.repos] is read only from the machine fleet.toml");
-    }
-    Ok(c)
-}
-
-fn file_merge(src: &str) -> Result<Config> {
     #[derive(Deserialize)]
     struct File {
         #[serde(default)]
@@ -395,37 +383,14 @@ async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<Strin
     }
 }
 
-/// The `[merge]` of the machine's own fleet.toml in `dir` that `repo` merges by when it has no
-/// fleet.toml of its own on its base branch (#1051): its `[merge.repos."owner/repo"]` table
-/// (slug compared case-insensitively, #1062), else the machine-wide `[merge]` keys. Absent file
-/// or table: the default. A table is never merged into another.
-pub fn machine_config(dir: Option<&Path>, repo: &str) -> Result<Config> {
+/// The `[merge]` of the machine's own fleet.toml in `dir` (#1051): what a repository with no
+/// fleet.toml of its own on its base branch merges by. Absent file or table: the default.
+pub fn machine_config(dir: Option<&Path>) -> Result<Config> {
     let Some(file) = dir.map(|d| d.join("fleet.toml")).filter(|f| f.exists()) else {
         return Ok(Config::default());
     };
     let src = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-    machine_config_of(&src, repo).with_context(|| file.display().to_string())
-}
-
-fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
-    let mut c = file_merge(src)?;
-    let Some(k) = c
-        .repos
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case(repo))
-        .cloned()
-    else {
-        c.repos.clear();
-        return Ok(c);
-    };
-    let own = c.repos.remove(&k).unwrap_or_default();
-    if !own.repos.is_empty() {
-        bail!("[merge.repos.{k:?}] cannot hold [merge.repos]");
-    }
-    if let Some(g) = &own.gate {
-        crate::spawn::check_ready(g).map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
-    }
-    Ok(own)
+    config_of(&src).with_context(|| file.display().to_string())
 }
 
 /// fleet.toml's `[merge]` on the PR's base branch; `machine`'s when the file is not there. A
@@ -4162,46 +4127,16 @@ prefix = \"s-\"
     #[test]
     fn machine_config_reads_only_the_merge_table_and_an_absent_file_is_the_default() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(
-            machine_config(Some(d.path()), "o/r").unwrap(),
-            Config::default()
-        );
-        assert_eq!(machine_config(None, "o/r").unwrap(), Config::default());
+        assert_eq!(machine_config(Some(d.path())).unwrap(), Config::default());
+        assert_eq!(machine_config(None).unwrap(), Config::default());
         std::fs::write(
             d.path().join("fleet.toml"),
             "brief = \"b.md\"\n[merge]\ngate = \"g.sh\"\nhost = \"box\"\n",
         )
         .unwrap();
-        let c = machine_config(Some(d.path()), "o/r").unwrap();
+        let c = machine_config(Some(d.path())).unwrap();
         assert_eq!(c.gate.as_deref(), Some("g.sh"));
         assert_eq!(c.host.as_deref(), Some("box"));
-    }
-
-    #[test]
-    fn the_example_fleet_toml_with_its_merge_repos_lines_uncommented_parses() {
-        let ex = include_str!("../docs/fleet.example.toml").replace(
-            "# [merge.repos.\"owner/repo\"]\n# gate",
-            "[merge.repos.\"owner/repo\"]\ngate",
-        );
-        let c = crate::fleet_config::FleetConfig::parse(&ex).unwrap();
-        assert!(c.merge.repos.contains_key("owner/repo"));
-    }
-
-    #[test]
-    fn a_listed_repository_gets_its_own_machine_table_an_unlisted_one_the_machine_wide_keys() {
-        let src = "[merge]\nhost = \"box\"\n[merge.repos.\"Own/Repo\"]\ngate = \"g.sh\"\n";
-        let listed = machine_config_of(src, "own/repo").unwrap();
-        assert_eq!(listed.gate.as_deref(), Some("g.sh"));
-        // The listed table replaces the machine-wide keys; it does not inherit them.
-        assert_eq!(listed.host, None);
-        let other = machine_config_of(src, "own/other").unwrap();
-        assert_eq!((other.gate, other.host.as_deref()), (None, Some("box")));
-        assert!(machine_config_of("[merge.repos.\"o/r\"]\nbogus = 1\n", "o/r").is_err());
-        assert!(machine_config_of("[merge]\nrepos = 3\n", "o/r").is_err());
-        assert!(
-            config_of(src).is_err(),
-            "a repository file refuses [merge.repos]"
-        );
     }
 
     #[tokio::test]

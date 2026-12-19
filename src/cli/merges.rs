@@ -282,7 +282,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     };
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     let machine = spawn::machine_dir(&ctx.cli.instance);
-    let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
+    let machine_cfg = merge::machine_config(machine.as_deref())?;
     let cfg = merge::plan(&gh, &repo, pr, &machine_cfg).await?;
     let host = ctx.host_name();
     if let Some(there) = cfg.host.filter(|h| *h != host) {

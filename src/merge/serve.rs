@@ -271,7 +271,7 @@ pub fn serve(
                 .checkouts_now()
                 .ok()
                 .and_then(|mut c| c.remove(&r.repo));
-            let machine_merge = match machine_config(machine.as_deref(), &r.repo) {
+            let machine_merge = match machine_config(machine.as_deref()) {
                 Ok(c) => c,
                 Err(e) => return answer(&host, &id, false, format!("#{}: {e:#}", r.pr)).await,
             };
