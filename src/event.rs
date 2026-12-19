@@ -1479,8 +1479,7 @@ pub struct ProcessDetached {
 
 /// A worktree an agent made on `host` — often not its own host, over ssh — claimed as its own
 /// (#884). Only the agent it names writes it, and it names, never proves: retire lists the
-/// claimed trees in its answer and removes nothing on a claim. Readers only until every host
-/// runs this; no writer sends it yet.
+/// claimed trees in its answer and removes nothing on a claim. `agent-fleet claim-tree` writes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TreeClaim {

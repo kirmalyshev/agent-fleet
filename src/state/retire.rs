@@ -155,11 +155,13 @@ impl State {
     }
 
     /// The `<host>:<path>` of each tree `agent` claimed on a host other than `host` (#884).
-    pub fn claimed_elsewhere(&self, agent: &str, host: &str) -> Vec<String> {
+    pub fn claimed_elsewhere(&self, agent: &str, host: &str, now: DateTime<Utc>) -> Vec<String> {
         let here = format!("{host}:");
         self.tree_claims
             .iter()
-            .filter(|(k, c)| c.agent == agent && !k.starts_with(&here))
+            .filter(|(k, c)| {
+                c.agent == agent && !k.starts_with(&here) && now - c.since <= TREE_CLAIM_KEPT
+            })
             .map(|(k, _)| k.clone())
             .collect()
     }

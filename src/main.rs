@@ -629,6 +629,22 @@ async fn main() -> Result<()> {
                 detail.map(|d| format!(": {d}")).unwrap_or_default()
             );
         }
+        Cmd::ClaimTree { host, tree } => {
+            let me = ctx.me().await?;
+            if me.kind != event::ActorKind::Agent {
+                bail!("only an agent claims a tree, for itself");
+            }
+            if !tree.starts_with('/') {
+                bail!("{tree}: the tree must be an absolute path on {host}");
+            }
+            let body = Known::TreeClaim(event::TreeClaim {
+                agent: me.id.clone(),
+                host: host.clone(),
+                tree: tree.clone(),
+            });
+            ctx.write(Envelope::new(me, &ctx.cli.project, body)).await?;
+            println!("claimed {host}:{tree}");
+        }
         Cmd::Rename { agent, new_name } => {
             if let Some(why) = spawn::name_problem(new_name) {
                 bail!(why);

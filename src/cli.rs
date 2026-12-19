@@ -495,6 +495,14 @@ pub(crate) enum Cmd {
         /// The agent's name.
         name: String,
     },
+    /// Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its
+    /// answer, and removes nothing on the claim. Only an agent may claim, for itself.
+    ClaimTree {
+        /// The host the tree is on.
+        host: String,
+        /// The tree's absolute path on that host.
+        tree: String,
+    },
     /// Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the
     /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
     /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
