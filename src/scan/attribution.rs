@@ -823,6 +823,10 @@ mod tests {
             "start differs"
         );
         assert!(!ok(&Procs(HashMap::new()), None), "leader dead");
+        let mut z = reparented(30, now);
+        z.started = Some(now);
+        z.zombie = true;
+        assert!(!ok(&Procs(HashMap::from([(30, z)])), None), "zombie leader");
     }
 
     use super::*;

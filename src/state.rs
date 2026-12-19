@@ -4021,6 +4021,73 @@ mod tests {
         assert!(!s.detached["h:10"].confirmed);
     }
 
+    /// #483, the wire rule: the old shape (no `confirmed`) reads and writes back unchanged.
+    #[test]
+    fn a_detached_record_without_confirmed_round_trips_unchanged() {
+        let event = serde_json::json!({"host":"h","pid":10,"agent":"agent:h/s/a",
+            "started":"2026-12-19T00:00:00Z"});
+        let e: crate::event::ProcessDetached = serde_json::from_value(event.clone()).unwrap();
+        assert!(!e.confirmed);
+        assert_eq!(serde_json::to_value(&e).unwrap(), event);
+        let snap = serde_json::json!({"host":"h","pid":10,"agent":"agent:h/s/a",
+            "started":"2026-12-19T00:00:00Z","since":"2026-12-19T00:00:01Z"});
+        let d: Detached = serde_json::from_value(snap.clone()).unwrap();
+        assert!(!d.confirmed);
+        let mut back = serde_json::to_value(&d).unwrap();
+        back.as_object_mut().unwrap().remove("confirmed");
+        assert_eq!(back, snap);
+    }
+
+    /// #483: a confirm from another host's id, naming another agent, or older than the record
+    /// is ignored.
+    #[test]
+    fn a_detached_confirm_from_the_wrong_source_is_ignored() {
+        use crate::event::ProcessDetached;
+        let a = "agent:h/s/a";
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        let confirm = |actor: &str, agent: &str, ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::ProcessDetached(ProcessDetached {
+                    host: "h".into(),
+                    pid: 10,
+                    agent: agent.into(),
+                    cmd: None,
+                    started: Some(t0),
+                    sid: None,
+                    confirmed: true,
+                }),
+            );
+            e.actor.id = actor.into();
+            let mut e = e.into_event();
+            e.ts = ts;
+            e
+        };
+        let mut s = State::default();
+        let mut rec = ev(
+            ActorKind::Agent,
+            Known::ProcessDetached(ProcessDetached {
+                host: "h".into(),
+                pid: 10,
+                agent: a.into(),
+                cmd: None,
+                started: Some(t0),
+                sid: None,
+                confirmed: false,
+            }),
+        )
+        .into_event();
+        rec.ts = t0 + chrono::Duration::minutes(10);
+        s.apply(&rec);
+        let since = rec.ts;
+        s.apply(&confirm("host:other", a, since));
+        s.apply(&confirm("host:h", "agent:h/s/b", since));
+        s.apply(&confirm("host:h", a, since - chrono::Duration::minutes(1)));
+        assert!(!s.detached["h:10"].confirmed);
+        s.apply(&confirm("host:h", a, since));
+        assert!(s.detached["h:10"].confirmed);
+    }
+
     /// A `proc.detached` event older than the record it would touch is refused: a spool's
     /// late replay must not clear a reused pid's record, nor an old set resurrect one.
     #[test]
