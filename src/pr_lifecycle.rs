@@ -68,10 +68,19 @@ pub struct OpenPr {
     /// and was re-asked in the light form (#713): the retry is once per sha, and forced light.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_mismatches: Vec<String>,
+    /// Review rounds of this PR: one per READY that started a review attempt (a new sha, or a
+    /// new attempt after the last one ended). A reader asks after the third (#454); the
+    /// reducer only counts. Zero on a state written before the field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rounds: u32,
     #[serde(default)]
     pub verdict: VerdictState,
     #[serde(default)]
     pub merge: MergeState,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// A worker's durable READY fact as it folded. `implementer_candidate` is the fold's judgment
@@ -610,6 +619,7 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
             };
             if reopen {
                 remember_review(open);
+                open.rounds += 1;
                 open.review_posts.retain(|post| post.at >= evidence.at);
                 open.review = ReviewState::Due {
                     sha,
@@ -1448,6 +1458,40 @@ mod tests {
         s = apply(s, verdict(SHA, Ready, 6, None));
         s = apply(s, verdict(OTHER, Ready, 7, None));
         assert_eq!(kept(&s), (OTHER.to_string(), false));
+    }
+
+    /// #454: a new sha's READY is a new round; the same sha again is not; a stale CHANGES
+    /// (another sha, not the live head) leaves a kept READY and the count alone.
+    #[test]
+    fn rounds_count_review_attempts_and_a_stale_changes_changes_nothing() {
+        use crate::event::Verdict::{Changes, Ready};
+        let rounds = |s: &PrLifecycle| match s {
+            PrLifecycle::Open(o) => o.rounds,
+            PrLifecycle::Ended(_) => panic!("open"),
+        };
+        let mut s = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &ready("agent:h/s/dv", SHA, 1, true),
+        );
+        assert_eq!(rounds(&s), 1);
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 2, true));
+        assert_eq!(rounds(&s), 1, "the same sha in review is no new round");
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", OTHER, 3, true));
+        assert_eq!(rounds(&s), 2);
+        let verdict = |sha: &str, v, seconds, head| PrEvent::Verdict {
+            sha: sha.into(),
+            verdict: v,
+            by: "agent:h/s/lead".into(),
+            refused: None,
+            at: at(seconds),
+            at_head: head,
+        };
+        s = next("o/r#7", &s, &verdict(OTHER, Ready, 4, Some(true)));
+        let kept = s.clone();
+        for head in [Some(false), None] {
+            assert_eq!(next("o/r#7", &kept, &verdict(SHA, Changes, 5, head)), kept);
+        }
     }
 
     /// What the hub saw is not the live head moves no verdict at another sha, and another

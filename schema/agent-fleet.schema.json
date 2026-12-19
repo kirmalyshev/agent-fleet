@@ -6278,6 +6278,12 @@
               },
               "type": "array"
             },
+            "rounds": {
+              "description": "Review rounds of this PR: one per READY that started a review attempt (a new sha, or a\nnew attempt after the last one ended). A reader asks after the third (#454); the\nreducer only counts. Zero on a state written before the field.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "verdict": {
               "$ref": "#/$defs/VerdictState",
               "default": "none"
