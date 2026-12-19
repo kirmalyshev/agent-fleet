@@ -2138,8 +2138,11 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
     // Every hook this host spawns (ready, retire, the merge gate) inherits this PATH, so one place
     // covers them all (#353). Runs before any task is spawned below.
     let mut path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(login) = login_shell_path().await {
-        path = with_missing_dirs(&path, &login);
+    // The login shell's dirs go first: a system node must not shadow the user's (#142).
+    if let Some(shell) = std::env::var_os("SHELL")
+        && let Some(login) = login_shell_path(&shell).await
+    {
+        path = with_missing_dirs(&login, &path);
     }
     let path = path_with_system_dirs(&path);
     // SAFETY: called once at the top of the host run, before the sync, scan and spawn tasks start,
@@ -2174,8 +2177,10 @@ const SYSTEM_DIRS: [&str; 5] = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin
 /// The PATH a login shell of this user sets (`$SHELL -lc`), so a host started from a bare
 /// supervisor (a systemd unit) still finds the user's tools (#142). None: no shell, no answer
 /// in 10 s, or no output; the host then keeps the PATH it has.
-async fn login_shell_path() -> Option<std::ffi::OsString> {
-    let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty())?;
+async fn login_shell_path(shell: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    if shell.is_empty() {
+        return None;
+    }
     let mut cmd = tokio::process::Command::new(shell);
     // The last line, so a profile that prints a banner does not end up in the PATH.
     cmd.args(["-lc", "printf '\\n%s' \"$PATH\""])
@@ -2192,6 +2197,7 @@ async fn login_shell_path() -> Option<std::ffi::OsString> {
 }
 
 /// `path` with each dir of `extra` it lacks appended; existing entries keep their order.
+/// Called as `with_missing_dirs(login, host)`: login dirs first, then the host's own.
 fn with_missing_dirs(path: &std::ffi::OsStr, extra: &std::ffi::OsStr) -> std::ffi::OsString {
     let mut dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
     for d in std::env::split_paths(extra) {
@@ -2437,10 +2443,10 @@ pub(crate) mod tests {
     #[test]
     fn login_dirs_are_appended_once_after_the_hosts_own() {
         let got = with_missing_dirs(
-            std::ffi::OsStr::new("/usr/bin:/a"),
-            std::ffi::OsStr::new("/home/u/.local/bin:/a::/usr/bin"),
+            std::ffi::OsStr::new("/home/u/.local/bin:/usr/bin"),
+            std::ffi::OsStr::new("/usr/bin:/a::/home/u/.local/bin"),
         );
-        assert_eq!(got, std::ffi::OsStr::new("/usr/bin:/a:/home/u/.local/bin"));
+        assert_eq!(got, std::ffi::OsStr::new("/home/u/.local/bin:/usr/bin:/a"));
     }
 
     #[tokio::test]
@@ -2448,10 +2454,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sh = dir.path().join("fakesh");
         crate::write_script(&sh, "#!/bin/sh\necho banner\nprintf '\\n/x/bin:/y/bin'\n");
-        // SAFETY: only this test sets SHELL.
-        unsafe { std::env::set_var("SHELL", &sh) };
         assert_eq!(
-            login_shell_path().await,
+            login_shell_path(sh.as_os_str()).await,
             Some(std::ffi::OsString::from("/x/bin:/y/bin"))
         );
     }
