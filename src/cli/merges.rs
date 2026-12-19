@@ -149,7 +149,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
     let me = ctx.pane_pinned_me().await?;
-    ctx.write(Envelope::new(
+    ctx.write_unspooled(&Envelope::new(
         me.clone(),
         &ctx.cli.project,
         Known::ReviewVerdict(event::ReviewVerdict {
@@ -161,7 +161,8 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
         }),
     ))
     .await?;
-    // The fold judges the writer, so a verdict is only a verdict when the fold keeps
+    // Written unspooled (#871): the fold has it before the read below. The fold judges the
+    // writer, so a verdict is only a verdict when the fold keeps
     // it — a refused one's comment is never posted, and a kept refused record names
     // its reason.
     let key = state::State::verdict_key(&repo, pr);
