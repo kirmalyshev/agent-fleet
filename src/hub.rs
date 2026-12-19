@@ -2739,14 +2739,25 @@ mod tests {
         let app = router(hub(), "tok".into());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let huge = format!("\"{}\"", "x".repeat(3 * 1024 * 1024));
-        let res = reqwest::Client::new()
-            .post(format!("{base}/events"))
-            .bearer_auth("tok")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(huge)
-            .send()
-            .await
-            .unwrap();
+        // The hub refuses on Content-Length without reading the body, so a client still writing
+        // can see the connection reset before it reads the 413 (#828). That is the hub's
+        // behaviour, not the shape under test: retry until an answer arrives.
+        let http = reqwest::Client::new();
+        let mut sent = None;
+        for _ in 0..20 {
+            let attempt = http
+                .post(format!("{base}/events"))
+                .bearer_auth("tok")
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(huge.clone())
+                .send()
+                .await;
+            if let Ok(res) = attempt {
+                sent = Some(res);
+                break;
+            }
+        }
+        let res = sent.expect("no answer from the hub in 20 tries");
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body: Value = res.json().await.unwrap();
         assert!(
