@@ -387,6 +387,7 @@ fn parse_ps_time(s: &str) -> Option<u64> {
 
 /// `/proc/<pid>/stat` → (ppid, utime + stime + cutime + cstime ticks, rss pages,
 /// starttime ticks since boot, pgrp).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux reads /proc; tests parse it everywhere
 pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32, u32)> {
     // The command name may hold spaces and parens; the fields after the last `)` do not.
     let f: Vec<&str> = s[s.rfind(')')? + 1..].split_whitespace().collect();
