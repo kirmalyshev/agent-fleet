@@ -1315,6 +1315,22 @@ fn hung_pids_of(s: &State, id: &str, now: DateTime<Utc>) -> bool {
         .any(|h| h.agent.as_deref() == Some(id) && h.checked.is_some_and(|c| now - c <= HUNG_FRESH))
 }
 
+/// The `n` agents holding the most resident memory on `host`, largest first: `id 4.2 GB, ...`.
+fn top_holders(s: &State, host: &str, n: usize) -> String {
+    let mut v: Vec<(&String, u64)> = s
+        .agents
+        .iter()
+        .filter(|(_, a)| a.host == host)
+        .filter_map(|(id, a)| Some((id, a.usage.as_ref()?.rss_kb?)))
+        .collect();
+    v.sort_by_key(|(_, kb)| std::cmp::Reverse(*kb));
+    v.iter()
+        .take(n)
+        .map(|(id, kb)| format!("{id} {:.1} GB", *kb as f64 / (1024.0 * 1024.0)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     findings_with(s, now, HeavyLimits::default())
 }
@@ -1451,10 +1467,12 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "heavy",
                 id,
                 format!(
-                    "{:.1} GB, {}% CPU over {} processes",
+                    "{:.1} GB, {}% CPU over {} processes; top holders on {}: {}",
                     rss as f64 / (1024.0 * 1024.0),
                     cpu,
-                    u.procs.unwrap_or(0)
+                    u.procs.unwrap_or(0),
+                    a.host,
+                    top_holders(s, &a.host, 3)
                 ),
             ));
         }
@@ -3392,6 +3410,7 @@ mod tests {
                 .any(|f| f.kind == "heavy" && f.subject == "agent:h/s/busy")
         };
         assert!(heavy(HeavyLimits::default()));
+
         assert!(!heavy(HeavyLimits {
             rss_kb: 6 * 1024 * 1024,
             cpu_pct: 300
@@ -3400,6 +3419,34 @@ mod tests {
             rss_kb: 6 * 1024 * 1024,
             cpu_pct: 250
         }));
+    }
+
+    #[test]
+    fn a_heavy_finding_names_the_hosts_top_three_holders() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/busy".into(),
+            agent(AgentState::Working, now, "/w/b", 250, 5 * 1024 * 1024),
+        );
+        for (id, gb) in [("a", 3u64), ("b", 1), ("c", 2), ("d", 1)] {
+            let mut x = agent(AgentState::Working, now, "/w/x", 0, gb * 1024 * 1024);
+            x.host = "h".into();
+            s.agents.insert(format!("agent:h/s/{id}"), x);
+        }
+        s.agents.get_mut("agent:h/s/busy").unwrap().host = "h".into();
+        let f = findings_with(&s, now, HeavyLimits::default());
+        let d = &f
+            .iter()
+            .find(|f| f.kind == "heavy" && f.subject == "agent:h/s/busy")
+            .unwrap()
+            .detail;
+        assert!(
+            d.ends_with(
+                "top holders on h: agent:h/s/busy 5.0 GB, agent:h/s/a 3.0 GB, agent:h/s/c 2.0 GB"
+            ),
+            "{d}"
+        );
     }
 
     #[test]
