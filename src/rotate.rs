@@ -3996,6 +3996,7 @@ mod tests {
                 mins,
                 "host:h",
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: c.into(),
                     state: st,
                     session: None,

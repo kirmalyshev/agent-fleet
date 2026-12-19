@@ -212,7 +212,7 @@ pub fn ps_in(
     roots: &[DetachedRoot],
 ) -> String {
     let mut out = format!(
-        "{:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
+        "{:<44} {:<13} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
         "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
     );
     for (id, a) in &s.agents {
@@ -226,8 +226,12 @@ pub fn ps_in(
         let role = s.roles.get(id);
         let _ = writeln!(
             out,
-            "{id:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
-            state_name(a.state),
+            "{id:<44} {:<13} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
+            if a.state == crate::event::AgentState::Done && s.bg_jobs.contains(id) {
+                "done (bg job)".to_string()
+            } else {
+                state_name(a.state)
+            },
             s.episodes
                 .get(id)
                 .map(|st| st.cause.kind().name())

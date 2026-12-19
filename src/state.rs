@@ -48,6 +48,9 @@ pub struct State {
     #[serde(flatten)]
     #[schemars(with = "crate::presence::Wire")]
     pub agents: Agents,
+    /// Agents whose last `agent.state` said a background shell runs (#853). Shown beside `done`.
+    #[serde(default)]
+    pub bg_jobs: BTreeSet<String>,
     /// The cwd an agent's own host first reported for its pane (`agent.usage`), by agent id; fixed
     /// until `agent.down`, so a later `cd` does not move it. The root of an agent nobody spawned.
     #[serde(default)]
@@ -1789,6 +1792,15 @@ impl State {
             // Only the session it names, when it names one (#455).
             Known::AgentState(d) => {
                 self.agent_state(&d.agent, d.session.as_deref(), d.state, ts);
+                // Every state event restates it; an older session's refused one does not.
+                let current = self.agents.get(&d.agent).is_some_and(|a| {
+                    a.state == d.state && d.session.as_deref().is_none_or(|s| s == a.session)
+                });
+                if current && d.bg_job == Some(true) {
+                    self.bg_jobs.insert(d.agent.clone());
+                } else if current {
+                    self.bg_jobs.remove(&d.agent);
+                }
             }
             // A heartbeat of the current session only: an older session's is refused (#455).
             Known::AgentSeen(d) => {
@@ -1820,6 +1832,7 @@ impl State {
                 if let Some(pane) = closed_pane {
                     self.close_handed_off(&d.agent, &pane);
                 }
+                self.bg_jobs.remove(&d.agent);
                 self.waiting.remove(&d.agent);
                 self.idle.remove(&d.agent);
                 self.reports.remove(&d.agent);
@@ -3444,6 +3457,46 @@ mod tests {
     }
 
     #[test]
+    fn a_done_agent_with_a_background_shell_shows_it_in_ps_and_an_old_snapshot_loads() {
+        let host = |state, bg_job| {
+            ev(
+                ActorKind::Host,
+                Known::AgentState(AgentStateChanged {
+                    bg_job,
+                    agent: "agent:h/s/a".into(),
+                    state,
+                    session: None,
+                }),
+            )
+            .into_event()
+        };
+        let row = |s: &State| {
+            crate::ui::ps(s, Utc::now(), &Default::default())
+                .lines()
+                .find(|l| l.starts_with("agent:h/s/a"))
+                .unwrap()
+                .to_string()
+        };
+        let mut s = State::default();
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Working)).into_event());
+        s.apply(&host(AgentState::Done, Some(true)));
+        assert!(row(&s).contains("done (bg job)"));
+        s.apply(&host(AgentState::Done, None));
+        assert!(!row(&s).contains("bg job"));
+        s.apply(&host(AgentState::Done, Some(true)));
+        s.apply(&host(AgentState::Working, None));
+        assert!(s.bg_jobs.is_empty());
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("bg_jobs");
+        assert!(
+            serde_json::from_value::<State>(old)
+                .unwrap()
+                .bg_jobs
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn finished_is_set_by_done_and_cleared_by_new_work() {
         // `doctor::stalled` reads it.
         let at = |secs: i64, body: Known| {
@@ -3455,6 +3508,7 @@ mod tests {
             at(
                 secs,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state,
                     session: None,
@@ -3703,6 +3757,7 @@ mod tests {
         let busy = ev(
             ActorKind::Host,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.clone(),
                 state: AgentState::Working,
                 session: None,
@@ -3858,6 +3913,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: a.clone(),
                     state: AgentState::Working,
                     session: session.map(str::to_string),
@@ -4631,6 +4687,7 @@ mod tests {
         };
         let state = |st| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: st,
                 session: None,
@@ -4726,6 +4783,7 @@ mod tests {
         };
         let state = |st| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: st,
                 session: None,
@@ -4826,6 +4884,7 @@ mod tests {
         };
         let st = |state| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state,
                 session: None,
@@ -4887,6 +4946,7 @@ mod tests {
         };
         let st = |state| {
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state,
                 session: None,
@@ -5573,6 +5633,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: a,
                     state: AgentState::Working,
                     session: None,

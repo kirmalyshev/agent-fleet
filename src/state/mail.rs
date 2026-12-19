@@ -1199,6 +1199,7 @@ mod tests {
             "w",
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: None,

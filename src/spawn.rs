@@ -8995,6 +8995,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent,
                 state: AgentState::Working,
                 session: None,

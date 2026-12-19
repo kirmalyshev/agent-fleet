@@ -1004,6 +1004,7 @@ impl Host {
         }
         let logged = self
             .publish(self.presence(Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 session: Some(l.session.clone()),
                 agent: l.agent.clone(),
                 state,

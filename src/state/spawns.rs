@@ -1547,6 +1547,7 @@ mod tests {
         let mut later = ev(
             ActorKind::Host,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/other".into(),
                 state: AgentState::Idle,
                 session: None,

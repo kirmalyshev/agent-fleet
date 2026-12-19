@@ -620,6 +620,7 @@ mod tests {
         let t0 = Utc::now() - Duration::minutes(5);
         let change = |state, sec| {
             let e = host(Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state,
                 session: None,

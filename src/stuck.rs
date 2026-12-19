@@ -3051,6 +3051,7 @@ profile = "work"
                 mins,
                 "host:h",
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: id.into(),
                     state: st,
                     session: None,
@@ -5223,6 +5224,7 @@ profile = "work"
                 host_actor(),
                 "p",
                 Known::AgentState(crate::event::AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state: AgentState::Working,
                     session: None,
@@ -5235,6 +5237,7 @@ profile = "work"
                 host_actor(),
                 "p",
                 Known::AgentState(crate::event::AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state: AgentState::Done,
                     session: None,
@@ -5388,6 +5391,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state: AgentState::Idle,
                 session: None,
@@ -5400,6 +5404,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state: AgentState::Working,
                 session: None,
@@ -5699,6 +5704,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state: AgentState::Working,
                 session: Some(ses_a.clone()),
@@ -5711,6 +5717,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent: "agent:h/s/a".into(),
                 state: AgentState::Idle,
                 session: Some(ses_a.clone()),

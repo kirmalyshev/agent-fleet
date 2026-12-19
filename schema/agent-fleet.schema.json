@@ -246,6 +246,13 @@
             "agent": {
               "type": "string"
             },
+            "bg_job": {
+              "description": "The agent's screen says its own background shell still runs, so a `done` is not a stop\n(#853). Absent from older writers; no writer sets it yet (wire rule, step 1).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "session": {
               "description": "The session (`agent.up` event id) this state belongs to; the fold refuses another\nsession's (#455). Absent from older writers.",
               "type": [
@@ -9663,6 +9670,15 @@
           },
           "description": "Open asks by the id of their `ask.raised`.",
           "type": "object"
+        },
+        "bg_jobs": {
+          "default": [],
+          "description": "Agents whose last `agent.state` said a background shell runs (#853). Shown beside `done`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "blockers": {
           "additionalProperties": {
