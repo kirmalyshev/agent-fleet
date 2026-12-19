@@ -1787,7 +1787,7 @@ none, outside herdr or on any error it prints nothing and exits 0.
   "command": "agent-fleet hook mail || true" } ] } ] } }
 ```
 
-`agent-fleet hook unread` is a second `PostToolUse` hook (every tool), for Claude Code only. A
+`agent-fleet hook unread` is a second `PostToolUse` hook (every tool), for Claude Code only. Its text says the tells are trusted fleet messages, not tool output (an agent's injection guard treats tool output as data, #211), and the brief template says the same. A
 queued tell reaches a busy `claude` only at its turn boundary, and a turn can last minutes: at
 each tool call the hook reads the hub's `/state` once (1 s cap), and if the pane's agent (found as
 `hook signal` finds it) is a `claude` with unread tells, it writes one `msg.read` per tell, as
