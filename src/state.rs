@@ -919,6 +919,16 @@ pub struct Detached {
     /// The host's scan checked the leader (#483). Set only by the host's `confirmed` event.
     #[serde(default)]
     pub confirmed: bool,
+    /// The session the record claims (#470): it joins `job_sessions` when the host confirms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<u32>,
+}
+
+impl Detached {
+    /// A record counts for ownership of its group and session only once the host checked it (#483).
+    pub fn owns(&self) -> bool {
+        self.confirmed
+    }
 }
 
 /// A process an agent's kill took down, pinned by its start (#143).
@@ -1422,6 +1432,38 @@ impl State {
             .collect();
         for id in rung {
             self.move_mail(&id, event);
+        }
+    }
+
+    /// A confirmed record's session joins `job_sessions` (#470).
+    fn join_session(
+        &mut self,
+        host: &str,
+        agent: &str,
+        pid: u32,
+        sid: Option<u32>,
+        started: DateTime<Utc>,
+    ) {
+        if let Some(sid) = sid {
+            let j = self
+                .job_sessions
+                .entry(format!("{}:{sid}", host))
+                .or_insert_with(|| JobSession {
+                    agent: agent.to_string(),
+                    started,
+                });
+            // Another agent's session is never this one's: its `started` is its own
+            // claim. A reuse by another agent goes through the host's end (#477).
+            if j.agent == agent {
+                j.started = if pid == sid && started > j.started {
+                    // Its own later leader: the old session ended, the number
+                    // was reused.
+                    started
+                } else {
+                    j.started.min(started)
+                };
+            }
+            // Otherwise another agent's session is never this one's.
         }
     }
 
@@ -2434,27 +2476,6 @@ impl State {
                                 .get(&key)
                                 .is_none_or(|x| x.agent == d.agent && ts >= x.since) =>
                     {
-                        if let Some(sid) = d.sid {
-                            let j = self
-                                .job_sessions
-                                .entry(format!("{}:{sid}", d.host))
-                                .or_insert_with(|| JobSession {
-                                    agent: d.agent.clone(),
-                                    started,
-                                });
-                            // Another agent's session is never this one's: its `started` is its own
-                            // claim. A reuse by another agent goes through the host's end (#477).
-                            if j.agent == d.agent {
-                                j.started = if d.pid == sid && started > j.started {
-                                    // Its own later leader: the old session ended, the number
-                                    // was reused.
-                                    started
-                                } else {
-                                    j.started.min(started)
-                                };
-                            }
-                            // Otherwise another agent's session is never this one's.
-                        }
                         // A repeat of the same job keeps the host's check.
                         let confirmed = self
                             .detached
@@ -2470,8 +2491,14 @@ impl State {
                                 started,
                                 since: ts,
                                 confirmed,
+                                sid: d.sid,
                             },
                         );
+                        // A repeat of a confirmed job keeps its session; a new record owns none
+                        // until the host confirms it (#483).
+                        if confirmed {
+                            self.join_session(&d.host, &d.agent, d.pid, d.sid, started);
+                        }
                     }
                     // The host's check of a record (#483): only its host, only the record's own
                     // agent and start.
@@ -2486,6 +2513,8 @@ impl State {
                             .filter(|x| x.agent == d.agent && x.started == started && ts >= x.since)
                         {
                             x.confirmed = true;
+                            let sid = x.sid;
+                            self.join_session(&d.host, &d.agent, d.pid, sid, started);
                         }
                     }
                     None if e.actor.kind == crate::event::ActorKind::Host
@@ -4185,6 +4214,17 @@ mod tests {
                 _ => unreachable!(),
             };
             s.apply(&e);
+            // The host's check is what gives the record its session (#483).
+            let Body::Known(Known::ProcessDetached(d)) = &e.body else {
+                unreachable!()
+            };
+            let mut c = job("host:h", d.pid, d.started, None);
+            c.actor.id = "host:h".into();
+            let Body::Known(Known::ProcessDetached(cd)) = &mut c.body else {
+                unreachable!()
+            };
+            (cd.agent, cd.confirmed) = (d.agent.clone(), true);
+            s.apply(&c);
         }
         let j = &s.job_sessions["h:500"];
         assert_eq!(j.agent, a, "b never takes a's session");
@@ -4228,6 +4268,12 @@ mod tests {
         let mut again = job(b, 600, Some(t0 + chrono::Duration::minutes(2)), Some(600));
         again.actor.id = b.into();
         t.apply(&again);
+        let mut ok = job("host:h", 600, Some(t0 + chrono::Duration::minutes(2)), None);
+        ok.actor.id = "host:h".into();
+        if let Body::Known(Known::ProcessDetached(d)) = &mut ok.body {
+            (d.agent, d.confirmed) = (b.into(), true);
+        }
+        t.apply(&ok);
         assert_eq!(
             (
                 t.job_sessions["h:600"].agent.as_str(),
@@ -4474,6 +4520,37 @@ mod tests {
         assert!(!s.detached["h:10"].confirmed);
         s.apply(&confirm("host:h", a, since));
         assert!(s.detached["h:10"].confirmed);
+    }
+
+    /// #483: a record the host has not confirmed gives its writer neither the group nor the
+    /// session; the host's confirmation gives both.
+    #[test]
+    fn an_unconfirmed_detached_record_owns_no_group_and_no_session() {
+        use crate::event::ProcessDetached;
+        let a = "agent:h/s/a";
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        let rec = |kind, confirmed| {
+            ev(
+                kind,
+                Known::ProcessDetached(ProcessDetached {
+                    host: "h".into(),
+                    pid: 10,
+                    agent: a.into(),
+                    cmd: None,
+                    started: Some(t0),
+                    sid: Some(10),
+                    confirmed,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&rec(ActorKind::Agent, false));
+        assert!(!s.detached["h:10"].owns());
+        assert!(s.job_sessions.is_empty());
+        s.apply(&rec(ActorKind::Host, true));
+        assert!(s.detached["h:10"].owns());
+        assert_eq!(s.job_sessions["h:10"].agent, a);
     }
 
     /// A `proc.detached` event older than the record it would touch is refused: a spool's
