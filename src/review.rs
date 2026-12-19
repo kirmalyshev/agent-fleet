@@ -535,6 +535,55 @@ pub(crate) fn reviewer_place(
     Ok(Placement { host, fresh })
 }
 
+/// A fresh reviewer's host under the machine-pressure limits an implementer's spawn is held to
+/// (#747): the placed host (pin, else the author's) while it is under them; else the author's
+/// host, then the least-loaded host that reports fresh stats and connects `repo`. A borrowed
+/// tree stays where it is, and so does a host with no stats (as in `choose_host`). `Err` when
+/// none is under the limits: the next tick asks again.
+fn relieve(
+    s: &State,
+    cfg: &FleetConfig,
+    place: Placement,
+    kind: &str,
+    (worker_host, repo): (&str, &str),
+) -> Result<Placement, String> {
+    let over = crate::spawn::host_pressure(cfg, s, &place.host);
+    if !place.fresh || over.is_empty() {
+        return Ok(place);
+    }
+    let now = Utc::now();
+    let mut others: Vec<&String> = s
+        .hosts
+        .iter()
+        .filter(|(h, r)| {
+            **h != place.host
+                && now - r.ts <= crate::spawn::HOST_DOWN_AFTER
+                && r.machine.is_some()
+                && r.repos.iter().any(|x| x.eq_ignore_ascii_case(repo))
+        })
+        .map(|(h, _)| h)
+        .collect();
+    others.sort_by_key(|h| {
+        (
+            **h != worker_host,
+            (s.hosts[*h].load5_per_core().unwrap_or(f64::MAX) * 1000.0) as i64,
+        )
+    });
+    for h in others {
+        if crate::spawn::host_pressure(cfg, s, h).is_empty() && !untrusted(s, kind, h, repo) {
+            return Ok(Placement {
+                host: h.clone(),
+                fresh: true,
+            });
+        }
+    }
+    Err(format!(
+        "host {} is over its spawn limits ({}) and no other host that connects {repo} is under them",
+        place.host,
+        over.join("; ")
+    ))
+}
+
 /// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
 pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
     kind == "claude"
@@ -993,6 +1042,7 @@ fn want(
         }
         sk
     })?;
+    let place = relieve(s, &repo.cfg, place, &prof.kind, (&w.host, opened_repo)).map_err(skip)?;
     let (tree, branch) = if place.fresh {
         (None, name.clone())
     } else {
@@ -2064,7 +2114,7 @@ mod tests {
     /// `host` reports serving `repos`, Claude Code asking to trust `untrusted` of them.
     fn health(s: &mut State, host: &str, repos: &[&str], untrusted: &[&str]) {
         let d = serde_json::from_value(serde_json::json!({
-            "host": host, "disk_free": 1, "disk_total": 1, "agents": 0,
+            "host": host, "disk_free": 0, "disk_total": 0, "agents": 0,
             "repos": repos, "claude_untrusted": untrusted,
         }))
         .unwrap();
@@ -2248,6 +2298,28 @@ mod tests {
             .remove(0)
             .unwrap_err();
         assert!(e.why.contains("h2 has not reported"), "{e:?}");
+    }
+
+    /// #747: a fresh reviewer is held to the same machine-pressure limits as an implementer: an
+    /// overloaded host fails over to a host under them, and with none the lead hears why.
+    #[test]
+    fn a_fresh_reviewer_on_an_overloaded_host_fails_over() {
+        let load = |s: &mut State, h: &str, l: f64| {
+            health(s, h, &["o/r"], &[]);
+            s.hosts.get_mut(h).unwrap().machine = crate::spawn::tests::machine_host(l).machine;
+        };
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        load(&mut s, "h", 100.0);
+        load(&mut s, "h2", 0.1);
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.host, "h2");
+        load(&mut s, "h2", 100.0);
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
+        assert!(e.why.contains("over its spawn limits"), "{e:?}");
+        load(&mut s, "h", 0.1);
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.host, "h");
     }
 
     /// A READY naming another repository's PR (a submodule's, say) cannot borrow the author's

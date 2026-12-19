@@ -236,7 +236,7 @@ impl std::error::Error for OverLimits {}
 /// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
 pub const SPAWN_DISK: u64 = 5_000_000_000;
 
-fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
+pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
     let Some(h) = state.hosts.get(host) else {
         return Vec::new();
     };
