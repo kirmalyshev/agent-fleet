@@ -151,7 +151,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/idle_state.rs` | One up agent's idle episode: the ring (quiet / idle / held n), asked-once, unmanaged; its transition table and old wire shape |
 | `src/retire.rs` | `agent-fleet retire`: the guarded retire of a worktree (uncommitted changes shown and decided, its two locks, the repo's `retire` hook), as a closed pane and a failed spawn take it too. |
 | `src/retire/serve.rs` | The host's side: each `retire.requested` run and answered once, with its durable journal, and `trees.requested` asked of and answered by the other hosts. |
-| `src/retire_state.rs` | One `retire.requested` and its one outcome: the states, the only move, which outcomes mean retired. |
+| `src/retire_state.rs` | One `retire.requested` and its one outcome: the states, the two moves (an answer; `began`, a newer life), which outcomes mean retired. |
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, and the work-in-flight list behind the same lock. |

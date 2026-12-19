@@ -6173,6 +6173,13 @@
             },
             {
               "properties": {
+                "life": {
+                  "description": "The life the request was asked of: an `expired` one is later replaced by a removal,\nwhich spares only a life other than this.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "outcome": {
                   "$ref": "#/$defs/RetireOutcome"
                 },
