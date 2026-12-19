@@ -2939,8 +2939,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    the base's tip, and is set only once every host runs a binary that knows it. Only GitHub's 404 means no file; then the
    `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
    wholesale and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
-   `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches GitHub's `refs/pull/<n>/merge`, checks it
-   is the merge of this head into the current base tip, and in one warm worktree with its own `target/` runs
+   `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
+   is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
    `cargo build`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, skipping the tests named in
    `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; the
    required CI checks still apply after it (it adds to them; a repository with none merges on the gate alone).
@@ -3010,7 +3010,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    gate runs at a time per repository on a machine (a lock in its git common dir, taken before the
    checkout is read); a
    gate must leave the checkout where it found it. `<base tree>/<gate> <head sha>` runs there with
-   `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>` and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
+   `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>`, `AGENT_FLEET_MERGE_BASE=<sha of the fetched origin/<base>>` (#1084) and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
    own process group; exit 0 passes, 60 min kills the group. Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
    one must pass; anything else refuses. One exception (#320): a required check in the `cancel`
