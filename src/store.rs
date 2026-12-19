@@ -101,6 +101,14 @@ impl Store {
         })
     }
 
+    /// One consistent copy of the log at `dest` (must not exist): `VACUUM INTO` reads a single
+    /// snapshot even while a writer appends in WAL mode.
+    pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
+        self.conn
+            .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
