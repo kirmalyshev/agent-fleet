@@ -701,6 +701,16 @@ pub(crate) async fn dep(ctx: &Ctx) -> Result<()> {
             }),
         ),
     };
+    // The hub refuses a dep on a task it has never seen ("no task X"), so a spooled one would be
+    // rejected later after the CLI said it replays (#608). Check against the replica when offline.
+    if let Ok((state, _)) = ctx.snapshot_state().await {
+        let id = ctx.task_id(task);
+        if !state.tasks.contains_key(&id) && state.renamed_to(&id).is_none() {
+            bail!(
+                "no task {id}: create it first (`task add`); the hub refuses a dep on a task it does not have"
+            );
+        }
+    }
     ctx.task_event(task, body).await?;
     Ok(())
 }
