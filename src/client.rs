@@ -268,12 +268,19 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long ordinary writes spool without asking the hub after a post got no answer.
+const COOLDOWN: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct Client {
     base: String,
     token: String,
     http: reqwest::Client,
     spool: PathBuf,
+    /// When a post last got no answer: ordinary writes spool at once until the cooldown ends, so
+    /// a hung hub costs one timeout, not one per write (#665).
+    cooling_until: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    post_timeout: Duration,
     /// Lets the ordering test pause both the current locked append and the former separate append.
     #[cfg(test)]
     before_spool_append: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -345,6 +352,8 @@ impl Client {
             token,
             http,
             spool,
+            cooling_until: Default::default(),
+            post_timeout: Duration::from_secs(10),
             #[cfg(test)]
             before_spool_append: None,
         }
@@ -359,13 +368,19 @@ impl Client {
             .http
             .post(self.url("/events"))
             .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(10))
+            .timeout(self.post_timeout)
             .json(event)
             .send()
             .await;
         let res = match res {
-            Ok(r) => r,
-            Err(e) => return Post::Transient(e.to_string()),
+            Ok(r) => {
+                *self.cooling_until.lock().unwrap() = None;
+                r
+            }
+            Err(e) => {
+                *self.cooling_until.lock().unwrap() = Some(std::time::Instant::now() + COOLDOWN);
+                return Post::Transient(e.to_string());
+            }
         };
         let status = res.status();
         let body: Value = res.json().await.unwrap_or_default();
@@ -407,6 +422,17 @@ impl Client {
                 e.body.type_name()
             ),
             _ => {}
+        }
+        // After a failed post the hub is not asked again until the cooldown ends; the spool keeps
+        // the order, and the periodic replay is the probe.
+        let cooling = self
+            .cooling_until
+            .lock()
+            .unwrap()
+            .is_some_and(|t| std::time::Instant::now() < t);
+        if cooling {
+            self.spool_append(&raw)?;
+            return Ok(Sent::Spooled("hub did not answer; retrying shortly".into()));
         }
         let (f, own_post) = self.flush_spool_or_append(Some(&raw), None).await?;
         if let Some(post) = own_post {
@@ -1617,6 +1643,45 @@ mod tests {
         assert_eq!(c.flush_spool().await.unwrap().rejected, 1);
         let ids: Vec<_> = c.verdicts().unwrap().into_iter().map(|v| v.id).collect();
         assert_eq!(ids, vec![e.id]);
+    }
+
+    /// #665: a hub that accepts and never answers costs one timeout; later writes spool at once
+    /// and replay in order.
+    #[tokio::test]
+    async fn a_hung_hub_costs_one_timeout_then_writes_spool_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", hung.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok(c) = hung.accept().await {
+                conns.push(c);
+            }
+        });
+        let mut c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
+        c.post_timeout = Duration::from_millis(300);
+        let events: Vec<_> = (1..5).map(block).collect();
+        assert!(matches!(
+            c.write(&events[0]).await.unwrap(),
+            Sent::Spooled(_)
+        ));
+        let quick = std::time::Instant::now();
+        for e in &events[1..] {
+            assert!(matches!(c.write(e).await.unwrap(), Sent::Spooled(_)));
+        }
+        assert!(
+            quick.elapsed() < Duration::from_millis(250),
+            "no more timeouts"
+        );
+        held.abort();
+        let ids: Vec<_> = c
+            .spool_lines()
+            .unwrap()
+            .iter()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
+            .collect();
+        let want: Vec<_> = events.iter().map(|e| Value::from(e.id.clone())).collect();
+        assert_eq!(ids, want);
     }
 
     #[tokio::test]
