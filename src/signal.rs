@@ -59,18 +59,37 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
             v["message"].as_str().unwrap_or_default().to_string(),
         ),
         "PreCompact" if v["trigger"].as_str() == Some("auto") => ("compacting", String::new()),
+        // A manual /compact and a new session (/clear, resume) end what was typed before (#811).
+        "PreCompact" | "SessionStart" => ("context_reset", String::new()),
         // The compaction is done: devin's name for it, then Claude Code's (#651).
         "PostCompaction" | "PostCompact" if v["trigger"].as_str() != Some("manual") => {
             ("compacted", String::new())
         }
         "Stop" => ("turn_end", String::new()),
-        "UserPromptSubmit" => ("prompt", String::new()),
+        // The id of a doorbell the prompt is, so a ring is told from a person's own prompt (#811).
+        "UserPromptSubmit" => (
+            "prompt",
+            doorbell_id(v["prompt"].as_str().unwrap_or_default()),
+        ),
         _ => return None,
     };
     Some((
         sig.to_string(),
         (!detail.trim().is_empty()).then(|| detail.trim().to_string()),
     ))
+}
+
+/// The event id in a doorbell typed as a prompt (`[agent-fleet a→b] … (event ID; ack: …)`), or
+/// nothing for any other prompt: the prompt text itself never leaves the machine.
+fn doorbell_id(prompt: &str) -> String {
+    let Some(rest) = prompt.trim_start().strip_prefix("[agent-fleet ") else {
+        return String::new();
+    };
+    rest.rsplit_once("(event ")
+        .and_then(|(_, t)| t.split([';', ')']).next())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// Who the hooked process is: the herdr pane's agent id and program, exactly as `me()`
@@ -246,7 +265,7 @@ pub fn unread_output(
     if !taken.is_empty() {
         let ids: Vec<&str> = taken.iter().map(|(id, _)| id.as_str()).collect();
         lines.push(format!(
-            "{} tell(s) already typed into your prompt, now marked read (event {})",
+            "{} tell(s) already delivered to you by agent-fleet, now marked read (event {})",
             ids.len(),
             ids.join(", ")
         ));
@@ -525,7 +544,15 @@ mod tests {
             m("PreCompact", json!({ "trigger": "auto" })).as_deref(),
             Some("compacting")
         );
-        assert_eq!(m("PreCompact", json!({ "trigger": "manual" })), None);
+        // #811: a manual compaction and a new session reset what was typed before
+        assert_eq!(
+            m("PreCompact", json!({ "trigger": "manual" })).as_deref(),
+            Some("context_reset")
+        );
+        assert_eq!(
+            m("SessionStart", json!({})).as_deref(),
+            Some("context_reset")
+        );
         // #651: the completed compaction, by devin's name and Claude Code's
         for event in ["PostCompaction", "PostCompact"] {
             assert_eq!(m(event, json!({})).as_deref(), Some("compacted"), "{event}");
@@ -537,7 +564,7 @@ mod tests {
             Some("prompt")
         );
         // unknown events report nothing; garbage input is no event
-        assert_eq!(m("SessionStart", json!({})), None);
+        assert_eq!(m("SessionEnd", json!({})), None);
         assert!(
             serde_json::from_str::<Value>("not json")
                 .ok()
@@ -738,6 +765,97 @@ mod tests {
                 .unwrap();
         assert!(!d.taken);
         assert!(!serde_json::to_string(&d).unwrap().contains("taken"));
+    }
+
+    /// The tell to `b`, a ring of it with `taken` typed at `rung`, and `before` events between.
+    fn rung_with(rung_offset_s: i64, before: Vec<Known>) -> (State, Actor, String) {
+        let (_, b, mut es) = tell_to_b("secret");
+        let sent = es[0].id.clone();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        for k in before {
+            let who = match k {
+                Known::AgentUp(_) => host.clone(),
+                _ => b.clone(),
+            };
+            es.push(Envelope::new(who, "p", k));
+        }
+        es.push(
+            Envelope::new(
+                host,
+                "p",
+                Known::MsgDelivered(crate::event::MsgDelivered {
+                    to: b.id.clone(),
+                    observed: crate::event::AgentState::Working,
+                    rung: Some(chrono::Utc::now() + chrono::Duration::seconds(rung_offset_s)),
+                    attempts: Some(1),
+                    ack: true,
+                    session: None,
+                    taken: true,
+                }),
+            )
+            .re(&sent),
+        );
+        (fold(&es), b, sent)
+    }
+
+    fn signal(b: &Actor, name: &str) -> Known {
+        Known::AgentSignal(crate::event::AgentSignal {
+            agent: b.id.clone(),
+            program: "claude".into(),
+            signal: name.into(),
+            detail: None,
+        })
+    }
+
+    #[test]
+    fn a_taken_ring_is_not_kept_when_a_reset_or_a_new_program_came_after_it() {
+        let b = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/b".into(),
+        };
+        let up = Known::AgentUp(crate::event::AgentUp {
+            agent: b.id.clone(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: crate::event::AgentState::Working,
+            pane: None,
+        });
+        // The ring was typed 10 s ago; each of these was logged before its late `msg.delivered`.
+        for (what, before) in [
+            (
+                "auto compaction",
+                vec![up.clone(), signal(&b, "compacting")],
+            ),
+            (
+                "manual compact or new session",
+                vec![up.clone(), signal(&b, "context_reset")],
+            ),
+            ("a program that came up after it", vec![up.clone()]),
+        ] {
+            let (s, b, sent) = rung_with(-10, before);
+            assert!(!s.taken(&sent, &b.id), "{what}");
+        }
+        // Control: the ring typed 10 s from now is after all of them, so it holds.
+        let (s, b, sent) = rung_with(10, vec![up, signal(&b, "context_reset")]);
+        assert!(s.taken(&sent, &b.id));
+    }
+
+    #[test]
+    fn a_prompt_signal_carries_only_a_doorbells_event_id() {
+        let d = |p: &str| {
+            map(&json!({ "hook_event_name": "UserPromptSubmit", "prompt": p }))
+                .unwrap()
+                .1
+        };
+        assert_eq!(
+            d("[agent-fleet a→b] DECIDE r#1: do it (event 01ABC; ack: agent-fleet read)")
+                .as_deref(),
+            Some("01ABC")
+        );
+        assert_eq!(d("my own secret prompt (event 01ABC)"), None);
     }
 
     #[test]

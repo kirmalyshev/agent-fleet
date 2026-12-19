@@ -1244,9 +1244,10 @@ pub struct MsgDelivered {
     /// later): an older one refuses the whole log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// The ring is proven taken: it started a turn on that prompt, or a mailbox doorbell was
-    /// taken at a tool call, so the agent already holds the text and `hook unread` need not
-    /// print it again (#811). The host sets it; see PROTOCOL.md.
+    /// The ring is proven taken: its program reported a `prompt` holding this doorbell's id after
+    /// the ring, or a mailbox doorbell was read at a tool call, so the agent holds the text and
+    /// `hook unread` need not print it again (#811). The fold ignores it when a compaction, a
+    /// reset or a new program came after `rung`. The host sets it; see PROTOCOL.md.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken: bool,
 }

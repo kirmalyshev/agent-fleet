@@ -527,9 +527,8 @@ impl Host {
                         // Proven taken only for a ring typed into a pane that was not busy and
                         // whose program reported the turn it started on that prompt (#811). A
                         // queued ring can still be dropped from the input box.
-                        let taken = !queue
-                            && observed == AgentState::Working
-                            && self.prompt_after(to, kind, rung);
+                        let taken =
+                            typed_taken(queue, observed, self.prompt_after(to, kind, rung, id));
                         let delivered = MsgDelivered {
                             to: to.to_string(),
                             observed,
@@ -765,20 +764,30 @@ impl Host {
             .map(|t| has_id(&t, id))
     }
 
-    /// Whether `to`'s program `kind` reported a `prompt` at or after `rung` (`after`), or before it.
-    fn prompt_seen(&self, to: &str, kind: &str, rung: DateTime<Utc>, after: bool) -> bool {
+    /// Whether `to`'s program `kind` reported a `prompt` at or after `rung` (`after`), or before
+    /// it; with `bell`, only one whose `detail` names that doorbell's event id.
+    fn prompt_seen(
+        &self,
+        to: &str,
+        kind: &str,
+        rung: DateTime<Utc>,
+        after: bool,
+        bell: Option<&str>,
+    ) -> bool {
         self.view().is_ok_and(|v| {
             v.events.iter().rev().any(|e| {
                 matches!(&e.body, Body::Known(Known::AgentSignal(d))
-                    if d.agent == to && d.signal == "prompt" && d.program == kind)
+                    if d.agent == to && d.signal == "prompt" && d.program == kind
+                        && bell.is_none_or(|b| d.detail.as_deref() == Some(b)))
                     && (e.ts >= rung) == after
             })
         })
     }
 
-    /// Whether a `prompt` of `to`'s program came after the ring at `rung`: the turn it started.
-    fn prompt_after(&self, to: &str, kind: Option<&str>, rung: DateTime<Utc>) -> bool {
-        kind.is_some_and(|k| self.prompt_seen(to, k, rung, true))
+    /// Whether `to`'s program reported the turn the doorbell `bell` started: a `prompt` naming
+    /// it after the ring at `rung`. A person's own prompt names none.
+    fn prompt_after(&self, to: &str, kind: Option<&str>, rung: DateTime<Utc>, bell: &str) -> bool {
+        kind.is_some_and(|k| self.prompt_seen(to, k, rung, true, Some(bell)))
     }
 
     /// After a ring at `rung`: whether `to`'s program (`kind`) reported the turn it started
@@ -789,7 +798,7 @@ impl Host {
         let Some(kind) = kind else {
             return true;
         };
-        let seen = |after: bool| self.prompt_seen(to, kind, rung, after);
+        let seen = |after: bool| self.prompt_seen(to, kind, rung, after, None);
         if !seen(false) {
             return true;
         }
@@ -1033,6 +1042,13 @@ pub(crate) fn retransmit_after(rings: u32) -> chrono::Duration {
 /// Whether the doorbell's event `id` shows in `screen`; whitespace is dropped, the screen wraps.
 fn has_id(screen: &str, id: &str) -> bool {
     screen.split_whitespace().collect::<String>().contains(id)
+}
+
+/// Whether a ring typed into the pane is proven taken (#811): not queued behind a turn (a queued
+/// one can be dropped from the input box), the agent turned `Working`, and its program reported
+/// the prompt that was the doorbell (`proven`).
+fn typed_taken(queue: bool, observed: AgentState, proven: bool) -> bool {
+    !queue && observed == AgentState::Working && proven
 }
 
 /// The text typed into the agent. The `[agent-fleet …]` prefix marks it as machine-sent, never a human turn.
@@ -2355,6 +2371,66 @@ mod tests {
         assert_eq!(delivered_count(&host), 1, "delivered once");
         assert!(take_mail(&mailbox).is_none(), "never posted again");
         assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_typed_ring_is_taken_only_when_idle_rung_working_and_its_prompt_named_it() {
+        assert!(typed_taken(false, AgentState::Working, true));
+        assert!(!typed_taken(true, AgentState::Working, true), "queued");
+        assert!(!typed_taken(false, AgentState::Done, true), "no turn seen");
+        assert!(
+            !typed_taken(false, AgentState::Working, false),
+            "no prompt proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_prompt_naming_the_doorbell_after_the_ring_proves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("", false)).await;
+        let prompt = |detail: Option<&str>| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/a".into(),
+                },
+                "p",
+                Known::AgentSignal(crate::event::AgentSignal {
+                    agent: "agent:h/s/a".into(),
+                    program: "claude".into(),
+                    signal: "prompt".into(),
+                    detail: detail.map(Into::into),
+                }),
+            )
+            .into_event()
+        };
+        let put = |e| host.replica.lock().unwrap().append(&e).unwrap();
+        let (before, after) = (
+            chrono::Utc::now() - chrono::Duration::seconds(5),
+            chrono::Utc::now() + chrono::Duration::seconds(5),
+        );
+        let a = "agent:h/s/a";
+        put(prompt(None)); // a person's own prompt
+        assert!(
+            !host.prompt_after(a, Some("claude"), before, "01ABC"),
+            "names no doorbell"
+        );
+        put(prompt(Some("01OTHER")));
+        assert!(
+            !host.prompt_after(a, Some("claude"), before, "01ABC"),
+            "another doorbell"
+        );
+        put(prompt(Some("01ABC")));
+        assert!(host.prompt_after(a, Some("claude"), before, "01ABC"));
+        assert!(
+            !host.prompt_after(a, Some("claude"), after, "01ABC"),
+            "only before the ring"
+        );
+        assert!(!host.prompt_after(a, None, before, "01ABC"), "no kind");
+        assert!(
+            !host.prompt_after(a, Some("devin"), before, "01ABC"),
+            "another program"
+        );
     }
 
     #[tokio::test]
