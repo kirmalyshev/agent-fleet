@@ -2005,9 +2005,13 @@ pub fn floor_line() -> u64 {
         .saturating_add(crate::spawn::SPAWN_DISK)
 }
 
-/// The scratch dirs of `host`'s agents that are gone for good (#577).
-pub fn retired_tmp_dirs(s: &State, host: &str) -> Vec<PathBuf> {
-    let mut d: Vec<PathBuf> = s
+/// The scratch dirs of `host`'s agents that are gone for good (#577), each with when its agent
+/// went away (`None`: the log does not say).
+pub fn retired_tmp_since(
+    s: &State,
+    host: &str,
+) -> Vec<(PathBuf, Option<chrono::DateTime<chrono::Utc>>)> {
+    let mut d: Vec<_> = s
         .spawns
         .values()
         .filter(|sp| sp.request.host == host)
@@ -2018,9 +2022,19 @@ pub fn retired_tmp_dirs(s: &State, host: &str) -> Vec<PathBuf> {
             let olds = s.renamed.iter().filter(move |(_, now)| *now == a);
             std::iter::once(a).chain(olds.map(|(old, _)| old.as_str()))
         })
-        .filter_map(crate::tmpdir::dir)
+        .filter_map(|a| Some((crate::tmpdir::dir(a)?, s.agents.away_since(a))))
         .collect();
     d.sort();
+    d.dedup();
+    d
+}
+
+/// The scratch dirs of `host`'s agents that are gone for good (#577).
+pub fn retired_tmp_dirs(s: &State, host: &str) -> Vec<PathBuf> {
+    let mut d: Vec<PathBuf> = retired_tmp_since(s, host)
+        .into_iter()
+        .map(|x| x.0)
+        .collect();
     d.dedup();
     d
 }
@@ -2250,7 +2264,7 @@ fn stop_leaked_in(
 /// The floor pass (#577): while the filesystem under a candidate has less than `floor` bytes
 /// free (`free`, `None` unreadable: skipped), delete it, in `cands`' order, when nothing has it
 /// open: no age, grace or person waited for. A retired agent's dir goes only while
-/// `still_retired` says so; one that something holds has those holders stopped (`stop`) and is
+/// `retired_since` says so (`Some`: its agent's away time); one that something holds has those holders stopped (`stop`) and is
 /// tried once more. What stays lands in `rep.kept`.
 pub async fn relieve(
     mut cands: Vec<Regenerable>,
@@ -2258,15 +2272,20 @@ pub async fn relieve(
     free: impl Fn(&Path) -> Option<u64>,
     probe: Prober,
     stop: impl Fn(Vec<u32>),
-    still_retired: impl Fn(&Path) -> bool,
+    retired_since: impl Fn(&Path) -> Option<Option<chrono::DateTime<chrono::Utc>>>,
     rep: &mut Report,
 ) {
     cands.sort();
     for c in cands {
         let path = c.path.display().to_string();
-        if c.class == Regen::Retired && !still_retired(&c.path) {
-            continue;
-        }
+        let since = if c.class == Regen::Retired {
+            match retired_since(&c.path) {
+                Some(t) => t,
+                None => continue,
+            }
+        } else {
+            None
+        };
         match free(&c.path) {
             Some(f) if f >= floor => continue,
             Some(_) => {}
@@ -2281,8 +2300,19 @@ pub async fn relieve(
         if c.class == Regen::Retired && matches!(got, Ok(None)) {
             match probe(&c.path).await {
                 Ok(p) => {
+                    // Only what started before the agent went away is its leak: a person's own
+                    // daemon begun in the dir since (#614) is not, and a start unread is unproven.
                     held = p.holders.clone();
-                    stop(p.holders);
+                    stop(
+                        p.holders
+                            .into_iter()
+                            .filter(|&h| {
+                                since.is_some_and(|t| {
+                                    crate::scan::started_of(h).is_some_and(|s| s <= t)
+                                })
+                            })
+                            .collect(),
+                    );
                     got = crate::cache::remove_unused_with(&c.path, probe).await;
                 }
                 Err(e) => got = Err(e),
@@ -5211,7 +5241,7 @@ mod tests {
                 HOLDS.lock().unwrap().retain(|h| !pids.contains(&h.1));
                 stopped.lock().unwrap().extend(pids);
             },
-            |p: &Path| p == dead,
+            |p: &Path| (p == dead).then(|| Some(chrono::Utc::now() + chrono::Duration::hours(1))),
             &mut rep,
         )
         .await;
@@ -5315,6 +5345,45 @@ mod tests {
         assert!(!c.contains("/w/c (0.0 GB)"), "{c}");
     }
 
+    /// #614: a holder that started after its agent went away is a person's, not a leak.
+    #[tokio::test]
+    async fn a_holder_started_after_the_retire_is_not_stopped() {
+        let root = tmp("late-holder");
+        let dead = root.join("dead");
+        std::fs::create_dir_all(&dead).unwrap();
+        let mut late = std::process::Command::new("sleep")
+            .arg("300")
+            .current_dir(&dead)
+            .spawn()
+            .unwrap();
+        static PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        PID.store(late.id(), std::sync::atomic::Ordering::SeqCst);
+        let probe: Prober = |_| {
+            Box::pin(async {
+                Ok(Probe {
+                    holders: vec![PID.load(std::sync::atomic::Ordering::SeqCst)],
+                    unseen: vec![],
+                })
+            })
+        };
+        let stopped = std::sync::Mutex::new(Vec::new());
+        let mut rep = Report::default();
+        let gone_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        relieve(
+            floor_candidates(None, None, std::slice::from_ref(&dead), &[]),
+            10,
+            |_| Some(0),
+            probe,
+            |pids| stopped.lock().unwrap().extend(pids),
+            |_| Some(Some(gone_at)),
+            &mut rep,
+        )
+        .await;
+        let _ = late.kill();
+        let _ = late.wait();
+        assert!(stopped.lock().unwrap().is_empty());
+    }
+
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
     /// the dir, so one no longer retired stays.
     #[tokio::test]
@@ -5330,7 +5399,7 @@ mod tests {
             |_| Some(0),
             idle_probe(),
             |_| {},
-            |_| false,
+            |_| None,
             &mut rep,
         )
         .await;
@@ -5364,7 +5433,7 @@ mod tests {
             free,
             idle_probe(),
             |_| *stopped.lock().unwrap() += 1,
-            |_| true,
+            |_| Some(None),
             &mut rep,
         )
         .await;
@@ -5374,7 +5443,16 @@ mod tests {
         // An unreadable filesystem is said, not skipped.
         let mut rep = Report::default();
         let c = floor_candidates(None, None, std::slice::from_ref(&dead), &[]);
-        relieve(c, 10, |_| None, idle_probe(), |_| {}, |_| true, &mut rep).await;
+        relieve(
+            c,
+            10,
+            |_| None,
+            idle_probe(),
+            |_| {},
+            |_| Some(None),
+            &mut rep,
+        )
+        .await;
         assert!(rep.kept[0].2.contains("free space unreadable"), "{rep:?}");
     }
 

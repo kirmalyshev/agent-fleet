@@ -993,11 +993,12 @@ impl Host {
                 // A retired agent's dir goes only if it is still retired now: the job's
                 // snapshot may be minutes old, and a respawn of the same id reuses the dir.
                 let host = self.cfg.host.clone();
-                let still_retired = |p: &Path| {
-                    self.view().is_ok_and(|v| {
-                        crate::sweep::retired_tmp_dirs(&v.state, &host)
-                            .iter()
-                            .any(|d| d == p)
+                let retired_since = |p: &Path| {
+                    self.view().ok().and_then(|v| {
+                        crate::sweep::retired_tmp_since(&v.state, &host)
+                            .into_iter()
+                            .find(|d| d.0 == p)
+                            .map(|d| d.1)
                     })
                 };
                 crate::sweep::relieve(
@@ -1006,7 +1007,7 @@ impl Host {
                     fs,
                     probe,
                     stop,
-                    still_retired,
+                    retired_since,
                     &mut trep,
                 )
                 .await;
