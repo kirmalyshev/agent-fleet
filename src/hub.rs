@@ -837,9 +837,37 @@ fn restart_command(exe: &Path) -> std::process::Command {
 }
 
 /// Names the listening sockets a restarting hub hands to the binary that replaces it (#789):
-/// `<addr>=<fd>,…`. This build only reads it; handing over comes in a later build, once every
-/// hub reads it (the wire rule: a binary that does not read it would fail to bind).
+/// `<addr>=<fd>,…`. Every hub reads it since #790, so the writer is on (#793).
 const HANDED_FDS: &str = "AGENT_FLEET_HUB_FDS";
+
+/// The sockets this hub serves, kept for `restart_in_place` to hand on.
+static LISTENING: std::sync::OnceLock<Vec<(SocketAddr, RawFd)>> = std::sync::OnceLock::new();
+
+/// The `HANDED_FDS` value for `socks`.
+fn handed_spec(socks: &[(SocketAddr, RawFd)]) -> String {
+    let e: Vec<String> = socks.iter().map(|(a, fd)| format!("{a}={fd}")).collect();
+    e.join(",")
+}
+
+/// Makes `c` hand `socks` to the program it execs: the spec in the environment, and close-on-exec
+/// cleared in the child after the fork, so no child the hub forked earlier inherits a listener.
+fn hand_over(c: &mut std::process::Command, socks: &[(SocketAddr, RawFd)]) {
+    use std::os::unix::process::CommandExt;
+    c.env(HANDED_FDS, handed_spec(socks));
+    let fds: Vec<RawFd> = socks.iter().map(|(_, fd)| *fd).collect();
+    // SAFETY: only async-signal-safe calls (fcntl) between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            for &fd in &fds {
+                let f = libc::fcntl(fd, libc::F_GETFD);
+                if f >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, f & !libc::FD_CLOEXEC);
+                }
+            }
+            Ok(())
+        });
+    }
+}
 
 /// The sockets in a `HANDED_FDS` value. A malformed entry is skipped.
 fn handed(spec: &str) -> HashMap<SocketAddr, RawFd> {
@@ -912,11 +940,13 @@ fn set_cloexec(fd: RawFd) {
 }
 
 /// Replaces this process with the new binary: same pid, so a supervisor sees no exit, and with
-/// none nothing is lost. Its sockets are close-on-exec, so the new hub binds them again, before
+/// none nothing is lost. The listening sockets go to the new hub (#793), which serves them before
 /// it loads the log (#789). If the exec fails, exit 75 and let a supervisor start it.
 fn restart_in_place(exe: &Path) -> ! {
     use std::os::unix::process::CommandExt;
-    let err = restart_command(exe).exec();
+    let mut c = restart_command(exe);
+    hand_over(&mut c, LISTENING.get().map_or(&[], |v| v));
+    let err = c.exec();
     eprintln!(
         "agent-fleet hub: cannot start {}: {err}; exiting",
         exe.display()
@@ -1219,6 +1249,14 @@ pub async fn serve(
     // Pictures live beside the log, one directory per ask (#761).
     let images = db.with_file_name("ask-images");
     let hub = Hub::new(Store::open(db)?)?.with_images(images);
+    {
+        use std::os::fd::AsRawFd;
+        let socks = listeners
+            .iter()
+            .filter_map(|l| Some((l.local_addr().ok()?, l.as_raw_fd())))
+            .collect();
+        let _ = LISTENING.set(socks);
+    }
     let bound = listeners
         .iter()
         .map(|l| l.local_addr())
@@ -2412,6 +2450,38 @@ mod tests {
         );
         // A malformed entry is skipped, never guessed.
         assert_eq!(handed("x=3,127.0.0.1:1=y,,"), HashMap::new());
+    }
+
+    /// #793: the spec names every bound listener, and only the exec'd child gets them: the live fd
+    /// stays close-on-exec, so a child forked earlier never inherits one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handing_over_names_each_listener_and_only_the_exec_inherits_it() {
+        use std::os::fd::AsRawFd;
+        let ls: Vec<_> = (0..2)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let socks: Vec<(SocketAddr, RawFd)> = ls
+            .iter()
+            .map(|l| (l.local_addr().unwrap(), l.as_raw_fd()))
+            .collect();
+        let spec = handed_spec(&socks);
+        assert_eq!(handed(&spec), socks.iter().copied().collect());
+        let seen = |c: &mut std::process::Command, fd: RawFd| {
+            let out = c
+                .args(["-c", &format!("test -e /proc/self/fd/{fd} && echo yes")])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).contains("yes")
+        };
+        let mut earlier = std::process::Command::new("sh");
+        assert!(!seen(&mut earlier, socks[0].1));
+        let mut exec = std::process::Command::new("sh");
+        hand_over(&mut exec, &socks);
+        assert!(seen(&mut exec, socks[1].1));
+        // The hub's own fd is untouched by the hand-over.
+        let f = unsafe { libc::fcntl(socks[0].1, libc::F_GETFD) };
+        assert!(f & libc::FD_CLOEXEC != 0);
     }
 
     /// #789: a restarted hub takes the socket its predecessor handed over instead of binding the
