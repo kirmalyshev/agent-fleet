@@ -25,12 +25,12 @@ fn configured_review_cause(
 ) -> Option<String> {
     let profile = open.ready.as_ref()?.profile.as_deref()?;
     let cfg = cfg?;
-    let configured = cfg.profiles.get(profile)?.review.as_deref();
-    match configured {
-        None => Some(format!(
+    let configured = cfg.profiles.get(profile)?.review.join("\", \"");
+    match configured.as_str() {
+        "" => Some(format!(
             "the lifecycle names none: no `review` profile is set for {profile}"
         )),
-        Some(review) => Some(format!(
+        review => Some(format!(
             "the lifecycle names no reviewer at this sha yet: {profile} has review = \"{review}\""
         )),
     }

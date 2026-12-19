@@ -345,7 +345,7 @@ pub(crate) fn claude_untrusted(
             let reviewers: BTreeSet<&str> = cfg
                 .profiles
                 .values()
-                .filter_map(|p| p.review.as_deref())
+                .flat_map(|p| p.review.iter().map(String::as_str))
                 .collect();
             cfg.profiles
                 .iter()
@@ -867,7 +867,7 @@ mod tests {
             handoff_min: None,
             host: None,
             browser: false,
-            review: None,
+            review: Vec::new(),
             review_ready: false,
         };
         agy_log_arg(&host, "ag-7", &mut prof).unwrap();
@@ -888,7 +888,7 @@ mod tests {
             handoff_min: None,
             host: None,
             browser: false,
-            review: None,
+            review: Vec::new(),
             review_ready: false,
         };
         agy_log_arg(&host, "ag-7", &mut next).unwrap();

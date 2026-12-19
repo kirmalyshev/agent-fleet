@@ -49,8 +49,8 @@ struct ReviewConfig {
 struct ReviewProfile {
     #[serde(default)]
     kind: String,
-    #[serde(default)]
-    review: Option<String>,
+    #[serde(default, deserialize_with = "crate::fleet_config::one_or_many")]
+    review: Vec<String>,
     #[serde(default)]
     prefix: String,
     #[serde(default)]
@@ -662,7 +662,7 @@ fn review_due(
             let profile = ready.profile.as_deref().or_else(|| {
                 crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
             })?;
-            let reviewer_profile = cfg.profiles.get(profile)?.review.as_ref()?;
+            let reviewer_profile = cfg.profiles.get(profile)?.review.first()?;
             Some(reviewer_candidate(
                 state,
                 repo,

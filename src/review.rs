@@ -396,11 +396,12 @@ pub fn due(
         else {
             continue;
         };
-        let Some(rv) = repo
+        let Some(rvs) = repo
             .cfg
             .profiles
             .get(&profile)
-            .and_then(|p| p.review.as_ref())
+            .map(|p| &p.review)
+            .filter(|r| !r.is_empty())
         else {
             continue;
         };
@@ -429,7 +430,7 @@ pub fn due(
             force_light: open.review_mismatches.iter().any(|s| same_sha(s, due_sha)),
         };
         out.push(
-            want(s, &facts, repos, rv, (&slug, pr, &ready.sha)).map_err(|mut e| {
+            pick(s, &facts, repos, rvs, (&slug, pr, &ready.sha)).map_err(|mut e| {
                 e.pr = Some((slug.clone(), pr));
                 e
             }),
@@ -455,8 +456,7 @@ pub fn due(
             .cfg
             .profiles
             .get(&sp.request.profile)
-            .and_then(|p| p.review.as_ref())
-            .is_none()
+            .is_none_or(|p| p.review.is_empty())
         {
             continue;
         }
@@ -744,6 +744,86 @@ fn lead_of(s: &State, worker: &str, ready_lead: Option<String>) -> String {
         .unwrap_or_else(|| crate::event::COORDINATOR.into())
 }
 
+/// The reviewer for a READY (#564): the first of the author's profile's `review` candidates that
+/// is not the author's own profile and has a seat under its `cap`, quota and trust on its host
+/// (`want` checks trust and placement). The host is always the author's (#569) unless the
+/// candidate pins one, so there is no host fallback. Each skipped candidate goes into the spawn's
+/// `why`; when none can take it, the one `Skip` names every candidate and its reason, and the
+/// next tick asks again, so a READY of any age keeps retrying while the PR is open at that sha.
+fn pick(
+    s: &State,
+    w: &WorkerFacts,
+    repos: &BTreeMap<String, Repo>,
+    rvs: &[String],
+    target: (&str, u64, &str),
+) -> Result<Want, Skip> {
+    let (slug, pr, sha) = target;
+    let cfg = &repos[&w.repo].cfg;
+    let now = Utc::now();
+    let mut skipped = Vec::new();
+    let mut last: Option<Skip> = None;
+    let mut attempts = 0;
+    let mut trusted_out = 0;
+    for rv in rvs {
+        if *rv == w.profile {
+            skipped.push(format!("{rv} skipped: it is the author's profile"));
+            continue;
+        }
+        let prof = &cfg.profiles[rv];
+        let cap = prof.cap.filter(|c| {
+            crate::spawn::profile_load(s, rv, &w.repo).max(crate::spawn::profile_load(s, rv, slug))
+                >= *c as usize
+        });
+        if let Some(c) = cap {
+            skipped.push(format!("{rv} skipped: at cap {c}"));
+            continue;
+        }
+        let on = prof.host.as_deref().unwrap_or(&w.host);
+        if let Some(reason) =
+            crate::spawn::quota_block_reason(s, on, &crate::spawn::quota_kind(prof), now)
+        {
+            skipped.push(format!("{rv} skipped: {reason} on {on}"));
+            continue;
+        }
+        attempts += 1;
+        match want(s, w, repos, rv, target) {
+            Ok(mut ok) => {
+                if !skipped.is_empty() {
+                    ok.request.why = format!("{}; {}", ok.request.why, skipped.join("; "));
+                }
+                return Ok(ok);
+            }
+            Err(sk) => {
+                let reason = sk
+                    .why
+                    .split_once(" not started: ")
+                    .map_or(sk.why.as_str(), |x| x.1);
+                skipped.push(format!("{rv} skipped: {reason}"));
+                trusted_out += usize::from(sk.trust.is_some());
+                last = Some(sk);
+            }
+        }
+    }
+    // One real attempt, the rest never tried: its refusal stands as it was (and keeps the
+    // trust held cause, #585).
+    if attempts == 1 && rvs.len() == 1 {
+        return Err(last.expect("one attempt failed"));
+    }
+    let lead = lead_of(s, &w.id, w.lead.clone());
+    Err(Skip {
+        why: format!(
+            "reviewer for {slug}#{pr} at {} not started: {}",
+            &sha[..sha.len().min(8)],
+            skipped.join("; ")
+        ),
+        tell: Some(lead),
+        pr: None,
+        trust: last
+            .and_then(|l| l.trust)
+            .filter(|_| trusted_out == attempts),
+    })
+}
+
 fn want(
     s: &State,
     w: &WorkerFacts,
@@ -963,21 +1043,22 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     if cfg_dir.is_none() {
         let here = load_in(dir, machine).map(|(c, _)| c).ok();
         for (name, p) in cfg.profiles.iter_mut() {
-            let Some(rv) = p.review.clone() else {
-                continue;
-            };
-            if here.as_ref().is_some_and(|h| h.profiles.contains_key(&rv)) {
-                continue;
+            let (kept, missing): (Vec<_>, Vec<_>) = p
+                .review
+                .iter()
+                .cloned()
+                .partition(|rv| here.as_ref().is_some_and(|h| h.profiles.contains_key(rv)));
+            for rv in &missing {
+                note = Some(format!(
+                    "review profile {rv:?} of {name:?} is on {base} but not in the working tree of {}: no reviewer of it until it is pulled",
+                    dir.display()
+                ));
             }
-            p.review = None;
-            note = Some(format!(
-                "review profile {rv:?} of {name:?} is on {base} but not in the working tree of {}: no reviewer until it is pulled",
-                dir.display()
-            ));
+            p.review = kept;
         }
     }
     let brief = match (&cfg.review_brief, &cfg_dir) {
-        _ if cfg.profiles.values().all(|p| p.review.is_none()) => None,
+        _ if cfg.profiles.values().all(|p| p.review.is_empty()) => None,
         (None, _) => None,
         (Some(f), None) => {
             Some(show(f).ok_or_else(|| anyhow!("review_brief: git show {base}:.agent-fleet/{f}"))?)
@@ -1951,6 +2032,113 @@ mod tests {
         assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
         s.hosts.remove("h");
         assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
+    }
+
+    const LIST: &str = "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = [\"cx\", \"devin\", \"sonnet\"]\n[profiles.cx]\nkind = \"codex\"\nprefix = \"cx-\"\ncap = 1\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n";
+
+    fn out_of_quota(s: &mut State, kind: &str) {
+        let now = Utc::now();
+        s.quotas.insert(
+            format!("h:{kind}"),
+            crate::state::Quota {
+                windows: Vec::new(),
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now),
+            },
+        );
+    }
+
+    /// #564: the candidates in order; one out of quota, and the author's own profile, are
+    /// skipped and the why line says so.
+    #[test]
+    fn a_candidate_out_of_quota_and_the_authors_profile_are_skipped_and_named() {
+        let mut s = worker("devin");
+        let r = repos(LIST, None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        assert_eq!(oks(&s, &r)[0].request.profile, "cx", "the first takes it");
+        out_of_quota(&mut s, "codex");
+        let got = oks(&s, &r);
+        assert_eq!(got[0].request.profile, "sonnet");
+        let why = &got[0].request.why;
+        assert!(
+            why.contains("cx skipped: codex quota exhausted on h"),
+            "{why}"
+        );
+        assert!(
+            why.contains("devin skipped: it is the author's profile"),
+            "{why}"
+        );
+        assert!(
+            made_parts(why).is_some(),
+            "the lifecycle still reads it: {why}"
+        );
+    }
+
+    /// #564: none can take it: one BLOCKED naming every candidate, asked again each tick (the
+    /// READY's age does not matter), nothing spawned twice, and a freed candidate then spawns.
+    #[test]
+    fn with_every_candidate_blocked_the_lead_hears_once_and_the_next_tick_asks_again() {
+        let mut s = worker("devin");
+        let r = repos(LIST, None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        out_of_quota(&mut s, "codex");
+        out_of_quota(&mut s, "claude");
+        let blocked = |s: &State| {
+            let mut got = due(s, "h", "s", &r);
+            assert_eq!(got.len(), 1);
+            got.remove(0).unwrap_err()
+        };
+        let e = blocked(&s);
+        for part in ["cx skipped", "devin skipped", "sonnet skipped"] {
+            assert!(e.why.contains(part), "{}", e.why);
+        }
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+        assert_eq!(
+            blocked(&s).why,
+            e.why,
+            "the same words, so `serve` tells once"
+        );
+        // An hour on, still due.
+        for p in s.prs.values_mut() {
+            if let crate::pr_lifecycle::PrLifecycle::Open(o) = p
+                && let Some(r) = o.ready.as_mut()
+            {
+                r.at -= Duration::hours(2);
+            }
+        }
+        blocked(&s);
+        s.quotas.remove("h:claude");
+        assert_eq!(oks(&s, &r).len(), 1, "one reviewer, once");
+    }
+
+    /// #564: a candidate at its `cap` has no seat.
+    #[test]
+    fn a_candidate_at_its_cap_is_skipped() {
+        let mut s = worker("devin");
+        let r = repos(LIST, None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        // A pending request of the candidate's profile holds its one seat.
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "cx-1", "agent": "agent:h/s/cx-1", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "cx-1", "profile": "cx", "brief": "", "why": "t"
+        }))
+        .unwrap();
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/lead",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        let got = oks(&s, &r);
+        assert_eq!(got[0].request.profile, "sonnet", "{:?}", got[0].request.why);
+        assert!(
+            got[0].request.why.contains("cx skipped: at cap 1"),
+            "{}",
+            got[0].request.why
+        );
     }
 
     /// A pinned host must be known to connect the checkout the spawn will ask it for; otherwise
@@ -3035,7 +3223,7 @@ mod tests {
         let (repo, note) = load(&co, None).unwrap();
         assert_eq!(note, None);
         assert!(
-            repo.cfg.profiles["devin"].review.is_some(),
+            !repo.cfg.profiles["devin"].review.is_empty(),
             "the base branch's"
         );
         assert_eq!(repo.brief.as_deref(), Some("base @@SLUG@@"));
@@ -3048,7 +3236,7 @@ mod tests {
         sh(&co, &["remote", "remove", "origin"]);
         let (repo, note) = load(&co, None).unwrap();
         assert!(
-            repo.cfg.profiles["devin"].review.is_none(),
+            repo.cfg.profiles["devin"].review.is_empty(),
             "the working tree's"
         );
         assert!(note.is_some_and(|n| n.contains("working tree")));
@@ -3071,7 +3259,7 @@ mod tests {
         // The working tree predates the opus profile: the host's spawn could not start it.
         std::fs::write(co.join(".agent-fleet/fleet.toml"), TOML).unwrap();
         let (repo, note) = load(&co, None).unwrap();
-        assert!(repo.cfg.profiles["devin"].review.is_none());
+        assert!(repo.cfg.profiles["devin"].review.is_empty());
         let n = note.unwrap();
         assert!(n.contains("\"opus\"") && n.contains("pull"), "{n}");
     }
