@@ -396,12 +396,12 @@ impl Client {
                 | StatusCode::PAYLOAD_TOO_LARGE
                 | StatusCode::UNSUPPORTED_MEDIA_TYPE
                 | StatusCode::UNPROCESSABLE_ENTITY
-        ) && (body["error"].is_string() || status == StatusCode::PAYLOAD_TOO_LARGE)
+        ) && body["error"].is_string()
         {
-            // A verdict needs the hub's own error body: a bare 403 from a proxy is not one.
+            // A verdict needs the hub's own error body: a bare 403 or 413 from a proxy is not one.
             Post::Refused(Refused {
                 status,
-                message: body["error"].as_str().unwrap_or("").to_string(),
+                message: body["error"].as_str().unwrap().to_string(),
             })
         } else {
             Post::Transient(format!("{status} {}", body["error"].as_str().unwrap_or("")))
@@ -914,6 +914,7 @@ mod tests {
     use super::*;
     use crate::event::*;
     use crate::hub::{Hub, router};
+    use axum::response::IntoResponse;
 
     #[test]
     fn named_instances_live_under_instances() {
@@ -1586,6 +1587,54 @@ mod tests {
             "no flush may find the lock still held by a child"
         );
         hub.abort();
+    }
+
+    /// #765: a 413 is a verdict only with the hub's error body; a proxy's bare one is transient.
+    async fn hub_answering_413(body: Option<&'static str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post(move || async move {
+                match body {
+                    Some(m) => (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        axum::Json(serde_json::json!({ "error": m })),
+                    )
+                        .into_response(),
+                    None => (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response(),
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    #[tokio::test]
+    async fn a_413_with_the_hubs_error_body_is_a_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Client::new(
+            &hub_answering_413(Some("event too large")).await,
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        c.queue(&block(1)).unwrap();
+        let f = c.flush_spool().await.unwrap();
+        assert_eq!((f.rejected, f.left), (1, 0), "{f:?}");
+    }
+
+    #[tokio::test]
+    async fn a_bare_413_from_a_proxy_stays_in_the_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Client::new(
+            &hub_answering_413(None).await,
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        c.queue(&block(1)).unwrap();
+        let f = c.flush_spool().await.unwrap();
+        assert_eq!((f.rejected, f.left), (0, 1), "{f:?}");
+        assert!(f.stuck.is_some());
     }
 
     /// A hub that answers the first post with a 409, then hangs once, then accepts.
