@@ -93,6 +93,13 @@ pub async fn open_in(dir: &Path) -> Result<Probe, String> {
     }
     let mut cmd = tokio::process::Command::new(lsof_path());
     cmd.args(["-w", "-Fpn"]);
+    // Tests run in parallel and each reads the whole system table: on a loaded runner the
+    // concurrent lsofs outlast BLOCK_MAX. One at a time keeps every probe's own 30s enough.
+    #[cfg(test)]
+    let _one_at_a_time = {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
+    };
     let out = crate::kill::limited(cmd, BLOCK_MAX)
         .await
         .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?;
