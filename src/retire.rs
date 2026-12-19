@@ -1521,11 +1521,14 @@ fn test_daemons(
         &crate::kill::temp_roots(),
         &own,
         &crate::scan::env_value,
+        agent,
+        &crate::scan::env_mark,
     )
 }
 
 /// `test_daemons` over an instance registry, the throwaway grounds (temp roots, and the
 /// per-agent `own`) and an environment read given to it.
+#[allow(clippy::too_many_arguments)] // one proof input per argument; a struct would only rename them
 fn test_daemons_in(
     procs: &crate::scan::Procs,
     dir: &str,
@@ -1534,19 +1537,33 @@ fn test_daemons_in(
     grounds: &[String],
     own: &[String],
     env: &dyn Fn(u32, &str) -> Option<String>,
+    agent: Option<&str>,
+    mark: &dyn Fn(u32) -> Option<crate::scan::Marks>,
 ) -> Vec<crate::scan::Leftover> {
     let dir = &crate::scan::real(dir);
+    // #1106: the retired agent's own CLI call (`read`, `ps`, `tell`) — its job mark names it,
+    // and it is no `hub`/`host` — is its leftover too. An unreadable mark proves nothing.
+    let call = |pid: u32, p: &crate::scan::Proc| {
+        p.name == "agent-fleet"
+            && p.args
+                .as_deref()
+                .and_then(crate::kill::fleet_subcommand)
+                .is_some_and(|c| !matches!(c, "hub" | "host"))
+            && agent.is_some()
+            && mark(pid).and_then(|m| m.agent).as_deref() == agent
+    };
     let test = |pid: u32| {
         procs.0.get(&pid).is_some_and(|p| {
             p.service.is_none()
-                && crate::kill::test_daemon(
-                    &p.name,
-                    p.args.as_deref(),
-                    registered,
-                    &|k| env(pid, k),
-                    grounds,
-                    own,
-                )
+                && (call(pid, p)
+                    || crate::kill::test_daemon(
+                        &p.name,
+                        p.args.as_deref(),
+                        registered,
+                        &|k| env(pid, k),
+                        grounds,
+                        own,
+                    ))
         })
     };
     let in_dir = |pid: u32| {
@@ -4700,7 +4717,17 @@ mod tests {
         // reparented shell that leaked into the tree: part of the same leak, stopped too.
         let me = std::collections::HashSet::from([50, 99]);
         let (grounds, own) = (["/tmp".to_string()], ["/wt".to_string()]);
-        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &own, &env);
+        let daemons = test_daemons_in(
+            &procs,
+            "/wt",
+            &me,
+            &registered,
+            &grounds,
+            &own,
+            &env,
+            None,
+            &|_| None,
+        );
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
         assert_eq!(pids, [40, 47, 49, 62]);
     }
@@ -4740,12 +4767,97 @@ mod tests {
             Some("agent:h/s/me"),
         ));
         let me = std::collections::HashSet::new();
-        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &[], &own, &env);
+        let daemons = test_daemons_in(
+            &procs,
+            "/wt",
+            &me,
+            &registered,
+            &[],
+            &own,
+            &env,
+            None,
+            &|_| None,
+        );
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
         assert_eq!(pids, [40]);
         // With no agent named, its scratch is no ground: refused too.
-        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &[], &["/wt".into()], &env);
+        let daemons = test_daemons_in(
+            &procs,
+            "/wt",
+            &me,
+            &registered,
+            &[],
+            &["/wt".into()],
+            &env,
+            None,
+            &|_| None,
+        );
         assert!(daemons.is_empty());
+    }
+
+    /// #1106: the retired agent's own marked `agent-fleet read` left in the tree (under a
+    /// reparented wait loop) is stopped; another agent's mark, an unreadable environment
+    /// and a hub/host are not.
+    #[test]
+    fn the_retired_agents_marked_cli_call_is_its_leftover() {
+        let mk = |pid: u32, ppid: u32, name: &str, args: &str| crate::scan::Proc {
+            start: None,
+            ppid,
+            cpu_ms: 0,
+            rss_kb: 0,
+            name: name.into(),
+            cwd: Some("/wt".into()),
+            deleted: false,
+            args: Some(args.into()),
+            started: Some(chrono::Utc::now()),
+            pgid: Some(pid),
+            sid: None,
+            zombie: false,
+            service: None,
+        };
+        let procs = crate::scan::Procs(
+            [
+                (60, mk(60, 1, "bash", "bash")),
+                (
+                    61,
+                    mk(61, 60, "agent-fleet", "agent-fleet read agent:h/s/me"),
+                ),
+                (62, mk(62, 60, "agent-fleet", "agent-fleet --as x ps")),
+                (63, mk(63, 60, "agent-fleet", "agent-fleet tell a")),
+                (64, mk(64, 60, "agent-fleet", "agent-fleet host")),
+            ]
+            .into(),
+        );
+        let mark = |pid: u32| {
+            let a = match pid {
+                61 | 64 => "agent:h/s/me",
+                62 => "agent:h/s/other",
+                _ => return None, // 63: unreadable
+            };
+            Some(crate::scan::Marks {
+                agent: Some(a.into()),
+                pane: None,
+            })
+        };
+        let registered = vec![("default".to_string(), "/data".to_string())];
+        let go = |agent| {
+            test_daemons_in(
+                &procs,
+                "/wt",
+                &Default::default(),
+                &registered,
+                &[],
+                &[],
+                &|_, _| None,
+                agent,
+                &mark,
+            )
+            .iter()
+            .map(|l| l.pid)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(go(Some("agent:h/s/me")), [61]);
+        assert!(go(None).is_empty());
     }
 
     /// #891: a hub of the default instance name (no `--instance`, no `AGENT_FLEET_INSTANCE`)
@@ -4787,7 +4899,17 @@ mod tests {
         ));
         let me = std::collections::HashSet::new();
         let grounds = ["/tmp".to_string()];
-        let daemons = test_daemons_in(&procs, "/wt", &me, &registered, &grounds, &own, &env);
+        let daemons = test_daemons_in(
+            &procs,
+            "/wt",
+            &me,
+            &registered,
+            &grounds,
+            &own,
+            &env,
+            None,
+            &|_| None,
+        );
         let pids: Vec<u32> = daemons.iter().map(|l| l.pid).collect();
         assert_eq!(pids, [40]);
     }
