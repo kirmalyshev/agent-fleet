@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::scan::Procs;
@@ -234,13 +234,14 @@ pub fn repos(
     Ok(out)
 }
 
+/// How long one `git` read may run: a hung `git` (a dead network mount) must not hold a
+/// sweep job; a timeout reads as `None`, which every caller treats as unproven (#925).
+const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
+    let mut c = std::process::Command::new("git");
+    c.arg("-C").arg(dir).args(args);
+    let out = crate::kill::limited_sync(c, GIT_LIMIT).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -261,56 +262,21 @@ pub fn prs(slug: &str) -> Result<Vec<Pr>> {
 }
 
 fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    let mut child = std::process::Command::new(gh)
-        .args([
-            "pr", "list", "-R", slug, "--state", "all", "--author", "@me",
-        ])
-        .args([
-            "--limit",
-            "1000",
-            "--json",
-            "headRefName,state,headRefOid,number",
-        ])
-        .process_group(0)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    // Drain both pipes on threads so a full pipe never stalls the child while we poll.
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let o = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = out.read_to_end(&mut v);
-        v
-    });
-    let e = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = err.read_to_end(&mut v);
-        v
-    });
-    let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s;
-        }
-        if start.elapsed() > limit {
-            // The group, not just `gh`: its children hold the pipes open.
-            // SAFETY: kill(2) on the child's own process group.
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("gh pr list timed out after {}s", limit.as_secs());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    let (stdout, stderr) = (o.join().unwrap_or_default(), e.join().unwrap_or_default());
-    if !status.success() {
-        bail!("{}", String::from_utf8_lossy(&stderr).trim());
+    let mut c = std::process::Command::new(gh);
+    c.args([
+        "pr", "list", "-R", slug, "--state", "all", "--author", "@me",
+    ])
+    .args([
+        "--limit",
+        "1000",
+        "--json",
+        "headRefName,state,headRefOid,number",
+    ]);
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(serde_json::from_slice(&stdout)?)
+    Ok(serde_json::from_slice(&out.stdout)?)
 }
 
 /// What `clean` does with a worktree; the `ls` column and the `clean` lines
