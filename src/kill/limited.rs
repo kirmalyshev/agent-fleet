@@ -14,6 +14,30 @@ pub async fn limited(
     run(cmd, limit, true).await
 }
 
+/// Kills a process group on drop: `kill_on_drop` reaches the direct child only, so a dropped
+/// `limited` future (a cancelled caller) would orphan the child's own children (#234).
+/// Disarmed once the child is reaped, so a recycled pid is never signalled.
+struct GroupKill(Option<i32>);
+
+impl GroupKill {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid.map(|p| p as i32))
+    }
+    fn fire(&mut self) {
+        if let Some(pid) = self.0.take() {
+            // SAFETY: kill only sends a signal; the negative pid is the child's own
+            // process group, never another tree's.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
 /// `limited`, but each of the child's stdout and stderr is truncated at `cap` bytes: a
 /// runaway writer cannot fill the host's memory.
 pub async fn limited_cap(
@@ -28,7 +52,7 @@ pub async fn limited_cap(
         .stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn().context("spawn")?;
-    let pid = child.id();
+    let mut group = GroupKill::new(child.id());
     let collect = async {
         let mut stdout = child.stdout.take().unwrap().take(cap);
         let mut stderr = child.stderr.take().unwrap().take(cap);
@@ -37,6 +61,7 @@ pub async fn limited_cap(
         ro.context("stdout")?;
         re.context("stderr")?;
         let status = child.wait().await.context("wait")?;
+        group.0 = None; // reaped: the pid may be recycled
         Ok(std::process::Output {
             status,
             stdout: o,
@@ -46,11 +71,7 @@ pub async fn limited_cap(
     match tokio::time::timeout(limit, collect).await {
         Ok(out) => out,
         Err(_) => {
-            if let Some(pid) = pid {
-                // SAFETY: kill only sends a signal; the negative pid is the child's own
-                // process group, never another tree's.
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            }
+            group.fire();
             bail!(
                 "timed out after {}s, its process group killed",
                 limit.as_secs()
@@ -80,15 +101,15 @@ async fn run(
         .stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     let child = cmd.spawn().context("spawn")?;
-    let pid = child.id();
+    // Only a child in its own group has a group to kill.
+    let mut group = GroupKill::new(child.id().filter(|_| grouped));
     match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(out) => Ok(out.context("wait")?),
+        Ok(out) => {
+            group.0 = None; // reaped: the pid may be recycled
+            Ok(out.context("wait")?)
+        }
         Err(_) => {
-            if grouped && let Some(pid) = pid {
-                // SAFETY: kill only sends a signal; the negative pid is the child's own
-                // process group, never another tree's.
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            }
+            group.fire();
             bail!(
                 "timed out after {}s, {} killed",
                 limit.as_secs(),
@@ -144,6 +165,36 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         panic!("the backgrounded grandchild outlived its process group");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_limited_call_kills_the_childs_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("grandchild");
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("sleep 30 & echo $! > {}; wait", mark.display()));
+        // The caller gives up (a Ctrl-C handler, a cancelled select): the future is dropped.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            limited(cmd, std::time::Duration::from_secs(60)),
+        )
+        .await;
+        let pid: i32 = std::fs::read_to_string(&mark)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..50 {
+            // SAFETY: kill(0) sends no signal, it only probes.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the grandchild outlived a dropped limited call");
     }
 
     #[tokio::test]
