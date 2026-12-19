@@ -3288,8 +3288,9 @@ mod tests {
                 .into_event(),
         );
         assert!(s.spawns[&id].result().is_none(), "another agent");
+        // #883: the host may spell its own agent's host part otherwise than the request did.
         s.apply(
-            &from("host:h", result("agent:h/s/dv-1"))
+            &from("host:h", result("agent:h2/s/dv-1"))
                 .re(&id)
                 .into_event(),
         );
