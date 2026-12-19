@@ -66,7 +66,7 @@ const TABS: [(Tab, &str); 7] = [
 
 /// An action waiting for `y`.
 enum Pending {
-    Kill(Vec<u32>, String),
+    Kill(Vec<u32>, String, Option<chrono::DateTime<Utc>>),
     Remove {
         repo: String,
         path: String,
@@ -944,7 +944,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                     p.procs.names.join(", "),
                     home(&p.procs.path)
                 ),
-                Pending::Kill(pids, p.procs.path.clone()),
+                Pending::Kill(pids, p.procs.path.clone(), p.procs.read_at),
             );
         }
         (Tab::Worktrees, 'x') => {
@@ -1030,7 +1030,7 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             Ok(id) => format!("answered {}: {id}", short(&ask)),
             Err(e) => format!("answer failed: {e:#}"),
         },
-        Pending::Kill(pids, dir) => {
+        Pending::Kill(pids, dir, read_at) => {
             let host = fleet.host();
             let (state, _) = match fleet.snapshot().await {
                 Ok(x) => x,
@@ -1059,7 +1059,17 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
                     .and_then(|s| crate::scan::parse_stat(&s))
                     .map_or(0, |(ppid, ..)| ppid);
                 let terminal = comm(pid).trim() == "herdr" || comm(ppid).trim() == "herdr";
+                // The attempt bound `agent-fleet kill` applies to this group evidence.
+                let attempt = crate::doctor::proof_attempt(
+                    &crate::doctor::Killable {
+                        dir: Some(dir.clone()),
+                        scan_proof: None,
+                        evidence_at: read_at,
+                    },
+                    started,
+                );
                 let here = proof_permits
+                    && attempt
                     && !keep_covered
                     && !terminal
                     && !Path::new(&dir).exists()

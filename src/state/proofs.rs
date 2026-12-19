@@ -88,6 +88,25 @@ impl State {
 
     /// Test fixtures may place a keep directly; production writes use `write_proof`.
     #[cfg(test)]
+    pub(crate) fn insert_test_tombstone(
+        &mut self,
+        host: &str,
+        pid: u32,
+        last_started: Option<DateTime<Utc>>,
+        at: DateTime<Utc>,
+    ) {
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host: host.into(),
+                pid,
+                at,
+                state: crate::proof::ProofState::Unproved { last_started },
+            },
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn insert_test_keep(&mut self, keep: Kept) {
         let host = keep.host.clone();
         let pid = keep.pid;
