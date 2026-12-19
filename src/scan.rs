@@ -967,8 +967,62 @@ pub fn keep_protected_except(
 
 /// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
 /// `/private/var`); as given when it cannot be resolved.
+///
+/// Each component also takes the casing the directory entry has, so a miscased spelling
+/// and the true one give the same string on a case-insensitive filesystem (#621).
 pub fn real(dir: &str) -> String {
-    std::fs::canonicalize(dir).map_or_else(|_| dir.to_string(), |p| p.to_string_lossy().into())
+    let Ok(p) = std::fs::canonicalize(dir) else {
+        return dir.to_string();
+    };
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::Normal(n) => {
+                let n = n.to_string_lossy();
+                let swapped: String = n
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_lowercase() {
+                            ch.to_uppercase().next().unwrap_or(ch)
+                        } else {
+                            ch.to_lowercase().next().unwrap_or(ch)
+                        }
+                    })
+                    .collect();
+                // Only a filesystem that answers to the swapped casing can misspell it;
+                // elsewhere (case-sensitive) the entry is read as is, with no directory read.
+                let name = if swapped != *n && out.join(&*swapped).exists() {
+                    entry_cased(&out, &n)
+                } else {
+                    n.to_string()
+                };
+                out.push(name);
+            }
+            c => out.push(c),
+        }
+    }
+    out.to_string_lossy().into()
+}
+
+/// The name of the entry in `parent` that is `name` or, failing an exact one, equals it
+/// ignoring case; `name` when neither exists.
+fn entry_cased(parent: &Path, name: &str) -> String {
+    let names: Vec<String> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names
+        .iter()
+        .find(|n| *n == name)
+        .or_else(|| {
+            names
+                .iter()
+                .find(|n| n.to_lowercase() == name.to_lowercase())
+        })
+        .cloned()
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// `pid` and its ancestors in `procs`.
@@ -1401,6 +1455,29 @@ pub fn bytes(b: u64) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn entry_cased_gives_the_directory_entrys_casing() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("realwt")).unwrap();
+        assert_eq!(entry_cased(d.path(), "REALWT"), "realwt");
+        assert_eq!(entry_cased(d.path(), "realwt"), "realwt");
+        assert_eq!(entry_cased(d.path(), "gone"), "gone");
+        // Two entries differing by case (case-sensitive fs): the exact one wins.
+        if std::fs::create_dir(d.path().join("RealWt")).is_ok() {
+            assert_eq!(entry_cased(d.path(), "RealWt"), "RealWt");
+        }
+    }
+
+    #[test]
+    fn real_keeps_a_case_sensitive_path_as_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("Mixed").join("realwt");
+        std::fs::create_dir_all(&p).unwrap();
+        let p = real(&p.to_string_lossy());
+        assert_eq!(real(&p), p);
+        assert!(p.ends_with("Mixed/realwt"));
+    }
 
     #[test]
     fn embedded_udids_reads_ids_inside_paths_and_values() {
