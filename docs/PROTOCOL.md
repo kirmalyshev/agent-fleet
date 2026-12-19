@@ -1017,10 +1017,11 @@ and that agent runs in no other pane. It is re-listed under that id, at every ho
 `agent.down` of the old id, no `agent.up` of herdr's name. A pane that closed and opened another
 program runs another session, or none herdr reports, and is a new agent under herdr's name. With
 no saved session to match, a name changed outside the fleet still splits the agent at the host's
-next start: under Orca, whose listing carries no session; when `sessions.json` is missing or was
+next start: under Orca and tmux, whose listings carry no session (a tmux pane renamed with `set-option` splits the same way); when `sessions.json` is missing or was
 moved aside as unreadable; and when the pane's session changed (a rotation, `/clear`) after the
 host last saved it. While held, herdr is addressed by the pane, never by the fleet's name: screen
 reads, nudges, rings, and the mailbox, which is keyed by herdr's name as `hook mail` reads it. The
+host learns herdr's name from a listing only (at its start or a re-subscribe), so a rename made while it runs is not seen until then: the host writes the busy mailbox under the old name while `hook mail` reads the new one. The doorbell is not lost: the host takes the file back and rings once the agent leaves `working`. The
 host holds the id rather than writing `agent.renamed` itself: it writes nothing new (no wire
 change, so any mix of hub and host versions agrees), and a name herdr chose skips the checks
 `rename` makes (a live name, a name a record still names, who may rename).
