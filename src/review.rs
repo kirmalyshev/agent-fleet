@@ -532,7 +532,7 @@ pub(crate) fn reviewer_place(
 }
 
 /// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
-fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
+pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
     kind == "claude"
         && s.hosts
             .get(host)

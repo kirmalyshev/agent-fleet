@@ -2130,6 +2130,15 @@ agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
 `doctor` lists such a worktree on its host (not a spawn's own tree), as `forgotten` with its size,
 when its agent is down.
 
+A project's fleet.toml `[review] max_waiting = N` (#565; absent: no limit) holds implementer spawns
+for the repository while N of its PRs wait for a review (`flow::waiting`: `Ready` or `InReview`,
+counted from the fold): `agent-fleet spawn` queues it like a load refusal (`spawn.queued`, reason
+`review backlog N/N: #a #b`), and the host's retry starts it once a review or a merge drops the
+count. Reviewer spawns (the host's, at READY) and leads are not held. `doctor` reports
+`review-capacity` for a connected repository whose implementer profiles (those its rules name) have
+no `review` candidate, or whose candidates all lack a seat, quota or trust on every live host that
+connects it, with the reason per candidate.
+
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
 `[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch (an up agent's, or the last
 tree a fleet-spawned agent landed in while it is down under an hour, respawning or booting) and that has had no
