@@ -1695,9 +1695,9 @@ fn superseded_up_in<'a>(
 async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Result<()> {
     let step = pane_step(true, pane, sock).map_err(|e| anyhow::anyhow!("{agent}: {e}"))?;
     if let Some((p, s)) = step {
-        crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+        close_leftover(agent, p, s)
             .await
-            .with_context(|| format!("{agent}: pane {p} did not close"))?;
+            .map_err(|e| anyhow::anyhow!("{agent}: pane {p} did not close: {e:#}"))?;
     }
     Ok(())
 }
@@ -1709,9 +1709,12 @@ async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Resu
 /// gone answers `*_not_found`, which is the goal met. The text for the retire's answer.
 async fn close_leftover(agent: &str, pane: &str, sock: &Mux) -> Result<String> {
     let name = crate::spawn::short(agent);
+    let workspace;
     match crate::host::herdr_call(sock, "agent.get", serde_json::json!({ "target": pane })).await {
         Ok(info) => match info["agent"]["name"].as_str() {
-            Some(n) if n == name => {}
+            Some(n) if n == name => {
+                workspace = info["agent"]["workspace_id"].as_str().map(str::to_string);
+            }
             Some(other) => return Ok(format!("pane {pane} holds {other} now, left open")),
             None => return Ok(format!("pane {pane} names no agent, left open")),
         },
@@ -1728,12 +1731,27 @@ async fn close_leftover(agent: &str, pane: &str, sock: &Mux) -> Result<String> {
     }
     match crate::host::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": pane })).await
     {
-        Ok(_) => Ok("pane closed".into()),
+        Ok(_) => {}
         Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
-            Ok("no pane to close".into())
+            return Ok("no pane to close".into());
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
     }
+    // A workspace left registered keeps a cwd into the tree a retire removes (#652, #691).
+    if let Some(ws) = workspace {
+        match crate::host::herdr_call(
+            sock,
+            "workspace.close",
+            serde_json::json!({ "workspace_id": ws }),
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(e) if crate::host::mux_gone(&e, &["workspace_not_found"]) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok("pane closed".into())
 }
 
 fn refused_by(recheck: Option<Recheck<'_>>) -> Option<Done> {
@@ -4047,15 +4065,59 @@ mod tests {
         s.spawns.insert("e3".into(), s1.clone());
         add_up(&mut s, "agent:h/s/s-1", f.wt());
         s.agents.get_mut("agent:h/s/s-1").unwrap().pane = Some("p3".into());
-        let (sock, calls) = herdr(f.co.parent().unwrap());
+        // #691: the replaced pane is verified as `dv-2`'s, closed, and its workspace too.
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"dv-2","workspace_id":"w9"}}}"#,
+        );
         let d = run_here(&here_with(&f, &s, &s1, sock, &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert_eq!(
-            calls.lock().unwrap().len(),
-            3,
-            "the replaced panes close with the owner's"
+            *calls.lock().unwrap(),
+            [
+                "agent.get",
+                "agent.get",
+                "pane.close",
+                "workspace.close",
+                "pane.close"
+            ],
+            "the replaced pane and workspace close with the owner's pane"
         );
         assert!(!f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_pane_another_agent_took_is_left_open_and_the_retire_goes_on() {
+        // #691: herdr reuses pane ids; `agent.get` names another agent, so no close lands on it.
+        let f = fx();
+        configure(&f);
+        f.mark("agent:h/s/dv");
+        let (mut s, _) = spawned_in(&f, "agent:h/s/dv");
+        s.spawns.insert(
+            "e2".into(),
+            handed_in(&f, "agent:h/s/dv-2", "agent:h/s/dv", "p2"),
+        );
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/dv-2".into(),
+            old_closed: false,
+        };
+        add_up(&mut s, "agent:h/s/dv", f.wt());
+        s.agents.get_mut("agent:h/s/dv").unwrap().pane = Some("p1".into());
+        add_up(&mut s, "agent:h/s/dv-2", f.wt());
+        s.agents.get_mut("agent:h/s/dv-2").unwrap().pane = Some("p2".into());
+        let sp = s.spawns["e2"].clone();
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"stranger","workspace_id":"w9"}}}"#,
+        );
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            *calls,
+            ["agent.get", "pane.close"],
+            "only the owner's own pane closes"
+        );
     }
 
     #[tokio::test]
