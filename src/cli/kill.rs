@@ -209,13 +209,14 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     h.held.clear();
                 }
             }
-            // The agents the caller leads: their fleet scratch is a test daemon's
+            // The caller and the agents it leads: their fleet scratch is a test daemon's
             // throwaway ground too (#891), a retired one's included.
             let led: Vec<String> = s
                 .roles
                 .iter()
                 .filter(|(_, r)| r.lead.as_deref() == Some(a.id.as_str()))
                 .map(|(x, _)| x.clone())
+                .chain([a.id.clone()])
                 .collect();
             (h, led)
         }
