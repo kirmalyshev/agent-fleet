@@ -1230,6 +1230,13 @@ pub async fn serve(
         db.display(),
         shown.join(", ")
     );
+    // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    if let Err(e) = std::process::Command::new(&gh).arg("--version").output() {
+        eprintln!(
+            "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
+        );
+    }
     if let Some(f) = hub_file {
         std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
