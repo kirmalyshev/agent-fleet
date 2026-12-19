@@ -261,7 +261,7 @@ pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec
 /// the first of that kind on the host after the reset. Its use refreshes the reading; the rest
 /// wait for it. Without a probe nothing would use the account and the hold would never end.
 /// A probe that failed to start does not count.
-fn quota_gate(
+pub(crate) fn quota_gate(
     cfg: &FleetConfig,
     state: &State,
     host: &str,

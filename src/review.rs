@@ -579,7 +579,7 @@ fn relieve(
     });
     for h in others {
         if crate::spawn::host_pressure(cfg, s, h).is_empty()
-            && crate::spawn::quota_block_reason(s, h, quota, now).is_none()
+            && crate::spawn::quota_gate(cfg, s, h, quota, now).is_none()
             && !untrusted(s, kind, h, repo)
         {
             return Ok(Placement {
@@ -844,7 +844,7 @@ fn pick(
         }
         let on = prof.host.as_deref().unwrap_or(&w.host);
         if let Some(reason) =
-            crate::spawn::quota_block_reason(s, on, &crate::spawn::quota_kind(prof), now)
+            crate::spawn::quota_gate(cfg, s, on, &crate::spawn::quota_kind(prof), now)
         {
             skipped.push(format!("{rv} skipped: {reason} on {on}"));
             continue;
@@ -2231,6 +2231,53 @@ mod tests {
         assert!(
             made_parts(why).is_some(),
             "the lifecycle still reads it: {why}"
+        );
+    }
+
+    /// #1077: an Unknown quota (a full reading taken before its reset passed) lets one probe
+    /// reviewer through; with it running, the next candidate takes the review.
+    #[test]
+    fn an_unknown_quota_lets_one_probe_reviewer_through() {
+        let mut s = worker("devin");
+        let r = repos(&LIST.replace("cap = 1\n", ""), None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        let now = Utc::now();
+        let reset = now - Duration::hours(2);
+        s.quotas.insert(
+            "h:codex".into(),
+            crate::state::Quota {
+                windows: vec![crate::event::QuotaWindow {
+                    name: "week".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(reset),
+                }],
+                plan: None,
+                exhausted: false,
+                read_at: now - Duration::days(4),
+                ts: now,
+                exhausted_since: None,
+            },
+        );
+        assert_eq!(oks(&s, &r)[0].request.profile, "cx", "the probe");
+        let mut req = oks(&s, &r).remove(0).request;
+        req.agent = "agent:h/s/probe".into();
+        s.spawns.insert(
+            "probe".into(),
+            crate::state::Spawn::requested(
+                req,
+                "a".into(),
+                "o/r".into(),
+                now - Duration::minutes(1),
+            ),
+        );
+        let got = oks(&s, &r);
+        assert_eq!(got[0].request.profile, "sonnet");
+        let why = &got[0].request.why;
+        assert!(
+            why.contains(
+                "cx skipped: codex quota reading predates its reset; one probe spawn is running"
+            ),
+            "{why}"
         );
     }
 
