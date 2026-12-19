@@ -94,6 +94,9 @@ pub struct State {
     /// Agents' tells of the last `broadcast::LOOP_WINDOW`, for the same-text loop guard.
     #[serde(default)]
     pub recent_tells: Vec<RecentTell>,
+    /// Reviews refused for an untrusted Claude Code folder, by `<host> <pr slug>#<pr>` (#585).
+    #[serde(default)]
+    pub review_trust: BTreeMap<String, ReviewTrust>,
     /// Git worktrees by `<host>:<path>`.
     pub worktrees: BTreeMap<String, Worktree>,
     /// Processes running in worktrees (or orphaned beside them) by `<host>:<path>`.
@@ -1983,6 +1986,26 @@ impl State {
                             ts > w.since && (w.to == from || self.recipient(&w.to) == Some(from))
                         }) {
                             self.waiting.remove(&d.to);
+                        }
+                    }
+                    ActorKind::Host
+                        if d.kind == "BLOCKED" && d.reference.starts_with(TRUST_REF) =>
+                    {
+                        // `review-trust@<host> <slug>#<pr>`; the repository is the PR's slug.
+                        if let Some((host, pr)) = d
+                            .reference
+                            .split_once('@')
+                            .and_then(|(_, r)| r.split_once(' '))
+                            && let Some((repo, _)) = pr.rsplit_once('#')
+                        {
+                            self.review_trust.insert(
+                                format!("{host} {pr}"),
+                                ReviewTrust {
+                                    host: host.into(),
+                                    repo: repo.into(),
+                                    since: ts,
+                                },
+                            );
                         }
                     }
                     ActorKind::Host if d.kind == STILL_WAITING => {

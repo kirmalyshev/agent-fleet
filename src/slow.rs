@@ -882,6 +882,23 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             prs: prs_of(s, &r.agent, Some(&r.why)),
         });
     }
+    // A claude reviewer refused up front (#585) holds the same cause; the host's next health
+    // that no longer lists the repository clears it.
+    for (key, r) in &s.review_trust {
+        if trusted_since(s, &r.host, &r.repo, r.since) {
+            continue;
+        }
+        let pr = key.split_once(' ').map_or("", |(_, p)| p);
+        out.entry(format!("claude-trust@{}", r.host))
+            .or_default()
+            .held
+            .push(Held {
+                agent: key,
+                since: r.since,
+                repo: Some(&r.repo),
+                prs: vec![pr.to_string()],
+            });
+    }
     for (id, st) in &s.episodes {
         let Some(a) = s.agents.get(id) else { continue };
         let program = a.kind.as_deref().unwrap_or("its program");
@@ -2664,6 +2681,46 @@ mod tests {
         log.push(health("hh", 70, &[]));
         let s = fold(&log);
         let got = escalations(&s, "h", at(71), &cfg);
+        assert!(
+            matches!(&got[..], [Step::Withdraw { ask, .. }] if ask == "esc1"),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_reviewer_refused_for_an_untrusted_folder_raises_the_trust_ask_then_withdraws() {
+        let mut log = fixture();
+        log.push(health("h0", 0, &["o/r"]));
+        log.push(event(
+            "rt",
+            1,
+            "s",
+            Known::MsgSent(MsgSent {
+                to: LEAD.into(),
+                kind: "BLOCKED".into(),
+                reference: "review-trust@h o/r#7".into(),
+                text: "Claude Code would ask to trust o/r on h".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        let cfg = Config::default();
+        let s = fold(&log);
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty(), "held 14 min");
+        let got = escalations(&s, "h", at(17), &cfg);
+        let [
+            Step::Raise {
+                cause, question, ..
+            },
+        ] = &got[..]
+        else {
+            panic!("{got:?}")
+        };
+        assert_eq!(cause, "claude-trust@h");
+        assert!(question.contains("o/r#7"), "{question}");
+        log.push(raised("esc1", 17, &got[0]));
+        log.push(health("h1", 70, &[]));
+        let got = escalations(&fold(&log), "h", at(71), &cfg);
         assert!(
             matches!(&got[..], [Step::Withdraw { ask, .. }] if ask == "esc1"),
             "{got:?}"

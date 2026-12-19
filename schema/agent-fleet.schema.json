@@ -7624,6 +7624,27 @@
             }
           ]
         },
+        "ReviewTrust": {
+          "description": "A claude reviewer refused up front for an untrusted folder (#585), by the PR it waits on.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "repo",
+            "since"
+          ],
+          "type": "object"
+        },
         "Ring": {
           "oneOf": [
             {
@@ -9720,6 +9741,14 @@
           },
           "default": {},
           "description": "Trees a retire owns now (`worktree.retiring`, until `worktree.retire_ended`), by\n`<host>:<path>` (#505).",
+          "type": "object"
+        },
+        "review_trust": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ReviewTrust"
+          },
+          "default": {},
+          "description": "Reviews refused for an untrusted Claude Code folder, by `<host> <pr slug>#<pr>` (#585).",
           "type": "object"
         },
         "roles": {
