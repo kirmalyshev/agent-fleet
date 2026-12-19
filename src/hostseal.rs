@@ -10,8 +10,6 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// The key's description in the session keyring.
-const DESC: &str = "agent-fleet-host-token";
 /// Where `host-install` puts the root-owned token the launcher reads.
 pub const SEALED: &str = "/etc/agent-fleet/host.token";
 
@@ -33,8 +31,10 @@ pub fn adopt() {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::DESC;
     use std::ffi::CString;
+
+    /// The key's description in the session keyring.
+    const DESC: &str = "agent-fleet-host-token";
 
     const SESSION: libc::c_long = -3; // KEY_SPEC_SESSION_KEYRING
     const JOIN_SESSION: libc::c_long = 1;
