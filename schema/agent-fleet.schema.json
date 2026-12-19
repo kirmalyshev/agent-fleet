@@ -1611,7 +1611,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The start's boot identity (boot id and ticks): a wall-clock step cannot move it.\nReaders use it; no writer sets it yet."
+              "description": "The start's boot identity (boot id and ticks): a wall-clock step cannot move it.\n`agent-fleet keep` sets it from the same process-table read as `started` (Linux)."
             },
             "started": {
               "description": "The process's start time: the keep dies with the process it named.",
