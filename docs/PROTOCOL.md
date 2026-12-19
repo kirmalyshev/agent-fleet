@@ -2453,7 +2453,13 @@ cycle, two defaults, no default.
 
 For a worker that cannot run review subagents (#369), its profile names a reviewer profile:
 `review = "<profile>"`; `review_brief = "<file>"` next to fleet.toml is the reviewer brief, else a
-generic one. The host reads both from the connected checkout's base branch (`origin/HEAD`, else
+generic one. `review` may be a list, `review = ["reviewer", "codex"]` (#564): at READY the host takes
+the first candidate that is not the author's own profile and has a seat under its `cap`, quota on
+its host (the check `spawn::decide` uses, agy's stricter rule included) and trust there; the host
+is the author's, so there is no host fallback. Each skipped candidate is named in the spawn's `why`
+(`codex skipped: codex quota exhausted on <host>`). When none can take it, the lead gets one
+`BLOCKED` naming every candidate and its reason; the flow state stays `Ready` and the host asks
+again every tick while the PR is open at that sha, however old the READY. The host reads both from the connected checkout's base branch (`origin/HEAD`, else
 `origin/main`, as of its last fetch), since that checkout is often behind it; when the base branch
 has no fleet.toml it reads the working tree's (or the machine's), and logs once when the checkout
 has a fleet.toml of its own. The spawn still reads the reviewer profile from the working tree, so a

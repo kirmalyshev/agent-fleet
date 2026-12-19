@@ -271,9 +271,11 @@ pub struct Profile {
     #[serde(default = "browser_on")]
     pub browser: bool,
     /// For a worker that cannot run review subagents: at its `READY <slug>#<pr> ... <sha>` the
-    /// host spawns one reviewer of this profile for that PR and sha (`review::due`).
-    #[serde(default)]
-    pub review: Option<String>,
+    /// host spawns one reviewer of this profile for that PR and sha (`review::due`). A list names
+    /// candidates in order: the first that is not the author's profile and has a seat, quota and
+    /// trust on the author's host takes it (#564).
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub review: Vec<String>,
     /// A reviewer of this profile normally gets a light tree at the PR's commit with no
     /// provisioning: it only reads the diff. `true` runs the repository's ready hook in that
     /// tree anyway, for a repository whose review must build or run the gates (#713).
@@ -310,7 +312,7 @@ pub(crate) fn handmade_review_note(
         || cfg
             .profiles
             .values()
-            .any(|profile| profile.review.as_deref() == Some(reviewer_profile))
+            .any(|profile| profile.review.iter().any(|r| r == reviewer_profile))
     {
         return None;
     }
@@ -340,7 +342,7 @@ pub struct Rule {
     pub level: Option<Level>,
 }
 
-fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged, expecting = "a profile name or a list of profile names")]
     enum OneOrMany {
@@ -496,12 +498,13 @@ impl FleetConfig {
                     line_of(src, &format!("fallback = \"{f}\""))
                 );
             }
-            if let Some(r) = &p.review
-                && !self.profiles.contains_key(r)
-            {
+            for r in &p.review {
+                if self.profiles.contains_key(r) {
+                    continue;
+                }
                 bail!(
                     "fleet.toml: profile {name:?} names an unknown review profile {r:?}{}",
-                    line_of(src, &format!("review = \"{r}\""))
+                    line_of(src, &format!("\"{r}\""))
                 );
             }
             if let Some(o) = &p.on_quota

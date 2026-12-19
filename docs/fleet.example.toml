@@ -120,7 +120,11 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               run review subagents (devin, codex): it borrows the author's tree while that
 #               tree's HEAD is the PR's head commit, and otherwise gets a light detached
 #               worktree at the PR head where the ready hook does not run. A claude author
-#               reviews with its own subagents
+#               reviews with its own subagents. A list, review = ["reviewer", "codex"], names
+#               candidates in order: the first that is not the author's profile and has a
+#               seat under its cap, quota and trust takes it, and the lead gets a BLOCKED
+#               naming each when none can. Use the list only once every host runs a build
+#               that reads it: an older one fails to load the file
 #   review_ready  on a reviewer profile, default false: true runs the repository's ready hook
 #               in the reviewer's light tree, for a review that must build or run the gates
 #   host        pin this profile to one host; strict unless an explicit --host overrides it.

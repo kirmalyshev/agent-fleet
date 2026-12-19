@@ -359,6 +359,28 @@ fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<St
     })
 }
 
+/// Agents of `profile` in `repo` that are up, plus its spawn requests still pending, on every
+/// host: what its `cap` counts.
+pub(crate) fn profile_load(state: &State, profile: &str, repo: &str) -> usize {
+    let live = state
+        .agents
+        .keys()
+        .filter_map(|a| state.spawn_of(a))
+        .filter(|s| s.request.profile == profile && s.request.repo == repo)
+        .count();
+    let pending = state
+        .spawns
+        .values()
+        .filter(|s| {
+            s.result().is_none()
+                && s.request.profile == profile
+                && s.request.repo == repo
+                && Utc::now() - s.since <= REQUEST_MAX_AGE
+        })
+        .count();
+    live + pending
+}
+
 /// Pick the rule (or the `--profile` override), then walk fallbacks past a profile out of
 /// quota on the target host (at `cap` it waits for a seat), and apply the target host's machine-pressure limits.
 pub fn decide(
@@ -436,25 +458,7 @@ pub fn decide(
         }
     };
     let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
-    let load = |profile: &str| {
-        let live = state
-            .agents
-            .keys()
-            .filter_map(|a| state.spawn_of(a))
-            .filter(|s| s.request.profile == profile && s.request.repo == issue.repo)
-            .count();
-        let pending = state
-            .spawns
-            .values()
-            .filter(|s| {
-                s.result().is_none()
-                    && s.request.profile == profile
-                    && s.request.repo == issue.repo
-                    && Utc::now() - s.since <= REQUEST_MAX_AGE
-            })
-            .count();
-        live + pending
-    };
+    let load = |profile: &str| profile_load(state, profile, &issue.repo);
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
         quota_block_reason(
