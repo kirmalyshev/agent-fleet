@@ -1075,6 +1075,16 @@ async fn run_spawn(
     if prof.kind == "codex" {
         prof.args.extend(codex_start_args(&wt));
     }
+    if prof.kind == "agy" {
+        let home = if cfg!(test) {
+            crate::tmpdir::base()
+        } else {
+            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        };
+        let home = home.context("agy trust: no home directory")?;
+        agy_trust_worktree(&home.join(".gemini/antigravity-cli/settings.json"), &wt)
+            .context("trusting the worktree for agy")?;
+    }
     prof.args
         .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
     let note = match (config, crate::tmpdir::dir(&r.agent)) {
