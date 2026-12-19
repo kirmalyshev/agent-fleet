@@ -936,6 +936,9 @@ impl Host {
             .await;
             rep.short = job.short.clone();
             let mut trep = crate::sweep::Report::default();
+            if let Some(cache) = cache.as_deref() {
+                crate::sweep::sweep_chrome_scoped(cache, probe, &mut trep).await;
+            }
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
                     // Asked: no free-space limit on the caches (#226); Docker keeps its own.

@@ -1562,6 +1562,68 @@ async fn sweep_target_caches_with(
     }
 }
 
+/// The headless Chrome profile dir under the cache root, and the leftovers in it (#512).
+const CHROME_HEADLESS: &str = "google-chrome-headless";
+const CHROME_SCOPED_PREFIX: &str = "scoped_dir";
+/// A leftover's newest entry must be this old before it goes.
+const CHROME_SCOPED_IDLE: Duration = Duration::from_secs(3600);
+/// Most leftovers one sweep probes: each costs an open-file probe, and the rest wait for the next.
+const CHROME_SCOPED_PER_RUN: usize = 500;
+
+/// Remove the `scoped_dir*` profiles headless Chrome leaves in `<cache>/google-chrome-headless`:
+/// only a direct real directory, only when nothing in it was touched for an hour (an unreadable
+/// entry leaves its age unproven: it stays), and only when nothing has it open. Not gated on
+/// free disk: they pile up by the thousand (8 299 dirs, 4.2 GB) long before the disk is short.
+pub async fn sweep_chrome_scoped(cache: &Path, probe: Prober, rep: &mut Report) {
+    let root = cache.join(CHROME_HEADLESS);
+    // A root that is no real directory (absent, or a symlink) has nothing of ours in it.
+    if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(CHROME_SCOPED_PREFIX)
+        })
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    let (mut n, mut freed) = (0usize, 0u64);
+    for d in dirs.into_iter().take(CHROME_SCOPED_PER_RUN) {
+        let fresh = SystemTime::now() - CHROME_SCOPED_IDLE;
+        let walk = d.clone();
+        let newest = tokio::task::spawn_blocking(move || newest_under(&walk, fresh))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if newest.is_none_or(|t| t > fresh) {
+            continue;
+        }
+        if let Ok(Some(f)) = crate::cache::remove_unused_with(&d, probe).await {
+            n += 1;
+            freed += f.bytes;
+        }
+    }
+    if n > 0 {
+        eprintln!(
+            "agent-fleet host: removed {n} {CHROME_SCOPED_PREFIX}* in {}",
+            root.display()
+        );
+        rep.freed += freed;
+        rep.removed.push(format!(
+            "{n} {CHROME_SCOPED_PREFIX}* in {} ({:.1} GB)",
+            root.display(),
+            freed as f64 / 1e9
+        ));
+    }
+}
+
 /// How deep under Claude's scratch root a cargo target is looked for: `s/<id>/scratchpad/<dir>/
 /// target` is five down.
 const SCRATCH_DEPTH: usize = 6;
@@ -4325,6 +4387,34 @@ mod tests {
         sweep_target_caches(&cache, &c, idle_probe(), &mut rep).await;
         assert!(rep.empty() && busy.exists());
     }
+    #[tokio::test]
+    async fn chrome_scoped_leftovers_go_only_when_old_unopened_and_named_so() {
+        let root = tmp("chromescoped");
+        let hl = root.join("cache").join(CHROME_HEADLESS);
+        let mk = |n: &str, aged: bool| {
+            let d = hl.join(n);
+            std::fs::create_dir_all(d.join("p")).unwrap();
+            std::fs::write(d.join("p/f"), vec![0u8; 10]).unwrap();
+            if aged {
+                for x in [d.join("p/f"), d.join("p"), d.clone()] {
+                    ancient(&x);
+                }
+            }
+            d
+        };
+        let stale = mk("scoped_dir1_a", true);
+        let fresh = mk("scoped_dir2_b", false);
+        let other = mk("Default", true);
+        let cache = root.join("cache");
+        let mut rep = Report::default();
+        sweep_chrome_scoped(&cache, busy_probe(), &mut rep).await;
+        assert!(stale.exists() && rep.empty(), "{rep:?}");
+        sweep_chrome_scoped(&cache, idle_probe(), &mut rep).await;
+        assert!(!stale.exists(), "{rep:?}");
+        assert!(fresh.exists() && other.exists());
+        assert_eq!(rep.freed, 10);
+    }
+
     #[test]
     fn the_last_report_is_kept_beside_the_schedule_and_an_old_file_still_loads() {
         let d = tmp("t28note");
