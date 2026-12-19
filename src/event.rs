@@ -1407,7 +1407,7 @@ pub struct ProcessKept {
     /// The process's start time: the keep dies with the process it named.
     pub started: DateTime<Utc>,
     /// The start's boot identity (boot id and ticks): a wall-clock step cannot move it.
-    /// Readers use it; no writer sets it yet.
+    /// `agent-fleet keep` sets it from the same process-table read as `started` (Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<crate::proof::BootStart>,
     /// Where the process ran when declared. Descendant cover walks parentage instead:
