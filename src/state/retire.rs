@@ -130,6 +130,16 @@ pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
 pub const TASK_ENDED_RULE: &str = "idle.task_ended";
 
 impl State {
+    /// The retire request `id`.
+    pub(crate) fn retire(&self, id: &str) -> Option<&crate::retire_state::Retire> {
+        self.retires.get(id)
+    }
+
+    /// Whether the retire request `id` is open.
+    pub(crate) fn retire_id_open(&self, id: &str) -> bool {
+        self.retire(id).is_some_and(|r| r.open())
+    }
+
     /// Every retire asked of `agent`, open or closed.
     pub(crate) fn retires_of<'a>(
         &'a self,

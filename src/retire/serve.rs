@@ -84,8 +84,7 @@ fn due_sweeps(
                 && !w.expired(now)
                 && w.retire.as_ref().is_none_or(|r| {
                     state
-                        .retires
-                        .get(r)
+                        .retire(r)
                         .is_none_or(|x| x.closed().is_none_or(|(outcome, _)| outcome.removed()))
                 })
                 && seen.insert((*id).clone())
@@ -169,7 +168,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<Ret
     loop {
         match client.state().await {
             Ok(s) => {
-                if let Some(r) = s.retires.get(id)
+                if let Some(r) = s.retire(id)
                     && let Some((outcome, text)) = r.closed()
                 {
                     let agent = r.request.agent.clone();
@@ -239,7 +238,7 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
 
 /// Why the run of `id` must not close anything any more.
 fn void(state: &crate::state::State, id: &str) -> Option<String> {
-    match state.retires.get(id).filter(|r| r.open()) {
+    match state.retire(id).filter(|r| r.open()) {
         Some(r) => stale(state, r),
         None => Some("this retire was answered elsewhere".into()),
     }
@@ -258,7 +257,7 @@ pub fn due(
     seen: &mut std::collections::HashSet<String>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<String> {
-    seen.retain(|id| state.retires.get(id).is_some_and(|r| r.open()));
+    seen.retain(|id| state.retire_id_open(id));
     state
         .retires
         .iter()
@@ -436,7 +435,7 @@ impl Served {
                     chrono::Utc::now() - chrono::DateTime::<chrono::Utc>::from(t) > SPOOL_MAX_AGE
                 });
             if old
-                && !state.retires.get(id).is_some_and(|r| r.open())
+                && !state.retire_id_open(id)
                 && matches!(read_spool(&file), Ok(SpoolEntry::Running { .. }))
             {
                 self.clear(id);
@@ -465,7 +464,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     // What the hub did not take is sent again, never worked out again: the retire ran.
     for (id, mut send) in std::mem::take(&mut served.unsent) {
         // An answer to a request that no longer takes one is dropped; the follow-ups are not.
-        if !view.state.retires.get(&id).is_some_and(|r| r.answerable()) {
+        if !view.state.retire(&id).is_some_and(|r| r.answerable()) {
             send.retain(|e| !matches!(e.body, crate::event::Known::RetireResult(_)));
         }
         served.deliver(host, id, send).await;
@@ -484,7 +483,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             continue;
         };
         let state = &view.state;
-        let Some(req) = state.retires.get(&id).filter(|r| r.open()) else {
+        let Some(req) = state.retire(&id).filter(|r| r.open()) else {
             continue;
         };
         // A self-update drain waits for this: a restart mid-hook would kill it half done.
