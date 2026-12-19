@@ -27,6 +27,7 @@ use crate::stuck::{handoffs, stuck};
 mod pane;
 mod programs;
 mod routing;
+pub(crate) use routing::HOST_DOWN_AFTER;
 
 pub(crate) use pane::*;
 pub(crate) use programs::*;
@@ -2902,7 +2903,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn machine_host(load5: f64) -> crate::state::Host {
+    pub(crate) fn machine_host(load5: f64) -> crate::state::Host {
         crate::state::Host {
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
