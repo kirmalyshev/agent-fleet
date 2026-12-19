@@ -230,6 +230,8 @@ pub struct Ask<'a> {
     /// verdict written meanwhile (a CHANGES, a READY at another sha) must still refuse. `None`
     /// reuses `hub`; a read that fails refuses.
     pub hub_now: Option<&'a HubNow>,
+    /// The machine fleet.toml's `[merge]`: used only when `repo`'s base branch has no fleet.toml.
+    pub machine: &'a Config,
     /// This machine's checkout of `repo`, asked for when a gate is configured or a READY
     /// must be carried across merges of the base.
     pub checkout: &'a (dyn Fn() -> Result<PathBuf> + Sync),
@@ -355,13 +357,24 @@ async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<Strin
     }
 }
 
-/// fleet.toml's `[merge]` on the PR's base branch; none when the file is not there.
-pub async fn config(gh_bin: &str, repo: &str, base: &str) -> Result<Config> {
+/// The `[merge]` of the machine's own fleet.toml in `dir` (#1051): what a repository with no
+/// fleet.toml of its own on its base branch merges by. Absent file or table: the default.
+pub fn machine_config(dir: Option<&Path>) -> Result<Config> {
+    let Some(file) = dir.map(|d| d.join("fleet.toml")).filter(|f| f.exists()) else {
+        return Ok(Config::default());
+    };
+    let src = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+    config_of(&src).with_context(|| file.display().to_string())
+}
+
+/// fleet.toml's `[merge]` on the PR's base branch; `machine`'s when the file is not there. A
+/// repository file wins wholesale, and neither file comes from the PR head.
+pub async fn config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> Result<Config> {
     match fleet_toml(gh_bin, repo, base).await? {
         Some(src) => {
             config_of(&src).with_context(|| format!("{repo}'s .agent-fleet/fleet.toml on {base}"))
         }
-        None => Ok(Config::default()),
+        None => Ok(machine.clone()),
     }
 }
 
@@ -372,9 +385,12 @@ struct BaseConfig {
     review: ReviewConfig,
 }
 
-async fn base_config(gh_bin: &str, repo: &str, base: &str) -> Result<BaseConfig> {
+async fn base_config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> Result<BaseConfig> {
     let Some(src) = fleet_toml(gh_bin, repo, base).await? else {
-        return Ok(BaseConfig::default());
+        return Ok(BaseConfig {
+            merge: machine.clone(),
+            ..BaseConfig::default()
+        });
     };
     let at = || format!("{repo}'s .agent-fleet/fleet.toml on {base}");
     Ok(BaseConfig {
@@ -384,7 +400,7 @@ async fn base_config(gh_bin: &str, repo: &str, base: &str) -> Result<BaseConfig>
 }
 
 /// The PR's base branch and its `[merge]`: where `agent-fleet merge` decides which host runs.
-pub async fn plan(gh_bin: &str, repo: &str, pr: u64) -> Result<Config> {
+pub async fn plan(gh_bin: &str, repo: &str, pr: u64, machine: &Config) -> Result<Config> {
     let n = pr.to_string();
     let out = gh(
         gh_bin,
@@ -396,7 +412,7 @@ pub async fn plan(gh_bin: &str, repo: &str, pr: u64) -> Result<Config> {
     let Some(base) = v["baseRefName"].as_str().filter(|b| !b.is_empty()) else {
         bail!("gh pr view {n} -R {repo}: no base branch in {out}");
     };
-    config(gh_bin, repo, base).await
+    config(gh_bin, repo, base, machine).await
 }
 
 /// The verdict check: the hub's kept `review.verdict` (a comment never proves one, #434). Ok
@@ -1567,7 +1583,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     }
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
     let head = pr.head;
-    let cfg = base_config(a.gh, a.repo, &pr.base).await?;
+    let cfg = base_config(a.gh, a.repo, &pr.base, a.machine).await?;
     let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
@@ -1787,6 +1803,7 @@ mod tests {
     /// A fake `gh` answering from files in its own directory, logging every call to `calls`.
     struct Fake {
         dir: tempfile::TempDir,
+        machine: Config,
     }
 
     impl Fake {
@@ -1827,7 +1844,10 @@ esac
             );
             let gh = dir.path().join("gh");
             crate::write_script(&gh, &script);
-            let f = Self { dir };
+            let f = Self {
+                dir,
+                machine: Config::default(),
+            };
             f.put("head", H);
             f.comment(&format!("ok\nVERDICT: READY {H}"), "OWNER");
             f.put("checks", r#"[{"name":"build","bucket":"pass"}]"#);
@@ -1894,6 +1914,7 @@ esac
                 skip_review,
                 hub,
                 hub_now,
+                machine: &self.machine,
                 checkout: &co,
                 tick: Duration::ZERO,
             };
@@ -3817,6 +3838,68 @@ prefix = \"s-\"
             .arg("[ -z \"$GIT_DIR\" ] && [ -z \"$GIT_WORK_TREE\" ] && [ -z \"$GIT_INDEX_FILE\" ] && [ -z \"$GIT_COMMON_DIR\" ] && [ -z \"$GIT_CONFIG_COUNT\" ] && [ -z \"$GIT_CONFIG_KEY_7\" ] && [ -z \"$GIT_CONFIG_VALUE_7\" ]");
         scrub_git_env(&mut cmd);
         assert!(cmd.status().await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn the_machines_merge_table_gates_only_a_repository_with_no_fleet_toml() {
+        let sh = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let fx = |exit: u8, repo_file: Option<&str>| {
+            let mut f = Fake::new();
+            let d = f.dir.path().canonicalize().unwrap();
+            match repo_file {
+                Some(t) => f.put("fleet.toml", t),
+                None => std::fs::remove_file(d.join("fleet.toml")).unwrap(),
+            }
+            f.machine = config_of("[merge]\ngate = \"gate.sh\"\n").unwrap();
+            let co = d.join("checkout");
+            std::fs::create_dir(&co).unwrap();
+            crate::write_script(
+                &co.join("gate.sh"),
+                &format!("#!/bin/sh\necho \"gate $1\"\nexit {exit}\n"),
+            );
+            sh(&co, &["init", "-q", "-b", "main"]);
+            sh(&co, &["add", "gate.sh"]);
+            sh(&co, &["commit", "-qm", "gate"]);
+            sh(&co, &["remote", "add", "origin", co.to_str().unwrap()]);
+            f
+        };
+        // No repository file: the machine's gate runs, and a failing one refuses.
+        let (r, said) = fx(3, None).run(H, None).await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("MERGE GATE FAILED"));
+        assert!(said.iter().any(|l| l == &format!("gate {H}")), "{said:?}");
+        // A passing one merges.
+        let (r, _) = fx(0, None).run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        // A repository file without a gate wins: the machine's failing gate never runs.
+        let f = fx(3, Some("[merge]\nup_to_date = false\n"));
+        let (r, said) = f.run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(!said.iter().any(|l| l.starts_with("gate")), "{said:?}");
+    }
+
+    #[test]
+    fn machine_config_reads_only_the_merge_table_and_an_absent_file_is_the_default() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(machine_config(Some(d.path())).unwrap(), Config::default());
+        assert_eq!(machine_config(None).unwrap(), Config::default());
+        std::fs::write(
+            d.path().join("fleet.toml"),
+            "brief = \"b.md\"\n[merge]\ngate = \"g.sh\"\nhost = \"box\"\n",
+        )
+        .unwrap();
+        let c = machine_config(Some(d.path())).unwrap();
+        assert_eq!(c.gate.as_deref(), Some("g.sh"));
+        assert_eq!(c.host.as_deref(), Some("box"));
     }
 
     #[tokio::test]
