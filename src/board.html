@@ -239,7 +239,7 @@ const TABS = ["inbox", "kanban", "tree", "agents", "worktrees", "tasks", "resour
 const LABEL = { inbox: "Inbox", kanban: "Kanban", tree: "Tree", agents: "Agents", worktrees: "Worktrees", tasks: "Tasks", resources: "Resources", findings: "Findings", flow: "Flow", doorbells: "Doorbells", hosts: "Hosts" };
 const TERMINAL = ["completed", "failed", "canceled"];
 const openState = {};
-let token = null, data = null, stats = null, flow = null, flowAt = 0, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false;
+let token = null, data = null, stats = null, flow = null, flowAt = 0, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false, lastBody = null;
 let etags = {};
 let dataPath = null;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
@@ -323,16 +323,23 @@ async function getBoard(path) {
   if (r.status === 401) { token = null; try { localStorage.removeItem(KEY); } catch (_) {} throw new Error("The hub refused this token."); }
   if (r.status === 304) return null;
   if (!r.ok) throw new Error(`The hub answered ${r.status} for ${path}.`);
-  return { body: await r.json(), etag: r.headers.get("ETag") };
+  const text = await r.text();
+  // A body equal to the last one on the same path is no news, like a 304 (#774).
+  if (data && dataPath === path && text === lastBody) return null;
+  return { text, body: JSON.parse(text), etag: r.headers.get("ETag") };
 }
 
 async function refresh() {
   if (!token) return render();
+  const quiet = data && !err;
+  let news = false;
   try {
     const path = boardPath();
     const fresh = await getBoard(path);
     if (path !== boardPath()) return;
     if (fresh) {
+      news = true;
+      lastBody = fresh.text;
       const next = boardReplyState({ data, dataPath, etags }, path, fresh);
       data = next.data;
       dataPath = next.dataPath;
@@ -366,7 +373,10 @@ async function refresh() {
     }
     err = null; loadedAt = Date.now();
   } catch (e) { err = e.message || "The hub is unreachable."; }
-  render();
+  // Nothing new: leave the DOM alone, so a scroll, a selection or an open details survives;
+  // only the "live · Ns ago" label moves (#774).
+  if (quiet && !news && !err) { const l = document.getElementById("live-txt"); if (l) l.textContent = liveText(); }
+  else render();
   if (!firstRender && data) { firstRender = true; performance.mark("af-first-render"); }
 }
 
@@ -952,11 +962,12 @@ function render() {
   }
 }
 
+const liveText = () => loadedAt ? `${err || !loadedAt ? "last update" : "live"} · ${ago(new Date(loadedAt).toISOString())} ago` : "connecting";
 function shell(n, statsBar, body, alerts) {
   const stale = err || !loadedAt;
   return `<header class="bar">
     <div class="bar-top"><div class="brand"><i></i>agent-fleet</div><div class="stats">${statsBar}</div>
-      <div class="live ${stale ? "stale" : ""}"><i></i>${loadedAt ? `${stale ? "last update" : "live"} · ${ago(new Date(loadedAt).toISOString())} ago` : "connecting"}
+      <div class="live ${stale ? "stale" : ""}"><i></i><span id="live-txt">${liveText()}</span>
         <button class="linkbtn" id="out" title="Forget the token in this browser">Sign out</button></div></div>
     <div class="bar-tabs"><nav aria-label="views">${TABS.map(t => `<button data-tab="${t}" class="${t === tab ? "on" : ""}" aria-current="${t === tab ? "page" : "false"}">${LABEL[t]}${n[t] != null ? `<span class="n">${n[t]}</span>` : ""}</button>`).join("")}</nav>
       <label class="search">${ICON.search}<input id="q" type="search" placeholder="Filter" aria-label="Filter" value="${esc(filter)}"></label></div>

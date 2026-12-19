@@ -3823,6 +3823,18 @@ mod tests {
         }
     }
 
+    /// #774: a poll with nothing new (304, or the same body) leaves the DOM alone.
+    #[test]
+    fn a_quiet_poll_does_not_rebuild_the_board() {
+        for needle in [
+            "text === lastBody",
+            "if (quiet && !news && !err)",
+            "id=\"live-txt\"",
+        ] {
+            assert!(BOARD.contains(needle), "missing {needle}");
+        }
+    }
+
     /// #774: a long kanban column paints a capped slice, not hundreds of cards.
     #[test]
     fn the_kanban_caps_long_columns() {
