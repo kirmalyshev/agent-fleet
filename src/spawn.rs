@@ -2724,6 +2724,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut warned: HashSet<String> = HashSet::new();
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
+    let mut devin_logs = crate::stuck::DevinLogs::default();
     let mut retire_served = crate::retire::Served::load(&host.cfg.data_dir);
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
@@ -2818,6 +2819,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         host.renamed(state, &mut rename_failed).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
+        crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
         host.program_screens(state).await;
         handoffs(&host, state, events, &mut warned).await;
         stuck(&host, state, events, &mut stuck_seen).await;
