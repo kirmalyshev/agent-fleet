@@ -642,6 +642,23 @@ pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option
     })
 }
 
+/// #483: the host's check of a `proc.detached` record before it counts for ownership: the
+/// leader is alive with the recorded start, and where its environment reads it carries the
+/// job mark of the agent the record names (an unreadable environment is unknown, not a miss).
+// Phase 1 of two (the wire rule): the host writes the confirmation once every host reads it.
+#[allow(dead_code)]
+pub fn detached_confirmable(
+    procs: &Procs,
+    d: &crate::state::Detached,
+    env: impl Fn(u32) -> Option<Marks>,
+) -> bool {
+    procs
+        .0
+        .get(&d.pid)
+        .is_some_and(|p| !p.zombie && p.started == Some(d.started))
+        && env(d.pid).is_none_or(|m| m.agent.as_deref() == Some(d.agent.as_str()))
+}
+
 /// Whether a job that `started` may be missing from a process table read at `read_at`: it
 /// started after the read, or within a clock tick of it.
 pub fn after_read(started: DateTime<Utc>, read_at: DateTime<Utc>) -> bool {
@@ -771,6 +788,47 @@ pub fn attributed(
 
 #[cfg(test)]
 mod tests {
+    /// #483: a record is confirmable only for a live leader with its start and, where the
+    /// environment reads, its agent's job mark.
+    #[test]
+    fn a_detached_record_is_confirmable_only_for_its_live_leader() {
+        let now = Utc::now();
+        let d = crate::state::Detached {
+            host: "h".into(),
+            pid: 30,
+            agent: "agent:h/s/a".into(),
+            cmd: None,
+            started: now,
+            since: now,
+            confirmed: false,
+        };
+        let live = |started| {
+            let mut p = reparented(30, now);
+            p.started = started;
+            Procs(HashMap::from([(30, p)]))
+        };
+        let mark = |a: Option<&str>| {
+            Some(Marks {
+                agent: a.map(Into::into),
+                pane: None,
+            })
+        };
+        let ok = |t: &Procs, m: Option<Marks>| detached_confirmable(t, &d, |_| m.clone());
+        assert!(ok(&live(Some(now)), mark(Some("agent:h/s/a"))));
+        assert!(ok(&live(Some(now)), None), "unreadable env is unknown");
+        assert!(!ok(&live(Some(now)), mark(Some("agent:h/s/b"))));
+        assert!(!ok(&live(Some(now)), mark(None)));
+        assert!(
+            !ok(&live(Some(now - chrono::Duration::hours(1))), None),
+            "start differs"
+        );
+        assert!(!ok(&Procs(HashMap::new()), None), "leader dead");
+        let mut z = reparented(30, now);
+        z.started = Some(now);
+        z.zombie = true;
+        assert!(!ok(&Procs(HashMap::from([(30, z)])), None), "zombie leader");
+    }
+
     use super::*;
     use crate::scan::tests::{proc, reparented};
     use crate::scan::{ORPHAN_MIN, descendants, parse_stat};
@@ -1499,6 +1557,7 @@ mod tests {
                     cmd: None,
                     started,
                     sid,
+                    confirmed: false,
                 }),
             )
             .into_event()

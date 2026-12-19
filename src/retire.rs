@@ -4314,6 +4314,7 @@ mod tests {
                 cmd: None,
                 started: Default::default(),
                 since: chrono::Utc::now(),
+                confirmed: false,
             },
         );
     }
@@ -7557,6 +7558,7 @@ profile = "p"
                 cmd: Some("sleep 30".into()),
                 started,
                 since: chrono::Utc::now(),
+                confirmed: false,
             },
         );
         // The stray's cwd is a tree the agent ran in: its spawn's result records it.

@@ -1644,6 +1644,7 @@ impl Host {
                     cmd: None,
                     started: None,
                     sid: None,
+                    confirmed: false,
                 })))
                 .await;
             }
@@ -1658,6 +1659,7 @@ impl Host {
                 cmd: None,
                 started: None,
                 sid: Some(sid),
+                confirmed: false,
             })))
             .await;
         }

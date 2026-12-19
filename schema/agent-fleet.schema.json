@@ -1359,6 +1359,10 @@
                 "null"
               ]
             },
+            "confirmed": {
+              "description": "Written by the host alone, with `started`: its scan found the leader alive at that start\nand, where its environment reads, carrying the job mark of `agent` (#483). Readers only\nuntil every host runs this; no writer sets it yet.",
+              "type": "boolean"
+            },
             "host": {
               "type": "string"
             },
@@ -4522,6 +4526,11 @@
                 "string",
                 "null"
               ]
+            },
+            "confirmed": {
+              "default": false,
+              "description": "The host's scan checked the leader (#483). Set only by the host's `confirmed` event.",
+              "type": "boolean"
             },
             "host": {
               "type": "string"
