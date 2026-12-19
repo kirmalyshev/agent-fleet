@@ -79,7 +79,7 @@ const SHARED_BY_ALL: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
-    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
+    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
     /// `queued`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
@@ -1510,6 +1510,19 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         let active = d.cpu_pct.is_some() && h.stopped().is_none() && now - h.ts <= HOG_FRESH;
         let stopped = h.stopped().is_some_and(|(_, at)| now - at <= HOG_STOPPED);
         if !active && !stopped {
+            continue;
+        }
+        if d.foreign {
+            out.push(finding(
+                "foreign",
+                key.clone(),
+                format!(
+                    "{}% CPU over {}, group {}: another user's or the OS's, not the fleet's",
+                    d.cpu_pct.unwrap_or(0),
+                    procs(d.procs),
+                    d.pgid
+                ),
+            ));
             continue;
         }
         let chain = if d.chain.is_empty() {
@@ -3818,6 +3831,33 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_group_is_one_info_line_and_no_hog() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.hogs.insert(
+            "h:200".into(),
+            crate::state::Hog {
+                group: crate::state::HogGroup {
+                    host: "h".into(),
+                    pgid: 200,
+                    procs: 1,
+                    pids: vec![200],
+                    cpu_pct: Some(90),
+                    chain: vec![],
+                    started: None,
+                    since: Some(now - Duration::minutes(16)),
+                    foreign: true,
+                },
+                phase: crate::state::HogPhase::Hot,
+                ts: now,
+            },
+        );
+        let f = findings(&s, now);
+        assert_eq!(f.iter().filter(|f| f.kind == "foreign").count(), 1);
+        assert!(f.iter().all(|f| f.kind != "hog"), "no hog finding");
+    }
+
+    #[test]
     fn a_hog_is_a_finding_with_its_parent_chain_and_stop_status() {
         let now = Utc::now();
         let mut s = State::default();
@@ -3837,6 +3877,7 @@ mod tests {
                     ],
                     started: Some(now - Duration::minutes(30)),
                     since: Some(now - Duration::minutes(16)),
+                    foreign: false,
                 },
                 phase: crate::state::HogPhase::Hot,
                 ts: now,
