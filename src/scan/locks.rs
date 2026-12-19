@@ -199,6 +199,22 @@ pub fn lock_orphan(dir: &Path, procs: &Procs) -> Vec<u32> {
     out
 }
 
+/// Free a lock whose recorded `owner` and `pid` are both named and neither still holds it
+/// (dead, or a reused pid by its `running` mark): the files that make it held go, then the
+/// directory if nothing else is in it. A lock with a live holder, or without both pids
+/// recorded, is left alone. True when the directory is gone.
+pub fn release_dead(dir: &Path) -> bool {
+    let pid_in = |name: &str| line(&dir.join(name), 0).and_then(|l| l.parse::<u32>().ok());
+    if pid_in("owner").is_none() || pid_in("pid").is_none() || read_lock(dir).holder.is_some() {
+        return false;
+    }
+    for f in ["owner", "pid", "pgid", "cwd", "scope"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    // ponytail: a `running/` mark keeps the dir (remove_dir refuses a non-empty one).
+    std::fs::remove_dir(dir).is_ok()
+}
+
 /// How a lock changed since it was last read, as seat moves: who let go (`Released`
 /// names the earlier seat), who took it, who joined the queue. `before: None` is the
 /// first read, which owes a full release ahead of what it found.
@@ -356,6 +372,21 @@ mod tests {
             lock_changes(Some(&next), &Lock::default()),
             vec![LockChange::Released(next.holder.as_ref().unwrap())]
         );
+    }
+
+    #[test]
+    fn a_lock_with_owner_and_pid_both_dead_is_released_and_a_live_one_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sim.lock");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("owner"), "999999999\n").unwrap();
+        assert!(!release_dead(&dir), "no pid file: not proved");
+        std::fs::write(dir.join("pid"), format!("{}\n", std::process::id())).unwrap();
+        assert!(!release_dead(&dir), "the pid file's process lives");
+        assert!(dir.exists());
+        std::fs::write(dir.join("pid"), "999999998\n").unwrap();
+        assert!(release_dead(&dir));
+        assert!(!dir.exists());
     }
 
     #[test]
