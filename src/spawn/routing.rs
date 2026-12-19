@@ -359,8 +359,8 @@ fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<St
     })
 }
 
-/// Pick the rule (or the `--profile` override), then walk fallbacks past a profile at `cap` or
-/// out of quota on the target host, and apply the target host's machine-pressure limits.
+/// Pick the rule (or the `--profile` override), then walk fallbacks past a profile out of
+/// quota on the target host (at `cap` it waits for a seat), and apply the target host's machine-pressure limits.
 pub fn decide(
     cfg: &FleetConfig,
     issue: &Issue,
