@@ -583,9 +583,22 @@ impl State {
                         )
                     })
             }
-            Known::AgentDown(d) => host_of(&d.agent)
-                .is_some_and(|h| h != own)
-                .then(|| format!("this token may not end {}: it is not on {own}", d.agent)),
+            Known::AgentDown(d) => {
+                if host_of(&d.agent).is_some_and(|h| h != own) {
+                    return Some(format!(
+                        "this token may not end {}: it is not on {own}",
+                        d.agent
+                    ));
+                }
+                // Every writer names the session it ends since the host change; a down without
+                // one would end whichever incarnation is up.
+                d.session.is_none().then(|| {
+                    format!(
+                        "agent.down for {} names no session: it must name the one it ends",
+                        d.agent
+                    )
+                })
+            }
             Known::SpawnRequested(d) => {
                 let victim = d
                     .replaces

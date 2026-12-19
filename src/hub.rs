@@ -2786,7 +2786,7 @@ mod tests {
             Known::AgentDown(event::AgentDown {
                 agent: agent.into(),
                 reason: None,
-                session: None,
+                session: Some("up1".into()),
             })
         };
         let me = "agent:a/s/me";
@@ -2800,6 +2800,55 @@ mod tests {
         ));
         let ok = post(&mut h, "host:a", ActorKind::Host, down("agent:a/s/x"));
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    /// #574: a scoped token's `agent.down` must name the session it ends; with one it folds.
+    #[test]
+    fn a_scoped_down_must_name_its_session() {
+        let mut h = hub();
+        let a = Scope::Host("a".into());
+        let post = |h: &mut Hub, body: Known| {
+            let actor = event::Actor {
+                kind: ActorKind::Host,
+                id: "host:a".into(),
+            };
+            let raw = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+            h.submit_as(&raw, &a)
+        };
+        let up = Envelope::new(
+            event::Actor {
+                kind: ActorKind::Host,
+                id: "host:a".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:a/s/x".into(),
+                host: "a".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        );
+        let up_id = h
+            .submit_as(&serde_json::to_value(up).unwrap(), &a)
+            .unwrap()
+            .id;
+        let down = |session: Option<String>| {
+            Known::AgentDown(event::AgentDown {
+                agent: "agent:a/s/x".into(),
+                reason: None,
+                session,
+            })
+        };
+        let got = post(&mut h, down(None));
+        assert!(
+            matches!(&got, Err(Reject::Forbidden(m)) if m.contains("names no session")),
+            "{got:?}"
+        );
+        assert!(h.state.agents.contains_key("agent:a/s/x"), "still up");
+        let got = post(&mut h, down(Some(up_id)));
+        assert!(got.is_ok(), "{got:?}");
+        assert!(!h.state.agents.contains_key("agent:a/s/x"), "folded");
     }
 
     #[test]
