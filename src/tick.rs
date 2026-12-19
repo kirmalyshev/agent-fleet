@@ -516,6 +516,9 @@ pub fn try_lock(dir: &Path) -> Result<Option<crate::client::Held>> {
     }
 }
 
+const OPEN_PRS_LIMIT_ARG: &str = "200";
+const OPEN_PRS_LIMIT: usize = 200;
+
 /// Open PRs with the tick's timeout discipline. `gh` is a network call; an unbounded one would
 /// make the cheap script the hang it exists to prevent.
 pub async fn open_prs(gh: &str, slug: &str) -> Result<Vec<crate::prs::OpenPr>> {
@@ -528,7 +531,7 @@ pub async fn open_prs(gh: &str, slug: &str) -> Result<Vec<crate::prs::OpenPr>> {
         "--state",
         "open",
         "--limit",
-        "200",
+        OPEN_PRS_LIMIT_ARG,
         "--json",
         "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup,reviewDecision",
     ]);
@@ -613,7 +616,11 @@ pub fn pr_observations(
         if let Ok(prs) = prs {
             let (changed, gone) = pr_state_changes(s, slug, prs);
             out.0.extend(changed);
-            out.1.extend(gone.into_iter().map(|n| (slug.clone(), n)));
+            // A list at the cap omits open PRs too, so "left the list" proves nothing: no
+            // lookups, instead of one `gh pr view` per omitted PR on every tick.
+            if prs.len() < OPEN_PRS_LIMIT {
+                out.1.extend(gone.into_iter().map(|n| (slug.clone(), n)));
+            }
         }
     }
     out
@@ -1902,6 +1909,34 @@ esac
             r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"{head}","isDraft":{draft},"url":"u","mergeable":"{mergeable}","statusCheckRollup":[]}}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_list_at_the_cap_asks_no_pr_how_it_ended() {
+        use crate::event::{PrPhase, PrState};
+        let mut s = crate::state::State::default();
+        s.pr_states.insert(
+            crate::state::State::verdict_key("o/r", 1),
+            crate::state::PrObserved {
+                state: PrState {
+                    repo: "o/r".into(),
+                    pr: 1,
+                    state: PrPhase::Open,
+                    head: None,
+                    checks: None,
+                    review: None,
+                    mergeable: None,
+                },
+                by: "host:h".into(),
+                at: Utc::now(),
+            },
+        );
+        let listed = |n: usize| {
+            let prs = (0..n).map(|_| pr("a", false, "MERGEABLE")).collect();
+            [("o/r".to_string(), Ok(prs))]
+        };
+        assert_eq!(pr_observations(&s, &listed(OPEN_PRS_LIMIT - 1)).1.len(), 1);
+        assert!(pr_observations(&s, &listed(OPEN_PRS_LIMIT)).1.is_empty());
     }
 
     #[test]
