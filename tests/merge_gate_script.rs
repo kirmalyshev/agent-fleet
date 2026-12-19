@@ -78,7 +78,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\nmkdir -p target/debug\nprintf '#!/bin/sh\\nexit %s\\n' \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
         .status()
         .unwrap()
@@ -88,6 +88,16 @@ fn setup(t: &Path) -> (PathBuf, String) {
 }
 
 fn gate(t: &Path, work: &Path, head: &str, base: &str) -> (bool, String) {
+    gate_with(t, work, head, base, &[])
+}
+
+fn gate_with(
+    t: &Path,
+    work: &Path,
+    head: &str,
+    base: &str,
+    env: &[(&str, &str)],
+) -> (bool, String) {
     let path = format!(
         "{}:{}",
         t.join("bin").display(),
@@ -101,6 +111,7 @@ fn gate(t: &Path, work: &Path, head: &str, base: &str) -> (bool, String) {
         .env("AGENT_FLEET_MERGE_PR", "o/r#7")
         .env("AGENT_FLEET_MERGE_BASE", base)
         .env("FAKE_CARGO_LOG", t.join("cargo.log"))
+        .envs(env.iter().copied())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .output()
@@ -142,4 +153,50 @@ fn a_conflict_refuses_and_a_moved_head_refuses() {
     assert!(!ok && err.contains("does not merge cleanly"), "{err}");
     let (ok, err) = gate(t.path(), &work, &"0".repeat(40), &tip);
     assert!(!ok && err.contains("not 0000"), "{err}");
+}
+
+#[test]
+fn a_reducer_pr_is_refused_on_a_changed_fold_unless_the_body_names_it() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    git(&work, &["checkout", "-q", "-b", "red", "pr"]);
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let head = commit(&work, "src/state.rs", "x");
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    let gh = t.path().join("bin/gh");
+    let ok = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg("#!/bin/sh\nprintf '%s\\n' \"$FAKE_BODY\"\n")
+        .arg(&gh)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let db = t.path().join("events.db");
+    let db = db.to_str().unwrap();
+    let run = |exit: &'static str, body: &'static str| {
+        gate_with(
+            t.path(),
+            &work,
+            &head,
+            &tip,
+            &[
+                ("AGENT_FLEET_REPLAY_DB", db),
+                ("FAKE_REPLAY_EXIT", exit),
+                ("FAKE_BODY", body),
+            ],
+        )
+    };
+    assert!(run("0", "").0, "an unchanged fold passes");
+    let (ok, err) = run("1", "no marker");
+    assert!(!ok && err.contains("replay: expected"), "{err}");
+    assert!(
+        run("1", "text\nreplay: expected\n").0,
+        "a named change passes"
+    );
 }

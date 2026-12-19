@@ -7,6 +7,10 @@
 # It builds in one warm worktree, `merge-gate.result` next to the checkout, with its own target/.
 # Tests named in merge-gate.known-failures (this script's own directory, so base branch content)
 # are skipped: host-specific failures that pass in CI.
+# With AGENT_FLEET_REPLAY_DB=<event log> set and a PR that touches the reducer or the event types
+# (#1052), it also folds that log with the base tip's build and with the merge result's
+# (`agent-fleet api replay`) and refuses on a difference unless the PR body has a line
+# `replay: expected`. Only state paths and counts print; the log stays on this host.
 set -eu
 
 head=${1:?usage: merge-gate.sh <head sha>}
@@ -55,3 +59,25 @@ step "cargo test"
 # shellcheck disable=SC2086
 cargo test -- $skip || fail "cargo test failed on the merge result"
 step "passed at $(git rev-parse --short HEAD)"
+
+# The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
+if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
+    git diff --name-only "$base_tip" HEAD |
+        grep -Eq '^src/(state\.rs|state/|event\.rs|idle_state\.rs)'; then
+    step "reducer touched: replaying the event log against the base tip"
+    old="$(dirname "$tree")/merge-gate.replay"
+    if [ ! -e "$old/.git" ]; then
+        git worktree prune
+        git worktree add -q --detach "$old" "$base_tip"
+    fi
+    (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd &&
+        cargo build -q) || fail "cannot build the base tip for the replay"
+    if target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
+        --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"; then
+        step "replay: no difference"
+    else
+        gh pr view "$n" --repo "${pr%#*}" --json body --jq .body | grep -Eq '^replay: expected' ||
+            fail "the fold of the event log changed (paths above); name it with a 'replay: expected' line in the PR body if intended"
+        step "replay: the difference is named as expected"
+    fi
+fi
