@@ -183,6 +183,19 @@ pub fn test_daemon(
     if !matches!(fleet_subcommand(args), Some("hub" | "host")) {
         return false;
     }
+    // #800: a hub on its own `--db` inside a per-agent ground serves no instance's hub file
+    // (`hub_file_for`), whatever data dir its environment spells: it is that agent's throwaway.
+    // Only an absolute db outside every registered data dir proves it.
+    if fleet_subcommand(args) == Some("hub")
+        && let Some(db) = flag_value(args, "--db").filter(|d| Path::new(d).is_absolute())
+    {
+        let db = crate::scan::real(db);
+        if own.iter().any(|g| crate::scan::inside(&db, g))
+            && !registered.iter().any(|(_, d)| crate::scan::inside(&db, d))
+        {
+            return true;
+        }
+    }
     let instance = flag_value(args, "--instance")
         .map(str::to_string)
         .or_else(|| env("AGENT_FLEET_INSTANCE"))
@@ -1276,6 +1289,35 @@ mod tests {
         assert!(why.contains("another agent"), "{why}");
         // And the watch and the sweep still never signal one.
         assert!(never_killable(&t, 601).is_some());
+    }
+
+    /// #800: a hub on its own `--db` inside a per-agent ground is that agent's throwaway even
+    /// when its data dir is the default's; a db outside every ground or inside a registered
+    /// data dir, a relative db, and the instance's own hub stay refused.
+    #[test]
+    fn a_hub_on_a_db_in_the_callers_ground_is_a_test_daemon() {
+        let registered = vec![("default".to_string(), "/srv/af".to_string())];
+        let env = |k: &str| (k == "AGENT_FLEET_HOME").then(|| "/srv/af".to_string());
+        let own = vec!["/cache/dv-1".to_string()];
+        let test =
+            |args: &str| test_daemon("agent-fleet", Some(args), &registered, &env, &[], &own);
+        assert!(test(
+            "agent-fleet hub --db /cache/dv-1/bench/hub.db --listen 127.0.0.1:8871"
+        ));
+        assert!(test("agent-fleet hub --db=/cache/dv-1/bench/hub.db"));
+        assert!(!test("agent-fleet hub"));
+        assert!(!test("agent-fleet hub --db /cache/dv-2/hub.db"));
+        assert!(!test("agent-fleet hub --db bench/hub.db"));
+        assert!(!test("agent-fleet host --db /cache/dv-1/hub.db"));
+        let inside = vec![("default".to_string(), "/cache/dv-1".to_string())];
+        assert!(!test_daemon(
+            "agent-fleet",
+            Some("agent-fleet hub --db /cache/dv-1/hub.db"),
+            &inside,
+            &env,
+            &[],
+            &own
+        ));
     }
 
     /// #840: the proof reads real paths. A temp path that is a symlink to a registered dir
