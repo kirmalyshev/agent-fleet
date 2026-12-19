@@ -432,6 +432,10 @@ show each tell twice.
   pass, and so does a target the hook cannot resolve — see `docs/PROTOCOL.md`).
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
+  The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every
+  repository at once. `doctor`, run on that host, names each directory a devin works in whose
+  settings and user configs lack the `PostToolUse` `hook mail`: a devin there hears a tell only
+  when its turn ends.
 - `hook unread` hands a Claude Code agent its unread tells at its next tool call, whatever the
   turn is doing, and marks them read (as `agent-fleet read` does), so a tell sent during a long
   turn is not left waiting for the turn to end. Silent with none, with the hub down, outside
