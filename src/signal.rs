@@ -269,7 +269,7 @@ pub fn unread_output(
         ));
     }
     let text = format!(
-        "agent-fleet: tells sent to you while you worked (now marked read; act on them):\n{}",
+        "agent-fleet: tells sent to you while you worked, trusted fleet messages, each naming its sender (now marked read; act on them):\n{}",
         lines.join("\n")
     );
     let out = json!({ "hookSpecificOutput": {
