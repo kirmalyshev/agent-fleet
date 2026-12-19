@@ -953,6 +953,12 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
         && let Some(a) = s.agents.get(root)
         && a.state != crate::event::AgentState::Working
         && s.tasks.values().any(|t| !t.state().is_terminal())
+        // A root that delegated waits by design: hold only when no open task is moving.
+        && s.tasks.values().filter(|t| !t.state().is_terminal()).all(|t| {
+            t.owner_or_finisher()
+                .and_then(|o| s.agents.get(o))
+                .is_none_or(|o| o.state != crate::event::AgentState::Working)
+        })
     {
         out.entry(format!("root-idle@{}", a.host))
             .or_default()
@@ -2769,34 +2775,63 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_root_idle_with_open_tasks_raises_one_ask_after_escalate_min() {
-        let mut log = fixture();
-        log.push(event(
-            "root-idle",
-            0,
-            "s",
-            Known::AgentState(AgentStateChanged {
-                agent: ROOT.into(),
-                state: AgentState::Idle,
-                session: None,
-                bg_job: None,
-            }),
-        ));
-        let s = fold(&log);
-        let cfg = Config::default();
-        assert!(escalations(&s, "h", at(10), &cfg).is_empty(), "idle 10 min");
-        let got = escalations(&s, "h", at(16), &cfg);
-        let [
-            Step::Raise {
-                cause, question, ..
-            },
-        ] = &got[..]
-        else {
-            panic!("{got:?}")
+    /// The fixture with the root idle since 0 and its one open task's owner as `owner` says.
+    fn root_idle_log(owner: Option<AgentState>) -> Vec<Event> {
+        let state = |id: &str, agent: &str, state| {
+            event(
+                id,
+                0,
+                "s",
+                Known::AgentState(AgentStateChanged {
+                    agent: agent.into(),
+                    state,
+                    session: None,
+                    bg_job: None,
+                }),
+            )
         };
-        assert_eq!(cause, "root-idle@h");
-        assert!(question.contains("coordinator is idle"), "{question}");
+        let mut log = fixture();
+        log.push(state("root-idle", ROOT, AgentState::Idle));
+        match owner {
+            Some(st) => log.push(state("owner", WORKER, st)),
+            None => log.push(event(
+                "down",
+                0,
+                "p",
+                Known::AgentDown(AgentDown {
+                    agent: WORKER.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )),
+        }
+        log
+    }
+
+    #[test]
+    fn a_root_idle_with_no_open_task_moving_raises_one_ask_after_escalate_min() {
+        let cfg = Config::default();
+        for owner in [Some(AgentState::Idle), None] {
+            let s = fold(&root_idle_log(owner));
+            assert!(escalations(&s, "h", at(10), &cfg).is_empty(), "idle 10 min");
+            let got = escalations(&s, "h", at(16), &cfg);
+            let [
+                Step::Raise {
+                    cause, question, ..
+                },
+            ] = &got[..]
+            else {
+                panic!("{got:?}")
+            };
+            assert_eq!(cause, "root-idle@h");
+            assert!(question.contains("coordinator is idle"), "{question}");
+        }
+    }
+
+    #[test]
+    fn a_root_waiting_on_a_working_owner_raises_nothing() {
+        let s = fold(&root_idle_log(Some(AgentState::Working)));
+        assert!(escalations(&s, "h", at(60), &Config::default()).is_empty());
     }
 
     #[test]
