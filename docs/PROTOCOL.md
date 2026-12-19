@@ -2926,7 +2926,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    that runs the merge; `up_to_date = true` (default false) refuses a head that does not contain
    the base's tip, and is set only once every host runs a binary that knows it. Only GitHub's 404 means no file; then the
    `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
-   wholesale and the machine table is never merged into it; neither comes from the PR head. Any other read error refuses.
+   wholesale and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches GitHub's `refs/pull/<n>/merge`, checks it
    is the merge of this head into the current base tip, and in one warm worktree with its own `target/` runs
    `cargo build`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, skipping the tests named in
