@@ -94,11 +94,16 @@ fn prior_attempts(s: &State, _worker: &str, slug: &str, pr: u64, sha: &str) -> u
         }
     }
     // Tasks do not prune when spawns do. A first attempt whose record is gone still occupies
-    // its deterministic task id, so the task titles count as attempts too.
+    // its deterministic task id, so the task titles count as attempts too. So does a task whose
+    // id carries the attempt's name and is finished, whatever its title: assigning a fresh
+    // attempt to that id would collide with it.
     let title = format!("review {slug}#{pr} at {short}");
     for (id, task) in &s.tasks {
-        if task.title == title {
-            prior = prior.max(number(id).unwrap_or(1));
+        match number(id) {
+            // An open one keeps the base name, so `due` sees its task and waits for it.
+            Some(n) if task.title == title || task.state().is_terminal() => prior = prior.max(n),
+            None if task.title == title => prior = prior.max(1),
+            _ => {}
         }
     }
     prior
@@ -2783,6 +2788,41 @@ mod tests {
             reviewer_name(&s, "s-", "agent:h/s/dv-7-2", "o/r", 12, SHA),
             "s-rv12-01234567-r2",
             "the PR and sha have one review attempt chain; a handoff must not reuse the first name"
+        );
+    }
+
+    #[test]
+    fn a_task_holding_the_attempts_id_counts_whatever_its_title() {
+        let mut s = State::default();
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            Known::TaskCreated(TaskCreated {
+                title: "Review O/R#12 at 01234567".into(),
+                url: None,
+            }),
+        );
+        e.task = Some("task:r/s-rv12-01234567".into());
+        s.apply(&e.into_event());
+        let mut done = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            Known::TaskState(crate::event::TaskStateChanged {
+                state: crate::event::TaskState::Completed,
+            }),
+        );
+        done.task = Some("task:r/s-rv12-01234567".into());
+        s.apply(&done.into_event());
+        assert_eq!(
+            reviewer_name(&s, "s-", "agent:h/s/dv-7", "o/r", 12, SHA),
+            "s-rv12-01234567-r2",
+            "a task with the first attempt's id, in another title form, is not free"
         );
     }
 
