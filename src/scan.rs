@@ -36,6 +36,9 @@ pub struct Proc {
     pub args: Option<String>,
     /// When the process started, when the platform reports it.
     pub started: Option<DateTime<Utc>>,
+    /// The start's boot identity (Linux only): boot id and start ticks, which a wall-clock
+    /// step cannot move.
+    pub start: Option<crate::proof::BootStart>,
     /// The process-group id — the group leader's pid — when the platform reports it.
     pub pgid: Option<u32>,
     /// The session id (Linux `/proc/<pid>/stat`, readable even under `PR_SET_DUMPABLE=0`);
@@ -65,6 +68,10 @@ impl Procs {
         let boot = std::fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|s| parse_btime(&s));
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         // The unit this scan itself runs in never exempts: a ready-script leftover
         // reparented into the host's own service must stay provable.
         let own = std::fs::read_to_string("/proc/self/cgroup")
@@ -118,6 +125,10 @@ impl Procs {
                     deleted,
                     args,
                     started,
+                    start: boot_id.clone().map(|boot_id| crate::proof::BootStart {
+                        boot_id,
+                        ticks: boot_ticks,
+                    }),
                     pgid: Some(pgid),
                     sid: Some(sid),
                     zombie: stat_zombie(&stat),
@@ -341,6 +352,7 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
             Some((
                 pid,
                 Proc {
+                    start: None,
                     ppid,
                     cpu_ms,
                     rss_kb,
@@ -857,8 +869,12 @@ pub fn keep_covers(
             host,
             pid,
             p.started,
+            p.start.as_ref(),
             |k| {
-                procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+                procs
+                    .0
+                    .get(&k.pid)
+                    .is_some_and(|x| k.names(x.started, x.start.as_ref()))
                     && procs.under_any(pid, &HashSet::from([k.pid]))
             },
             now,
@@ -882,8 +898,12 @@ fn covering_keeps_for_automation<'a>(
         host,
         pid,
         p.started,
+        p.start.as_ref(),
         |k| {
-            procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+            procs
+                .0
+                .get(&k.pid)
+                .is_some_and(|x| k.names(x.started, x.start.as_ref()))
                 && procs.under_any(pid, &HashSet::from([k.pid]))
         },
         now,
@@ -1526,6 +1546,7 @@ pub(crate) mod tests {
                     (
                         pid,
                         Proc {
+                            start: None,
                             ppid,
                             cpu_ms: 0,
                             rss_kb: 0,
@@ -1580,6 +1601,7 @@ pub(crate) mod tests {
         t.0.get_mut(&60).unwrap().started = Some(started);
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1627,6 +1649,7 @@ pub(crate) mod tests {
         let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1680,6 +1703,7 @@ pub(crate) mod tests {
         let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1719,6 +1743,7 @@ pub(crate) mod tests {
         child.cwd = Some("/".into());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1759,6 +1784,7 @@ pub(crate) mod tests {
         t.0.get_mut(&61).unwrap().cwd = Some("/".into());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1794,6 +1820,7 @@ pub(crate) mod tests {
             now - crate::state::KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
         );
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1841,6 +1868,7 @@ pub(crate) mod tests {
         child.cwd = None;
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1879,6 +1907,7 @@ pub(crate) mod tests {
         child.started = Some(child_started);
         child.cwd = Some("/repo/backend".into());
         let keep = |pid: u32, agent: &str, started| crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid,
             agent: agent.into(),
@@ -1919,6 +1948,7 @@ pub(crate) mod tests {
         // device-gone proof, orphaned all the same.
         let now = Utc::now();
         let tool = |_pid, ppid, pgid, name: &str, args: &str, m: i64| Proc {
+            start: None,
             ppid,
             cpu_ms: 0,
             rss_kb: 0,
@@ -2262,6 +2292,7 @@ pub(crate) mod tests {
 
     pub(super) fn proc(ppid: u32, cpu_ms: u64, cwd: &str, deleted: bool) -> Proc {
         Proc {
+            start: None,
             ppid,
             cpu_ms,
             rss_kb: 10,

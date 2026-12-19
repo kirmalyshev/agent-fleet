@@ -992,6 +992,7 @@ mod tests {
 
     fn proc(ppid: u32, name: &str, cwd: &str) -> crate::scan::Proc {
         crate::scan::Proc {
+            start: None,
             ppid,
             cpu_ms: 0,
             rss_kb: 0,

@@ -4527,6 +4527,7 @@ mod tests {
     #[test]
     fn a_test_daemon_in_the_tree_is_the_retires_own_stop() {
         let daemon = |pid: u32, ppid: u32, cwd: &str, args: &str| crate::scan::Proc {
+            start: None,
             ppid,
             cpu_ms: 0,
             rss_kb: 0,
@@ -4616,6 +4617,7 @@ mod tests {
     #[test]
     fn a_test_hub_in_the_retired_agents_scratch_is_stopped_and_in_anothers_refused() {
         let hub = |pid: u32| crate::scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,
@@ -4660,6 +4662,7 @@ mod tests {
     #[test]
     fn a_default_named_test_hub_counts_only_in_a_per_agent_ground() {
         let hub = |pid: u32| crate::scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,
@@ -5494,6 +5497,7 @@ profile = "p"
         let now = chrono::Utc::now();
         let mut state = crate::state::State::default();
         state.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: stray,
             agent: "agent:h/s/other".into(),

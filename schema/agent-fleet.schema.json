@@ -594,6 +594,25 @@
           },
           "type": "object"
         },
+        "BootStart": {
+          "additionalProperties": false,
+          "description": "A process attempt's identity that a wall-clock step cannot move: the boot it ran in and\nits start in clock ticks since that boot. A Linux `started` is `btime + ticks`, and a\nstep (chrony, VM pause) moves `btime`, so `started` alone can name the same process twice.",
+          "properties": {
+            "boot_id": {
+              "type": "string"
+            },
+            "ticks": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "boot_id",
+            "ticks"
+          ],
+          "type": "object"
+        },
         "Dep": {
           "additionalProperties": false,
           "description": "`task` is blocked by `on`.",
@@ -1582,6 +1601,17 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "start": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BootStart"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The start's boot identity (boot id and ticks): a wall-clock step cannot move it.\nReaders use it; no writer sets it yet."
             },
             "started": {
               "description": "The process's start time: the keep dies with the process it named.",
@@ -4453,6 +4483,25 @@
           ],
           "type": "object"
         },
+        "BootStart": {
+          "additionalProperties": false,
+          "description": "A process attempt's identity that a wall-clock step cannot move: the boot it ran in and\nits start in clock ticks since that boot. A Linux `started` is `btime + ticks`, and a\nstep (chrony, VM pause) moves `btime`, so `started` alone can name the same process twice.",
+          "properties": {
+            "boot_id": {
+              "type": "string"
+            },
+            "ticks": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "boot_id",
+            "ticks"
+          ],
+          "type": "object"
+        },
         "Compactions": {
           "description": "An agent's automatic context compactions (#457).",
           "properties": {
@@ -5192,6 +5241,17 @@
               "description": "When declared.",
               "format": "date-time",
               "type": "string"
+            },
+            "start": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BootStart"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The boot identity of that start, when the declaring host reported one; it wins over\n`started` where both sides have it."
             },
             "started": {
               "description": "The process's start time: `keep_of` matches on it so a reused pid is not covered.",

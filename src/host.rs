@@ -3910,6 +3910,7 @@ pub(crate) mod tests {
     fn a_blocker_whose_pid_is_gone_or_reused_is_resolved_by_its_host() {
         let t0 = chrono::Utc::now();
         let proc_at = |started| scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,

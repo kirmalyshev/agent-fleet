@@ -5009,6 +5009,7 @@ mod tests {
                     (
                         pid,
                         crate::scan::Proc {
+                            start: None,
                             ppid,
                             cpu_ms: 0,
                             rss_kb: 0,
@@ -5262,6 +5263,7 @@ mod tests {
         let now = chrono::Utc::now();
         let born = now - chrono::Duration::hours(2);
         let proc = |pid: u32, started| crate::scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,

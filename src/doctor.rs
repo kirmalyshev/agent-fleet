@@ -3075,6 +3075,7 @@ mod tests {
             started,
         });
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 44,
             agent: "agent:h/s/a".into(),
@@ -3086,6 +3087,7 @@ mod tests {
             since: now,
         });
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 45,
             agent: "agent:h/s/a".into(),
@@ -3514,6 +3516,7 @@ mod tests {
         let mut s = State::default();
         let now = Utc::now();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 55,
             agent: "agent:h/s/a".into(),
@@ -3585,6 +3588,7 @@ mod tests {
             });
         }
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/gate".into(),
@@ -3704,6 +3708,7 @@ mod tests {
         procs.0.insert(
             50,
             crate::scan::Proc {
+                start: None,
                 ppid: 1,
                 cpu_ms: 0,
                 rss_kb: 0,
