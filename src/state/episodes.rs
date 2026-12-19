@@ -1444,9 +1444,14 @@ pub(crate) fn quota_block_reason(
     }
     let q = q?;
     if kind != "agy" {
-        return q
-            .exhausted_at(now)
-            .then(|| format!("{kind} quota exhausted"));
+        return if q.exhausted_at(now) {
+            Some(format!("{kind} quota exhausted"))
+        } else if q.state_at(now) == crate::state::QuotaState::Unknown {
+            // Held until a reading taken after the reset arrives (#1077).
+            Some(format!("{kind} quota reading predates its reset"))
+        } else {
+            None
+        };
     }
     if now - q.read_at > AGY_QUOTA_STALE {
         return Some("agy quota report is stale".into());

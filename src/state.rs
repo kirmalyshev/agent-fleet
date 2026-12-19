@@ -657,6 +657,9 @@ pub enum QuotaState {
     /// An `exhausted` read too old to believe: claude/codex refresh only while used, so it
     /// must not block spawning forever.
     Stale,
+    /// A full window whose reset has passed, read before that reset: the reading says nothing
+    /// about the new window (#1077). Not out, but not proven free either.
+    Unknown,
 }
 
 impl Quota {
@@ -668,6 +671,10 @@ impl Quota {
             .any(|w| w.used_pct >= 100.0 && w.resets_at.is_some_and(|r| r > now))
         {
             QuotaState::OutByWindow { since }
+        } else if self.windows.iter().any(|w| {
+            w.used_pct >= 100.0 && w.resets_at.is_some_and(|r| r <= now && self.read_at < r)
+        }) {
+            QuotaState::Unknown
         } else if !self.exhausted {
             QuotaState::Ok
         } else if now - self.read_at <= QUOTA_STALE {
@@ -690,7 +697,7 @@ impl Quota {
             QuotaState::OutByWindow { since } | QuotaState::OutByFlag { since } => {
                 since.is_none_or(|t| idle_since >= t)
             }
-            QuotaState::Ok | QuotaState::Stale => false,
+            QuotaState::Ok | QuotaState::Stale | QuotaState::Unknown => false,
         }
     }
 
@@ -3086,7 +3093,8 @@ mod tests {
             (false, 100.0, None, 0, Ok),
             (true, 50.0, None, 30, OutByFlag { since }),
             (true, 50.0, None, 31, Stale),
-            (true, 100.0, Some(-5), 31, Stale),
+            (true, 100.0, Some(-5), 31, Unknown),
+            (false, 100.0, Some(-5), 5760, Unknown),
         ] {
             assert_eq!(
                 q(exhausted, pct, resets, age).state_at(now),
