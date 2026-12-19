@@ -516,13 +516,17 @@ pub(crate) fn reviewer_place(
                 "the review profile is pinned to {host}, and {host} has not reported its repositories"
             ));
         };
-        if !report.repos.iter().any(|r| r == checkout_repo) {
+        if !report
+            .repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(checkout_repo))
+        {
             return Err(format!(
                 "the review profile is pinned to {host}, and {host} does not connect {checkout_repo}"
             ));
         }
     }
-    // Slugs compare exactly: the target host finds its checkout by the request's spelling.
+    // Slugs compare as GitHub's do; `want` spells the request as the target host does (#629).
     if untrusted(s, kind, &host, checkout_repo) {
         return Err(format!(
             "Claude Code would ask to trust {checkout_repo} on {host}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
@@ -532,12 +536,12 @@ pub(crate) fn reviewer_place(
 }
 
 /// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
-fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
+pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
     kind == "claude"
         && s.hosts
             .get(host)
             .and_then(|x| x.claude_untrusted.as_ref())
-            .is_some_and(|u| u.iter().any(|r| r == repo))
+            .is_some_and(|u| u.iter().any(|r| r.eq_ignore_ascii_case(repo)))
 }
 
 /// The checkout inside `tree` of the submodule whose repository is `slug`, when `tree` is a
@@ -872,12 +876,24 @@ fn want(
     if let Some(pin) = prof.host.as_deref().filter(|p| *p != w.host)
         && spawn_repo != w.repo
         && let Some(report) = s.hosts.get(pin)
-        && !report.repos.iter().any(|r| r == &spawn_repo)
-        && report.repos.iter().any(|r| r == &w.repo)
+        && !report
+            .repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&spawn_repo))
+        && report.repos.iter().any(|r| r.eq_ignore_ascii_case(&w.repo))
     {
         spawn_repo = w.repo.clone();
         cfg = &repo.cfg;
         prof = cfg.profiles[rv].clone();
+    }
+    // The executing host finds its checkout by the request's exact spelling: use its own.
+    if let Some(report) = s.hosts.get(prof.host.as_deref().unwrap_or(&w.host))
+        && let Some(own) = report
+            .repos
+            .iter()
+            .find(|r| r.eq_ignore_ascii_case(&spawn_repo))
+    {
+        spawn_repo = own.clone();
     }
     let sha8 = &sha[..sha.len().min(8)];
     let name = reviewer_name(s, &prof.prefix, worker, slug, pr, sha);
@@ -1405,6 +1421,26 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placement_compares_slugs_case_insensitively() {
+        let mut s = State::default();
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["O/R"],
+            "claude_untrusted": ["O/R"], "ts": chrono::Utc::now(),
+        });
+        s.hosts
+            .insert("p".into(), serde_json::from_value(host).unwrap());
+        let e = reviewer_place(&s, ("claude", Some("p")), "w", "o/r", false)
+            .err()
+            .unwrap();
+        assert!(
+            e.contains("trust"),
+            "connected despite the spelling, but untrusted: {e}"
+        );
+        let ok = reviewer_place(&s, ("devin", Some("p")), "w", "o/r", false);
+        assert!(ok.is_ok());
+    }
+
     use super::*;
     use crate::event::{Actor, ActorKind, AgentState, AgentUp, Envelope, MsgSent, WorktreeState};
 

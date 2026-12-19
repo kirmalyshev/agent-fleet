@@ -271,6 +271,17 @@ struct Done {
     worktree: String,
 }
 
+/// Where to fetch `slug` from: GitHub over the transport `origin` uses (ssh or https).
+fn fetch_remote(origin: &str, slug: &str) -> String {
+    if origin.starts_with("git@github.com:") {
+        format!("git@github.com:{slug}.git")
+    } else if origin.starts_with("ssh://git@github.com/") {
+        format!("ssh://git@github.com/{slug}.git")
+    } else {
+        format!("https://github.com/{slug}.git")
+    }
+}
+
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = tokio::process::Command::new("git")
         .arg("-C")
@@ -936,7 +947,12 @@ async fn run_spawn(
             let remote = if slug.eq_ignore_ascii_case(&r.repo) {
                 "origin".to_string()
             } else {
-                format!("https://github.com/{slug}.git")
+                // The same transport the checkout's own origin uses, so a private repository
+                // is fetched with the credentials that already work here (#629).
+                let origin = git(&checkout, &["remote", "get-url", "origin"])
+                    .await
+                    .unwrap_or_default();
+                fetch_remote(origin.trim(), slug)
             };
             git(
                 &checkout,
@@ -1983,6 +1999,7 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     // it stays, and the lead hears why.
     if let Some(replaces) = r.replaces.as_deref() {
         let view = host.view().ok();
+        let mut late = Vec::new();
         let mut left_open = false;
         let old_agent = view
             .as_ref()
@@ -2036,6 +2053,9 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                         }
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
+                    if !left_open {
+                        late = move_after_down(host, sp).await;
+                    }
                 }
                 None => eprintln!(
                     "agent-fleet host: handoff of {}: replaced spawn {replaces} is unknown; the old agent stays up",
@@ -2079,6 +2099,13 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     " Closing the old agent's pane failed: `agent-fleet retire {old_agent} --pane-only` closes it without its worktree."
                 ));
             }
+            if !late.is_empty() {
+                m.text.push_str(&format!(
+                    " These tasks were released when {old_agent} went down and did not move to {}: {}.",
+                    r.agent,
+                    late.join(", ")
+                ));
+            }
             if !unmoved.is_empty() {
                 let cmds: Vec<String> = unmoved
                     .iter()
@@ -2093,6 +2120,48 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
+}
+
+/// #710: work the replaced agent acquired after the close-time read is released as its orphan
+/// when its `agent.down` folds. Wait (bounded) until the hub shows that fold, then move what it
+/// released. Returns the tasks that could not be proven moved: the down never folded in time,
+/// or an assignment was refused.
+async fn move_after_down(host: &Host, sp: &Spawn) -> Vec<String> {
+    let r = &sp.request;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let Ok(fresh) = host.client.state().await else {
+            continue;
+        };
+        let Some((_, old)) = fresh.current_handoff_target_of_request(r) else {
+            return Vec::new();
+        };
+        if !matches!(
+            old.handoff,
+            crate::handoff::Handoff::Replaced {
+                old_closed: true,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let scan = handoff_moves(&fresh, r);
+        let mut failed = Vec::new();
+        for (task, attempt) in handoff_attempts(&fresh, &scan.tasks) {
+            if assign_task(host, sp, &task, attempt.as_deref())
+                .await
+                .is_err()
+            {
+                failed.push(task);
+            }
+        }
+        return failed;
+    }
+    eprintln!(
+        "agent-fleet host: handoff of {}: the old agent's down did not fold; late tasks unchecked",
+        r.agent
+    );
+    Vec::new()
 }
 
 /// The `agent-fleet role` command that points `sub` at `lead`, keeping its level and domain:
@@ -2763,6 +2832,24 @@ pub async fn spawn_loop(host: Arc<Host>) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_cross_repository_fetch_uses_the_transport_of_origin() {
+        use super::fetch_remote;
+        assert_eq!(
+            fetch_remote("git@github.com:o/a.git", "o/b"),
+            "git@github.com:o/b.git"
+        );
+        assert_eq!(
+            fetch_remote("ssh://git@github.com/o/a", "o/b"),
+            "ssh://git@github.com/o/b.git"
+        );
+        assert_eq!(
+            fetch_remote("https://github.com/o/a", "o/b"),
+            "https://github.com/o/b.git"
+        );
+        assert_eq!(fetch_remote("", "o/b"), "https://github.com/o/b.git");
+    }
+
     #[test]
     fn another_hosts_unstarted_request_is_answered_only_once_its_host_is_long_silent() {
         let request: SpawnRequested = serde_json::from_value(serde_json::json!({
@@ -6993,6 +7080,65 @@ profile = "devin"
                 .any(|t| t.contains("handoff state could not be read")),
             "{texts:?}"
         );
+    }
+
+    /// #710: a task the replaced agent held at its shutdown is released by its `agent.down`,
+    /// after every pre-close read; the post-close pass moves it to the replacement.
+    #[tokio::test]
+    async fn a_task_released_by_the_replaced_agents_down_moves_to_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_hubbed(dir.path(), &[]).await;
+        let old = "agent:h/s/dv-7";
+        let task = "task:r/7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        let asked = replacement_asked(&r, &ulid::Ulid::new().to_string());
+        let answered = replacement_answered(&asked, &r);
+        let up = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: old.into(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                state: AgentState::Working,
+                pane: Some("w9:p1".into()),
+            }),
+        )
+        .into_event();
+        let down = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: old.into(),
+                reason: None,
+                session: None,
+            }),
+        )
+        .into_event();
+        let t0 = Utc::now() - chrono::Duration::seconds(30);
+        let mut old_spawn = spawned_old(old);
+        old_spawn[0].ts = t0;
+        old_spawn[1].ts = t0 + chrono::Duration::seconds(1);
+        for e in old_spawn.into_iter().chain([
+            up,
+            task_assign(old, task).into_event(),
+            asked,
+            answered,
+            down,
+        ]) {
+            write_replayed(&host, &e).await;
+        }
+        let before = host.client.state().await.unwrap();
+        assert_eq!(before.tasks[task].owner(), None, "the down released it");
+
+        let failed = move_after_down(&host, &spawn_of(r.clone())).await;
+
+        assert!(failed.is_empty(), "{failed:?}");
+        let after = host.client.state().await.unwrap();
+        assert_eq!(after.tasks[task].owner(), Some(r.agent.as_str()));
     }
 
     #[tokio::test]

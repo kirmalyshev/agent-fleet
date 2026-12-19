@@ -692,12 +692,25 @@ async fn main() -> Result<()> {
                 && let Ok(c) = setup::registered(&d)
             {
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                for repo in c.keys() {
+                    if let Ok((rc, _)) = spawn::find_for(&ctx.cli.instance, repo) {
+                        f.extend(doctor::review_capacity(&state, repo, &rc, Utc::now()));
+                    }
+                }
             }
             f.extend(doctor::target_findings(
                 &state,
                 &ctx.host_name(),
                 doctor::TARGET_MAX,
             ));
+            if let Some(tabs) = doctor::browser_tabs(doctor::BROWSER_PORT) {
+                f.extend(doctor::browser_findings(
+                    &tabs,
+                    &scan::Procs::read(),
+                    &ctx.host_name(),
+                    doctor::BROWSER_PORT,
+                ));
+            }
             if let Some(root) = cache::root() {
                 if *apply {
                     f.extend(doctor::cache_apply(&state, &ctx.host_name(), &root).await);
