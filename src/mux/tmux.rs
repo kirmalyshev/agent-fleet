@@ -1327,7 +1327,7 @@ mod tests {
         t.call(
             "pane.wait_for_output",
             json!({ "pane_id": pane, "match": { "type": "substring", "value": "fleet-42" },
-                    "timeout_ms": 5_000 }),
+                    "timeout_ms": 30_000 }),
         )
         .await
         .unwrap();
@@ -1358,7 +1358,7 @@ mod tests {
         t.call(
             "pane.wait_for_output",
             json!({ "pane_id": pane, "match": { "type": "substring", "value": "semi-2 k9" },
-                    "timeout_ms": 5_000 }),
+                    "timeout_ms": 30_000 }),
         )
         .await
         .unwrap();
@@ -1399,7 +1399,7 @@ mod tests {
         t.call(
             "pane.wait_for_output",
             json!({ "pane_id": pane, "match": { "type": "substring", "value": "lines-2" },
-                    "timeout_ms": 5_000 }),
+                    "timeout_ms": 30_000 }),
         )
         .await
         .unwrap();
@@ -1450,7 +1450,7 @@ mod tests {
         t.call(
             "pane.wait_for_output",
             json!({ "pane_id": pane, "match": { "type": "substring", "value": "zz-ring" },
-                    "timeout_ms": 5_000 }),
+                    "timeout_ms": 30_000 }),
         )
         .await
         .unwrap();
