@@ -682,6 +682,14 @@ async fn main() -> Result<()> {
                 &ctx.host_name(),
                 doctor::TARGET_MAX,
             ));
+            if let Some(tabs) = doctor::browser_tabs(doctor::BROWSER_PORT) {
+                f.extend(doctor::browser_findings(
+                    &tabs,
+                    &scan::Procs::read(),
+                    &ctx.host_name(),
+                    doctor::BROWSER_PORT,
+                ));
+            }
             if let Some(root) = cache::root() {
                 if *apply {
                     f.extend(doctor::cache_apply(&state, &ctx.host_name(), &root).await);
