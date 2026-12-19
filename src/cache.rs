@@ -599,15 +599,16 @@ pub(crate) mod tests {
         std::fs::create_dir(&cache).unwrap();
         let file = cache.join("x");
         std::fs::write(&file, "x").unwrap();
-        // The reader leaves by itself; the removal check runs while its input file is open.
+        // The reader holds the file for the whole probe (the macOS probes queue behind a lock, #1074); the test kills it.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("sleep 2 < '{}'", file.display()))
+            .arg(format!("exec sleep 120 < '{}'", file.display()))
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(remove_unused(&cache).await, Ok(None), "{cache:?}");
         assert!(cache.exists(), "a busy cache is left alone");
+        child.kill().unwrap();
         child.wait().unwrap();
     }
 
