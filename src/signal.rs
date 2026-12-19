@@ -103,13 +103,11 @@ async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(S
     if var("HERDR_ENV").as_deref() != Some("1") {
         return None;
     }
-    let (Some(pane), Some(session), Some(sock)) = (
-        var("HERDR_PANE_ID"),
-        var("HERDR_SESSION"),
-        var("HERDR_SOCKET_PATH"),
-    ) else {
+    let (Some(pane), Some(sock)) = (var("HERDR_PANE_ID"), var("HERDR_SOCKET_PATH")) else {
         return None;
     };
+    // herdr leaves HERDR_SESSION unset in its default session (#146).
+    let session = var("HERDR_SESSION").unwrap_or_else(|| "default".into());
     let got = herdr_call(
         &crate::mux::Mux::herdr(&sock),
         "agent.get",
@@ -193,8 +191,8 @@ async fn write(
     }
 }
 
-/// Write `body` as the hooked agent, capped at `HOOK_BUDGET`. Never fails; outside a named
-/// herdr session (`HERDR_SESSION` unset) it writes nothing, as `who` finds nobody.
+/// Write `body` as the hooked agent, capped at `HOOK_BUDGET`. Never fails; outside herdr it writes
+/// nothing, as `who` finds nobody.
 pub async fn log(
     paths: &Paths,
     hub: Option<&str>,
@@ -905,6 +903,27 @@ mod tests {
             .set_modified(old)
             .unwrap();
         assert!(!fresh(&a), "expired");
+    }
+
+    #[tokio::test]
+    async fn a_default_session_pane_still_asks_herdr_who_it_is() {
+        // herdr sets no HERDR_SESSION in its default session (#146).
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock").to_string_lossy().into_owned();
+        let herdr = tokio::net::UnixListener::bind(&sock).unwrap();
+        let env = move |k: &str| match k {
+            "HERDR_ENV" => Some("1".into()),
+            "HERDR_PANE_ID" => Some("w:1".into()),
+            "HERDR_SOCKET_PATH" => Some(sock.clone()),
+            _ => None,
+        };
+        let task = tokio::spawn(async move { who_with("h", env).await });
+        let asked = tokio::time::timeout(Duration::from_secs(2), herdr.accept()).await;
+        assert!(
+            asked.is_ok(),
+            "who never reached herdr without HERDR_SESSION"
+        );
+        task.abort();
     }
 
     #[tokio::test]
