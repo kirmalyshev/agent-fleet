@@ -636,8 +636,7 @@ pub fn browser_findings(
         .iter()
         .take(BROWSER_MAX)
         .map(|(id, url)| {
-            // No query or fragment: they carry tokens and session ids.
-            let url = url.split(['?', '#']).next().unwrap_or_default();
+            let url = bare_url(url);
             finding(
                 "browser",
                 format!("{host}:browser:{id}"),
@@ -655,6 +654,85 @@ pub fn browser_findings(
         ));
     }
     out
+}
+
+/// No query or fragment: they carry tokens and session ids.
+fn bare_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
+}
+
+/// A renderer of the browser on `port` older than this is judged by its CPU over that life.
+const BROWSER_HOT_MIN: chrono::Duration = chrono::Duration::minutes(30);
+
+/// `browser`: a renderer of the automation browser (argv `--remote-debugging-port=<port>` and
+/// `--user-data-dir=` on an ancestor) that has lived over 30 minutes and used at least
+/// `hog::CPU_PCT` of a core on average over its life. CDP does not say which tab a renderer
+/// serves, so the finding names every open tab (no query or fragment) as its candidates.
+/// Read-only: the owner closes the tab.
+pub fn browser_hot_findings(
+    tabs: &[(String, String)],
+    procs: &crate::scan::Procs,
+    host: &str,
+    port: u16,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Finding> {
+    let flag = format!("--remote-debugging-port={port}");
+    let ours = |pid: u32| {
+        procs
+            .0
+            .get(&pid)
+            .and_then(|p| p.args.as_deref())
+            .is_some_and(|a| a.split(' ').any(|w| w == flag) && a.contains("--user-data-dir="))
+    };
+    let under_ours = |mut pid: u32| {
+        // Bounded walk: a ppid cycle cannot loop.
+        for _ in 0..16 {
+            let Some(p) = procs.0.get(&pid) else {
+                return false;
+            };
+            if ours(p.ppid) {
+                return true;
+            }
+            pid = p.ppid;
+        }
+        false
+    };
+    let mut hot: Vec<_> = procs
+        .0
+        .iter()
+        .filter(|(_, p)| {
+            !p.zombie
+                && p.args
+                    .as_deref()
+                    .is_some_and(|a| a.contains("--type=renderer"))
+        })
+        .filter_map(|(&pid, p)| {
+            let age = (now - p.started?).num_milliseconds().max(1) as u64;
+            let pct = p.cpu_ms * 100 / age;
+            (age >= BROWSER_HOT_MIN.num_milliseconds() as u64
+                && pct >= u64::from(crate::hog::CPU_PCT)
+                && under_ours(pid))
+            .then_some((pid, pct, age / 60_000))
+        })
+        .collect();
+    hot.sort_unstable();
+    let urls: Vec<&str> = tabs
+        .iter()
+        .take(BROWSER_MAX)
+        .map(|(_, u)| bare_url(u))
+        .collect();
+    hot.into_iter()
+        .map(|(pid, pct, mins)| {
+            finding(
+                "browser",
+                format!("{host}:browser-hot:{pid}"),
+                format!(
+                    "renderer {pid} averaged {pct}% of a core over {mins} min; it serves one of these tabs: {}",
+                    urls.join(", ")
+                ),
+            )
+        })
+        .collect()
 }
 
 /// `cache`: each cache directory directly under this machine's cache root whose name a
@@ -2205,6 +2283,47 @@ mod tests {
             got[0].detail
         );
         assert!(!got[0].detail.contains("token"));
+    }
+
+    #[test]
+    fn a_long_hot_renderer_of_the_automation_browser_names_the_tabs() {
+        use chrono::{Duration, Utc};
+        let now = Utc::now();
+        let tabs = vec![("T1".to_string(), "http://x/p?token=s#f".to_string())];
+        let proc = |ppid, cpu_ms, mins, args: &str| crate::scan::Proc {
+            ppid,
+            cpu_ms,
+            started: Some(now - Duration::minutes(mins)),
+            args: Some(args.to_string()),
+            ..Default::default()
+        };
+        let r = "chrome --type=renderer";
+        let procs = |hot: crate::scan::Proc, other_parent: bool| {
+            let mut m = std::collections::HashMap::new();
+            m.insert(1, proc(0, 0, 999, BROWSER));
+            m.insert(2, proc(1, 0, 999, "chrome --type=zygote"));
+            m.insert(3, proc(if other_parent { 9 } else { 2 }, hot.cpu_ms, 0, r));
+            m.get_mut(&3).unwrap().started = hot.started;
+            crate::scan::Procs(m)
+        };
+        let ms = |mins: u64, pct: u64| mins * 60_000 * pct / 100;
+        let hot = procs(proc(0, ms(150, 64), 150, r), false);
+        let got = browser_hot_findings(&tabs, &hot, "h", 9222, now);
+        assert_eq!(got.len(), 1);
+        assert!(
+            got[0].detail.contains("renderer 3 averaged 64%"),
+            "{}",
+            got[0].detail
+        );
+        assert!(got[0].detail.contains("http://x/p") && !got[0].detail.contains("token"));
+        // Cool, young, or outside the automation browser: nothing.
+        for p in [
+            procs(proc(0, ms(150, 10), 150, r), false),
+            procs(proc(0, ms(20, 90), 20, r), false),
+            procs(proc(0, ms(150, 64), 150, r), true),
+        ] {
+            assert!(browser_hot_findings(&tabs, &p, "h", 9222, now).is_empty());
+        }
     }
 
     #[test]
