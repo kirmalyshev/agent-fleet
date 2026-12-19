@@ -2622,7 +2622,7 @@ a profile whose program is missing is dropped, and every mention of it — a `fa
 none dropping its rule. The standalone `omp` profile is outside the fallback chain. When that
 chain has no installed program and `omp` is present, the default rule targets `omp`; otherwise
 select it with `--profile omp`. The host passes kind `omp` to the mux's `agent.start` unchanged;
-tmux's accepts only claude and codex, and Orca's detection of it is untested.
+tmux's accepts only claude, codex, devin and agy, and Orca's detection of it is untested.
 `init` never overwrites a file. It also lists the user-level skills
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)
 that name herdr, tmux or cmux, and warns that in a fleet agents message each other with `tell`

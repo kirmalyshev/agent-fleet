@@ -39,7 +39,7 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
 
 /// The agent programs whose state `screen_status` can read off their screen. Any other one
 /// would show `unknown` for good, and the spawn's wait for it to go idle could never end.
-const READABLE: &[&str] = &["claude", "codex"];
+const READABLE: &[&str] = &["claude", "codex", "devin", "agy"];
 
 /// A new session's size: tmux gives a detached one 80x24, too small for an agent's screen.
 const SIZE: (&str, &str) = ("220", "50");
@@ -130,6 +130,13 @@ fn screen_status(kind: &str, screen: &str) -> &'static str {
             AgentState::Blocked => "blocked",
             AgentState::Done => "done",
             AgentState::Unknown => "unknown",
+        };
+    }
+    if kind == "agy" {
+        return match crate::stuck::agy_screen(screen) {
+            Some(AgentState::Working) => "working",
+            Some(_) => "idle",
+            None => "unknown",
         };
     }
     if kind != "claude" {
@@ -984,7 +991,7 @@ mod tests {
         let e = t.call("worktree.list", json!({})).await.unwrap_err();
         assert!(format!("{e:#}").contains("unknown_method"), "{e:#}");
         assert!(e.downcast_ref::<NotTaken>().is_some());
-        for kind in ["devin", "/opt/bin/agy"] {
+        for kind in ["gemini", "/opt/bin/aider"] {
             let e = t
                 .call(
                     "agent.start",
@@ -1079,6 +1086,20 @@ mod tests {
         // A program with its own classifier gets its verdict (`stuck::codex_screen`).
         assert_eq!(screen_status("codex", "› \n"), "idle");
         assert_eq!(screen_status("agy", "anything"), "unknown");
+        let rule = "─".repeat(60);
+        let agy = |input: &str, foot: &str| format!("out\n{rule}\n{input}\n{rule}\n{foot}\n");
+        assert_eq!(screen_status("agy", &agy(">", "? for shortcuts")), "idle");
+        assert_eq!(screen_status("agy", &agy(">", "esc to cancel")), "working");
+        assert_eq!(
+            screen_status("agy", &agy("> typed", "? for shortcuts")),
+            "unknown"
+        );
+        let devin = format!("{rule}\n❭ Ask Devin to build features\n{rule}\nfoot\n");
+        assert_eq!(screen_status("devin", &devin), "idle");
+        let busy = format!(
+            "⠈⠃ Thinking (esc twice to interrupt)\n{rule}\n❭ Guide Devin while it works\n{rule}\n"
+        );
+        assert_eq!(screen_status("devin", &busy), "working");
     }
 
     #[test]
