@@ -1860,6 +1860,28 @@ async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Resu
     Ok(())
 }
 
+/// The pane of one still-up `agent` and nothing else (#566): the workspace stays, as a release
+/// keeps the tree. `Ok` only when the pane is closed or already gone; every other answer
+/// (`close_leftover` says "left open" for a pane another agent holds) is the error.
+pub(crate) async fn close_pane_only(
+    agent: &str,
+    pane: Option<&str>,
+    sock: Option<&Mux>,
+) -> Result<()> {
+    let Some((p, s)) = pane_step(true, pane, sock).map_err(|e| anyhow::anyhow!("{agent}: {e}"))?
+    else {
+        return Ok(());
+    };
+    let said = close_leftover(agent, p, s, false)
+        .await
+        .map_err(|e| anyhow::anyhow!("{agent}: pane {p} did not close: {e:#}"))?;
+    if said == "pane closed" || said.starts_with("no pane to close") {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("{agent}: {said}"))
+    }
+}
+
 /// `agent` is down but its spawn result recorded `pane`, which may still be open at a shell —
 /// the leftover a handoff could not close (#699). herdr reuses pane ids, so only a pane
 /// `agent.get` still names for `agent` is closed: a pane another agent took, a holder it
@@ -4012,6 +4034,33 @@ mod tests {
         assert!(d.text.contains("runs in place: pane closed"), "{}", d.text);
         // #691: an in-place agent's workspace may be a person's: pane only, never workspace.close.
         assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+    }
+
+    /// #566: a release closes the pane and leaves the workspace; a pane another agent holds is
+    /// left open and is a refusal, never a release.
+    #[tokio::test]
+    async fn close_pane_only_leaves_the_workspace_and_refuses_a_pane_another_agent_took() {
+        let f = fx();
+        let agent = "agent:h/s/t-1";
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"t-1","pane_id":"p1","workspace_id":"w9"}}}"#,
+        );
+        close_pane_only(agent, Some("p1"), Some(&sock))
+            .await
+            .unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+        let dir2 = tempfile::tempdir().unwrap();
+        let (other, calls) = herdr_replying(
+            dir2.path(),
+            r#"{"id":"fleet","result":{"agent":{"name":"x-9","pane_id":"p1","workspace_id":"w9"}}}"#,
+        );
+        let e = close_pane_only(agent, Some("p1"), Some(&other))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("left open"), "{e}");
+        assert_eq!(*calls.lock().unwrap(), ["agent.get"], "nothing closed");
     }
 
     #[tokio::test]

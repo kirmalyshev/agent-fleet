@@ -20,6 +20,8 @@ use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_
 pub(crate) use crate::state::{MADE, borrowed, made, made_parts, pr_of, sha_of, task_of};
 use crate::state::{State, TRUST_REF};
 
+pub(crate) mod release;
+
 /// `retire.requested.rule` of the retire a host asks when a reviewer's review is recorded.
 pub const RECORDED_RETIRE_RULE: &str = "review.recorded";
 
@@ -1367,6 +1369,7 @@ pub async fn serve(
             );
         }
     }
+    release::run(host, state, &repos, warned).await;
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
         // A skip already said once says nothing new: no GitHub call for it.
         if let Err(e) = &w
@@ -3546,5 +3549,190 @@ mod tests {
         assert!(repo.cfg.profiles["devin"].review.is_empty());
         let n = note.unwrap();
         assert!(n.contains("\"opus\"") && n.contains("pull"), "{n}");
+    }
+
+    const RELEASE_TOML: &str = "session = \"s\"\nbrief = \"b.md\"\n[review]\nrelease = \"ready\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n";
+
+    /// #566: devin's READY at `sha`, its reviewer spawned (ok) into `tree` and so `Running`.
+    fn running_review(tree: &str, sha: &str, toml: &str) -> (State, BTreeMap<String, Repo>) {
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.set_result_for_test(Some(crate::event::SpawnResult {
+                agent: "agent:h/s/dv-7".into(),
+                ok: true,
+                pane: Some("w:7".into()),
+                worktree: Some(tree.into()),
+                error: None,
+            }));
+        }
+        tell(&mut s, "READY", "o/r#12", sha);
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/dv-7".into(),
+                host: "h".into(),
+                kind: None,
+                pane: Some("w:7".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        let r = repos(toml, None);
+        let w = oks(&s, &r).remove(0);
+        let host_actor = |body| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                body,
+            )
+        };
+        let req = host_actor(Known::SpawnRequested(Box::new(w.request.clone())));
+        let id = req.id.clone();
+        s.apply(&req.into_event());
+        s.apply(
+            &host_actor(Known::SpawnResult(crate::event::SpawnResult {
+                agent: w.request.agent,
+                ok: true,
+                pane: None,
+                worktree: w.request.worktree,
+                error: None,
+            }))
+            .re(&id)
+            .into_event(),
+        );
+        (s, r)
+    }
+
+    #[test]
+    fn release_is_due_only_for_a_ready_profile_whose_reviewer_works_in_its_tree() {
+        let (_d, tree, sha) = git_tree();
+        let t = tree.to_string_lossy().into_owned();
+        let (s, r) = running_review(&t, &sha, RELEASE_TOML);
+        let got = release::due(&s, "h", "s", &r);
+        let [d] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            (d.agent.as_str(), d.pane.as_deref(), d.pr, d.sha.as_str()),
+            ("agent:h/s/dv-7", Some("w:7"), 12, sha.as_str())
+        );
+        assert_eq!(d.tree, t);
+        // `keep` (the default) changes nothing; another host's tick owes nothing.
+        let (keep, kr) = running_review(&t, &sha, TOML);
+        assert!(release::due(&keep, "h", "s", &kr).is_empty(), "keep");
+        assert!(release::due(&s, "other", "s", &r).is_empty(), "other host");
+        // A reviewer in its own light tree is no reason to close the author's pane.
+        let (light, lr) = running_review("/w/not-a-git-tree", &sha, RELEASE_TOML);
+        assert!(release::due(&light, "h", "s", &lr).is_empty(), "light");
+        // A claude author reviews itself: its profile names no `review`.
+        let claude = RELEASE_TOML.replace(
+            "[[rules]]\nprofile = \"devin\"",
+            "[[rules]]\nprofile = \"sonnet\"",
+        );
+        let mut cs = s.clone();
+        for sp in cs.spawns.values_mut() {
+            if sp.request.agent == "agent:h/s/dv-7" {
+                sp.request.profile = "sonnet".into();
+            }
+        }
+        assert!(
+            release::due(&cs, "h", "s", &repos(&claude, None)).is_empty(),
+            "claude"
+        );
+        // Mid-turn (working or blocked): not at rest, not released.
+        for state in [
+            AgentState::Working,
+            AgentState::Blocked,
+            AgentState::Unknown,
+        ] {
+            let mut busy = s.clone();
+            busy.agents.get_mut("agent:h/s/dv-7").unwrap().state = state;
+            assert!(release::due(&busy, "h", "s", &r).is_empty(), "{state:?}");
+        }
+        let mut done = s.clone();
+        done.agents.get_mut("agent:h/s/dv-7").unwrap().state = AgentState::Done;
+        assert_eq!(
+            release::due(&done, "h", "s", &r).len(),
+            1,
+            "done is at rest"
+        );
+        // Already released (its pane gone, so it is not up): never closed twice.
+        let mut down = s.clone();
+        down.agents.remove("agent:h/s/dv-7");
+        assert!(release::due(&down, "h", "s", &r).is_empty(), "down");
+    }
+
+    #[tokio::test]
+    async fn release_refuses_a_dirty_tree_a_moved_head_or_an_unpushed_sha() {
+        let d = tempfile::tempdir().unwrap();
+        let origin = d.path().join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        let tree = d.path().join("tree");
+        sh(d.path(), &["clone", "-q", origin.to_str().unwrap(), "tree"]);
+        std::fs::write(tree.join("f"), "f\n").unwrap();
+        sh(&tree, &["add", "f"]);
+        sh(&tree, &["commit", "-qm", "one"]);
+        let t = tree.to_str().unwrap();
+        let sha = sh(&tree, &["rev-parse", "HEAD"]);
+        // No pushed upstream yet.
+        let no_up = release::refusal(t, &sha).await.unwrap();
+        assert!(no_up.contains("upstream"), "{no_up}");
+        sh(&tree, &["push", "-q", "-u", "origin", "main"]);
+        assert_eq!(release::refusal(t, &sha).await, None, "clean and pushed");
+        // The READY sha is not the head: a newer local commit, pushed or not.
+        std::fs::write(tree.join("f"), "g\n").unwrap();
+        let dirty = release::refusal(t, &sha).await.unwrap();
+        assert!(dirty.contains("uncommitted"), "{dirty}");
+        sh(&tree, &["commit", "-qam", "two"]);
+        let moved = release::refusal(t, &sha).await.unwrap();
+        assert!(moved.contains("not the READY sha"), "{moved}");
+        // HEAD is the READY sha but the pushed branch moved past it.
+        let new = sh(&tree, &["rev-parse", "HEAD"]);
+        sh(&tree, &["push", "-q"]);
+        let stale = release::refusal(t, &sha).await.unwrap();
+        assert!(stale.contains("not the READY sha"), "{stale}");
+        assert_eq!(release::refusal(t, &new).await, None);
+    }
+
+    /// #566 / #902: a released agent's pane is closed and nothing else: its tree is the spawn's
+    /// own, so no sweep takes it, and the release writes no retire.
+    #[test]
+    fn a_released_tree_is_never_sweep_eligible() {
+        let (_d, tree, sha) = git_tree();
+        let t = tree.to_string_lossy().into_owned();
+        let (mut s, r) = running_review(&t, &sha, RELEASE_TOML);
+        // The release closes the pane: the agent goes down, its spawn record stays.
+        s.agents.remove("agent:h/s/dv-7");
+        assert!(s.retires.is_empty(), "release asks for no retire");
+        let spawn_trees: HashSet<String> = s
+            .spawns
+            .values()
+            .filter_map(|sp| {
+                sp.result()
+                    .and_then(|r| r.worktree.as_deref())
+                    .map(crate::scan::real)
+            })
+            .collect();
+        assert!(spawn_trees.contains(&crate::scan::real(&t)));
+        // Detached, under the temp root and named by a glob: every orphan test passes, yet the
+        // spawn's tree is never a candidate.
+        sh(&tree, &["checkout", "-q", "--detach"]);
+        let temp = [tree.parent().unwrap().to_path_buf()];
+        let name = tree.file_name().unwrap().to_string_lossy().into_owned();
+        let taken = crate::sweep::orphan_candidates(
+            std::slice::from_ref(&tree),
+            Path::new("/nonexistent-scratch"),
+            &temp,
+            &[name],
+            None,
+            &spawn_trees,
+        );
+        assert!(taken.is_empty(), "{taken:?}");
+        let _ = r;
     }
 }
