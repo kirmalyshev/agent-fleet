@@ -536,7 +536,7 @@ pub(crate) fn reviewer_place(
 }
 
 /// A fresh reviewer's host under the machine-pressure limits an implementer's spawn is held to
-/// (#747): the placed host (pin, else the author's) while it is under them; else the author's
+/// (#747): the placed host while it is under them (a pin that is over them refuses); else the author's
 /// host, then the least-loaded host that reports fresh stats and connects `repo`. A borrowed
 /// tree stays where it is, and so does a host with no stats (as in `choose_host`). `Err` when
 /// none is under the limits: the next tick asks again.
@@ -544,12 +544,20 @@ fn relieve(
     s: &State,
     cfg: &FleetConfig,
     place: Placement,
-    kind: &str,
-    (worker_host, repo): (&str, &str),
+    (kind, quota): (&str, &str),
+    (worker_host, repo, pinned): (&str, &str, bool),
 ) -> Result<Placement, String> {
     let over = crate::spawn::host_pressure(cfg, s, &place.host);
     if !place.fresh || over.is_empty() {
         return Ok(place);
+    }
+    // A pin is strict, as in `choose_host`: overload refuses, never reroutes.
+    if pinned {
+        return Err(format!(
+            "host {} (the review profile's pin) is over its spawn limits: {}",
+            place.host,
+            over.join("; ")
+        ));
     }
     let now = Utc::now();
     let mut others: Vec<&String> = s
@@ -570,7 +578,10 @@ fn relieve(
         )
     });
     for h in others {
-        if crate::spawn::host_pressure(cfg, s, h).is_empty() && !untrusted(s, kind, h, repo) {
+        if crate::spawn::host_pressure(cfg, s, h).is_empty()
+            && crate::spawn::quota_block_reason(s, h, quota, now).is_none()
+            && !untrusted(s, kind, h, repo)
+        {
             return Ok(Placement {
                 host: h.clone(),
                 fresh: true,
@@ -1042,7 +1053,16 @@ fn want(
         }
         sk
     })?;
-    let place = relieve(s, &repo.cfg, place, &prof.kind, (&w.host, opened_repo)).map_err(skip)?;
+    let quota = crate::spawn::quota_kind(&repo.cfg.profiles[rv]);
+    let pinned = prof.host.as_deref().is_some_and(|p| p != w.host);
+    let place = relieve(
+        s,
+        &repo.cfg,
+        place,
+        (&prof.kind, &quota),
+        (&w.host, opened_repo, pinned),
+    )
+    .map_err(skip)?;
     let (tree, branch) = if place.fresh {
         (None, name.clone())
     } else {
@@ -2320,6 +2340,24 @@ mod tests {
         load(&mut s, "h", 0.1);
         let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
         assert_eq!(w.request.host, "h");
+    }
+
+    /// #747: a pinned reviewer never leaves its pin: over the limits it is skipped.
+    #[test]
+    fn a_pinned_reviewer_on_an_overloaded_host_is_skipped_not_rerouted() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        for (h, l) in [("h", 0.1), ("h2", 100.0)] {
+            health(&mut s, h, &["o/r"], &[]);
+            let m = crate::spawn::tests::machine_host(l);
+            let x = s.hosts.get_mut(h).unwrap();
+            (x.machine, x.disk_free, x.disk_total) = (m.machine, m.disk_free, m.disk_total);
+        }
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("pin) is over its spawn limits"), "{e:?}");
     }
 
     /// A READY naming another repository's PR (a submodule's, say) cannot borrow the author's
