@@ -216,13 +216,7 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
     if s.agents.contains_key(agent) {
         return Tree::Held { owners: me() };
     }
-    let spawn = s
-        .spawns
-        .iter()
-        .filter(|(_, sp)| {
-            sp.request.agent == agent || crate::spawn::short(&sp.request.agent) == agent
-        })
-        .max_by_key(|(_, sp)| sp.since);
+    let spawn = crate::spawn::find_spawn_entry(s, agent);
     let gone = s.agents.away_since(agent);
     let fold = |t: Tree, e: Event| next(&t, &e).unwrap_or(Tree::Foreign);
     let Some((id, sp)) = spawn else {
