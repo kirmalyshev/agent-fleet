@@ -1604,12 +1604,16 @@ async fn write_reject(
     event: &str,
 ) -> RejectMove {
     let r = &sp.request;
+    // A tree the spawn's undo could not remove stays the fleet's to retire (#196): named only
+    // when the spawn marker proves this attempt made it (never a given or in-place tree) and
+    // no up agent works inside. Phase 1 (#1012) made every reader take it.
+    let left = proven_cutoff_tree(host, r, s).await;
     let mut answer = host
         .presence(Known::SpawnResult(SpawnResult {
             agent: r.agent.clone(),
             ok: false,
             pane: None,
-            worktree: None,
+            worktree: left,
             error: Some(error.to_string()),
         }))
         .re(id);
@@ -8501,6 +8505,29 @@ profile = "devin"
         let note = undo_cutoff(&host, &req(None), &s).await;
         assert!(note.is_some());
         assert!(wt.exists() && !branch_gone(&co, "dv-7"), "everything stays");
+    }
+
+    /// #196: a failed answer names the tree the spawn made and could not remove; one that
+    /// asked for a given tree names nothing.
+    #[tokio::test]
+    async fn a_failed_answer_names_the_tree_the_spawn_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, wt) = cutoff_tree(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let sp = spawn_of(req(None));
+        reject(&host, "req1", &sp, "boom", &State::default()).await;
+        let r = result(&host).unwrap();
+        assert!(!r.ok && r.pane.is_none(), "{r:?}");
+        assert_eq!(
+            r.worktree,
+            Some(crate::scan::real(&wt.to_string_lossy())),
+            "{r:?}"
+        );
+        let given = req(Some(wt.to_string_lossy().into_owned()));
+        assert_eq!(
+            proven_cutoff_tree(&host, &given, &State::default()).await,
+            None
+        );
     }
 
     /// #729: the dirty tree of a cut-off attempt stays: the uncommitted-work guard is not
