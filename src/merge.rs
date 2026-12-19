@@ -552,7 +552,7 @@ fn reviewer_candidate(
     reviewer_profile: &str,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
-    merge_host: &str,
+    _merge_host: &str,
 ) -> ReviewDue {
     let Some((worker_host, session)) = worker_place(worker) else {
         return ReviewDue::Gone {
@@ -617,28 +617,11 @@ fn reviewer_candidate(
             },
         ))
     };
-    // review::want borrows a proven initialized submodule checkout for a cross-repository PR
-    // (#617) when the review is not pinned away from the worker's host. Away from the worker
-    // this process cannot inspect its tree for one, so it judges the fresh placement instead;
-    // only the borrowed-placement detail is approximate.
-    let unpinned = loaded(worker_repo)
-        .and_then(|(_, p)| p.host)
-        .filter(|p| p != worker_host)
-        .is_none();
-    let borrowed = if unpinned
-        && !worker_repo.eq_ignore_ascii_case(repo)
-        && merge_host == worker_host
-        && let Some(tree) = tree
-    {
-        crate::review::submodule_checkout(tree, worker_repo, repo, sha)
-    } else {
-        None
-    };
     let Some(route) = crate::review::route(
         state,
         (worker_host, worker_repo),
         repo,
-        borrowed.is_some(),
+        false, // #756: a submodule checkout is never borrowed
         loaded,
     ) else {
         return ReviewDue::Misplaced {
@@ -650,15 +633,11 @@ fn reviewer_candidate(
     };
     let name = crate::review::reviewer_name(state, &route.profile.prefix, worker, repo, pr, sha);
     let pin = route.profile.host.as_deref();
-    let checkout_repo = if borrowed.is_some() {
-        repo
-    } else {
-        route.repo.as_str()
-    };
+    let checkout_repo = route.repo.as_str();
     let borrowable_tree = if worker_repo.eq_ignore_ascii_case(repo) {
         tree.is_some()
     } else {
-        borrowed.is_some()
+        false
     };
     match crate::review::reviewer_place(
         state,
@@ -2909,9 +2888,9 @@ esac
         }
     }
 
-    /// #617: the merge gate judges the same borrowed tree as the reviewer spawn: when the PR's
-    /// repository is an initialized submodule of the worker's tree, the review is waiting, and
-    /// Claude's trust question is about that submodule repository.
+    /// #756: the merge gate judges the same fresh tree as the reviewer spawn: a PR in a submodule
+    /// repository of the worker's tree is not reviewed in that checkout, so the trust of the
+    /// submodule's path does not decide.
     #[test]
     fn a_due_review_in_a_worktree_submodule_waits_for_its_reviewer() {
         let (_d, tree, _sub, sha) = submodule_tree();
@@ -2925,15 +2904,15 @@ esac
                 due_t(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
-            "the submodule checkout holds the PR commit, so the host can spawn the reviewer"
+            "the host can spawn the reviewer in a fresh tree"
         );
         state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/sub".into()]);
         assert!(
             matches!(
                 due_t(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
-                Some(ReviewDue::Misplaced { .. })
+                Some(ReviewDue::Waiting { .. })
             ),
-            "the checkout opened is the submodule's, so its trust decides here too"
+            "the reviewer opens a fresh tree, not the submodule checkout"
         );
     }
 
