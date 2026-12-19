@@ -144,7 +144,7 @@ pub fn launch(user: Option<&str>, sealed: &Path, args: &[String]) -> Result<()> 
         let (uid, gid, home) = lookup(u)?;
         let name = std::ffi::CString::new(u)?;
         unsafe {
-            if libc::initgroups(name.as_ptr(), gid) != 0
+            if libc::initgroups(name.as_ptr(), gid as _) != 0
                 || libc::setgid(gid) != 0
                 || libc::setuid(uid) != 0
             {
