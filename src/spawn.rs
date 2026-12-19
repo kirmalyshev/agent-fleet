@@ -381,6 +381,19 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
             return false;
         }
     }
+    // Locked and judged by `retire::hold` before anything is removed, herdr's tree too, and held
+    // through the prune and the branch delete; a refusal keeps the tree (#120).
+    let mut _held = None;
+    if let Some(p) = &stale {
+        match crate::retire::hold(checkout, p, "origin/main", false, crate::retire::HOST_WAIT).await
+        {
+            Ok(h) => _held = h,
+            Err(why) => {
+                eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
+                return false;
+            }
+        }
+    }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
     if let Ok(list) = herdr_call(&host.cfg.mux, "worktree.list", json!({ "cwd": checkout })).await {
         let ws = list["worktrees"]
@@ -399,20 +412,10 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
             .await;
         }
     }
-    if let Some(p) = &stale {
-        // Locked and judged by `retire::hold` like every removal; a refusal keeps the tree (#120).
-        match crate::retire::hold(checkout, p, "origin/main", false, crate::retire::HOST_WAIT).await
-        {
-            Ok(held) => {
-                if held.is_some() {
-                    let _ = git(checkout, &["worktree", "remove", "--force", p]).await;
-                }
-            }
-            Err(why) => {
-                eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
-                return false;
-            }
-        }
+    if let Some(p) = &stale
+        && _held.is_some()
+    {
+        let _ = git(checkout, &["worktree", "remove", "--force", p]).await;
     }
     let _ = git(checkout, &["worktree", "prune"]).await;
     let _ = git(checkout, &["branch", "-D", branch]).await;
