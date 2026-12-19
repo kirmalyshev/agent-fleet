@@ -415,7 +415,8 @@ pub(crate) async fn idle(host: &Host, state: &State) {
         // Decided on a snapshot, written after the screen read: an agent this host has seen go
         // down since (a handoff closing its pane) is no one's to ring or retire (#723). This
         // narrows the gap, not closes it: the write below is an await, and a down another
-        // process writes reaches the replica only at its next sync. The hub's gate is #742.
+        // process writes reaches the replica only at its next sync. The hub refuses what is left
+        // (`State::refuses_stale_ring`, #742).
         if host
             .view()
             .is_ok_and(|v| v.state.agents.away_since(&agent).is_some())

@@ -508,6 +508,11 @@ impl Hub {
         if let Some(why) = self.state.refuses_task_event(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
+        // #742: a host's ring or rule-made retire ask for an agent that is down, or past the
+        // stretch it was decided for, is refused instead of logged and delivered.
+        if let Some(why) = self.state.refuses_stale_ring(&e.clone().into_event()) {
+            return Err(Reject::Conflict(why));
+        }
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -2512,6 +2517,93 @@ mod tests {
             }),
         );
         serde_json::to_value(e).unwrap()
+    }
+
+    /// #742: a host's IDLE ring or rule-made retire ask decided before `agent.down` folded is
+    /// refused at the hub; a re-upped incarnation that is idle is still rung.
+    #[test]
+    fn a_ring_for_an_agent_that_went_down_since_is_refused_and_a_reup_is_rung() {
+        let mut h = hub();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let at = |m: u32, e: Envelope<Known>| {
+            let mut v = serde_json::to_value(e).unwrap();
+            v["ts"] = json!(format!("2026-11-22T10:{m:02}:00Z"));
+            v
+        };
+        let up = |who: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: who.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+        };
+        let ring = |re: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::MsgSent(MsgSent {
+                    to: lead.into(),
+                    kind: "IDLE".into(),
+                    reference: a.into(),
+                    text: "a idle".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .re(re)
+        };
+        let retire = |re: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::RetireRequested(crate::event::RetireRequested {
+                    agent: a.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                    replace_lead: None,
+                }),
+            )
+            .re(re)
+        };
+        h.submit(&at(0, up(lead))).unwrap();
+        h.submit(&at(1, up(a))).unwrap();
+        let first = "2026-11-22T10:01:00+00:00";
+        h.submit(&at(
+            2,
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            ),
+        ))
+        .unwrap();
+        // decided for the first incarnation, written after its down folded
+        for e in [ring(first), retire(first)] {
+            let got = h.submit(&at(3, e));
+            assert!(matches!(&got, Err(Reject::Conflict(_))), "{got:?}");
+        }
+        h.submit(&at(4, up(a))).unwrap();
+        // still the first incarnation's ring: refused; the new one's: rung
+        let got = h.submit(&at(5, ring(first)));
+        assert!(matches!(&got, Err(Reject::Conflict(_))), "{got:?}");
+        let second = "2026-11-22T10:04:00+00:00";
+        h.submit(&at(5, ring(second))).unwrap();
+        h.submit(&at(6, retire(second))).unwrap();
     }
 
     /// #456: a tell to an agent the log never knew is refused at send time, and a second
