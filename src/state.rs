@@ -973,9 +973,10 @@ pub struct Unmanaged {
     pub ts: Option<DateTime<Utc>>,
 }
 
-/// How long a dropped size's program session is refused: past the host's 10 min snapshot
-/// freshness, so no re-send of the predecessor's snapshot can outlive it.
-const CONTEXT_DROPPED_KEPT: chrono::Duration = chrono::Duration::hours(1);
+/// How long a dropped size's program session is refused: the host's 10 min snapshot freshness
+/// (`rotate::SNAPSHOT_FRESH`) and a minute, past which no re-send of the predecessor's snapshot
+/// exists. A session Claude keeps across `--resume` is refused no longer than that (#855).
+const CONTEXT_DROPPED_KEPT: chrono::Duration = chrono::Duration::minutes(11);
 
 /// An agent's context size: tokens, the program session they are of, and when it was read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -3012,6 +3013,26 @@ mod tests {
         up(&mut s, Some("p2"));
         usage(&mut s, 5_000, "cs3");
         assert_eq!(size(&s), None, "nor after a down and up in the same pane");
+        let other = |mins: i64| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentCleared(crate::event::AgentCleared {
+                    agent: "agent:h/s/other".into(),
+                }),
+            );
+            e.ts += chrono::Duration::minutes(mins);
+            e.into_event()
+        };
+        s.apply(&other(5));
+        assert!(
+            !s.context_dropped.is_empty(),
+            "refused inside the freshness window"
+        );
+        s.apply(&other(12));
+        assert!(
+            s.context_dropped.is_empty(),
+            "a session resumed with its id is taken after it"
+        );
         let mut later = ev(
             ActorKind::Host,
             Known::AgentCleared(crate::event::AgentCleared {
@@ -3022,7 +3043,7 @@ mod tests {
         s.apply(&later.into_event());
         assert!(
             s.context_dropped.is_empty(),
-            "a dropped session is refused an hour, no longer"
+            "a dropped session is refused its freshness window, no longer"
         );
     }
 
