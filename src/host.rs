@@ -2739,6 +2739,8 @@ pub(crate) mod tests {
         pub(super) list: Mutex<Vec<Value>>,
         /// How long `agent.list` takes to answer, in ms; its rows are already chosen.
         pub(super) list_delay: Mutex<u64>,
+        /// `agent.list` answers `{}`, with no agents array.
+        pub(super) list_bare: std::sync::Mutex<bool>,
         /// How many `agent.list` calls arrived.
         pub(super) list_calls: Mutex<usize>,
         /// The agent left: `agent.get` describes the named pane at its shell, as herdr 0.9.5
@@ -2904,8 +2906,16 @@ pub(crate) mod tests {
                             let agents = fake.list.lock().unwrap().clone();
                             let delay = *fake.list_delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
-                            let list = json!({ "type": "agent_list", "agents": agents });
+                            let list = if *fake.list_bare.lock().unwrap() {
+                                json!({})
+                            } else {
+                                json!({ "type": "agent_list", "agents": agents })
+                            };
                             wr.write_all(reply(list).as_bytes()).await.unwrap();
+                        }
+                        "ping" => {
+                            let pong = json!({ "type": "pong", "protocol": HERDR_PROTOCOL });
+                            wr.write_all(reply(pong).as_bytes()).await.unwrap();
                         }
                         "pane.process_info" => {
                             if *fake.info_fails.lock().unwrap() {

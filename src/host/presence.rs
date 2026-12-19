@@ -21,6 +21,8 @@ fn agent_state(v: &Value) -> AgentState {
 }
 
 /// How long the host waits before it asks herdr again for a rename herdr refused (#711).
+/// How often herdr's panes are re-read with no pushed event (#725); a push wakes presence at once.
+const SLOW: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
 const RENAME_RETRY: Duration = Duration::from_secs(300);
 
 /// The herdr session an agent last ran: `agent_session.value`, and its program.
@@ -78,7 +80,7 @@ impl Host {
     pub(crate) async fn agent_up(&self, pane: &str, info: &Value) -> u64 {
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
-        self.agent_listed_ordered(pane, info, None, Instant::now(), report, &mut write)
+        self.agent_listed_ordered(pane, info, None, Instant::now(), report, &mut write, false)
             .await
     }
 
@@ -90,6 +92,7 @@ impl Host {
     /// `write` is the ordered permit of the herdr report this detection is part of; `report` is
     /// that report's sequence. Every publication it makes is inside the permit, so no concurrent
     /// report can move the pane between the decision and the write.
+    #[allow(clippy::too_many_arguments)]
     async fn agent_listed_ordered(
         &self,
         pane: &str,
@@ -98,8 +101,9 @@ impl Host {
         asked: Instant,
         report: u64,
         write: &mut PaneWrite<'_>,
+        keep: bool,
     ) -> u64 {
-        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        let mut epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
         let prior = write.get(pane);
         if prior.as_ref().is_some_and(|p| report <= p.seen()) {
             return epoch;
@@ -190,6 +194,7 @@ impl Host {
             }),
         };
         let born = matches!(body, Known::AgentUp(_));
+        let same_session = seen_session.is_some();
         let event = match body {
             Known::AgentUp(up) => self.birth(up),
             seen => self.presence(seen),
@@ -200,6 +205,14 @@ impl Host {
         let session = seen_session
             .or_else(|| (!written).then(|| self.session_of(&agent)).flatten())
             .unwrap_or(id);
+        // A slow re-read of an agent already up under this session is no new generation: its
+        // watcher stays current instead of being orphaned, a subscription left open.
+        if keep
+            && same_session
+            && let Some(l) = write.running(pane).filter(|l| l.agent == agent)
+        {
+            epoch = l.epoch;
+        }
         let local = Local {
             agent: agent.clone(),
             state,
@@ -233,7 +246,7 @@ impl Host {
     ) -> u64 {
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
-        self.agent_listed_ordered(pane, info, hub, asked, report, &mut write)
+        self.agent_listed_ordered(pane, info, hub, asked, report, &mut write, false)
             .await
     }
 
@@ -537,7 +550,7 @@ impl Host {
             .as_ref()
             .map_or_else(|| self.agent_id(pane), |l| l.agent.clone());
         let epoch = self
-            .agent_listed_ordered(pane, info, None, Instant::now(), report, &mut write)
+            .agent_listed_ordered(pane, info, None, Instant::now(), report, &mut write, false)
             .await;
         let new = write.running(pane).map(|l| l.agent.clone());
         let held = write.agents().iter().any(|(_, l)| l.agent == old);
@@ -801,6 +814,12 @@ impl Host {
     /// herdr's current list, reconciled against what the hub believes about this session: agents
     /// it has but herdr does not are marked down. Returns the panes to watch.
     pub(super) async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
+        self.inventory_keeping(false).await
+    }
+
+    /// `inventory`; `keep` leaves the epoch of an agent still up under its session, so the
+    /// watcher it already has stays current (the slow re-read, #725).
+    async fn inventory_keeping(self: &Arc<Self>, keep: bool) -> Result<Vec<(String, u64)>> {
         // One sequence for every row of this list. A detection applied after it has a newer one,
         // so this older answer cannot take it down (#535).
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
@@ -809,7 +828,11 @@ impl Host {
         // before the list so no session it names can be newer than the panes it is paired with.
         let hub = self.client.state().await.ok();
         let list = herdr_call(&self.cfg.mux, "agent.list", json!({})).await?;
-        let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
+        // Absence is decided from a well-formed list only: no `agents` array decides nothing.
+        let Some(agents) = list["agents"].as_array() else {
+            bail!("agent.list answered without agents");
+        };
+        let entries: Vec<&Value> = agents.iter().collect();
         // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
         let running: HashSet<&str> = entries
             .iter()
@@ -853,7 +876,7 @@ impl Host {
         for a in entries.iter().filter(|a| !a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default().to_string();
             let epoch = self
-                .agent_listed_ordered(&pane, a, hub.as_ref(), asked, report, &mut write)
+                .agent_listed_ordered(&pane, a, hub.as_ref(), asked, report, &mut write, keep)
                 .await;
             watch.push((pane, epoch));
         }
@@ -1068,8 +1091,39 @@ impl Host {
         for (pane, epoch) in self.inventory().await? {
             self.watch_pane(pane, epoch);
         }
+        // Pushed events wake the loop; the slow re-read below reconciles what none announced
+        // (a rename, an agent leaving its pane), as Orca's and tmux's polls always did.
+        let mut slow = tokio::time::interval_at(tokio::time::Instant::now() + SLOW, SLOW);
         // One bad line or one failed lookup is logged and skipped.
-        while let Some(line) = sub.next_line().await? {
+        loop {
+            let line = tokio::select! {
+                l = sub.next_line() => match l? { Some(l) => l, None => break },
+                _ = slow.tick() => {
+                    let before: HashMap<String, u64> = {
+                        let r = self.panes.read();
+                        let ids: Vec<String> = r.ids().cloned().collect();
+                        ids.into_iter()
+                            .filter_map(|p| Some((p.clone(), r.running(&p)?.epoch)))
+                            .collect()
+                    };
+                    let read = match self.inventory_keeping(true).await {
+                        Ok(r) => r,
+                        // One failed re-read skips a tick; the subscription stays.
+                        Err(e) => {
+                            bump(&self.n.herdr_errors);
+                            eprintln!("agent-fleet host: slow re-read: {e:#}; next tick");
+                            continue;
+                        }
+                    };
+                    for (pane, epoch) in read {
+                        // A kept epoch has its watcher; a new generation needs one.
+                        if before.get(&pane) != Some(&epoch) {
+                            self.watch_pane(pane, epoch);
+                        }
+                    }
+                    continue;
+                }
+            };
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
                 eprintln!("agent-fleet host: unreadable herdr event: {line}");
                 continue;
@@ -1339,6 +1393,69 @@ mod tests {
         let session = up_session(&host).unwrap();
         assert!(older(&ahead.id, &session), "{session}");
         assert_eq!(host.panes.read().running("w:1").unwrap().session, session);
+    }
+
+    /// #725: a pane rename herdr never pushed an event for is seen within one slow tick.
+    #[tokio::test]
+    async fn a_rename_with_no_pushed_event_is_seen_on_the_slow_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        *fake.list.lock().unwrap() = vec![a_listed()];
+        let task = tokio::spawn(host.clone().presence_loop());
+        let up = |id: &str| host.view().unwrap().state.agents.contains_key(id);
+        let wait = async |id: &str| {
+            for _ in 0..100 {
+                if up(id) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        };
+        assert!(wait("agent:h/s/a").await);
+        // Past the start-up inventory, so only the slow re-read can see what changes now.
+        while *fake.list_calls.lock().unwrap() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut renamed = a_listed();
+        renamed["name"] = json!("b");
+        *fake.list.lock().unwrap() = vec![renamed];
+        assert!(wait("agent:h/s/b").await, "the slow re-read saw the rename");
+        task.abort();
+    }
+
+    /// #725: a slow re-read answered with no agents list decides nothing: the agent stays up and
+    /// the subscription survives to see the next good answer.
+    #[tokio::test]
+    async fn a_malformed_slow_answer_takes_no_agent_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        *fake.list.lock().unwrap() = vec![a_listed()];
+        let task = tokio::spawn(host.clone().presence_loop());
+        while *fake.list_calls.lock().unwrap() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let seen = *fake.list_calls.lock().unwrap();
+        *fake.list_bare.lock().unwrap() = true;
+        // Several slow ticks answered `{}`.
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            *fake.list_calls.lock().unwrap() >= seen + 3,
+            "the slow tick kept reading"
+        );
+        assert!(
+            host.view().unwrap().state.agents["agent:h/s/a"]
+                .pane
+                .is_some()
+        );
+        assert!(up_session(&host).is_some());
+        assert!(!task.is_finished(), "presence_loop is still running");
+        *fake.list_bare.lock().unwrap() = false;
+        task.abort();
     }
 
     /// A pane that vanishes is taken down for its own incarnation only:
