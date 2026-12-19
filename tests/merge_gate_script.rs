@@ -70,6 +70,11 @@ fn setup(t: &Path) -> (PathBuf, String) {
         work.join("scripts/merge-gate.sh"),
     )
     .unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/lint-agents.sh"),
+        work.join("scripts/lint-agents.sh"),
+    )
+    .unwrap();
     std::fs::write(work.join("scripts/merge-gate.known-failures"), "").unwrap();
     let bin = t.join("bin");
     std::fs::create_dir(&bin).unwrap();
@@ -205,4 +210,25 @@ fn a_reducer_pr_is_refused_on_a_changed_fold_unless_the_body_names_it() {
         run("1", "text\nreplay: expected\n").0,
         "a named change passes"
     );
+}
+
+#[test]
+fn a_pr_that_trips_an_agents_rule_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    git(&work, &["checkout", "-q", "-b", "bad", "pr"]);
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let head = commit(
+        &work,
+        "src/x.rs",
+        "fn f() {\n    std::fs::remove_dir_all(\"x\").ok();\n}\n",
+    );
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "bad:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    let (ok, err) = gate(t.path(), &work, &head, &tip);
+    assert!(!ok && err.contains("lint-agents tripped"), "{err}");
 }
