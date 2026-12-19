@@ -56,14 +56,16 @@ jobs:
     - name: Run tests
       timeout-minutes: 20
       run: cargo test --verbose
+    # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
+    # rebuilt the crate and timed out (#1085); here the build is already done.
+    - name: Host install refuses off Linux
+      timeout-minutes: 3
+      run: cargo build && scripts/host-install-e2e.sh target/debug/agent-fleet
 
   # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
-  # root path no unit test can run. On macOS it checks the install refuses cleanly.
+  # root path no unit test can run. Linux only; macOS runs its check in `build-macos`.
   host-install:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-26-intel]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
     - uses: actions/checkout@v4
