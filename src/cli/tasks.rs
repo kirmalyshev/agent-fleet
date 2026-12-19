@@ -320,11 +320,7 @@ async fn migrate_tasks(
         let owner_gone = match t.owner_or_last_owner() {
             Some(owner) => {
                 !state.agents.remembers(owner)
-                    || (!state.agents.contains_key(owner)
-                        && state
-                            .retires
-                            .values()
-                            .any(|r| r.request.agent == owner && r.removed()))
+                    || (!state.agents.contains_key(owner) && state.retire_removed(owner))
             }
             None => t.state() != TaskState::Submitted,
         };

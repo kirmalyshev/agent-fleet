@@ -160,11 +160,7 @@ pub fn due(
         let recorded = crate::review::recorded_at(s, id);
         let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
         if finished && sp.is_some() && pane_idle {
-            let asks: Vec<_> = s
-                .retires
-                .values()
-                .filter(|r| r.request.agent == *id)
-                .collect();
+            let asks: Vec<_> = s.retires_of(id).collect();
             let open = asks.iter().any(|r| r.open());
             // Once in this idle stretch: work since an earlier ask moves the stretch, and the
             // reviewer may be asked again after that work ends.
@@ -233,11 +229,7 @@ pub fn due(
             && idle >= stale
             && !waiting_ended(s, id, a, now)
         {
-            let asks: Vec<_> = s
-                .retires
-                .values()
-                .filter(|r| r.request.agent == *id)
-                .collect();
+            let asks: Vec<_> = s.retires_of(id).collect();
             // #913: only this rule's own asks count — a manual `retire` refused in the same
             // stretch is not the rule having asked.
             let asked = asks.iter().any(|r| {

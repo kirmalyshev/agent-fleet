@@ -130,6 +130,36 @@ pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
 pub const TASK_ENDED_RULE: &str = "idle.task_ended";
 
 impl State {
+    /// Every retire asked of `agent`, open or closed.
+    pub(crate) fn retires_of<'a>(
+        &'a self,
+        agent: &'a str,
+    ) -> impl Iterator<Item = &'a crate::retire_state::Retire> {
+        self.retires
+            .values()
+            .filter(move |r| r.request.agent == agent)
+    }
+
+    /// Whether a retire of `agent` is still open.
+    pub(crate) fn retire_open(&self, agent: &str) -> bool {
+        self.retires_of(agent).any(|r| r.open())
+    }
+
+    /// Whether a retire removed `agent`: its pane and tree are gone, no newer life replaced it.
+    pub(crate) fn retire_removed(&self, agent: &str) -> bool {
+        self.retires_of(agent).any(|r| r.removed())
+    }
+
+    /// Every retire this `host` was asked to run.
+    pub(crate) fn retires_on<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> impl Iterator<Item = &'a crate::retire_state::Retire> {
+        self.retires
+            .values()
+            .filter(move |r| r.request.host == host)
+    }
+
     /// `tree.claim` counts only from the agent it names; the latest claim of a path wins, and
     /// claims older than `TREE_CLAIM_KEPT` age out as one arrives. `fold_one` calls it for this
     /// variant only.
