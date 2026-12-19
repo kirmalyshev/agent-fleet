@@ -773,6 +773,52 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// `wait`: one task-less blocker of the agent's own, replacing its earlier one (#254).
+pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
+    let Cmd::Wait {
+        reason,
+        until,
+        clear,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    let reason = match (reason, clear) {
+        (Some(r), false) => Some(r),
+        (None, true) => None,
+        _ => bail!("give a reason, or --clear"),
+    };
+    let me = ctx.me().await?;
+    let s = ctx.client()?.state().await?;
+    for (id, b) in &s.blockers {
+        if b.task.is_none() && b.owner.is_none() && b.by == me.id {
+            let e = Envelope::new(
+                me.clone(),
+                &ctx.cli.project,
+                Known::BlockerResolved(BlockerResolved { note: None }),
+            );
+            ctx.write(e.re(id)).await?;
+        }
+    }
+    if let Some(what) = reason {
+        let body = BlockerRaised {
+            what: what.clone(),
+            owner: None,
+            unblocks_when: until.clone(),
+            pid: None,
+            started: None,
+            wake_at: None,
+        };
+        ctx.write(Envelope::new(
+            me,
+            &ctx.cli.project,
+            Known::BlockerRaised(body),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn unblock(ctx: &Ctx) -> Result<()> {
     let Cmd::Unblock { blocker, note } = &ctx.cli.cmd else {
         unreachable!()

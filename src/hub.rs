@@ -2457,6 +2457,37 @@ mod tests {
         }
     }
 
+    /// #254: an agent's own `wait` is a blocker on no task and no owner; nothing else goes
+    /// without a task.
+    #[test]
+    fn only_an_agents_ownerless_blocker_may_have_no_task() {
+        let blocker = |kind: ActorKind, owner: Option<&str>| {
+            let e = Envelope::new(
+                Actor {
+                    kind,
+                    id: "agent:h/s/a".into(),
+                },
+                "p",
+                Known::BlockerRaised(BlockerRaised {
+                    what: "the review".into(),
+                    owner: owner.map(Into::into),
+                    unblocks_when: None,
+                    pid: None,
+                    started: None,
+                    wake_at: None,
+                }),
+            );
+            serde_json::to_value(e).unwrap()
+        };
+        let mut h = hub();
+        h.submit(&blocker(ActorKind::Agent, None)).unwrap();
+        assert!(
+            h.submit(&blocker(ActorKind::Agent, Some("agent:h/s/b")))
+                .is_err()
+        );
+        assert!(h.submit(&blocker(ActorKind::Host, None)).is_err());
+    }
+
     #[tokio::test]
     async fn a_clients_at_head_claim_is_replaced_by_the_hubs_observation() {
         let dir = tempfile::tempdir().unwrap();

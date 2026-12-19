@@ -1008,6 +1008,7 @@ async fn main() -> Result<()> {
             ctx.write(e).await?;
         }
         Cmd::Unblock { .. } => return cli::tasks::unblock(&ctx).await,
+        Cmd::Wait { .. } => return cli::tasks::wait(&ctx).await,
         Cmd::Ask { .. } => return cli::tasks::ask(&ctx, now).await,
         Cmd::Role {
             agent,
