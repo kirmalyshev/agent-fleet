@@ -30,15 +30,21 @@ fn heredoc_marker(w: &str) -> Option<Option<String>> {
 fn commands(line: &str) -> Vec<Vec<String>> {
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
+    // Set after an unquoted redirect operator: the next word is its target, not an argument.
+    let mut skip = false;
     // Heredoc delimiters queued by `<<` markers; while set, whole lines are body, not commands.
     let mut heredoc: std::collections::VecDeque<String> = Default::default();
     let mut chars = line.chars().peekable();
-    let end_word = |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool| {
-        if !word.is_empty() || *quoted {
-            cmd.push(std::mem::take(word));
-        }
-        *quoted = false;
-    };
+    let end_word =
+        |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool, skip: &mut bool| {
+            if !word.is_empty() || *quoted {
+                let w = std::mem::take(word);
+                if !std::mem::take(skip) {
+                    cmd.push(w);
+                }
+            }
+            *quoted = false;
+        };
     loop {
         if let Some(d) = heredoc.front() {
             // The whole line is heredoc body (or the delimiter that ends it).
@@ -78,12 +84,34 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                 }
             }
             '\\' => word.extend(chars.next()),
-            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted),
+            // An unquoted redirect (`2>&1`, `>f`, `< f`) is the shell's, no argument of the
+            // command. `<<` (heredoc, here-string) and `<(`/`>(` stay as they were.
+            '<' | '>'
+                if !(c == '<' && (chars.peek() == Some(&'<') || word.ends_with('<')))
+                    && chars.peek() != Some(&'(') =>
+            {
+                if word.bytes().all(|b| b.is_ascii_digit()) && !quoted {
+                    word.clear(); // the fd: `2>`
+                } else {
+                    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                }
+                if c == '>' && matches!(chars.peek(), Some('>' | '|')) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next(); // `>&1`, `>&-`: a descriptor, not a file
+                    while chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {}
+                } else {
+                    skip = true;
+                }
+            }
+            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted, &mut skip),
             ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}' => {
                 if c == '(' && word == "$" {
                     word.clear();
                 }
-                end_word(&mut cmd, &mut word, &mut quoted);
+                end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                skip = false;
                 if !cmd.is_empty() {
                     let mut it = cmd
                         .iter()
@@ -105,7 +133,7 @@ fn commands(line: &str) -> Vec<Vec<String>> {
             _ => word.push(c),
         }
     }
-    end_word(&mut cmd, &mut word, &mut quoted);
+    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
     if !cmd.is_empty() {
         cmds.push(cmd);
     }
@@ -668,30 +696,10 @@ const REPAIR_KEYS: &[&str] = &[
     "right",
 ];
 
-/// `w` without its redirections (`2>&1`, `>f`, `> f`, `2>>f`, `<f`): the shell consumes them, so
-/// they are no argument of the command. Quoting is gone by now, so a quoted `">"` goes too.
-fn without_redirects(w: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut it = w.iter();
-    while let Some(a) = it.next() {
-        let op = a.trim_start_matches(|c: char| c.is_ascii_digit());
-        if op.starts_with(['<', '>']) {
-            // A bare operator takes the next word as its target.
-            if op.chars().all(|c| matches!(c, '<' | '>')) {
-                it.next();
-            }
-        } else {
-            out.push(a.clone());
-        }
-    }
-    out
-}
-
 fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
     if base(&w[0]) != "herdr" {
         return None;
     }
-    let w = &without_redirects(w)[..];
     let mut session = None;
     let mut i = 1;
     while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
