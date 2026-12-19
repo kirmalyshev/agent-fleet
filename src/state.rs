@@ -1267,6 +1267,39 @@ impl State {
         }
     }
 
+    /// #742: whether the hub must refuse a host's `IDLE`/`HELD`/`UNMANAGED` ring or rule-made
+    /// retire ask: the fold's own guards (`host_ring`, `retire.requested`), run before the
+    /// append. The host decides on a snapshot; a down it has not folded yet (or another
+    /// process wrote) must not still queue a tell to the lead. Runs under the hub lock.
+    pub fn refuses_stale_ring(&self, e: &Event) -> Option<String> {
+        use crate::event::Body;
+        if e.actor.kind != ActorKind::Host {
+            return None;
+        }
+        let Body::Known(k) = &e.body else {
+            return None;
+        };
+        let (agent, ends_on_work) = match k {
+            Known::MsgSent(d) if ["IDLE", "HELD"].contains(&d.kind.as_str()) => {
+                (&d.reference, true)
+            }
+            Known::MsgSent(d) if d.kind == "UNMANAGED" => (&d.reference, false),
+            Known::RetireRequested(d)
+                if matches!(
+                    d.rule.as_deref(),
+                    Some(AUTO_RETIRE_RULE | TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+                ) =>
+            {
+                (&d.agent, true)
+            }
+            _ => return None,
+        };
+        let stale = self.agents.get(agent).is_none_or(|a| {
+            ends_on_work && (a.state == AgentState::Working || !a.is_stretch(e.re.as_deref()))
+        });
+        stale.then(|| format!("{agent} is not up in the stretch this ring was decided for"))
+    }
+
     /// An up agent's new state (`agent.state`, `agent.seen`). Only `agent.up` brings an agent
     /// in: a late state change never revives a downed one.
     fn agent_state(
