@@ -269,7 +269,7 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
 }
 
 /// How long ordinary writes spool without asking the hub after a post got no answer.
-const COOLDOWN: Duration = Duration::from_secs(5);
+const COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Client {
@@ -1682,6 +1682,23 @@ mod tests {
             .collect();
         let want: Vec<_> = events.iter().map(|e| Value::from(e.id.clone())).collect();
         assert_eq!(ids, want);
+    }
+
+    /// The replay probe is a post: its first good answer ends the cooldown at once.
+    #[tokio::test]
+    async fn a_good_post_ends_the_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let _hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
+        *c.cooling_until.lock().unwrap() = Some(std::time::Instant::now() + COOLDOWN);
+        c.queue(&block(1)).unwrap();
+        assert_eq!(c.flush_spool().await.unwrap().sent, 1);
+        assert!(matches!(
+            c.write(&block(2)).await.unwrap(),
+            Sent::Accepted { .. }
+        ));
     }
 
     #[tokio::test]
