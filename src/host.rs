@@ -159,6 +159,10 @@ pub(crate) struct Host {
     run: Mutex<crate::run_mode::Run>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
+    /// Whether the first `host.health` write came back (written or spooled), and the health
+    /// loop's current step: what the start-up watchdog checks and names (#1064).
+    health_sent: std::sync::atomic::AtomicBool,
+    health_step: Mutex<&'static str>,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
     pub(crate) rejects: Mutex<crate::spawn::Rejects>,
@@ -355,6 +359,8 @@ impl Host {
             n: Counters::default(),
             run: Mutex::default(),
             rotation_wait_logged: Mutex::default(),
+            health_sent: Default::default(),
+            health_step: Mutex::new("waiting for its first tick"),
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
@@ -691,7 +697,9 @@ impl Host {
         // job goes `Idle` — never a flag stuck running (the bug the `Job` replaced).
         let mut dust: Job<()> = Job::default();
         loop {
+            *self.health_step.lock().unwrap() = "waiting for its tick";
             tick.tick().await;
+            *self.health_step.lock().unwrap() = "sampling disk and checkouts";
             match rustix::fs::statvfs(&worktree_volume) {
                 Ok(s) => {
                     disk = Some((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize, Utc::now()));
@@ -736,6 +744,7 @@ impl Host {
             let behind_since = self.behind_since();
             let scanned_at = *self.scanned_at.lock().unwrap();
             let checkouts = self.cfg.checkouts_now().ok();
+            *self.health_step.lock().unwrap() = "writing host.health";
             let repos = checkouts.iter().flat_map(|c| c.keys().cloned()).collect();
             // Unread repositories prove nothing either way: the field stays absent (#489).
             let claude_untrusted = checkouts.as_ref().and_then(|checkouts| {
@@ -768,6 +777,8 @@ impl Host {
                 scanned_at,
             }))))
             .await;
+            self.health_sent
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2295,7 +2306,30 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(crate::spawn::spawn_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
+        why = start_watchdog(START_LIMIT, &host.health_sent, &host.health_step) => bail!("{why}"),
     }
+}
+
+/// How long a started host may go without its first `host.health` before it exits (#1064).
+const START_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Pending while the host is healthy: once `limit` passes with no first `host.health` it returns
+/// what the host waits on, so `run` exits non-zero and the supervisor restarts it. A host that
+/// hung silently after a self-update restart stayed down for 12 minutes.
+async fn start_watchdog(
+    limit: Duration,
+    sent: &std::sync::atomic::AtomicBool,
+    step: &Mutex<&'static str>,
+) -> String {
+    tokio::time::sleep(limit).await;
+    if sent.load(std::sync::atomic::Ordering::Relaxed) {
+        return std::future::pending().await;
+    }
+    format!(
+        "no host.health {} s after start; the health loop is {}",
+        limit.as_secs(),
+        step.lock().unwrap()
+    )
 }
 
 /// The system dirs a host's hooks need (`lsof` lives in `/usr/sbin`), appended to `PATH` once.
@@ -2430,6 +2464,24 @@ pub(crate) mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     use tokio::net::unix::OwnedWriteHalf;
+
+    /// #1064: a host with no first `host.health` after the limit exits naming its step; one
+    /// that reported stays up.
+    #[tokio::test]
+    async fn a_host_that_never_reports_health_exits_naming_its_step() {
+        use std::sync::atomic::AtomicBool;
+        let step = Mutex::new("writing host.health");
+        let sent = AtomicBool::new(false);
+        let why = start_watchdog(Duration::from_millis(50), &sent, &step).await;
+        assert!(why.contains("writing host.health"), "{why}");
+        sent.store(true, std::sync::atomic::Ordering::Relaxed);
+        let quiet = tokio::time::timeout(
+            Duration::from_millis(300),
+            start_watchdog(Duration::from_millis(50), &sent, &step),
+        )
+        .await;
+        assert!(quiet.is_err(), "a reporting host is never stopped");
+    }
 
     /// `Job`: at most one task runs, `take_finished` collects it once, and a panicked task
     /// returns the job to `Idle` with its `Err` — never stuck `Running`.
