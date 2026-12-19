@@ -4344,12 +4344,23 @@ mod tests {
         s.apply(&claim(ActorKind::Host, a, "k"));
         assert!(s.tree_claims.is_empty(), "a host cannot claim for an agent");
         s.apply(&claim(ActorKind::Agent, a, "k"));
-        assert_eq!(s.claimed_elsewhere(a, "h"), vec!["k:/w/t".to_string()]);
+        assert_eq!(
+            s.claimed_elsewhere(a, "h", Utc::now()),
+            vec!["k:/w/t".to_string()]
+        );
         assert!(
-            s.claimed_elsewhere(a, "k").is_empty(),
+            s.claimed_elsewhere(a, "k", Utc::now()).is_empty(),
             "on its own host it is no news"
         );
-        assert!(s.claimed_elsewhere("agent:h/s/b", "h").is_empty());
+        assert!(
+            s.claimed_elsewhere("agent:h/s/b", "h", Utc::now())
+                .is_empty()
+        );
+        let late = Utc::now() + TREE_CLAIM_KEPT + chrono::Duration::days(1);
+        assert!(
+            s.claimed_elsewhere(a, "h", late).is_empty(),
+            "an old claim is no news"
+        );
     }
 
     /// #483: only the record's own host confirms it, for its agent and start; a repeat of the

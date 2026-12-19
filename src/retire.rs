@@ -1934,7 +1934,9 @@ pub async fn run_here(h: &Here<'_>) -> Done {
     match try_here(h).await {
         Ok(mut d) => {
             // #884: trees the agent claimed on other hosts are named, never removed on a claim.
-            let there = h.state.claimed_elsewhere(&h.sp.request.agent, h.host);
+            let there = h
+                .state
+                .claimed_elsewhere(&h.sp.request.agent, h.host, chrono::Utc::now());
             if d.ok && !there.is_empty() {
                 d.text.push_str(&format!(
                     "; trees it claims on other hosts: {}",
