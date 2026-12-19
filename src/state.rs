@@ -223,6 +223,10 @@ pub struct State {
     /// `compacting`): how many, and when the latest began. Gone when the agent goes down.
     #[serde(default)]
     pub compactions: BTreeMap<String, Compactions>,
+    /// #811: when each up agent's context was last reset without a new program (`/clear`,
+    /// a manual `/compact`, a new session): what was typed before it is gone. Gone with its down.
+    #[serde(default)]
+    pub resets: BTreeMap<String, DateTime<Utc>>,
     /// Each agent's coordinator-rotation projection this incarnation. Events of an older
     /// session or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.
     #[serde(default)]
@@ -1287,6 +1291,25 @@ impl State {
         }
     }
 
+    /// `agent`'s context was reset at `at`: a ring typed before it no longer holds.
+    fn note_reset(&mut self, agent: &str, at: DateTime<Utc>) {
+        let t = self.resets.entry(agent.to_string()).or_insert(at);
+        *t = (*t).max(at);
+        self.move_rung(agent, MailEvent::Untake);
+    }
+
+    /// Whether a ring to `to` typed at `rung` can still be in its context: no compaction or
+    /// reset since, and its program was up before it (a late `msg.delivered` proves nothing
+    /// about what came after).
+    fn ring_holds(&self, to: &str, rung: DateTime<Utc>) -> bool {
+        self.compactions.get(to).is_none_or(|c| c.last < rung)
+            && self.resets.get(to).is_none_or(|t| *t < rung)
+            && self
+                .agents
+                .get(to)
+                .is_none_or(|a| Self::ulid_ts(&a.life) <= rung)
+    }
+
     /// What was rung to `agent` reached a conversation that is over.
     fn forget_rings(&mut self, agent: &str) {
         self.move_rung(agent, MailEvent::Left);
@@ -1686,6 +1709,7 @@ impl State {
                 // A `/clear` keeps the life but starts a new program session.
                 self.drop_context(&d.agent, ts);
                 self.forget_rings(&d.agent);
+                self.note_reset(&d.agent, ts);
             }
             // A down of an older session, or of an agent that is not up, changes nothing: it
             // must not release what was given to the id since (#455, #502).
@@ -1712,6 +1736,7 @@ impl State {
                 self.told.remove(&d.agent);
                 self.delivered.remove(&d.agent);
                 self.compactions.remove(&d.agent);
+                self.resets.remove(&d.agent);
                 // The program that was rung left: the next one has had no ring. A listing gap
                 // (`gone from herdr`) is no such proof.
                 if d.reason.as_deref() != Some("gone from herdr") {
@@ -1741,6 +1766,7 @@ impl State {
             // Devin CLI fires `PreCompact` for every background compaction attempt, each
             // retry of a rate-limited one included: it says nothing about the context (#651).
             Known::AgentSignal(d) if d.program == "devin" && d.signal == "compacting" => {}
+            Known::AgentSignal(d) if d.signal == "context_reset" => self.note_reset(&d.agent, ts),
             Known::AgentSignal(d) => {
                 // What proves a compaction: devin's `PostCompaction` hook, which fires only
                 // on success; the others' automatic `PreCompact`.
@@ -2104,7 +2130,7 @@ impl State {
                             MailEvent::Ring {
                                 at: ts,
                                 shown,
-                                taken: d.taken,
+                                taken: d.taken && self.ring_holds(&d.to, d.rung.unwrap_or(ts)),
                                 from_host,
                                 to: &d.to,
                             },
@@ -5020,6 +5046,129 @@ mod tests {
         .unwrap();
         r.replaces = replaces.map(str::to_string);
         ev(ActorKind::Host, Known::SpawnRequested(Box::new(r))).into_event()
+    }
+
+    /// #574: what a scoped token may assert about roots and replacements.
+    #[test]
+    fn a_scoped_writer_cannot_mint_a_root_or_replace_a_stranger() {
+        let old = "agent:h/s/old";
+        let mut s = State::default();
+        s.apply(&spawn_req_ev(old, None));
+        s.apply(&spawn_req_ev("agent:h/s/root", None));
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(old, Level::Implementer, Some("agent:h/s/lead")));
+        let role_by = |who: &str, agent: &str, level| {
+            from(
+                who,
+                Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level,
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event()
+        };
+        let spawn_by = |who: &str, replaces: Option<&str>, level: Option<Level>| {
+            let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "new", "agent": "agent:h/s/new", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            r.replaces = replaces.map(str::to_string);
+            r.level = level;
+            from(who, Known::SpawnRequested(Box::new(r))).into_event()
+        };
+        let (lead, lead2, sub) = ("agent:h/s/lead", "agent:h/s/lead2", "agent:z/s/sub");
+        let replacement = handoff_req_ev(lead2, lead);
+        let mut asked = spawn_by("host:h", None, Some(Level::RootCoordinator));
+        if let Body::Known(Known::SpawnRequested(r)) = &mut asked.body {
+            r.agent = "agent:h/s/x".into();
+        }
+        s.apply(&prior_spawn_req_ev(lead));
+        s.apply(&replacement);
+        s.apply(&spawn_result_ev(&replacement, lead2, true, None));
+        s.apply(&role_led(sub, Level::Implementer, Some(lead)));
+        let root = Some(Level::RootCoordinator);
+        let mut s2 = s.clone();
+        let refuses = |e: &Event, host| s.refuses_provenance(e, host).is_some();
+        let h = Some("h");
+        // Roles: a stranger's root, and a stranger's role write, are refused.
+        assert!(refuses(&role_by("agent:h/s/x", "agent:h/s/x", root), h));
+        assert!(
+            refuses(&role_by("agent:h/s/x", old, None), h),
+            "clears another's role"
+        );
+        assert!(
+            refuses(&role_by("agent:h/s/x", "agent:h/s/root", None), h),
+            "clears the root"
+        );
+        // Allowed: a host for its own agent, the root for another, an agent for itself, its lead.
+        assert!(
+            refuses(&role_by("host:h", "agent:h/s/x", root), h),
+            "no root spawn of x"
+        );
+        s2.apply(&asked);
+        assert!(
+            s2.refuses_provenance(&role_by("host:h", "agent:h/s/x", root), h)
+                .is_none(),
+            "a host declares the root it spawned"
+        );
+        assert!(!refuses(&role_by("agent:h/s/root", "agent:h/s/y", root), h));
+        assert!(!refuses(
+            &role_by("agent:h/s/x", "agent:h/s/x", Some(Level::Implementer)),
+            h
+        ));
+        assert!(!refuses(&role_by("agent:h/s/lead", old, None), h));
+        assert!(
+            !refuses(&role_by("agent:h/s/x", "agent:h/s/x", root), None),
+            "shared token"
+        );
+        // Spawn level: a scoped agent may not spawn a root; the root may.
+        assert!(refuses(&spawn_by("agent:h/s/x", None, root), h));
+        assert!(!refuses(&spawn_by("agent:h/s/root", None, root), h));
+        assert!(
+            refuses(&spawn_by("host:h", None, root), h),
+            "no handoff of the root"
+        );
+        assert!(
+            !refuses(&spawn_by("host:h", Some("agent:h/s/root"), root), h),
+            "the root's own host handing it off"
+        );
+        assert!(
+            refuses(&spawn_by("host:h", Some(old), root), h),
+            "a handoff of someone else is no root's"
+        );
+        assert!(
+            refuses(&spawn_by("host:z", None, root), Some("z")),
+            "a host not the root's"
+        );
+        // A handoff's host repoints a sub-agent on another host, never to a root or a stranger.
+        let repoint = |level, to: &str| {
+            from(
+                "host:h",
+                Known::AgentRole(AgentRole {
+                    agent: sub.into(),
+                    level: Some(level),
+                    lead: Some(to.into()),
+                    domain: None,
+                }),
+            )
+            .into_event()
+        };
+        assert!(!refuses(&repoint(Level::Implementer, lead2), h));
+        assert!(refuses(&repoint(Level::RootCoordinator, lead2), h));
+        assert!(refuses(&repoint(Level::Implementer, "agent:h/s/other"), h));
+        // Replaces: a stranger is refused; the victim, its lead, the root and its own host pass.
+        assert!(refuses(&spawn_by("agent:h/s/x", Some(old), None), h));
+        assert!(
+            refuses(&spawn_by("host:z", Some(old), None), Some("z")),
+            "a foreign host"
+        );
+        assert!(!refuses(&spawn_by(old, Some(old), None), h));
+        assert!(!refuses(&spawn_by("agent:h/s/lead", Some(old), None), h));
+        assert!(!refuses(&spawn_by("agent:h/s/root", Some(old), None), h));
+        assert!(!refuses(&spawn_by("host:h", Some(old), None), h));
     }
 
     pub(super) fn handoff_req_ev(agent: &str, replaces: &str) -> Event {

@@ -107,7 +107,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, TICK, the tick's CHECKS, the hub's APPROVED, `orphan-pr`) only the fleet writes. STOP and HOLD, the merge brake, bypass the root's digest like BLOCKED and ASK. The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`), when the post names the held one in `replaces` — a repeat of the held answer and `approve` is a duplicate (the held tell's id back, nothing appended) and a different `replaces` is `409` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
-| | `msg.delivered` | to, observed, rung?, attempts?, session?, taken? (the ring is proven taken, so `hook unread` acks the tell and names it in one line; readers only, no writer sets it yet, #811) | re = the send | host |
+| | `msg.delivered` | to, observed, rung?, attempts?, session?, taken? (the ring is proven taken, so `hook unread` acks the tell and names it in one line; set by the host for a mailbox doorbell read at a tool call, and for a ring typed into a pane that was not busy whose program then reported a `prompt` naming the doorbell; never for a queued ring. The fold ignores it when a compaction, a `context_reset` or a new `agent.up` came after `rung`, #811) | re = the send | host |
 | | `msg.read` | — (a second one for a tell already read is acknowledged as a duplicate and not logged, #456) | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
@@ -1701,7 +1701,8 @@ Devin CLI and Codex match where their hook payloads share the shape.
 | `PreCompact` `trigger: auto` | `compacting` |
 | `PostCompaction` (Devin CLI), `PostCompact` (Claude Code), not `trigger: manual` | `compacted` |
 | `Stop` | `turn_end` |
-| `UserPromptSubmit` | `prompt` |
+| `PreCompact` `trigger: manual`, `SessionStart` | `context_reset` (a ring typed before it is no longer `taken`, #811; wire `SessionStart` to `agent-fleet hook signal || true` to get it for `/clear` and resume) |
+| `UserPromptSubmit` | `prompt` (`detail` = the event id when the prompt is an agent-fleet doorbell, else none; the prompt text is never sent) |
 | statusline `context_window.used_percentage` ≥ 90 | `context_full`, once per session (deduped in `claude-context-full.json` next to `claude-rate-limits.json`, keyed by `session_id`) |
 
 `StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`.
@@ -1719,6 +1720,7 @@ the `|| true` keeps an old binary from blocking the program it hooks.
   "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "PreCompact":       [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
+  "SessionStart":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
   "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ] } }
 ```
 
@@ -2460,7 +2462,11 @@ trust dialog: the operator trusts the repository once there, by starting claude 
 it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
 missing ("no reviewer host") at once. The worker's host also logs and tells the lead `BLOCKED`
 once when the worker's repository is unknown or not connected there; `merge` keeps waiting for
-that review. It has no issue (the
+that review, because that case does not refuse the placement: `merge` predicts a reviewer
+(a fresh tree when the worker's tree cannot be borrowed, so a missing tree never blocks it) and
+reports the review missing ("no reviewer host") only when the placement is refused — the pin
+and trust cases above — or when the worker's host is not live (no report within one liveness
+window, or none past it since the READY), so that no writer is left that can owe the spawn. It has no issue (the
 worker keeps its task) and the worker's lead as lead. An existing task, agent or spawn of that name holds off a duplicate. A
 new `READY` at the same sha does nothing while that review is still due, requested or running; once it is posted or gone, a fresh `READY` asks the next attempt, and a `READY` at a new sha always starts a new reviewer. A `READY`
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
@@ -2941,7 +2947,12 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>` and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
    own process group; exit 0 passes, 60 min kills the group. Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
-   one must pass; anything else refuses.
+   one must pass; anything else refuses. One exception (#320): a required check in the `cancel`
+   bucket whose job record shows no step ever ran (cancelled in the runner queue or while the
+   runner set up) is re-run once through GitHub Actions (`POST repos/<repo>/actions/jobs/<job>/rerun`,
+   so `merge` can write to GitHub Actions here) and then awaited like any running check. A job
+   that ran a step, one whose record cannot be read, and a check cancelled again after its
+   re-run refuse.
 9. The head, the verdict and the independent-review evidence are read again — the latter two
    from a fresh hub read, so a push, a verdict or a fresh READY written during the gate refuses —
    then `gh pr merge --squash --match-head-commit
