@@ -291,6 +291,9 @@ pub struct Attrib<'a> {
     /// is still the recorded process AND whose environment reads `AGENT_FLEET_JOB` of
     /// that agent; an unreadable environment honors nothing.
     pub detached: HashMap<u32, String>,
+    /// The group ids in `detached` whose record the host has not confirmed (#483): they spare
+    /// (`own`) but never signal.
+    pub unconfirmed: HashSet<u32>,
     /// Linked worktree path → the agent it is assigned, spawned or marked to. A main
     /// checkout is never here: its cwd attributes nobody — a shared checkout's processes
     /// may be the human's.
@@ -336,10 +339,10 @@ impl<'a> Attrib<'a> {
                 ran.push((w, sp.request.agent.clone()));
             }
         }
-        let detached = s
+        let detached_recs: Vec<&crate::state::Detached> = s
             .detached
             .values()
-            .filter(|d| d.owns() && d.host == host)
+            .filter(|d| d.host == host)
             .filter(|d| {
                 // The record is honored only while the leader is still the recorded
                 // process and its environment reads `AGENT_FLEET_JOB` of that agent —
@@ -351,12 +354,21 @@ impl<'a> Attrib<'a> {
                     && env(d.pid).as_ref().and_then(|m| m.agent.as_deref())
                         == Some(d.agent.as_str())
             })
+            .collect();
+        let detached = detached_recs
+            .iter()
             .map(|d| (d.pid, d.agent.clone()))
+            .collect();
+        let unconfirmed = detached_recs
+            .iter()
+            .filter(|d| !d.owns())
+            .map(|d| d.pid)
             .collect();
         Attrib {
             panes,
             spawned,
             detached,
+            unconfirmed,
             trees,
             ran,
             known: known_agents(s, host),
@@ -407,7 +419,7 @@ impl<'a> Attrib<'a> {
             // still-parented process — the mark names its own job. A reparented root
             // outside the group needs the root-cwd check like a pane mark does.
             if let Some(a) = m.agent
-                && (p.pgid.is_some_and(|g| self.detached.get(&g) == Some(&a))
+                && (p.pgid.is_some_and(|g| self.signal_group(g) == Some(&a))
                     || !reparented(procs, pid)
                     || root_in_ran(&a))
             {
@@ -426,7 +438,14 @@ impl<'a> Attrib<'a> {
                 return Some(a);
             }
         }
-        p.pgid.and_then(|g| self.detached.get(&g)).cloned()
+        p.pgid.and_then(|g| self.signal_group(g)).cloned()
+    }
+
+    /// The owner of group `g` for signalling: its record must be confirmed (#483).
+    fn signal_group(&self, g: u32) -> Option<&String> {
+        self.detached
+            .get(&g)
+            .filter(|_| !self.unconfirmed.contains(&g))
     }
 
     /// The owner of `pid` or of its nearest attributed ancestor: attribution covers the
@@ -882,6 +901,7 @@ mod tests {
                 .into_iter()
                 .map(|(g, a)| (g, a.to_string()))
                 .collect(),
+            unconfirmed: HashSet::new(),
             trees: Vec::new(),
             ran: ran
                 .into_iter()
@@ -940,6 +960,30 @@ mod tests {
             mark_owner(&m, &panes, &Vec::new(), None).as_deref(),
             Some("agent:h/s/a-1")
         );
+    }
+
+    /// #483: a `run --detach` record the host has not confirmed spares its group (`owner`) but
+    /// never signals it (`signal_owner`); the confirmed one does both.
+    #[test]
+    fn an_unconfirmed_detached_record_spares_but_never_signals() {
+        let now = Utc::now();
+        let a = "agent:h/s/a";
+        let mut leader = reparented(30, now);
+        leader.pgid = Some(30);
+        let t = Procs(HashMap::from([(30, leader)]));
+        let mut attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            vec![(30, a)],
+            Vec::new(),
+            HashMap::new(),
+        );
+        attrib.unconfirmed.insert(30);
+        assert_eq!(attrib.owner(&t, 30).as_deref(), Some(a));
+        assert_eq!(attrib.signal_owner(&t, 30), None);
+        attrib.unconfirmed.clear();
+        attrib.signal_cache.borrow_mut().clear();
+        assert_eq!(attrib.signal_owner(&t, 30).as_deref(), Some(a));
     }
 
     #[test]
