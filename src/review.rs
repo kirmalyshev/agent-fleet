@@ -1054,7 +1054,7 @@ fn want(
         sk
     })?;
     let quota = crate::spawn::quota_kind(&repo.cfg.profiles[rv]);
-    let pinned = prof.host.as_deref().is_some_and(|p| p != w.host);
+    let pinned = prof.host.is_some();
     let place = relieve(
         s,
         &repo.cfg,
@@ -2349,6 +2349,24 @@ mod tests {
         let mut s = worker("devin");
         tell(&mut s, "READY", "other/repo#7", SHA);
         for (h, l) in [("h", 0.1), ("h2", 100.0)] {
+            health(&mut s, h, &["o/r"], &[]);
+            let m = crate::spawn::tests::machine_host(l);
+            let x = s.hosts.get_mut(h).unwrap();
+            (x.machine, x.disk_free, x.disk_total) = (m.machine, m.disk_free, m.disk_total);
+        }
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("pin) is over its spawn limits"), "{e:?}");
+    }
+
+    /// #747: a pin that names the author's own host is still a pin: no failover off it.
+    #[test]
+    fn a_reviewer_pinned_to_the_author_s_host_is_skipped_when_it_is_overloaded() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        for (h, l) in [("h", 100.0), ("h2", 0.1)] {
             health(&mut s, h, &["o/r"], &[]);
             let m = crate::spawn::tests::machine_host(l);
             let x = s.hosts.get_mut(h).unwrap();
