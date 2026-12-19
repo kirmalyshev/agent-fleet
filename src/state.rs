@@ -94,6 +94,9 @@ pub struct State {
     /// Agents' tells of the last `broadcast::LOOP_WINDOW`, for the same-text loop guard.
     #[serde(default)]
     pub recent_tells: Vec<RecentTell>,
+    /// Reviews refused for an untrusted Claude Code folder, by `<host> <pr slug>#<pr>` (#585).
+    #[serde(default)]
+    pub review_trust: BTreeMap<String, ReviewTrust>,
     /// Git worktrees by `<host>:<path>`.
     pub worktrees: BTreeMap<String, Worktree>,
     /// Processes running in worktrees (or orphaned beside them) by `<host>:<path>`.
@@ -1985,6 +1988,25 @@ impl State {
                             self.waiting.remove(&d.to);
                         }
                     }
+                    ActorKind::Host
+                        if d.kind == "BLOCKED" && d.reference.starts_with(TRUST_REF) =>
+                    {
+                        // `review-trust@<host> <repo> <pr slug>#<pr>`, told by that host only.
+                        let mut f = d.reference.split_once('@').map_or("", |x| x.1).split(' ');
+                        if let (Some(host), Some(repo), Some(pr)) = (f.next(), f.next(), f.next())
+                            && e.actor.id == format!("host:{host}")
+                        {
+                            self.review_trust.insert(
+                                format!("{host} {}", pr.to_ascii_lowercase()),
+                                ReviewTrust {
+                                    host: host.into(),
+                                    repo: repo.into(),
+                                    pr: pr.into(),
+                                    since: ts,
+                                },
+                            );
+                        }
+                    }
                     ActorKind::Host if d.kind == STILL_WAITING => {
                         if let Some(w) = self
                             .waiting
@@ -2538,6 +2560,28 @@ impl State {
             }
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
+        // A held trust refusal goes when its host's health stops listing the repository, or
+        // its PR is merged or closed (#585).
+        let (hosts, prs) = (&self.hosts, &self.pr_states);
+        self.review_trust.retain(|_, r| {
+            let trusted = hosts.get(&r.host).is_some_and(|h| {
+                h.ts > r.since
+                    && h.claude_untrusted
+                        .as_ref()
+                        .is_some_and(|u| !u.contains(&r.repo))
+            });
+            let done = r.pr.rsplit_once('#').is_some_and(|(repo, n)| {
+                n.parse().ok().is_some_and(|n| {
+                    prs.get(&Self::verdict_key(repo, n)).is_some_and(|o| {
+                        matches!(
+                            o.state.state,
+                            crate::event::PrPhase::Merged | crate::event::PrPhase::Closed
+                        )
+                    })
+                })
+            });
+            !trusted && !done
+        });
         // A failure is kept while its host still runs the commit it failed on: nothing will ask
         // that host again until `origin/main` moves, and `doctor` reports it until then. That is
         // the newest update the host answered, and only if that answer failed: a later success

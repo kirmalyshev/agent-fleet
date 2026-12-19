@@ -43,6 +43,20 @@ pub struct Waiting {
     pub rung: bool,
 }
 
+/// The ref prefix of the tell for a reviewer refused up front by Claude Code's trust dialog.
+pub const TRUST_REF: &str = "review-trust";
+
+/// A claude reviewer refused up front for an untrusted folder (#585), by the PR it waits on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewTrust {
+    pub host: String,
+    /// The repository Claude Code would ask about.
+    pub repo: String,
+    /// The PR under review, as `<owner/repo>#<n>` (its repository may be the parent's).
+    pub pr: String,
+    pub since: DateTime<Utc>,
+}
+
 /// An agent's last `msg.sent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Report {

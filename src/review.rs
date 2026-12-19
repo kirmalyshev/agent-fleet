@@ -17,8 +17,8 @@ use chrono::{DateTime, Duration, Utc};
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
 use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
-use crate::state::State;
 pub(crate) use crate::state::{MADE, borrowed, made, made_parts, pr_of, sha_of, task_of};
+use crate::state::{State, TRUST_REF};
 
 /// `retire.requested.rule` of the retire a host asks when a reviewer's review is recorded.
 pub const RECORDED_RETIRE_RULE: &str = "review.recorded";
@@ -170,6 +170,9 @@ pub struct Skip {
     /// The `<owner/repo>`, `<pr>` a due review is for, when there is one: `serve` tells or logs
     /// nothing until GitHub calls that PR open (#610).
     pub pr: Option<(String, u64)>,
+    /// `<host> <repo> <pr slug>#<pr>` when the skip is a claude reviewer refused for an untrusted folder:
+    /// the tell's ref is then `TRUST_REF@` this, which the fold reads as a held cause (#585).
+    pub trust: Option<String>,
 }
 
 impl From<String> for Skip {
@@ -178,6 +181,7 @@ impl From<String> for Skip {
             why,
             tell: None,
             pr: None,
+            trust: None,
         }
     }
 }
@@ -369,6 +373,7 @@ pub fn due(
                 why: format!("reviewer for {slug}#{pr} not started: {why}"),
                 tell: Some(lead_of(s, worker, ready_lead.clone())),
                 pr: Some((slug.clone(), pr)),
+                trust: None,
             })
         };
         // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
@@ -518,17 +523,21 @@ pub(crate) fn reviewer_place(
         }
     }
     // Slugs compare exactly: the target host finds its checkout by the request's spelling.
-    let asks = kind == "claude"
-        && s.hosts
-            .get(&host)
-            .and_then(|x| x.claude_untrusted.as_ref())
-            .is_some_and(|u| u.iter().any(|r| r == checkout_repo));
-    if asks {
+    if untrusted(s, kind, &host, checkout_repo) {
         return Err(format!(
             "Claude Code would ask to trust {checkout_repo} on {host}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
         ));
     }
     Ok(Placement { host, fresh })
+}
+
+/// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
+fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
+    kind == "claude"
+        && s.hosts
+            .get(host)
+            .and_then(|x| x.claude_untrusted.as_ref())
+            .is_some_and(|u| u.iter().any(|r| r == repo))
 }
 
 /// The checkout inside `tree` of the submodule whose repository is `slug`, when `tree` is a
@@ -800,6 +809,7 @@ fn want(
         why: format!("reviewer for {slug}#{pr} at {sha8} not started: {why}"),
         tell: Some(lead.clone()),
         pr: None,
+        trust: None,
     };
     // The spawn-time check (#713): the author's tree is borrowed only while its HEAD is the PR
     // head right now. A tree that moved — or whose record is stale — is not a failed review
@@ -824,7 +834,18 @@ fn want(
         opened_repo,
         borrowable_tree,
     )
-    .map_err(skip)?;
+    .map_err(|why| {
+        let mut sk = skip(why);
+        let on = prof
+            .host
+            .as_deref()
+            .filter(|p| *p != w.host)
+            .unwrap_or(&w.host);
+        if untrusted(s, &prof.kind, on, opened_repo) {
+            sk.trust = Some(format!("{on} {opened_repo} {slug}#{pr}"));
+        }
+        sk
+    })?;
     let (tree, branch) = if place.fresh {
         (None, name.clone())
     } else {
@@ -1180,10 +1201,13 @@ pub async fn serve(
                     && let Some(lead) = e.tell
                 {
                     let why = e.why.clone();
+                    let reference = e
+                        .trust
+                        .map_or_else(|| "review".to_string(), |t| format!("{TRUST_REF}@{t}"));
                     let m = Known::MsgSent(crate::event::MsgSent {
                         to: lead,
                         kind: "BLOCKED".into(),
-                        reference: "review".into(),
+                        reference,
                         text: e.why,
                         closes: Vec::new(),
                         group: None,
