@@ -487,6 +487,15 @@ pub fn decide(
         }
     };
     let host_rule = if let Some(h) = o.host {
+        // A host of another instance reports to another hub: its agents would answer there, and
+        // this spawn would wait on a host that never sees it (#736). No host reports at all
+        // (a hub just up, no fleet state) proves nothing, so that case passes.
+        if !state.hosts.is_empty() && !state.hosts.contains_key(h) {
+            bail!(
+                "host {h} is not a host of this instance; a spawn cannot cross instances. \
+                 Run it from a lead of the instance that host serves (`--instance <name>`, see `agent-fleet instances`)"
+            );
+        }
         HostRule::Strict(h.to_string())
     } else if rule_host.len() == 1 {
         HostRule::Strict(rule_host[0].clone())
@@ -1038,6 +1047,13 @@ host = ["rule-a", "rule-b"]
         };
         let d = decide(&c, &issue("x", &[]), &explicit, &s, "local").unwrap();
         assert_eq!(d.host, "other-host");
+        // #736: once this instance's hosts report, a host it does not know is another instance's.
+        s.hosts.insert("pin-host".into(), machine_host(0.1));
+        let e = decide(&c, &issue("x", &[]), &explicit, &s, "local")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot cross instances"), "{e}");
+        s.hosts.clear();
         // Strict means strict: pressure on the pin refuses instead of using the rule's hosts.
         s.hosts.insert("pin-host".into(), machine_host(30.0));
         let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "local")
