@@ -458,6 +458,21 @@ pub fn decide(
         }
     };
     let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
+    // Review backlog (#565): queued like a load refusal, retried until a merge or review drains
+    // it. Reviewers never come through here; leads are not implementers.
+    if level == Level::Implementer
+        && let Some(max) = cfg.review.max_waiting
+        && let Some(w) = crate::flow::waiting(state, Utc::now()).get(&issue.repo)
+        && w.len() >= max
+    {
+        let prs: Vec<String> = w.iter().map(|w| format!("#{}", w.pr)).collect();
+        return Err(OverLimits(format!(
+            "review backlog {}/{max}: {}",
+            w.len(),
+            prs.join(" ")
+        ))
+        .into());
+    }
     let load = |profile: &str| profile_load(state, profile, &issue.repo);
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
@@ -1421,5 +1436,61 @@ profile = ["devin", "codex", "agy"]
             assert!(!in_place(false, &None, level), "{level}");
         }
         assert!(in_place(true, &None, Level::Implementer), "--in-place");
+    }
+
+    /// #565: the Nth waiting PR queues the next implementer with the backlog as the reason; a
+    /// review or a merge drains it; a lead-level spawn and other repositories are not held.
+    #[test]
+    fn a_review_backlog_queues_the_next_implementer_until_it_drains() {
+        use crate::pr_lifecycle::{OpenPr, PrLifecycle, Ready, ReviewState};
+        let sha = "a".repeat(40);
+        let mut s = State::default();
+        for (n, repo) in [(1, "o/r"), (2, "o/r"), (3, "o/other")] {
+            s.prs.insert(
+                format!("{repo}#{n}"),
+                PrLifecycle::Open(Box::new(OpenPr {
+                    ready: Some(Ready {
+                        sha: sha.clone(),
+                        worker: "w".into(),
+                        profile: None,
+                        repo: None,
+                        lead: None,
+                        at: Utc::now(),
+                    }),
+                    review: ReviewState::Due {
+                        sha: sha.clone(),
+                        worker: "w".into(),
+                        since: Utc::now(),
+                    },
+                    ..Default::default()
+                })),
+            );
+        }
+        let run = |toml: &str, s: &State, level: Option<Level>| {
+            decide(
+                &cfg(toml).unwrap(),
+                &issue("x", &[]),
+                &Overrides {
+                    level,
+                    ..Overrides::default()
+                },
+                s,
+                "h",
+            )
+        };
+        let capped = format!("{CFG}\n[review]\nmax_waiting = 2\n");
+        let e = run(&capped, &s, None).unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+        let reason = e.to_string();
+        assert!(reason.contains("review backlog 2/2: #"), "{reason}");
+        assert!(reason.contains("#1") && reason.contains("#2"), "{reason}");
+        // Reviewers and fixes are not implementer spawns; a lead is no implementer.
+        assert!(run(&capped, &s, Some(Level::ImplementationLead)).is_ok());
+        // No limit, or a limit above the backlog: today's behaviour.
+        assert!(run(CFG, &s, None).is_ok());
+        assert!(run(&format!("{CFG}\n[review]\nmax_waiting = 3\n"), &s, None).is_ok());
+        // One of the two PRs merged: the backlog drains and the spawn goes through.
+        s.prs.remove("o/r#1");
+        assert!(run(&capped, &s, None).is_ok());
     }
 }

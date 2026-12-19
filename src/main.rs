@@ -692,6 +692,11 @@ async fn main() -> Result<()> {
                 && let Ok(c) = setup::registered(&d)
             {
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                for repo in c.keys() {
+                    if let Ok((rc, _)) = spawn::find_for(&ctx.cli.instance, repo) {
+                        f.extend(doctor::review_capacity(&state, repo, &rc, Utc::now()));
+                    }
+                }
             }
             f.extend(doctor::target_findings(
                 &state,
