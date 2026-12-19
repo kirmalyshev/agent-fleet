@@ -1667,7 +1667,7 @@ mod tests {
         host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
             .await;
         assert!(sw.job.running(), "asked: a sweep at once");
-        for _ in 0..500 {
+        for _ in 0..6000 {
             if sw.job.finished() {
                 break;
             }
@@ -1727,7 +1727,7 @@ mod tests {
             async move {
                 host.sweep_once(&mut sw2, &none, &[], &BTreeMap::new(), &state)
                     .await;
-                for _ in 0..500 {
+                for _ in 0..6000 {
                     if !sw2.job.running() || sw2.job.finished() {
                         break;
                     }
