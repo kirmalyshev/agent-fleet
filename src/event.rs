@@ -330,6 +330,8 @@ pub enum Known {
     ProcessUnkept(ProcessUnkept),
     #[serde(rename = "proc.detached")]
     ProcessDetached(ProcessDetached),
+    #[serde(rename = "proc.killed")]
+    ProcessKilled(ProcessKilled),
     #[serde(rename = "proc.hog")]
     ProcessHog(ProcessHog),
     #[serde(rename = "proc.hung")]
@@ -1465,6 +1467,25 @@ pub struct ProcessDetached {
     pub confirmed: bool,
 }
 
+/// The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids
+/// and every descendant the process table showed just before the signal. A leftover of that
+/// tree that reparented to init is still the actor's own. Readers only until the hub and every
+/// host run this; no writer sends it yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessKilled {
+    pub host: String,
+    pub pids: Vec<KilledPid>,
+}
+
+/// One process of a killed tree: `started` pins it against pid reuse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KilledPid {
+    pub pid: u32,
+    pub started: DateTime<Utc>,
+}
+
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
 /// least 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both
 /// absent clears the report; `stopped` records what the host's kill path did to a group every
@@ -2116,6 +2137,7 @@ impl Known {
             Self::ProcessKept(_) => "proc.kept",
             Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
+            Self::ProcessKilled(_) => "proc.killed",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
             Self::AgentStuck(_) => "agent.stuck",
@@ -2175,6 +2197,7 @@ impl Known {
             Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
+            | Self::ProcessKilled(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
             | Self::RotateStarted(_) => &[Agent],

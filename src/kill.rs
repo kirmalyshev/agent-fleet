@@ -493,6 +493,20 @@ pub struct Homes {
     pub level: Option<crate::event::Level>,
 }
 
+/// Whether `pid`, started at `started`, is a leftover of a tree `agent` itself killed (#143): the
+/// `proc.killed` record names this attempt and this agent.
+pub fn killed_by(
+    killed: &std::collections::BTreeMap<String, crate::state::KilledProc>,
+    host: &str,
+    agent: &str,
+    pid: u32,
+    started: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    killed
+        .get(&format!("{host}:{pid}"))
+        .is_some_and(|k| k.agent == agent && Some(k.started) == started)
+}
+
 /// Every login shell here: argv[0] starts with `-` (`-bash`, `-zsh`), as sshd and terminals
 /// start one for a person. `ps`'s `comm` drops the dash on Linux, so argv is read.
 pub fn login_shells() -> Result<Vec<u32>> {

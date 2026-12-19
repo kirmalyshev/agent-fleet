@@ -143,6 +143,12 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                         .copied()
                         .filter(|&p| scan::own_job(&sp, p, &a.id, scan::env_mark)),
                 );
+                // A leftover of a tree the caller itself killed, by the record the kill wrote
+                // (#143): the same process attempt, whatever its cwd or environment.
+                h.marked.extend(pids.iter().copied().filter(|&p| {
+                    let started = sp.0.get(&p).and_then(|x| x.started);
+                    kill::killed_by(&s.killed, &host, &a.id, p, started)
+                }));
                 // One that hides its environment (`PR_SET_DUMPABLE=0`) is its job by
                 // the session it started in (#470). No login-shell list: none is.
                 if let Ok(logins) = kill::login_shells() {
