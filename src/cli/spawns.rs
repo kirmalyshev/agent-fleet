@@ -41,6 +41,13 @@ fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> spawn::Tree {
 
 /// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
 /// task is not unowned work: assigning it would be an unintended reclaim.
+/// Whether `state` shows `agent` as the owner of `task`.
+fn holds(state: Option<&State>, task: &str, agent: &str) -> bool {
+    state
+        .and_then(|s| s.tasks.get(task))
+        .is_some_and(|t| t.owner() == Some(agent))
+}
+
 fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
     state.is_some_and(|s| {
         s.tasks
@@ -404,9 +411,13 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                     if e.downcast_ref::<client::Refused>()
                         .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) =>
                 {
-                    eprintln!(
-                        "warning: {task} is not assigned to {agent_id}: the hub refused (409): {e:#}"
-                    )
+                    // The host's own assignment landing first is not a refusal (#1030).
+                    let fresh = ctx.client()?.state().await.ok();
+                    if !holds(fresh.as_ref(), &task, &agent_id) {
+                        eprintln!(
+                            "warning: {task} is not assigned to {agent_id}: the hub refused (409): {e:#}"
+                        )
+                    }
                 }
                 Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
             },
@@ -636,6 +647,25 @@ mod tests {
             Cli::try_parse_from(["agent-fleet", "handoff", "a", "--fresh", "--worktree", "/w"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn holds_is_true_only_for_the_owner() {
+        let mut s = State::default();
+        s.tasks.insert(
+            "task:p/1".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                TaskState::Working,
+                Some("agent:h/s/a".into()),
+                Utc::now(),
+            ),
+        );
+        assert!(holds(Some(&s), "task:p/1", "agent:h/s/a"));
+        assert!(!holds(Some(&s), "task:p/1", "agent:h/s/b"));
+        assert!(!holds(Some(&s), "task:p/2", "agent:h/s/a"));
+        assert!(!holds(None, "task:p/1", "agent:h/s/a"));
     }
 
     #[test]
