@@ -845,6 +845,29 @@ async fn run_spawn(
                 let c = checkout.clone();
                 async move { git(&c, &["rev-parse", "--verify", "-q", &rf]).await.is_ok() }
             };
+            // #1155: a name whose branch origin already holds (an earlier agent's, maybe
+            // squash-merged) never starts on that branch: this spawn takes the first free
+            // `<branch>-N` from the base. The old branch is left alone: it may hold unique work.
+            let renamed;
+            let r = if !handoff && has(format!("refs/remotes/origin/{}", r.branch)).await {
+                let mut n = 2;
+                let free = loop {
+                    let b = format!("{}-{n}", r.branch);
+                    if !has(format!("refs/remotes/origin/{b}")).await
+                        && !has(format!("refs/heads/{b}")).await
+                    {
+                        break b;
+                    }
+                    n += 1;
+                };
+                renamed = SpawnRequested {
+                    branch: free,
+                    ..r.clone()
+                };
+                &renamed
+            } else {
+                r
+            };
             let remote = format!("refs/remotes/origin/{}", r.branch);
             // The agent's branch that only origin has becomes local first, so the new tree
             // continues it and does not start at the base.
@@ -11573,6 +11596,42 @@ profile = "devin"
             .unwrap()
             .1
             .clone();
+        assert_eq!(create["base"], "origin/main", "{create}");
+    }
+
+    #[tokio::test]
+    async fn a_branch_origin_already_holds_is_not_reused() {
+        // #1155: an earlier agent of the same name left `dv-7` on the remote (maybe squash-merged).
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        for b in ["dv-7", "dv-7-2"] {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(["update-ref", &format!("refs/remotes/origin/{b}"), "HEAD"])
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let (host, stub) = run(
+            dir.path(),
+            &[(
+                "worktree.create",
+                vec![created(co.join("wt").to_str().unwrap())],
+            )],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        let got = stub.calls.lock().unwrap().clone();
+        let create = &got.iter().find(|(m, _)| m == "worktree.create").unwrap().1;
+        assert_eq!(create["branch"], "dv-7-3", "{create}");
         assert_eq!(create["base"], "origin/main", "{create}");
     }
 
