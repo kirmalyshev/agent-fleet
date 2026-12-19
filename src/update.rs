@@ -849,12 +849,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
                             short(Some(&commit)),
                             short(c.running)
                         ));
-                (
-                    UpdateOutcome::Replaced {
-                        commit: Some(commit),
-                    },
-                    true,
-                )
+                (UpdateOutcome::Replaced { commit }, true)
             }
             // The commit it still runs: a failure leaves it as it was.
             Err(err) => {
@@ -863,7 +858,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
                 (
                     UpdateOutcome::Failed {
                         running: c.running.map(String::from),
-                        error: Some(why),
+                        error: why,
                     },
                     false,
                 )

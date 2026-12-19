@@ -423,11 +423,11 @@ impl HostUpdate {
                     commit: Some(running.clone()),
                 },
                 crate::event::UpdateOutcome::Replaced { commit } => Self::Updated {
-                    commit: commit.clone(),
+                    commit: Some(commit.clone()).filter(|c| !c.is_empty()),
                 },
                 crate::event::UpdateOutcome::Failed { running, error } => Self::Failed {
                     commit: running.clone(),
-                    error: error.clone(),
+                    error: Some(error.clone()).filter(|e| !e.is_empty()),
                 },
             }),
             _ => None,
@@ -5235,7 +5235,7 @@ mod tests {
         Known::UpdateResult(UpdateResult {
             host: host.into(),
             outcome: crate::event::UpdateOutcome::Replaced {
-                commit: Some(commit.into()),
+                commit: commit.into(),
             },
         })
     }
@@ -5604,7 +5604,7 @@ mod tests {
                 host: "h".into(),
                 outcome: crate::event::UpdateOutcome::Failed {
                     running: Some("aaa".into()),
-                    error: Some("boom".into()),
+                    error: "boom".into(),
                 },
             }),
         )
@@ -5656,7 +5656,7 @@ mod tests {
                     host: "h".into(),
                     outcome: crate::event::UpdateOutcome::Failed {
                         running: Some("aaa".into()),
-                        error: Some("no".into()),
+                        error: "no".into(),
                     },
                 }),
             )

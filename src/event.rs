@@ -1911,7 +1911,7 @@ impl UpdateResult {
         match &self.outcome {
             UpdateOutcome::Current { commit } => Some(commit),
             UpdateOutcome::Skipped { running, .. } => Some(running),
-            UpdateOutcome::Replaced { commit } => commit.as_deref(),
+            UpdateOutcome::Replaced { commit } => Some(commit.as_str()).filter(|c| !c.is_empty()),
             UpdateOutcome::Failed { running, .. } => running.as_deref(),
         }
     }
@@ -1920,7 +1920,7 @@ impl UpdateResult {
     #[allow(dead_code)]
     pub fn error(&self) -> Option<&str> {
         match &self.outcome {
-            UpdateOutcome::Failed { error, .. } => error.as_deref(),
+            UpdateOutcome::Failed { error, .. } => Some(error.as_str()).filter(|e| !e.is_empty()),
             _ => None,
         }
     }
@@ -1935,19 +1935,22 @@ pub enum UpdateOutcome {
     Current { commit: String },
     /// `target` changed nothing the binary is built from; it still runs `running`.
     Skipped { running: String, target: String },
-    /// Built and installed; the host restarts onto `commit`. Absent only when a legacy `ok`
-    /// answer named none.
+    /// Built and installed; the host restarts onto `commit`. Always written, because a deployed
+    /// reader refuses the shape without it; empty only when a legacy `ok` answer named none.
     Replaced {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        commit: Option<String>,
+        #[serde(default)]
+        #[schemars(required)]
+        commit: String,
     },
     /// It did not get there: `running` is the commit it still runs (absent when the binary
-    /// cannot say it) and `error` what stopped it (absent only in a legacy answer).
+    /// cannot say it) and `error` what stopped it. `error` is always written, because a deployed
+    /// reader refuses the shape without it; empty only when a legacy answer named none.
     Failed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         running: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
+        #[serde(default)]
+        #[schemars(required)]
+        error: String,
     },
 }
 
@@ -1984,11 +1987,13 @@ impl<'de> Deserialize<'de> for UpdateResult {
             UpdateResultWire::Now(r) => Self {
                 host: r.host,
                 outcome: if r.ok {
-                    UpdateOutcome::Replaced { commit: r.commit }
+                    UpdateOutcome::Replaced {
+                        commit: r.commit.unwrap_or_default(),
+                    }
                 } else {
                     UpdateOutcome::Failed {
                         running: r.commit,
-                        error: r.error,
+                        error: r.error.unwrap_or_default(),
                     }
                 },
             },
@@ -2510,14 +2515,14 @@ mod tests {
             ),
             (
                 UpdateOutcome::Replaced {
-                    commit: Some("def".into()),
+                    commit: "def".into(),
                 },
                 serde_json::json!({"status": "replaced", "commit": "def"}),
             ),
             (
                 UpdateOutcome::Failed {
                     running: Some("abc".into()),
-                    error: Some("boom".into()),
+                    error: "boom".into(),
                 },
                 serde_json::json!({"status": "failed", "running": "abc", "error": "boom"}),
             ),
@@ -2532,11 +2537,45 @@ mod tests {
                 host: "h".into(),
                 outcome: UpdateOutcome::Failed {
                     running: None,
-                    error: None
+                    error: String::new()
                 }
             }
             .error()
             .is_none()
+        );
+        // The reader still accepts an outcome with neither field (wire rule).
+        for (data, want) in [
+            (
+                serde_json::json!({"status": "replaced"}),
+                UpdateOutcome::Replaced {
+                    commit: String::new(),
+                },
+            ),
+            (
+                serde_json::json!({"status": "failed"}),
+                UpdateOutcome::Failed {
+                    running: None,
+                    error: String::new(),
+                },
+            ),
+        ] {
+            let r: UpdateResult =
+                serde_json::from_value(serde_json::json!({"host": "h", "outcome": data})).unwrap();
+            assert_eq!(r.outcome, want);
+        }
+        // A legacy answer naming no commit or error reads, then writes the fields a deployed
+        // reader requires.
+        let legacy: UpdateResult =
+            serde_json::from_value(serde_json::json!({"host": "h", "ok": true})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({"host": "h", "outcome": {"status": "replaced", "commit": ""}})
+        );
+        let legacy: UpdateResult =
+            serde_json::from_value(serde_json::json!({"host": "h", "ok": false})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({"host": "h", "outcome": {"status": "failed", "error": ""}})
         );
     }
 
