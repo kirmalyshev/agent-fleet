@@ -29,7 +29,7 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::event::{self, ActorKind, Known, Reject};
-use crate::state::State;
+use crate::state::{AskState, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -96,6 +96,40 @@ pub fn image_kind(b: &[u8]) -> Option<&'static str> {
 /// The most bytes all asks' pictures together may take; past it the hub refuses another (#767
 /// prunes them).
 pub const MAX_IMAGES_TOTAL: u64 = 512 << 20;
+
+/// How long a closed ask's pictures stay on disk (#767).
+const IMAGES_KEEP: chrono::Duration = chrono::Duration::days(7);
+
+/// How often the hub looks for closed asks' pictures to remove.
+const IMAGES_PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Removes the pictures of asks closed longer than `IMAGES_KEEP`; returns how many directories.
+fn prune_images(hub: &Shared, now: chrono::DateTime<chrono::Utc>) -> usize {
+    let dirs = hub.lock().unwrap().stale_image_dirs(now);
+    dirs.iter()
+        .filter(|d| match std::fs::remove_dir_all(d) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("agent-fleet hub: remove {}: {e}", d.display());
+                false
+            }
+        })
+        .count()
+}
+
+async fn prune_images_forever(hub: Shared) {
+    loop {
+        let h = hub.clone();
+        // The disk work stays off the async threads and outside the hub lock.
+        if let Ok(n) =
+            tokio::task::spawn_blocking(move || prune_images(&h, chrono::Utc::now())).await
+            && n > 0
+        {
+            eprintln!("agent-fleet hub: removed the pictures of {n} closed asks");
+        }
+        tokio::time::sleep(IMAGES_PRUNE_EVERY).await;
+    }
+}
 
 /// The pictures in one ask's directory, by number: only `<n>.<ext>` names the hub writes.
 fn list_images(dir: &Path) -> Vec<String> {
@@ -308,6 +342,24 @@ impl Hub {
             .into_iter()
             .filter(|i| i.answer.is_none())
             .filter_map(|i| self.ask_dir(&i.id).map(|dir| (i.id, dir)))
+            .collect()
+    }
+
+    /// Picture directories of asks closed (answered or withdrawn) before `now - IMAGES_KEEP`
+    /// (#767). A closed ask takes no more pictures and the board shows none, so an old one is
+    /// proven unused; a directory of an ask not in the log is left alone.
+    fn stale_image_dirs(&self, now: chrono::DateTime<chrono::Utc>) -> Vec<PathBuf> {
+        let cutoff = now - IMAGES_KEEP;
+        self.state
+            .asks
+            .iter()
+            .filter(|(_, a)| match a {
+                AskState::Open(_) => false,
+                AskState::Answered(a) => a.at < cutoff,
+                AskState::Withdrawn(w) => w.at < cutoff,
+            })
+            .filter_map(|(id, _)| self.ask_dir(id))
+            .filter(|d| d.is_dir())
             .collect()
     }
 
@@ -1176,6 +1228,7 @@ pub async fn serve(
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
     let opener = open_asks.then(|| format!("{local}/#tab=inbox"));
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
+    tokio::spawn(prune_images_forever(shared.clone()));
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -4838,6 +4891,35 @@ console.log("ok");
     /// #761: a picture attaches only to an open ask, only from a token that may post as its
     /// asker, only as a PNG, JPEG, GIF or WebP, and at most `MAX_ASK_IMAGES` of them. The hub
     /// serves back only the names it stored, so no path reaches outside the ask's directory.
+    #[test]
+    fn a_closed_asks_pictures_go_after_a_week() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = hub().with_images(dir.path().join("ask-images"));
+        let own = Scope::Host("h".into());
+        let open = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let answered = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let withdrawn = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        for a in [&open, &answered, &withdrawn] {
+            h.attach_image(a, PNG, &own).unwrap();
+        }
+        h.answer(&answered, "a", false, None).unwrap();
+        withdraw(&mut h, "agent:h/s/lead", &withdrawn).unwrap();
+        // A directory of an ask the log does not know is not proven unused.
+        let stray = dir.path().join("ask-images/01STRAY");
+        std::fs::create_dir_all(&stray).unwrap();
+        let now = chrono::Utc::now();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        assert_eq!(prune_images(&shared, now), 0);
+        assert_eq!(
+            prune_images(&shared, now + IMAGES_KEEP + chrono::Duration::hours(1)),
+            2
+        );
+        let h = shared.lock().unwrap();
+        assert!(h.images_of(&answered).is_empty() && h.images_of(&withdrawn).is_empty());
+        assert_eq!(h.images_of(&open), ["1.png"]);
+        assert!(stray.is_dir());
+    }
+
     #[test]
     fn a_picture_attaches_to_an_open_ask_from_its_askers_token_only() {
         let dir = tempfile::tempdir().unwrap();
