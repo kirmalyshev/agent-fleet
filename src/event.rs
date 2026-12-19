@@ -1244,9 +1244,10 @@ pub struct MsgDelivered {
     /// later): an older one refuses the whole log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// The ring is proven taken: it started a turn on that prompt, or a mailbox doorbell was
-    /// taken at a tool call, so the agent already holds the text and `hook unread` need not
-    /// print it again (#811). Readers only for now: no writer sets it yet.
+    /// The ring is proven taken: its program reported a `prompt` holding this doorbell's id after
+    /// the ring, or a mailbox doorbell was read at a tool call, so the agent holds the text and
+    /// `hook unread` need not print it again (#811). The fold ignores it when a compaction, a
+    /// reset or a new program came after `rung`. The host sets it; see PROTOCOL.md.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken: bool,
 }
@@ -1506,7 +1507,8 @@ pub struct AgentSignal {
     /// The agent program, e.g. `claude`; a plain string, so a new program needs no schema change.
     pub program: String,
     /// What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,
-    /// `question`, `quota`, `resumed`, `compacting`, `context_full`, `prompt`, `turn_end`.
+    /// `question`, `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,
+    /// `turn_end`.
     pub signal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,

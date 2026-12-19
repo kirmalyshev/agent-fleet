@@ -223,6 +223,10 @@ pub struct State {
     /// `compacting`): how many, and when the latest began. Gone when the agent goes down.
     #[serde(default)]
     pub compactions: BTreeMap<String, Compactions>,
+    /// #811: when each up agent's context was last reset without a new program (`/clear`,
+    /// a manual `/compact`, a new session): what was typed before it is gone. Gone with its down.
+    #[serde(default)]
+    pub resets: BTreeMap<String, DateTime<Utc>>,
     /// Each agent's coordinator-rotation projection this incarnation. Events of an older
     /// session or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.
     #[serde(default)]
@@ -1287,6 +1291,25 @@ impl State {
         }
     }
 
+    /// `agent`'s context was reset at `at`: a ring typed before it no longer holds.
+    fn note_reset(&mut self, agent: &str, at: DateTime<Utc>) {
+        let t = self.resets.entry(agent.to_string()).or_insert(at);
+        *t = (*t).max(at);
+        self.move_rung(agent, MailEvent::Untake);
+    }
+
+    /// Whether a ring to `to` typed at `rung` can still be in its context: no compaction or
+    /// reset since, and its program was up before it (a late `msg.delivered` proves nothing
+    /// about what came after).
+    fn ring_holds(&self, to: &str, rung: DateTime<Utc>) -> bool {
+        self.compactions.get(to).is_none_or(|c| c.last < rung)
+            && self.resets.get(to).is_none_or(|t| *t < rung)
+            && self
+                .agents
+                .get(to)
+                .is_none_or(|a| Self::ulid_ts(&a.life) <= rung)
+    }
+
     /// What was rung to `agent` reached a conversation that is over.
     fn forget_rings(&mut self, agent: &str) {
         self.move_rung(agent, MailEvent::Left);
@@ -1686,6 +1709,7 @@ impl State {
                 // A `/clear` keeps the life but starts a new program session.
                 self.drop_context(&d.agent, ts);
                 self.forget_rings(&d.agent);
+                self.note_reset(&d.agent, ts);
             }
             // A down of an older session, or of an agent that is not up, changes nothing: it
             // must not release what was given to the id since (#455, #502).
@@ -1712,6 +1736,7 @@ impl State {
                 self.told.remove(&d.agent);
                 self.delivered.remove(&d.agent);
                 self.compactions.remove(&d.agent);
+                self.resets.remove(&d.agent);
                 // The program that was rung left: the next one has had no ring. A listing gap
                 // (`gone from herdr`) is no such proof.
                 if d.reason.as_deref() != Some("gone from herdr") {
@@ -1741,6 +1766,7 @@ impl State {
             // Devin CLI fires `PreCompact` for every background compaction attempt, each
             // retry of a rate-limited one included: it says nothing about the context (#651).
             Known::AgentSignal(d) if d.program == "devin" && d.signal == "compacting" => {}
+            Known::AgentSignal(d) if d.signal == "context_reset" => self.note_reset(&d.agent, ts),
             Known::AgentSignal(d) => {
                 // What proves a compaction: devin's `PostCompaction` hook, which fires only
                 // on success; the others' automatic `PreCompact`.
@@ -2104,7 +2130,7 @@ impl State {
                             MailEvent::Ring {
                                 at: ts,
                                 shown,
-                                taken: d.taken,
+                                taken: d.taken && self.ring_holds(&d.to, d.rung.unwrap_or(ts)),
                                 from_host,
                                 to: &d.to,
                             },
