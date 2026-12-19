@@ -1657,7 +1657,16 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             }
             continue;
         }
-        for w in r.waiting.iter().filter(|w| now - w.since >= QUEUED) {
+        for w in r.waiting.iter().filter(|w| crate::held::is_held(w)) {
+            if now - w.since >= crate::held::AFTER {
+                out.push(finding("held", key, hold(now, w)));
+            }
+        }
+        for w in r
+            .waiting
+            .iter()
+            .filter(|w| now - w.since >= QUEUED && !crate::held::is_held(w))
+        {
             let behind = r
                 .holder
                 .as_ref()
@@ -4260,6 +4269,34 @@ mod tests {
             vec![("queued", "h:sim")],
             "expired"
         );
+    }
+
+    #[test]
+    fn a_held_admission_seat_is_held_after_five_minutes_not_queued() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let seat = |scope: &str, mins| Hold {
+            pid: 3,
+            started: None,
+            cwd: Some("/w/b".into()),
+            scope: Some(scope.into()),
+            since: now - Duration::minutes(mins),
+        };
+        let put = |s: &mut State, h: Hold| {
+            s.resources.insert(
+                worktree_key("h", "sim"),
+                crate::state::Resource {
+                    host: "h".into(),
+                    resource: "sim".into(),
+                    holder: None,
+                    waiting: vec![h],
+                },
+            );
+        };
+        put(&mut s, seat("held load 97.0 > 60", 4));
+        assert!(findings(&s, now).is_empty());
+        put(&mut s, seat("held load 97.0 > 60", 12));
+        assert_eq!(kinds(&findings(&s, now)), vec![("held", "h:sim")]);
     }
 
     #[test]

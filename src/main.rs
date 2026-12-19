@@ -12,6 +12,7 @@ mod event;
 mod fleet_config;
 mod handoff;
 mod heavy;
+mod held;
 mod hog;
 mod host;
 mod hub;

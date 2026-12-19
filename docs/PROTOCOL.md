@@ -1189,6 +1189,7 @@ how many worktrees may hold any of a set of resources at once.
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
 | `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |
 | `queued` | a process waiting 10 min for a resource (`heavy` aside), with who holds it |
+| `held` | a run held 5 min by host load or memory (#246): a waiting seat in a watched lock whose scope line starts `held ` (the runner writes e.g. `held load 97.0 > 60`), so `ps` RESOURCE shows it. The host also tells the root coordinator once per seat (`INFO`, `ref` `held:<host>:<lock>:<pid>:<since>`), naming the busiest worktrees per agent with CPU%; the seat leaves `queued` |
 | `waiting` | a `heavy` ticket 30 min in the machine's queue, with its scope and its place |
 | `refused` | `agent-fleet kill` refused a pid in the last hour, with the reason; a pid already gone (`no such process`) is no finding. Also a herdr write into another agent's pane `hook bash` refused in the last hour (`pane.refused`), with the command |
 | `watch` | a host's latest `watch.reported` for a name says not ok (a watched log's last refusal line, a unit's failed state), until a later report says ok |
