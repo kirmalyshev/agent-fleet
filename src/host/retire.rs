@@ -755,6 +755,7 @@ impl Host {
             ),
             owner: Some(agent.to_string()),
             unblocks_when: Some("the worktree is retired by hand".into()),
+            wake_at: None,
             pid: None,
             started: None,
         });

@@ -2493,6 +2493,7 @@ mod tests {
                     what: "CI".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),

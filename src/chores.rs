@@ -2315,6 +2315,7 @@ mod tests {
                     what: "waiting on a review".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),
