@@ -728,6 +728,91 @@ pub fn checks_rings(
     out
 }
 
+/// #454: the CHANGES tells one tick owes the implementer of an open PR, straight from the host:
+/// a veto at the sha its newest READY names (the reviewer's findings are in the PR's VERDICT
+/// comment), and a merge-gate refusal at that sha, naming the failing step (the last line of the
+/// gate's output). A refusal that is not the PR's to fix (no verdict, a host down, a timeout) is
+/// not told. One per kind and sha: a CHANGES to the implementer for that PR in its mail or in
+/// `spooled` that names the sha is not sent again. The coordinator is never told.
+pub fn changes_rings(
+    s: &crate::state::State,
+    spooled: &[crate::event::MsgSent],
+) -> Vec<crate::event::MsgSent> {
+    use crate::event::TellKind;
+    use crate::pr_lifecycle::{MergeState, PrLifecycle, VerdictState, same_sha};
+    const GATE: [&str; 3] = ["MERGE GATE FAILED", "REQUIRED CHECK FAILED", "CONFLICTS"];
+    let kind = TellKind::Changes.wire();
+    let mut out = Vec::new();
+    for (key, life) in &s.prs {
+        let PrLifecycle::Open(o) = life else { continue };
+        let (Some(imp), Some(ready)) = (&o.implementer, &o.ready) else {
+            continue;
+        };
+        if !s.agents.contains_key(imp) || Some(imp.as_str()) == s.coordinator() {
+            continue;
+        }
+        let mut owed: Vec<(&str, &str, String)> = Vec::new();
+        if let VerdictState::Changes { sha, by, .. } = &o.verdict
+            && same_sha(sha, &ready.sha)
+        {
+            owed.push((
+                "review CHANGES",
+                sha,
+                format!(
+                    "review CHANGES at {sha} by {by}: read the PR's VERDICT comment, fix, send READY"
+                ),
+            ));
+        }
+        if let MergeState::Answered {
+            sha,
+            ok: false,
+            text,
+            ..
+        } = &o.merge
+            && same_sha(sha, &ready.sha)
+            && let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty())
+            && GATE.iter().any(|g| line.contains(g))
+        {
+            owed.push((
+                "merge gate refused",
+                sha,
+                format!(
+                    "merge gate refused at {sha}: {}; fix, send READY",
+                    short(&one_line(line), 200)
+                ),
+            ));
+        }
+        for (lead, sha, text) in owed {
+            let told = |to: &str, k: &str, r: &str, t: &str| {
+                to == imp
+                    && k == kind
+                    && r.eq_ignore_ascii_case(key)
+                    && t.starts_with(lead)
+                    && t.contains(sha)
+            };
+            let sent = s
+                .mail
+                .values()
+                .map(|m| &m.msg)
+                .any(|m| told(&m.to, &m.kind, &m.reference, &m.text))
+                || spooled
+                    .iter()
+                    .any(|m| told(&m.to, &m.kind, &m.reference, &m.text));
+            if !sent {
+                out.push(crate::event::MsgSent {
+                    to: imp.clone(),
+                    kind: kind.into(),
+                    reference: key.clone(),
+                    text,
+                    closes: Vec::new(),
+                    group: None,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// The tells waiting in the spool at `path` (one envelope per line); an unreadable line is
 /// skipped.
 pub fn spooled_tells(path: &Path) -> Vec<crate::event::MsgSent> {
@@ -831,6 +916,100 @@ mod tests {
     /// across it is carried; a flap never is. The coordinator is the backstop — the owner,
     /// the sweep and the CHECKS ring all act first — so a state that settles inside half an
     /// hour is not its to see at all.
+    /// #454: the host tells the implementer a veto and a gate refusal at its READY's sha, once.
+    #[test]
+    fn the_host_tells_the_implementer_a_veto_and_a_gate_refusal_once() {
+        use crate::pr_lifecycle::{MergeState, OpenPr, PrLifecycle, Ready, VerdictState};
+        let mut s = base_state();
+        let mut a = s.agents.get("agent:h/s/root").unwrap().clone();
+        a.state = AgentState::Done;
+        s.agents.insert("agent:h/s/c-1".into(), a);
+        const A: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        const B: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+        let open = |verdict, merge, ready: &str| {
+            PrLifecycle::Open(Box::new(OpenPr {
+                implementer: Some("agent:h/s/c-1".into()),
+                ready: Some(Ready {
+                    sha: ready.into(),
+                    worker: "agent:h/s/c-1".into(),
+                    profile: None,
+                    repo: None,
+                    lead: None,
+                    at: at(),
+                }),
+                verdict,
+                merge,
+                ..OpenPr::default()
+            }))
+        };
+        let changes = |sha: &str| VerdictState::Changes {
+            sha: sha.into(),
+            by: "agent:h/s/rv".into(),
+            at: at(),
+            at_head: Some(true),
+        };
+        let refused = |sha: &str, text: &str| MergeState::Answered {
+            id: "m".into(),
+            sha: sha.into(),
+            ok: false,
+            text: text.into(),
+            at: at(),
+        };
+        // A veto at an older sha than the READY names, or none: nothing is owed.
+        s.prs
+            .insert("o/r#2".into(), open(changes(B), MergeState::None, A));
+        assert!(changes_rings(&s, &[]).is_empty(), "a veto at another sha");
+        s.prs
+            .insert("o/r#2".into(), open(changes(A), MergeState::None, A));
+        let got = changes_rings(&s, &[]);
+        let [ring] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            (
+                ring.to.as_str(),
+                ring.kind.as_str(),
+                ring.reference.as_str()
+            ),
+            ("agent:h/s/c-1", "CHANGES", "o/r#2")
+        );
+        assert!(
+            ring.text.contains(A) && ring.text.contains("agent:h/s/rv"),
+            "{}",
+            ring.text
+        );
+        // Spooled, it is not built again.
+        assert!(changes_rings(&s, &got).is_empty());
+        // The gate's refusal names the failing step and the sha; a host that was down does not.
+        let gate = "log\nError: #2: REQUIRED CHECK FAILED: build-macos\n";
+        s.prs.insert(
+            "o/r#2".into(),
+            open(VerdictState::None, refused(A, gate), A),
+        );
+        let got = changes_rings(&s, &[]);
+        let [ring] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert!(
+            ring.text.contains(A) && ring.text.contains("REQUIRED CHECK FAILED: build-macos"),
+            "{}",
+            ring.text
+        );
+        s.prs.insert(
+            "o/r#2".into(),
+            open(
+                VerdictState::None,
+                refused(A, "no merge.result: host down"),
+                A,
+            ),
+        );
+        assert!(changes_rings(&s, &[]).is_empty());
+        // A veto's tell in the mail does not stand in for the gate's.
+        s.prs
+            .insert("o/r#2".into(), open(changes(A), refused(A, gate), A));
+        assert_eq!(changes_rings(&s, &[]).len(), 2);
+    }
+
     #[test]
     fn a_change_wakes_only_once_it_has_held_its_dwell() {
         let t0 = 1_000_000u64;

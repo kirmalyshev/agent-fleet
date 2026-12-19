@@ -835,6 +835,14 @@ after it ended, so an agent that stays idle at a head without a READY is told ag
 a day. The tick writes them after its `pr.state` events, and none on `--dry-run` or when the hub
 is unreachable; an unwritten one is owed again by the next tick.
 
+The same tick tells an open PR's implementer straight from the host (#454), kind `CHANGES`, ref
+`<repo>#<pr>`: `review CHANGES at <sha> by <reviewer>: ...` for a kept `changes` verdict, and
+`merge gate refused at <sha>: <last line of the gate's output>; fix, send READY` for a
+`merge.result` with `ok` false whose last line names `MERGE GATE FAILED`, `REQUIRED CHECK
+FAILED` or `CONFLICTS`. Each needs the sha to be the one the implementer's newest READY names, and
+is sent once per kind and sha (a same-kind tell naming the sha in the implementer's mail or this
+host's spool stops it). It needs no `gh`. The root coordinator is never told.
+
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
 last three stay in the state for 24 h.
