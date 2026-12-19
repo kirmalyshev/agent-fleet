@@ -2269,12 +2269,11 @@ pub(crate) fn agy_log_path(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join("agy").join(format!("{file}.log"))
 }
 
-/// Runs until one of its loops stops. They are meant to run forever, so any stop (a panic, a
-/// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
-/// looks healthy and no longer syncs or delivers.
-pub async fn run(cfg: Config, client: Client) -> Result<()> {
-    // Every hook this host spawns (ready, retire, the merge gate) inherits this PATH, so one place
-    // covers them all (#353). Runs before any task is spawned below.
+/// Sets this process's PATH to the login shell's dirs, then its own, then the system dirs. Every
+/// hook the host spawns (ready, retire, the merge gate) and every `gh` the hub runs inherits it,
+/// so one place covers them all (#353, #634). Call it once at the top of `run`/`serve`, before any
+/// task is spawned.
+pub(crate) async fn init_path() {
     let mut path = std::env::var_os("PATH").unwrap_or_default();
     // The login shell's dirs go first: a system node must not shadow the user's (#142).
     if let Some(shell) = std::env::var_os("SHELL")
@@ -2283,9 +2282,16 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         path = with_missing_dirs(&login, &path);
     }
     let path = path_with_system_dirs(&path);
-    // SAFETY: called once at the top of the host run, before the sync, scan and spawn tasks start,
-    // so no other thread reads or writes the environment concurrently.
+    // SAFETY: called once at the top of the process, before the tasks that read the environment
+    // start, so no other thread reads or writes it concurrently.
     unsafe { std::env::set_var("PATH", path) };
+}
+
+/// Runs until one of its loops stops. They are meant to run forever, so any stop (a panic, a
+/// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
+/// looks healthy and no longer syncs or delivers.
+pub async fn run(cfg: Config, client: Client) -> Result<()> {
+    init_path().await;
     let replica = Store::open(&cfg.replica)?;
     eprintln!(
         "agent-fleet host: host={} session={} {} replica={} ({} events)",
