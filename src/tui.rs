@@ -1036,12 +1036,15 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
                 Ok(x) => x,
                 Err(e) => return format!("kill skipped: no proof state: {e:#}"),
             };
-            let live = crate::scan::Procs::read();
+            // The scan's own table: cwds come from lsof on macOS, where /proc does not exist.
+            let Some(live) = crate::scan::table_wait().await else {
+                return "kill skipped: process table unreadable".into();
+            };
             let now = Utc::now();
             let mut out = Vec::new();
             for pid in pids {
                 // A pid may have been reused since the scan. Kill only a process whose own
-                // directory is deleted, inside `dir`, which is itself gone; never herdr or a
+                // directory is inside `dir`, which is itself gone; never herdr or a
                 // pane's shell. When the same `<host>:<pid>` has an explicit proof record,
                 // that state machine is the permission even though this group record is the
                 // legacy cwd-backed proof; a live keep's cover vetoes either proof.
@@ -1049,23 +1052,17 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
                 let proof_permits =
                     crate::doctor::legacy_proof_permits(&state, &host, pid, started, now);
                 let keep_covered = crate::scan::keep_covers(&state, &live, &host, pid, now);
-                let link = std::fs::read_link(format!("/proc/{pid}/cwd"))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let comm =
-                    |p: u32| std::fs::read_to_string(format!("/proc/{p}/comm")).unwrap_or_default();
-                let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|s| crate::scan::parse_stat(&s))
-                    .map_or(0, |(ppid, ..)| ppid);
-                let terminal = comm(pid).trim() == "herdr" || comm(ppid).trim() == "herdr";
+                let cwd = live.0.get(&pid).and_then(|p| p.cwd.as_deref());
+                let comm = |p: u32| live.0.get(&p).map_or("", |p| p.name.as_str());
+                let ppid = live.0.get(&pid).map_or(0, |p| p.ppid);
+                let terminal = comm(pid) == "herdr" || comm(ppid) == "herdr";
+                // `dir` gone and the cwd inside it is the proof; the " (deleted)" marker is
+                // Linux-only, so it is not required.
                 let here = proof_permits
                     && !keep_covered
                     && !terminal
                     && !Path::new(&dir).exists()
-                    && link
-                        .strip_suffix(" (deleted)")
-                        .is_some_and(|c| c == dir || c.starts_with(&format!("{dir}/")));
+                    && cwd.is_some_and(|c| c == dir || c.starts_with(&format!("{dir}/")));
                 if !here {
                     out.push(format!("{pid} skipped (no longer there)"));
                     continue;
