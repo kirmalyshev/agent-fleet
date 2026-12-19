@@ -46,6 +46,9 @@ struct ReviewConfig {
     /// Other repositories' configs by slug, read for the worker's repository when it is not the
     /// PR's: the profiles `review::want` resolves from there (#623).
     others: BTreeMap<String, BTreeMap<String, ReviewProfile>>,
+    /// Other repositories whose fleet.toml could not be fetched or parsed, with why: the review
+    /// they owe is unknown, so the gate refuses it as misplaced instead of finding none due.
+    unreadable: BTreeMap<String, String>,
 }
 
 impl ReviewConfig {
@@ -349,12 +352,17 @@ async fn pr_view(a: &Ask<'_>) -> Result<Pr> {
     Ok(pr)
 }
 
-/// fleet.toml on the PR's base branch; `None` only when GitHub says it is not there.
+/// fleet.toml on `base` (the default branch when `base` is empty); `None` only when GitHub says
+/// it is not there.
 async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<String>> {
-    let path = format!(
-        "repos/{repo}/contents/.agent-fleet/fleet.toml?ref={}",
-        enc(base)
-    );
+    let path = if base.is_empty() {
+        format!("repos/{repo}/contents/.agent-fleet/fleet.toml")
+    } else {
+        format!(
+            "repos/{repo}/contents/.agent-fleet/fleet.toml?ref={}",
+            enc(base)
+        )
+    };
     match gh(
         gh_bin,
         &[
@@ -699,6 +707,12 @@ fn review_due(
                 crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
             })?;
             let wr = worker_repo_of(state, repo, ready);
+            if let Some(why) = cfg.unreadable.get(&wr) {
+                return Some(ReviewDue::Misplaced {
+                    sha: ready.sha.clone(),
+                    why: format!("{wr}'s .agent-fleet/fleet.toml cannot be read: {why}"),
+                });
+            }
             let reviewer_profile = cfg.of(repo, &wr)?.get(profile)?.review.first()?;
             Some(reviewer_candidate(
                 state,
@@ -1621,10 +1635,25 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         && let Some(ready) = &open.ready
         && let Some(wr) = a.hub.map(|s| worker_repo_of(s, a.repo, ready))
         && !wr.eq_ignore_ascii_case(a.repo)
-        && let Ok(Some(src)) = fleet_toml(a.gh, &wr, "HEAD").await
-        && let Ok(other) = review_config_of(&src)
     {
-        cfg.review.others.insert(wr, other.profiles);
+        match fleet_toml(a.gh, &wr, "").await {
+            Ok(Some(src)) => match review_config_of(&src) {
+                Ok(other) => {
+                    cfg.review.others.insert(wr, other.profiles);
+                }
+                Err(e) => {
+                    cfg.review.unreadable.insert(wr, format!("{e:#}"));
+                }
+            },
+            // No file: the worker's repository has no routing of its own, as before.
+            Ok(None) => {
+                let own = cfg.review.profiles.clone();
+                cfg.review.others.insert(wr, own);
+            }
+            Err(e) => {
+                cfg.review.unreadable.insert(wr, format!("{e:#}"));
+            }
+        }
     }
     let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
@@ -1891,7 +1920,8 @@ case "$*" in
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml?ref="*)
     [ -f $d/config_err ] && {{ cat $d/config_err >&2; exit 1; }}
     [ -f $d/fleet.toml ] && cat $d/fleet.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
-  "api -H Accept: application/vnd.github.raw+json repos/o/super/contents/.agent-fleet/fleet.toml?ref="*)
+  "api -H Accept: application/vnd.github.raw+json repos/o/super/contents/.agent-fleet/fleet.toml")
+    [ -f $d/super_err ] && {{ cat $d/super_err >&2; exit 1; }}
     [ -f $d/super.toml ] && cat $d/super.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
   "api --paginate repos/o/r/issues/7/comments"*) cat $d/comment ;;
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
@@ -2747,6 +2777,48 @@ esac
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #623: the worker repository's fleet.toml decides the review that is due. One that cannot
+    /// be fetched or parsed refuses the merge as misplaced instead of finding no review due; none
+    /// at all leaves the PR repository's profiles, as before.
+    #[tokio::test]
+    async fn a_worker_repository_whose_fleet_toml_is_unreadable_refuses_and_a_missing_one_falls_back()
+     {
+        const PR_CFG: &str = "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n";
+        for (file, name, due) in [
+            ("super.toml", "not [ valid toml", false),
+            ("super_err", "gh: HTTP 500", false),
+            ("", "", true),
+        ] {
+            let (f, mut state) = worker_ready_state(PR_CFG);
+            for sp in state.spawns.values_mut() {
+                if sp.request.name == "dv-7" {
+                    sp.request.repo = "o/super".into();
+                }
+            }
+            state
+                .hosts
+                .get_mut("h")
+                .unwrap()
+                .repos
+                .push("o/super".into());
+            if !file.is_empty() {
+                f.put(file, name);
+            }
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            let e = format!("{:#}", r.unwrap_err());
+            if due {
+                assert!(e.contains("is due from agent:h/s/s-rv7-01234567"), "{e}");
+            } else {
+                assert!(e.contains("cannot be placed"), "{file}: {e}");
+                assert!(
+                    e.contains("o/super's .agent-fleet/fleet.toml cannot be read"),
+                    "{e}"
+                );
+            }
+            assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        }
     }
 
     /// #617: the merge gate judges the same borrowed tree as the reviewer spawn: when the PR's
