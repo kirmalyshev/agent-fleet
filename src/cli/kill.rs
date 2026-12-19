@@ -41,6 +41,9 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             .and_then(|p| p.cwd.clone())
             .or_else(|| scan::cwd_of(pid))
     };
+    // The proof roots a descendant may sit under: the log is a claim (#547), the live table is
+    // the check that the process is still part of an orphan tree.
+    let proof_roots: std::collections::HashSet<u32> = orphans.keys().copied().collect();
     let still_orphaned = |pid: u32| {
         let started = live.0.get(&pid).and_then(|p| p.started);
         orphans.get(&pid).is_some_and(|proof| {
@@ -52,7 +55,11 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let permitted = state
                 .as_ref()
                 .is_none_or(|s| doctor::legacy_proof_permits(s, &host, pid, started, now));
-            !keep_covered && permitted && doctor::proof_attempt(proof, started) && here
+            !keep_covered
+                && permitted
+                && doctor::proof_attempt(proof, started)
+                && here
+                && scan::in_live_orphan_tree(&live, &proof_roots, pid)
         })
     };
     // A hung report is only a claim: any process that can read the host's token file can

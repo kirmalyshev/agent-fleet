@@ -317,6 +317,11 @@ fn read_source(path: &Path, uid: u32) -> Result<String> {
 /// root, and writes the system unit. It starts nothing.
 pub fn install(user: &str, token_file: &Path, hub: &str, host_args: &[String]) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if !cfg!(target_os = "linux") {
+        bail!(
+            "host-install is Linux only: there is no kernel keyring here (see docs/PROTOCOL.md, Who can post as a host)"
+        );
+    }
     if unsafe { libc::geteuid() } != 0 {
         bail!("host-install writes root-owned files: run it with sudo");
     }

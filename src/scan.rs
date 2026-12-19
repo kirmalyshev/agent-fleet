@@ -1245,6 +1245,22 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
         && parent.is_none_or(|x| x.zombie)
 }
 
+/// Whether the live table still shows `pid` as part of an orphan tree: it is reparented itself,
+/// or it runs under a reparented process that is itself a proof root in `roots` (#547). Every
+/// proof kind `kill` accepts starts from a reparented process, so a proof a same-uid agent
+/// forged for a process that is attached to a shell or a pane fails here.
+pub fn in_live_orphan_tree(procs: &Procs, roots: &HashSet<u32>, pid: u32) -> bool {
+    reparented(procs, pid)
+        || procs.under_any(
+            pid,
+            &roots
+                .iter()
+                .copied()
+                .filter(|&r| reparented(procs, r))
+                .collect(),
+        )
+}
+
 /// The floor for the worktree proofs, as `STRAY_LEADER_MIN`'s: long enough that a process
 /// mid-`exec`, its leader gone for a breath, is not caught in the gap.
 pub const ORPHAN_MIN: chrono::Duration = STRAY_LEADER_MIN;
@@ -2572,6 +2588,26 @@ pub(crate) mod tests {
                 "tmux: server",
                 "zsh"
             ]
+        );
+    }
+
+    #[test]
+    fn a_proof_holds_only_for_a_process_still_in_a_live_orphan_tree() {
+        // 20 hangs off init; 21 runs under it; 30 is a person's program under a pane shell
+        // that sits under a (reparented) herdr server, which is no proof root.
+        let t = Procs(HashMap::from([
+            (20, proc(1, 0, "/w", false)),
+            (21, proc(20, 0, "/w", false)),
+            (10, proc(1, 0, "/w", false)),
+            (11, proc(10, 0, "/w", false)),
+            (30, proc(11, 0, "/w", false)),
+        ]));
+        let roots = HashSet::from([20, 21, 30]);
+        assert!(in_live_orphan_tree(&t, &roots, 20), "itself reparented");
+        assert!(in_live_orphan_tree(&t, &roots, 21), "under a proof root");
+        assert!(
+            !in_live_orphan_tree(&t, &roots, 30),
+            "attached to a live parent, its reparented ancestor proves nothing"
         );
     }
 
