@@ -2403,6 +2403,7 @@ mod tests {
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
             }))
@@ -2565,6 +2566,7 @@ mod tests {
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
             }))

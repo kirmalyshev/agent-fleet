@@ -330,6 +330,8 @@ pub enum Known {
     ProcessUnkept(ProcessUnkept),
     #[serde(rename = "proc.detached")]
     ProcessDetached(ProcessDetached),
+    #[serde(rename = "proc.killed")]
+    ProcessKilled(ProcessKilled),
     #[serde(rename = "proc.hog")]
     ProcessHog(ProcessHog),
     #[serde(rename = "proc.hung")]
@@ -1155,6 +1157,10 @@ pub struct BlockerRaised {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblocks_when: Option<String>,
+    /// When the hold ends, as an instant (#183). Readers only for now: no writer sets it until
+    /// the hub and every host read it, so an older binary never meets the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at: Option<DateTime<Utc>>,
     /// A process on the raiser's host the block waits on (a lock holder). That host resolves
     /// the blocker once the pid is gone or no longer started at `started`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1463,6 +1469,25 @@ pub struct ProcessDetached {
     /// until every host runs this; no writer sets it yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub confirmed: bool,
+}
+
+/// The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids
+/// and every descendant the process table showed just before the signal. A leftover of that
+/// tree that reparented to init is still the actor's own. Readers only until the hub and every
+/// host run this; no writer sends it yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessKilled {
+    pub host: String,
+    pub pids: Vec<KilledPid>,
+}
+
+/// One process of a killed tree: `started` pins it against pid reuse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KilledPid {
+    pub pid: u32,
+    pub started: DateTime<Utc>,
 }
 
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
@@ -2116,6 +2141,7 @@ impl Known {
             Self::ProcessKept(_) => "proc.kept",
             Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
+            Self::ProcessKilled(_) => "proc.killed",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
             Self::AgentStuck(_) => "agent.stuck",
@@ -2175,6 +2201,7 @@ impl Known {
             Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
+            | Self::ProcessKilled(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
             | Self::RotateStarted(_) => &[Agent],
@@ -2623,6 +2650,20 @@ mod tests {
             serde_json::to_value(&legacy).unwrap(),
             serde_json::json!({"host": "h", "outcome": {"status": "failed", "error": ""}})
         );
+    }
+
+    #[test]
+    fn a_blocker_reads_the_old_shape_and_wake_at_stays_absent_when_unset() {
+        let old: BlockerRaised =
+            serde_json::from_value(serde_json::json!({"what": "w", "unblocks_when": "19:00"}))
+                .unwrap();
+        assert!(old.wake_at.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("wake_at"));
+        let new: BlockerRaised = serde_json::from_value(
+            serde_json::json!({"what": "w", "wake_at": "2025-01-01T19:00:00Z"}),
+        )
+        .unwrap();
+        assert!(new.wake_at.is_some());
     }
 
     #[test]
