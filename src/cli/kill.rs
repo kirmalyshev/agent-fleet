@@ -321,7 +321,15 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             pids.len()
         );
     }
-    let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
+    let mut failed: std::collections::BTreeMap<u32, String> = Default::default();
+    let mut signal = |pid: u32, sig| {
+        if let Some(err) = send(pid, sig) {
+            failed.insert(pid, err);
+            false
+        } else {
+            true
+        }
+    };
     for &pid in pids {
         signal(pid, libc::SIGTERM);
     }
@@ -334,12 +342,18 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let running = scan::Procs::read();
     let mut killed = std::collections::HashSet::new();
     for &pid in &left {
-        if same_attempt(&running, pid) {
-            signal(pid, libc::SIGKILL);
+        if same_attempt(&running, pid) && signal(pid, libc::SIGKILL) {
             killed.insert(pid);
         }
     }
     for &pid in pids {
+        if let Some(err) = failed.get(&pid) {
+            eprintln!(
+                "agent-fleet kill: {pid} ({}): {err}",
+                t.get(&pid).map_or("?", |p| &p.name)
+            );
+            continue;
+        }
         let how = if killed.contains(&pid) {
             format!("KILL after {grace}s")
         } else {
@@ -363,5 +377,33 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             t.get(&pid).map_or("?", |p| &p.name)
         );
     }
+    if !failed.is_empty() {
+        bail!("{} of {} pids not signalled", failed.len(), pids.len());
+    }
     Ok(())
+}
+
+/// `kill(2)` with its result checked. ESRCH is not a failure: the process is already gone.
+fn send(pid: u32, sig: i32) -> Option<String> {
+    // SAFETY: kill only sends a signal.
+    if unsafe { libc::kill(pid as i32, sig) } == 0 {
+        return None;
+    }
+    let err = std::io::Error::last_os_error();
+    (err.raw_os_error() != Some(libc::ESRCH)).then(|| format!("signal {sig} failed: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_reports_a_failed_signal_but_not_a_gone_process() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert_eq!(send(pid, libc::SIGTERM), None, "ESRCH: already gone");
+        assert!(send(std::process::id(), 9999).unwrap().contains("failed"));
+        assert_eq!(send(std::process::id(), 0), None);
+    }
 }
