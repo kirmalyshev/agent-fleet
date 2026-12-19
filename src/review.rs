@@ -484,6 +484,106 @@ pub fn due(
     out
 }
 
+/// A new sha handed to the reviewer that already reviewed the PR (#454): the tell that gives it
+/// the delta, and the event that moves the lifecycle.
+pub(crate) struct Handoff {
+    pub tell: crate::event::MsgSent,
+    pub event: crate::event::ReviewHandoff,
+}
+
+/// The handoffs this host owes: a PR whose review is `Due` at a new sha, whose worker is this
+/// host's, and whose last reviewer is still up here (working, idle or done; no retire asked, not
+/// blocked or unreadable), and whose earlier spawn is still on record. Anything else is the
+/// ordinary cold spawn of `due`. The reviewer is told the old and new sha so it reviews the
+/// delta; the old sha is the one it last reviewed, else the one it was spawned for.
+pub(crate) fn handoffs(s: &State, host: &str, session: &str) -> Vec<Handoff> {
+    use crate::event::AgentState;
+    use crate::pr_lifecycle::{PrLifecycle, ReviewState, same_sha, short_sha};
+    let mut out = Vec::new();
+    for (key, lifecycle) in &s.prs {
+        let PrLifecycle::Open(open) = lifecycle else {
+            continue;
+        };
+        let (ReviewState::Due { sha, worker, .. }, Some(reviewer)) =
+            (&open.review, &open.last_reviewer)
+        else {
+            continue;
+        };
+        if !open
+            .ready
+            .as_ref()
+            .is_some_and(|r| r.worker == *worker && same_sha(&r.sha, sha))
+            || agent_place(worker) != Some((host, session))
+            || !crate::pr_lifecycle::independent_reviewer(open, reviewer, worker)
+        {
+            continue;
+        }
+        let Some((slug, pr)) = pr_of(key, "") else {
+            continue;
+        };
+        let up = s.agents.get(reviewer).is_some_and(|a| {
+            a.host == host
+                && matches!(
+                    a.state,
+                    AgentState::Idle | AgentState::Working | AgentState::Done
+                )
+        });
+        let retiring = s
+            .retires
+            .values()
+            .any(|r| r.request.agent == *reviewer && r.open());
+        // The spawn that made the reviewer for this PR, while its record lasts.
+        let Some((spawn, sp, spawned_at)) = s.spawns.iter().find_map(|(id, sp)| {
+            let (_, slug2, pr2, at) = made_parts(&sp.request.why).filter(|_| made(sp))?;
+            (sp.request.agent == *reviewer
+                && slug2.eq_ignore_ascii_case(&slug)
+                && pr2 == pr
+                && sp.result().is_some_and(|r| r.ok))
+            .then(|| (id.clone(), sp, at))
+        }) else {
+            continue;
+        };
+        if !up || retiring {
+            continue;
+        }
+        let old = open
+            .recorded_reviews
+            .iter()
+            .rev()
+            .find(|r| r.by == *reviewer)
+            .map_or(spawned_at, |r| r.sha.clone());
+        if same_sha(&old, sha) {
+            continue;
+        }
+        let text = format!(
+            "{slug}#{pr} moved from {} to {sha}: review only the delta (`git fetch origin`, then \
+             `git diff {old} {sha}`; the first review stands for the rest). Post ONE comment on the PR whose last \
+             line is exactly `REVIEW: {sha} <n findings>`, never a VERDICT, never push or merge, then \
+             `agent-fleet review-posted {slug}#{pr} {sha} <n>`.",
+            short_sha(&old)
+        );
+        out.push(Handoff {
+            tell: crate::event::MsgSent {
+                to: reviewer.clone(),
+                kind: crate::event::TellKind::Review.wire().into(),
+                reference: format!("{slug}#{pr}"),
+                text,
+                closes: Vec::new(),
+                group: None,
+            },
+            event: crate::event::ReviewHandoff {
+                repo: slug,
+                pr,
+                sha: sha.clone(),
+                reviewer: reviewer.clone(),
+                spawn,
+                task: task_of(sp),
+            },
+        });
+    }
+    out
+}
+
 /// Where a reviewer goes, and whether it borrows the author's worktree.
 pub(crate) struct Placement {
     pub host: String,
@@ -1226,6 +1326,50 @@ pub async fn serve(
         }
     }
     let now = Utc::now();
+    // The reviewer of the last attempt, still up, gets the new sha as a delta (#454): its tell
+    // first, then the event that moves the lifecycle, so a lost event only repeats the tell. A
+    // PR it is not owed for falls through to the cold spawn below.
+    let handed = handoffs(state, &host.cfg.host, &host.cfg.session);
+    // The state is this tick's snapshot: `due` below still sees these PRs `Due`, and a cold
+    // spawn beside the handoff would review the sha twice.
+    let handed_prs: HashSet<(String, u64)> = handed
+        .iter()
+        .map(|h| (h.event.repo.to_ascii_lowercase(), h.event.pr))
+        .collect();
+    for h in handed {
+        let (what, project) = (
+            format!("{}#{} to {}", h.event.repo, h.event.pr, h.event.reviewer),
+            task_project(&h.event.repo).to_string(),
+        );
+        if !still_open(
+            &(h.event.repo.clone(), h.event.pr),
+            open_checks,
+            warned,
+            now,
+            || pr_open(&h.event.repo, h.event.pr),
+        )
+        .await
+        {
+            continue;
+        }
+        if host.publish(host.presence(Known::MsgSent(h.tell))).await
+            && host
+                .publish(crate::event::Envelope::new(
+                    host.actor(),
+                    project,
+                    Known::ReviewHandoff(h.event),
+                ))
+                .await
+        {
+            eprintln!(
+                "agent-fleet host: review: {what}: the delta handed to the standing reviewer"
+            );
+        } else {
+            eprintln!(
+                "agent-fleet host: review: {what}: handoff not written; asked again next tick"
+            );
+        }
+    }
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
         // A skip already said once says nothing new: no GitHub call for it.
         if let Err(e) = &w
@@ -1238,6 +1382,12 @@ pub async fn serve(
             Ok(w) => Some((w.repo.clone(), w.pr)),
             Err(e) => e.pr.clone(),
         };
+        if key
+            .as_ref()
+            .is_some_and(|(r, n)| handed_prs.contains(&(r.to_ascii_lowercase(), *n)))
+        {
+            continue;
+        }
         if let Some(key) = key
             && !still_open(&key, open_checks, warned, now, || pr_open(&key.0, key.1)).await
         {
@@ -1599,6 +1749,113 @@ mod tests {
             .into_iter()
             .map(|w| w.unwrap())
             .collect()
+    }
+
+    /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
+    /// reviewer that is gone, blocked, retiring, elsewhere or whose spawn record is pruned
+    /// leaves the cold spawn of `due` as it was.
+    #[test]
+    fn a_standing_reviewer_that_is_up_gets_the_delta_and_any_other_case_spawns_cold() {
+        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let r = repos(TOML, None);
+        let w = oks(&s, &r).remove(0);
+        let reviewer = w.request.agent.clone();
+        let host_actor = |body| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                body,
+            )
+        };
+        let req = host_actor(Known::SpawnRequested(Box::new(w.request.clone())));
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        s.apply(
+            &host_actor(Known::SpawnResult(crate::event::SpawnResult {
+                agent: reviewer.clone(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }))
+            .re(&spawn_id)
+            .into_event(),
+        );
+        let up = |state| {
+            Known::AgentUp(AgentUp {
+                agent: reviewer.clone(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state,
+                pane: Some("w:1".into()),
+            })
+        };
+        apply(&mut s, ActorKind::Host, "host:h", up(AgentState::Idle));
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            &reviewer,
+            Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 12,
+                sha: SHA.into(),
+                findings: 1,
+            }),
+        );
+        tell(&mut s, "READY", "o/r#12", NEW);
+        let got = handoffs(&s, "h", "s");
+        let [h] = got.as_slice() else {
+            panic!("{}", got.len())
+        };
+        assert_eq!(
+            (h.tell.to.as_str(), h.tell.kind.as_str()),
+            (reviewer.as_str(), "REVIEW")
+        );
+        assert!(
+            h.tell.text.contains(&SHA[..8]) && h.tell.text.contains(NEW),
+            "the delta names old and new: {}",
+            h.tell.text
+        );
+        assert_eq!(
+            (h.event.sha.as_str(), h.event.spawn.as_str()),
+            (NEW, spawn_id.as_str())
+        );
+        // Another host's tick owes it nothing.
+        assert!(handoffs(&s, "other", "s").is_empty());
+        // Not up (a prompt waiting), or retiring, or its spawn record gone: the cold spawn stays.
+        let mut blocked = s.clone();
+        apply(
+            &mut blocked,
+            ActorKind::Host,
+            "host:h",
+            up(AgentState::Blocked),
+        );
+        let mut pruned = s.clone();
+        pruned.spawns.remove(&spawn_id);
+        let mut gone = s.clone();
+        gone.agents.remove(&reviewer);
+        // The table refuses a handoff to an implementer's predecessor: none is written, or the
+        // PR would stay Due, resend every tick and never get its cold spawn.
+        let mut predecessor = s.clone();
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = predecessor.prs.get_mut("o/r#12")
+        else {
+            panic!("open")
+        };
+        open.implementer_predecessors.push(reviewer.clone());
+        for (why, st) in [
+            ("blocked", &blocked),
+            ("pruned", &pruned),
+            ("gone", &gone),
+            ("predecessor", &predecessor),
+        ] {
+            assert!(handoffs(st, "h", "s").is_empty(), "{why}");
+            assert_eq!(oks(st, &r).len(), 1, "{why}: the cold spawn is still due");
+        }
     }
 
     #[test]
