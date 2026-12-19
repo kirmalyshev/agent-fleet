@@ -325,7 +325,6 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     };
     let ask = merge::Ask {
         gh: &gh,
-        host: &host,
         repo: &repo,
         pr,
         sha,

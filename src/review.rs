@@ -493,7 +493,7 @@ pub(crate) struct Placement {
 
 /// The host and tree a reviewer of `prof` gets. The reviewer borrows the author's tree on the
 /// author's host (#569) only when that tree can hold the PR: the same repository, and no host
-/// pin; a submodule checkout inside it is never borrowed (#756). A pin elsewhere, or a PR of another repository without such a checkout, instead
+/// pin; a submodule checkout inside it is never borrowed (#756). A pin elsewhere, or a PR of another repository, instead
 /// gives the reviewer its own fresh worktree on the pinned or author's host (#616). Claude Code
 /// asks "Is this a project you trust?" in a checkout it was never told to trust, and the fleet
 /// never answers (#487): a claude reviewer goes only where the target host's last `host.health`
@@ -774,17 +774,15 @@ pub struct Route {
 /// profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository,
 /// fetching the PR there. `loaded(slug)` is that repository's slug as spelled by the writer's
 /// checkout, with the review profile its config defines; none when it is not connected or its
-/// config did not load. Slugs compare as GitHub's do. `borrowed`: true when the worker's tree
-/// is reused, so no fresh tree is needed. None: the worker's repository has no
+/// config did not load. Slugs compare as GitHub's do. None: the worker's repository has no
 /// such profile.
 pub fn route<'a>(
     s: &State,
     (worker_host, worker_repo): (&str, &str),
     pr_repo: &str,
-    borrowed: bool,
     loaded: impl Fn(&str) -> Option<(&'a str, RouteProfile)>,
 ) -> Option<Route> {
-    let at = if borrowed { None } else { loaded(pr_repo) };
+    let at = loaded(pr_repo);
     let worker = || loaded(worker_repo);
     let (mut repo, mut prof) = match at {
         Some((k, p)) => (k.to_string(), p),
@@ -837,7 +835,7 @@ fn want(
     let Route {
         repo: spawn_repo,
         profile: prof,
-    } = route(s, (&w.host, &w.repo), slug, false, |k| {
+    } = route(s, (&w.host, &w.repo), slug, |k| {
         repos
             .iter()
             .find(|(r, _)| r.eq_ignore_ascii_case(k))

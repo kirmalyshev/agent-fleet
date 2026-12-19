@@ -94,7 +94,6 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
     let none = || bail!("no checkout");
     let ask = Ask {
         gh: &gh,
-        host: &host.cfg.host,
         repo: &r.repo,
         pr: r.pr,
         sha: &r.sha,
@@ -211,7 +210,6 @@ pub fn serve(
             let none = || bail!("no checkout");
             let ask = Ask {
                 gh: &gh,
-                host: &host.cfg.host,
                 repo: &r.repo,
                 pr: r.pr,
                 sha: &r.sha,
@@ -292,7 +290,6 @@ pub fn serve(
             };
             let ask = Ask {
                 gh: &gh,
-                host: &host.cfg.host,
                 repo: &r.repo,
                 pr: r.pr,
                 sha: &r.sha,
