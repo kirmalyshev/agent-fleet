@@ -26,6 +26,10 @@ pub enum Phase {
     Closed {
         outcome: RetireOutcome,
         text: String,
+        /// The life the request was asked of: an `expired` one is later replaced by a removal,
+        /// which spares only a life other than this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        life: Option<String>,
         /// The answer was about a life since replaced: it retired nobody who is there now.
         #[serde(default)]
         superseded: bool,
@@ -141,9 +145,10 @@ impl Retire {
             // A removal may still replace `expired`; it was not about this life.
             Phase::Closed {
                 outcome: RetireOutcome::Expired,
+                life: asked,
                 superseded,
                 ..
-            } => *superseded = true,
+            } => *superseded |= asked.as_deref() != Some(life),
             Phase::Closed { .. } => {}
         }
     }
@@ -151,13 +156,14 @@ impl Retire {
     /// The only move: the host the request names answers it about its agent, once; a removal
     /// also replaces `expired`. False when refused; nothing changes then.
     pub fn answer(&mut self, actor: &str, r: &RetireResult, respawned: bool) -> bool {
-        let superseded = match self.phase {
-            Phase::Requested { superseded, .. } => superseded,
+        let (life, superseded) = match &self.phase {
+            Phase::Requested { life, superseded } => (life.clone(), *superseded),
             Phase::Closed {
                 outcome: RetireOutcome::Expired,
+                life,
                 superseded,
                 ..
-            } if r.outcome().removed() => superseded,
+            } if r.outcome().removed() => (life.clone(), *superseded),
             Phase::Closed { .. } => return false,
         };
         if actor != format!("host:{}", self.request.host) || r.agent != self.request.agent {
@@ -172,6 +178,7 @@ impl Retire {
                 r.outcome()
             },
             text: r.text.clone(),
+            life,
             superseded: superseded || respawned,
         };
         true
@@ -243,6 +250,11 @@ mod tests {
         r.began("up-2");
         assert!(r.answer("host:h", &ran, false));
         assert!(!r.removed());
+        // The same life seen again (a re-up) is not a newer one.
+        let mut r = asked().answered(Expired);
+        r.began("up-1");
+        assert!(r.answer("host:h", &ran, false));
+        assert!(r.removed());
     }
 
     #[test]

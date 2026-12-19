@@ -158,12 +158,14 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
 }
 
 /// Follows the hub until the request's `retire.result` arrives. A retire waits on locks (90 s)
-/// and the repository's hook, so the wait is longer than a spawn's poll interval suggests.
+/// and the repository's hook, so the wait is longer than a spawn's poll interval suggests. With
+/// the agent's own session gone, only another session's `expired` answers, at twice
+/// `REQUEST_MAX_AGE` (see `due`): the wait outlasts it by a minute.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<RetireResult> {
     let deadline = tokio::time::Instant::now()
-        + crate::spawn::REQUEST_MAX_AGE
+        + (crate::spawn::REQUEST_MAX_AGE * 2 + chrono::Duration::minutes(1))
             .to_std()
-            .unwrap_or(Duration::from_secs(900));
+            .unwrap_or(Duration::from_secs(1860));
     loop {
         match client.state().await {
             Ok(s) => {
@@ -181,7 +183,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<Ret
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "no retire.result for {id} within 15 min — the agent's host may be down (or too old an agent-fleet to answer retire requests)"
+                "no retire.result for {id} within 31 min — the agent's host may be down, running no session that can answer, or too old an agent-fleet to answer retire requests"
             );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1588,6 +1590,40 @@ mod tests {
             Some(RetireOutcome::Refused),
             "{closed:?}"
         );
+        assert!(calls.lock().unwrap().is_empty() && f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn serve_stops_when_the_request_was_answered_during_the_lock_wait() {
+        let f = fx();
+        configure(&f);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let id = wrote(&store, asked(None), 1);
+        let held = locks(&f.co, &f.wt, WAIT).await.unwrap();
+        let mut served = Served::load(f.co.parent().unwrap());
+        // Nothing newer happened to the agent: only `void`'s answered check can stop the run,
+        // `stale` alone would let it close the pane.
+        tokio::join!(serve(&host, &mut served), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let other = crate::event::Known::RetireResult(RetireResult::new(
+                "agent:h/s/t-1".into(),
+                RetireOutcome::Expired,
+                "elsewhere".into(),
+            ));
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let e = Envelope::new(actor, "p", other).re(&id).into_event();
+            store.append(&e).unwrap();
+            drop(held);
+        });
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&id].closed();
+        assert_eq!(closed.map(|c| c.1), Some("elsewhere"), "{closed:?}");
         assert!(calls.lock().unwrap().is_empty() && f.wt.exists());
     }
 

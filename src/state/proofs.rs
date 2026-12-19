@@ -640,19 +640,22 @@ mod tests {
         .into_event();
         let re = req.id.clone();
         s.apply(&req);
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::RetireResult(RetireResult {
-                    agent: "agent:h/s/a".into(),
-                    ok: true,
-                    outcome: None,
-                    text: "done".into(),
-                }),
-            )
-            .re(re)
-            .into_event(),
-        );
+        // another session's `expired` first; the retire that ran replaces it (#572)
+        for (outcome, ok) in [(Some(RetireOutcome::Expired), false), (None, true)] {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::RetireResult(RetireResult {
+                        agent: "agent:h/s/a".into(),
+                        ok,
+                        outcome,
+                        text: "done".into(),
+                    }),
+                )
+                .re(re.clone())
+                .into_event(),
+            );
+        }
         let mut left: Vec<String> = s.kepts().map(|k| format!("{}:{}", k.host, k.pid)).collect();
         left.sort();
         assert_eq!(
