@@ -2020,9 +2020,10 @@ checkout is shared with the deployed binary and every in-place agent, so the ref
 at a worktree (`git worktree add`) or `gh pr diff`. It guards against a slip, not against an
 agent set on evading it, and passes what it cannot cheaply aim: a `cd`/`pushd`/`popd` to a
 `~`, `$VAR`, `-` or missing target or none, `git -C` with `~`, `$VAR` or a directory that does
-not exist yet, and a repo the command redirects with `--git-dir` or a
-`GIT_DIR`/`GIT_WORK_TREE` assignment (`--work-tree` names only where files land, so the
-pane's own repo stays guarded). The HEAD movers it does not match pass too: `pull --rebase`,
+not exist yet (`git -C sub …`, or `mkdir sub && cd sub && …`, where `sub` is made by the same
+command), and a repo the command redirects with `--git-dir` or a `GIT_DIR` assignment
+(`--work-tree` and `GIT_WORK_TREE` name only where files land, so the pane's own repo stays
+guarded). The HEAD movers it does not match pass too: `pull --rebase`,
 `merge`, `cherry-pick`, `branch -f`, `update-ref`.
 
 ```json

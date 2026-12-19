@@ -182,7 +182,14 @@ fn scan_cmds_full<T>(
         let mut w: &[String] = &words;
         let mut assigns: Vec<String> = Vec::new();
         loop {
-            match w.first().map(|s| base(s)) {
+            // `base` would cut `GIT_DIR=/r/.git` at its last `/`, so test the raw word.
+            match w.first().map(|s| {
+                if is_assignment(s) {
+                    s.as_str()
+                } else {
+                    base(s)
+                }
+            }) {
                 Some(f) if is_assignment(f) => {
                     assigns.push(w[0].clone());
                     w = &w[1..];
@@ -382,7 +389,7 @@ fn literal(d: &str) -> bool {
 /// `git switch`, `gh pr checkout`, `git reset <ref>` or `git rebase` (its recovery flags
 /// pass) — wherever `scan_cmds` finds it. One sent to another machine (`ssh <host> …`) moves
 /// no local checkout. A `cd`/`pushd` to a literal dir retargets what follows it; a move whose
-/// repository is redirected (`GIT_DIR`/`GIT_WORK_TREE` on the command) or whose target is not
+/// repository is redirected (`GIT_DIR` on the command) or whose target is not
 /// knowable (`cd`, `cd -`, a `~` or `$` form, `popd`) passes.
 pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
     let found = std::cell::RefCell::new(Vec::new());
@@ -402,9 +409,7 @@ pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
                 }
                 "cd" | "pushd" | "popd" => *lost.borrow_mut() = true,
                 _ => {
-                    let redirected = assigns
-                        .iter()
-                        .any(|a| a.starts_with("GIT_DIR=") || a.starts_with("GIT_WORK_TREE="));
+                    let redirected = assigns.iter().any(|a| a.starts_with("GIT_DIR="));
                     if let Some(mut mv) = head_move(w)
                         && !*lost.borrow()
                         && !redirected
@@ -421,8 +426,9 @@ pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
 }
 
 /// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone —
-/// including one whose repository the argv redirects (`--git-dir`, a `GIT_DIR`/`GIT_WORK_TREE`
-/// assignment the parser stripped): where it aims is not cheaply knowable, so it passes.
+/// including one whose repository the argv redirects with `--git-dir`: where it aims is not
+/// cheaply knowable, so it passes. (A `GIT_DIR` assignment is checked in `checkout_moves`;
+/// `--work-tree` and `GIT_WORK_TREE` name only where files land, so they stay guarded.)
 /// git's own options sit before the subcommand; `-C` names where it runs.
 fn head_move(w: &[String]) -> Option<CheckoutMove> {
     match base(&w[0]) {
@@ -1180,6 +1186,10 @@ mod tests {
             "sh -c 'git switch x'",
             "cd src && git checkout x",
             "git -C src checkout x",
+            "GIT_WORK_TREE=/r git checkout x",
+            "git --work-tree=/r checkout x",
+            "git --work-tree /r checkout x",
+            "git checkout --conflict merge x",
         ] {
             assert!(
                 call(cmd, &main).is_some(),
@@ -1227,7 +1237,6 @@ mod tests {
             "git -C ~/r checkout x",
             "git -C $R checkout x",
             "GIT_DIR=/r/.git git checkout x",
-            "GIT_WORK_TREE=/r git checkout x",
             "env GIT_DIR=/r/.git git checkout x",
             "cd $R && git checkout x",
             "cd - && git checkout x",
