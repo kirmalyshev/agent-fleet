@@ -2521,6 +2521,35 @@ impl Rejects {
     }
 }
 
+/// How long a host stays silent before another host answers its unstarted requests failed
+/// (#109). Well past `HOST_DOWN_AFTER`: a host under heavy load reports late, and an answer
+/// for one that is only slow would leave its late ok to correct a failure the requester
+/// already acted on.
+const STAND_IN_AFTER: chrono::Duration = chrono::Duration::minutes(10);
+
+/// The unanswered, unstarted requests for another host that has sent no `host.health` since
+/// before the request and for `STAND_IN_AFTER`, with the error to answer them: the fold takes
+/// that failed answer from this host (`State::answered_for_silent_host`).
+fn silent_host_requests(state: &State, me: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
+    state
+        .spawns
+        .iter()
+        .filter(|(_, sp)| sp.result().is_none() && sp.start().is_none())
+        .filter(|(_, sp)| sp.request.host != me)
+        .filter_map(|(id, sp)| {
+            let h = state.hosts.get(&sp.request.host)?;
+            (h.ts < sp.since && now - h.ts > STAND_IN_AFTER).then(|| {
+                let err = format!(
+                    "host {} is down (last seen {} ago): nothing answered the request",
+                    sp.request.host,
+                    crate::ui::ago(now, h.ts)
+                );
+                (id.clone(), err)
+            })
+        })
+        .collect()
+}
+
 /// Whether this request is the replacement its target incarnation's handoff table accepted.
 /// A second initiator's request that still reached a replica is inert: it is never run (#640).
 fn accepted_replacement(state: &State, id: &str, sp: &Spawn) -> bool {
@@ -2684,6 +2713,12 @@ pub async fn spawn_loop(host: Arc<Host>) {
                 reject(&host, &id, sp, &error, state).await;
             }
         }
+        for (id, error) in silent_host_requests(state, &host.cfg.host, Utc::now()) {
+            let known = host.rejects.lock().unwrap().contains(&id);
+            if let (false, Some(sp)) = (known, state.spawns.get(&id)) {
+                reject(&host, &id, sp, &error, state).await;
+            }
+        }
         for id in todo {
             if let Some(sp) = state.spawns.get(&id) {
                 start_and_run(&host, &id, sp, state, &run, &mut seen).await;
@@ -2709,6 +2744,48 @@ pub async fn spawn_loop(host: Arc<Host>) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn another_hosts_unstarted_request_is_answered_only_once_its_host_is_long_silent() {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let req =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(request))).into_event();
+        let id = req.id.clone();
+        let mut s = State::fold(std::slice::from_ref(&req));
+        let now = Utc::now();
+        let silent = |s: &mut State, age: i64| {
+            let mut h = machine_host(0.0);
+            h.ts = now - chrono::Duration::minutes(age) - chrono::Duration::hours(1);
+            s.hosts.insert("h".into(), h);
+        };
+        // The request is in the log under host "h"; `me` is another host.
+        assert!(
+            silent_host_requests(&s, "me", now).is_empty(),
+            "host never heard of"
+        );
+        s.hosts.insert("h".into(), {
+            let mut h = machine_host(0.0);
+            h.ts = now - chrono::Duration::minutes(5);
+            h
+        });
+        assert!(
+            silent_host_requests(&s, "me", now).is_empty(),
+            "slow is not down"
+        );
+        silent(&mut s, 0);
+        let got = silent_host_requests(&s, "me", now);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, id);
+        assert!(got[0].1.contains("host h is down"), "{}", got[0].1);
+        assert!(
+            silent_host_requests(&s, "h", now).is_empty(),
+            "never for itself"
+        );
+    }
+
     #[test]
     fn a_task_names_its_repo_by_project_or_url_never_by_prefix() {
         // #785: `repo rm`'s sweep — the project match is the repository's name exactly, the
