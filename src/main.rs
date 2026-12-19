@@ -718,7 +718,11 @@ async fn main() -> Result<()> {
             // agent still owns was never recorded as killable (#449).
             let mut state = state;
             state.context = rotate::context_sizes(&state, &ctx.host_name(), &ctx.paths.dir, now);
-            let mut f = doctor::findings(&state, now);
+            let heavy = spawn::machine_dir(&ctx.cli.instance)
+                .map(|d| setup::heavy_limits(&d))
+                .transpose()?
+                .unwrap_or_default();
+            let mut f = doctor::findings_with(&state, now, heavy);
             if let Some(t) = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::coordinator_rotate_at_tokens(&d).ok().flatten())
             {

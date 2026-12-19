@@ -483,6 +483,31 @@ impl CoordinatorConfig {
     }
 }
 
+/// `[doctor]` in the machine's fleet.toml: where `doctor` calls an agent or a stray process group
+/// `heavy`. Unset keys keep the built-in limits (4 GB, 200% CPU).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorConfig {
+    #[serde(default)]
+    pub heavy_rss_gb: Option<f64>,
+    #[serde(default)]
+    pub heavy_cpu_pct: Option<u32>,
+}
+
+impl DoctorConfig {
+    pub fn check(&self) -> Result<()> {
+        if let Some(g) = self.heavy_rss_gb
+            && !(g.is_finite() && g > 0.0)
+        {
+            bail!("doctor.heavy_rss_gb must be positive");
+        }
+        if self.heavy_cpu_pct == Some(0) {
+            bail!("doctor.heavy_cpu_pct must be positive");
+        }
+        Ok(())
+    }
+}
+
 /// `[coordinator_tick]` in the machine's fleet.toml: the cheap scheduled probe. `prs` asks
 /// GitHub about open PRs in every connected repository; each probe is a shell command whose
 /// output is part of the state diff. Project-specific checks belong here, never in the binary.
@@ -537,6 +562,8 @@ struct Machine {
     coordinator: CoordinatorConfig,
     #[serde(default)]
     coordinator_tick: TickConfig,
+    #[serde(default)]
+    doctor: DoctorConfig,
     #[serde(default)]
     sweep: SweepConfig,
     #[serde(default)]
@@ -627,6 +654,26 @@ fn coordinator_config(dir: &Path) -> Result<CoordinatorConfig> {
     let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
     m.coordinator.check()?;
     Ok(m.coordinator)
+}
+
+/// The machine's `[doctor]` heavy limits, the built-in ones for what it leaves unset.
+pub fn heavy_limits(dir: &Path) -> Result<crate::doctor::HeavyLimits> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.doctor.check()?;
+    let d = crate::doctor::HeavyLimits::default();
+    Ok(crate::doctor::HeavyLimits {
+        rss_kb: m
+            .doctor
+            .heavy_rss_gb
+            .map_or(d.rss_kb, |g| (g * 1024.0 * 1024.0) as u64),
+        cpu_pct: m.doctor.heavy_cpu_pct.unwrap_or(d.cpu_pct),
+    })
 }
 
 /// The machine's coordinator tick configuration, or its default when there is no fleet.toml.
@@ -1197,6 +1244,23 @@ mod tests {
         assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
         let a = claude_argv(f, None, "GO", None);
         assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
+    }
+
+    #[test]
+    fn doctor_heavy_limits_default_and_read_from_the_machine_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = crate::doctor::HeavyLimits::default();
+        assert_eq!(heavy_limits(dir.path()).unwrap(), d);
+        let w = |t: &str| std::fs::write(dir.path().join("fleet.toml"), t).unwrap();
+        w("[doctor]\nheavy_rss_gb = 2\n");
+        let l = heavy_limits(dir.path()).unwrap();
+        assert_eq!((l.rss_kb, l.cpu_pct), (2 * 1024 * 1024, d.cpu_pct));
+        w("[doctor]\nheavy_cpu_pct = 300\n");
+        assert_eq!(heavy_limits(dir.path()).unwrap().cpu_pct, 300);
+        for bad in ["heavy_rss_gb = 0", "heavy_rss_gb = -1", "heavy_cpu_pct = 0"] {
+            w(&format!("[doctor]\n{bad}\n"));
+            assert!(heavy_limits(dir.path()).is_err(), "{bad}");
+        }
     }
 
     #[test]
