@@ -38,7 +38,14 @@ impl Kind {
 pub fn kind(name: &str, args: Option<&str>) -> Kind {
     let line = args.unwrap_or(name).to_lowercase();
     let has = |ws: &[&str]| ws.iter().any(|w| line.contains(w));
-    if let Some(tok) = line.split_whitespace().find(|t| t.contains("mcp")) {
+    if matches!(name, "claude" | "codex" | "devin") {
+        return Kind::Agent;
+    }
+    // A flag such as `--mcp-config` names no server.
+    if let Some(tok) = line
+        .split_whitespace()
+        .find(|t| t.contains("mcp") && !t.starts_with('-'))
+    {
         // `/x/node_modules/@scope/server-mcp/dist/index.js` and `npx -y pkg@1.2` → `server-mcp`, `pkg`.
         let tok = tok.rsplit('/').find(|s| s.contains("mcp")).unwrap_or(tok);
         let tok = tok.split('@').find(|s| !s.is_empty()).unwrap_or(tok);
@@ -67,8 +74,6 @@ pub fn kind(name: &str, args: Option<&str>) -> Kind {
         "make ",
     ]) {
         Kind::Build
-    } else if matches!(name, "claude" | "codex" | "devin") {
-        Kind::Agent
     } else {
         Kind::Other
     }
@@ -148,6 +153,8 @@ mod tests {
         assert_eq!(k("cargo", "cargo test -q"), Kind::Test);
         assert_eq!(k("rustc", "rustc --crate-name x"), Kind::Build);
         assert_eq!(k("claude", "claude --resume"), Kind::Agent);
+        assert_eq!(k("claude", "claude --mcp-config x.json"), Kind::Agent);
+        assert_eq!(k("node", "node srv.js --mcp-config x.json"), Kind::Other);
         assert_eq!(k("bun", "bun run dev"), Kind::DevServer);
         assert_eq!(k("chrome", "/opt/chrome --user-data-dir=/t"), Kind::Browser);
         assert_eq!(k("zsh", "-zsh"), Kind::Other);
