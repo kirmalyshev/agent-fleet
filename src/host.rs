@@ -161,6 +161,8 @@ pub(crate) struct Host {
     /// Requests whose failure notices this process already sent, so an answer retry does not
     /// ring the requester or lead again.
     pub(crate) reject_rings: Mutex<HashSet<String>>,
+    /// Spawns whose adoption answer the hub refused for good: never offered again (#755).
+    pub(crate) adopt_refused: Mutex<HashSet<String>>,
 }
 
 /// Held while the host does work a restart would cut short.
@@ -350,6 +352,7 @@ impl Host {
             rotation_wait_logged: Mutex::default(),
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
+            adopt_refused: Mutex::default(),
         }
     }
 

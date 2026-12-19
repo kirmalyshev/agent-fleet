@@ -1665,6 +1665,9 @@ async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
 /// `REQUEST_MAX_AGE` of the start is answered failed once, and no agent is touched.
 async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events: &[Event]) -> bool {
     let r = &sp.request;
+    if host.adopt_refused.lock().unwrap().contains(id) {
+        return false;
+    }
     let Some(start) = sp.start() else {
         return false;
     };
@@ -1703,6 +1706,10 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     // Never spooled: a success the hub has not taken must not move tasks or close an agent.
     if let Err(err) = host.client.write_unspooled(&e).await {
         eprintln!("agent-fleet host: spawn {id}: adoption not written: {err:#}");
+        // A definitive refusal never changes on a retry: stop offering this spawn (#755).
+        if err.downcast_ref::<crate::client::Refused>().is_some() {
+            host.adopt_refused.lock().unwrap().insert(id.to_string());
+        }
         return false;
     }
     if let Err(err) = host.replica.lock().unwrap().append(&e.into_event()) {
@@ -8621,6 +8628,46 @@ profile = "devin"
         assert_eq!(
             result.worktree.as_deref(),
             Some(crate::scan::real(wt.to_str().unwrap()).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_adoption_answer_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = checkout(dir.path()).join("wt-adopted");
+        std::fs::create_dir(&wt).unwrap();
+        let got = json!({ "result": { "agent": {
+            "agent": "devin", "name": "dv-7", "pane_id": "w:9", "workspace_id": "ws9"
+        } } });
+        let (_, stub) = run(dir.path(), &[("agent.get", vec![got.clone(), got])]).await;
+        // A hub that refuses every write with its own verdict.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|| async {
+            (
+                reqwest::StatusCode::CONFLICT,
+                axum::Json(json!({ "error": "refused for good" })),
+            )
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), dir.path().join("herdr.sock"), false),
+            Client::new(&base, "t".into(), dir.path().join("spool-refusing.jsonl")),
+            Store::open(&dir.path().join("replica-refusing.db")).unwrap(),
+        ));
+        let mut r = req(None);
+        r.worktree = Some(wt.to_string_lossy().into_owned());
+        let (sp, events) = started_and_worked(r.clone(), 1);
+        let mut state = State::default();
+        state.agents.insert(r.agent.clone(), live_agent());
+        assert!(!adopt_started(&host, "req1", &sp, &state, &events).await);
+        let asked = stub.calls().len();
+        assert!(host.adopt_refused.lock().unwrap().contains("req1"));
+        assert!(!adopt_started(&host, "req1", &sp, &state, &events).await);
+        assert_eq!(
+            stub.calls().len(),
+            asked,
+            "a refused answer is not posted again"
         );
     }
 
