@@ -1044,7 +1044,7 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             let mut out = Vec::new();
             for pid in pids {
                 // A pid may have been reused since the scan. Kill only a process whose own
-                // directory is inside `dir`, which is itself gone; never herdr or a
+                // directory is deleted (Linux) and inside `dir`, which is itself gone; never herdr or a
                 // pane's shell. When the same `<host>:<pid>` has an explicit proof record,
                 // that state machine is the permission even though this group record is the
                 // legacy cwd-backed proof; a live keep's cover vetoes either proof.
@@ -1053,14 +1053,18 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
                     crate::doctor::legacy_proof_permits(&state, &host, pid, started, now);
                 let keep_covered = crate::scan::keep_covers(&state, &live, &host, pid, now);
                 let cwd = live.0.get(&pid).and_then(|p| p.cwd.as_deref());
+                // Linux marks a removed cwd; macOS has no such marker, so there the gone `dir`
+                // alone is the proof.
+                let removed =
+                    live.0.get(&pid).is_some_and(|p| p.deleted) || !cfg!(target_os = "linux");
                 let comm = |p: u32| live.0.get(&p).map_or("", |p| p.name.as_str());
                 let ppid = live.0.get(&pid).map_or(0, |p| p.ppid);
                 let terminal = comm(pid) == "herdr" || comm(ppid) == "herdr";
-                // `dir` gone and the cwd inside it is the proof; the " (deleted)" marker is
-                // Linux-only, so it is not required.
+                // `dir` gone and the cwd inside it, and on Linux the cwd marked deleted.
                 let here = proof_permits
                     && !keep_covered
                     && !terminal
+                    && removed
                     && !Path::new(&dir).exists()
                     && cwd.is_some_and(|c| c == dir || c.starts_with(&format!("{dir}/")));
                 if !here {
