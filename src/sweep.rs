@@ -1804,6 +1804,11 @@ async fn run_repo_clean_with(
 }
 
 async fn uv_prune(rep: &mut Report) {
+    // A test's sweep never prunes the real uv cache: it can wait on a lock another agent
+    // holds, and the sweep job never finishes (#599).
+    if cfg!(test) {
+        return;
+    }
     let mut c = tokio::process::Command::new("uv");
     c.args(["cache", "prune"]);
     match crate::kill::limited(c, UV_LIMIT).await {
