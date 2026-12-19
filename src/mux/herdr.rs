@@ -47,6 +47,25 @@ impl std::fmt::Display for NotTaken {
 
 impl std::error::Error for NotTaken {}
 
+impl NotTaken {
+    /// The refusal's own code, never one quoted in its message. Shapes: herdr's
+    /// `herdr <method>: {"code":..,"message":..}`; `orca|tmux <what>: <code>: ..`; bare `<code>: ..`.
+    fn code(&self) -> Option<String> {
+        let s = self.0.as_str();
+        if s.starts_with("herdr ") {
+            let (_, err) = s.split_once(": ")?;
+            let v: Value = serde_json::from_str(err).ok()?;
+            return v["code"].as_str().map(str::to_string);
+        }
+        let rest = if s.starts_with("orca ") || s.starts_with("tmux ") {
+            s.split_once(": ")?.1
+        } else {
+            s
+        };
+        rest.split(':').next().map(str::to_string)
+    }
+}
+
 /// A herdr that accepts and never replies must not outlast a caller's deadline (#420); the
 /// timeout is not `NotTaken`, since the request may have been acted on.
 async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> {
@@ -92,7 +111,7 @@ pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
 pub(crate) fn mux_gone(e: &anyhow::Error, codes: &[&str]) -> bool {
     e.chain()
         .filter_map(|c| c.downcast_ref::<NotTaken>())
-        .any(|n| codes.iter().any(|c| n.0.contains(*c)))
+        .any(|n| n.code().is_some_and(|c| codes.contains(&c.as_str())))
 }
 
 /// One call in herdr's vocabulary, answered by `mux`.
@@ -138,5 +157,26 @@ mod tests {
         .unwrap();
         assert!(e.to_string().contains("did not reply to agent.get"), "{e}");
         assert!(!mux_gone(&e, &[""]), "a stalled call is not a refusal");
+    }
+
+    #[test]
+    fn mux_gone_reads_the_code_not_the_message() {
+        let herdr = |code: &str, msg: &str| {
+            anyhow::Error::from(NotTaken(format!(
+                "herdr pane.close: {}",
+                json!({ "code": code, "message": msg })
+            )))
+        };
+        assert!(mux_gone(&herdr("pane_not_found", "x"), &["pane_not_found"]));
+        assert!(!mux_gone(
+            &herdr("pane_wedged", "pane_not_found"),
+            &["pane_not_found"]
+        ));
+        let tmux = anyhow::Error::from(NotTaken("tmux kill-pane: pane_not_found: gone".into()));
+        assert!(mux_gone(&tmux, &["pane_not_found"]));
+        let quoted = anyhow::Error::from(NotTaken("orca x: pane_refused: pane_not_found".into()));
+        assert!(!mux_gone(&quoted, &["pane_not_found"]));
+        let bare = anyhow::Error::from(NotTaken("workspace_not_found: no window".into()));
+        assert!(mux_gone(&bare, &["workspace_not_found"]));
     }
 }

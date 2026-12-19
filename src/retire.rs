@@ -1717,7 +1717,7 @@ async fn close_leftover(agent: &str, pane: &str, sock: &Mux) -> Result<String> {
         },
         // The pane itself is gone — the goal met, whether or not a holder was named.
         Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
-            return Ok("no pane to close".into());
+            return Ok(format!("no pane to close: {pane} is gone"));
         }
         // `agent_not_found` names no holder: the id may be a reused pane's shell, so nothing
         // here proves it is still the agent's to close.
@@ -1730,7 +1730,7 @@ async fn close_leftover(agent: &str, pane: &str, sock: &Mux) -> Result<String> {
     {
         Ok(_) => Ok("pane closed".into()),
         Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
-            Ok("no pane to close".into())
+            Ok(format!("no pane to close: {pane} is gone"))
         }
         Err(e) => Err(e),
     }

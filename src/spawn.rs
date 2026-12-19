@@ -1431,19 +1431,32 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
     };
     // The pane id is also the `agent.get` target, so a name reuse cannot point the close at a
     // newcomer. The workspace id is not in the spawn result; herdr still knows it by pane.
+    // Only a positive name match closes (the rule `retire::close_leftover` follows): herdr
+    // reuses pane ids, so an unreadable pane, or one naming no agent, may be a newcomer's.
+    let name = agent.rsplit('/').next().unwrap_or(agent);
     let workspace = match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
-        Ok(info) => {
-            // herdr reuses pane ids: another agent in this one is not ours to close.
-            let name = agent.rsplit('/').next().unwrap_or(agent);
-            if let Some(other) = info["agent"]["name"].as_str().filter(|n| *n != name) {
-                eprintln!("agent-fleet host: pane {pane} holds {other} now, not {agent}");
+        Ok(info) => match info["agent"]["name"].as_str() {
+            Some(n) if n == name => info["agent"]["workspace_id"].as_str().map(str::to_string),
+            other => {
+                let holds = other.unwrap_or("no agent");
+                eprintln!("agent-fleet host: pane {pane} holds {holds} now, not {agent}");
                 return true;
             }
-            info["agent"]["workspace_id"].as_str().map(str::to_string)
+        },
+        // Gone, or not an agent's pane: nothing of the replaced agent is left to close.
+        Err(e)
+            if crate::host::mux_gone(
+                &e,
+                &["pane_not_found", "terminal_not_found", "agent_not_found"],
+            ) =>
+        {
+            eprintln!("agent-fleet host: the replaced agent {agent} at {pane}: {e:#}");
+            return true;
         }
+        // Unknown: the pane may still be the replaced agent's, but closing it blind may not be.
         Err(e) => {
             eprintln!("agent-fleet host: the replaced agent {agent} at {pane}: {e:#}");
-            None
+            return false;
         }
     };
     // A `*_not_found` answer means the close already landed — herdr removes a workspace when
@@ -6133,20 +6146,71 @@ profile = "devin"
         s.apply(&asked);
         s.apply(&answered);
         assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
-        assert_eq!(stub.calls(), ["agent.get", "pane.close"]);
+        assert_eq!(stub.calls(), ["agent.get"]);
     }
 
     #[tokio::test]
     async fn an_unreadable_pane_that_closes_counts_the_replaced_closed() {
-        // #699: `agent.get` failing (pane at its shell) hides the workspace id; a `pane.close`
-        // that lands still closed the pane, and herdr takes the now-empty workspace with it.
+        // `agent_not_found` names no holder: the id may be a reused pane's shell, so nothing
+        // proves it is the replaced agent's to close — it is not closed, nor reported open.
         let dir = tempfile::tempdir().unwrap();
-        let (host, _) = run(dir.path(), &[("agent.get", vec![err("agent_not_found")])]).await;
+        let (host, stub) = run(dir.path(), &[("agent.get", vec![err("agent_not_found")])]).await;
         let [asked, answered] = spawned_old("agent:h/s/dv-7");
         let mut s = State::default();
         s.apply(&asked);
         s.apply(&answered);
         assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+        assert_eq!(stub.calls(), ["agent.get"]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_get_error_that_proves_nothing_closes_nothing() {
+        // M1 of #707: a transient `agent.get` error on a reused pane id must not reach
+        // `pane.close` — the pane may be a newcomer's. Reported open: unverified.
+        let dir = tempfile::tempdir().unwrap();
+        let (host, stub) = run(dir.path(), &[("agent.get", vec![err("internal_error")])]).await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(!close_replaced(&host, &s.spawns[&asked.id], None).await);
+        assert_eq!(stub.calls(), ["agent.get"]);
+    }
+
+    #[tokio::test]
+    async fn a_reply_naming_no_agent_closes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run(dir.path(), &[("agent.get", vec![got])]).await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+        assert_eq!(stub.calls(), ["agent.get"]);
+    }
+
+    #[tokio::test]
+    async fn a_real_workspace_close_error_still_reports_the_closed_pane_closed() {
+        // M3 of #707: `pane.close` lands; `workspace.close` fails with a non-gone code. The
+        // pane is what `old_closed` tracks, so it is closed.
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("agent.get", vec![got]),
+                ("workspace.close", vec![err("workspace_wedged")]),
+            ],
+        )
+        .await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+        assert_eq!(stub.calls(), ["agent.get", "pane.close", "workspace.close"]);
     }
 
     #[tokio::test]
@@ -6291,7 +6355,7 @@ profile = "devin"
                 ("workspace.create", vec![ws_created(wt.to_str().unwrap())]),
                 (
                     "agent.get",
-                    vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+                    vec![json!({"result": {"agent": {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}})],
                 ),
             ],
         )
@@ -6345,7 +6409,7 @@ profile = "devin"
                 ("workspace.create", vec![ws_created(wt.to_str().unwrap())]),
                 (
                     "agent.get",
-                    vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+                    vec![json!({"result": {"agent": {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}})],
                 ),
             ],
         )
@@ -7265,7 +7329,7 @@ profile = "devin"
             ),
             (
                 "agent.get".to_string(),
-                vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+                vec![json!({"result": {"agent": {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}})],
             ),
         ]);
         let sock = dir.path().join("herdr.sock");
@@ -7362,7 +7426,7 @@ profile = "devin"
             ),
             (
                 "agent.get".to_string(),
-                vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+                vec![json!({"result": {"agent": {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}})],
             ),
         ]);
         let sock = dir.path().join("herdr.sock");
