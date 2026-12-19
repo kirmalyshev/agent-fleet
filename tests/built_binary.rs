@@ -658,25 +658,19 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
         !found.expect("no spawn for im-1").0,
         "an implementer still gets a worktree"
     );
-    // A root coordinator lands in the checkout the same way.
+    // A root coordinator lands in the checkout the same way (dry run: a scoped token may not
+    // spawn one, #574, and the hub says so).
+    let out = spawn(&["--level", "root-coordinator", "--name", "rc-1", "--dry-run"]);
+    let says = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        says.contains("host's own checkout") && says.contains("root-coordinator"),
+        "{says}"
+    );
     let out = spawn(&["--level", "root-coordinator", "--name", "rc-1", "--no-wait"]);
     assert!(
-        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).contains("may not spawn a root coordinator"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
-    );
-    let until = Instant::now() + Duration::from_secs(30);
-    let mut found = None;
-    while Instant::now() < until {
-        if let Some(p) = place("agent:h/s/rc-1") {
-            found = Some(p);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        found.expect("no spawn for rc-1").0,
-        "a root-coordinator spawn defaults to in_place"
     );
     // And --dry-run says which applies.
     let out = spawn(&["--level", "domain-lead", "--name", "ld-2", "--dry-run"]);
