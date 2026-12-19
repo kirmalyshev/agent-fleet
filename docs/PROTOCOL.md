@@ -499,7 +499,7 @@ On Linux the token can be kept from the agents (#547): `agent-fleet host-install
 host) puts the token in a root-owned file and runs the host from a system unit whose launcher seals it
 in a possessor-only session keyring; the host takes it once at start and turns non-dumpable. Then an
 agent cannot read the host token or the host's memory. A host that is not installed this way, and
-every macOS host, still reads a token file its agents can read. The hub's own `token` and `hub-tokens`
+every macOS host, still reads a token file its agents can read. The limit: the launcher runs as root only from a root-owned copy of the binary, but it then starts the *user's* `agent-fleet host`, which self-update rewrites, so a same-uid process that replaces that binary reads the token from its keyring at the next start. The install pins the hub address in the unit, so a sealed host never sends the token to an address read from a data directory its agents can write. The hub's own `token` and `hub-tokens`
 are a separate matter (item 3 below).
 
 The host cannot yet run as a separate user. Each of these host features needs the agents' uid,

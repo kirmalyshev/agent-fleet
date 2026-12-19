@@ -332,15 +332,21 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::HostInstall { user, host_args } => {
-            let file = ctx
-                .cli
-                .token_file
-                .clone()
-                .unwrap_or_else(|| ctx.paths.token());
-            hostseal::install(user, &file, host_args)?;
+            let (Some(file), Some(hub)) = (&ctx.cli.token_file, &ctx.cli.hub) else {
+                bail!(
+                    "host-install needs --token-file (the host's minted host:<name> token) and \
+                     --hub (the hub's address)"
+                );
+            };
+            hostseal::install(user, file, hub, host_args)?;
         }
-        Cmd::HostLaunch { user, sealed, args } => {
-            hostseal::launch(user.as_deref(), sealed, args)?;
+        Cmd::HostLaunch {
+            user,
+            sealed,
+            exe,
+            args,
+        } => {
+            hostseal::launch(user.as_deref(), sealed, exe, args)?;
         }
         Cmd::Host {
             herdr_socket,

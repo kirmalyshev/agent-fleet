@@ -327,18 +327,24 @@ loginctl enable-linger "$USER"         # keep them running when you are logged o
 ```
 
 **Sealed host token (Linux, #547).** The host runs as the agents' user, so a token file it can read,
-its agents can read, and an agent could post as the host. To close that, run the host as a *system*
-unit started by root: `sudo agent-fleet host-install --user "$USER" -- --herdr-socket <socket>
---session <session>` (arguments after `--` are `agent-fleet host`'s; `--token-file` picks the host's
-token, else this instance's). It copies the token to a root-owned 0600 file and writes
-`/etc/systemd/system/agent-fleet-host.service`. The unit's launcher (`host-launch`) puts the token in
-a new session keyring as a possessor-only key, drops to your user and starts the host. The host takes
+its agents can read, and an agent could post as the host. To close that, run the host from a *system*
+unit started by root. First mint the host its own token (`agent-fleet mint-token host:<name> --out
+<file>` on the hub machine; the shared token or an `agent:` token protects nothing, since every agent
+reads it, and the agents' own `token` file stays where it is). Then, as root:
+`sudo agent-fleet --hub <hub address> --token-file <file> host-install --user <user> -- --herdr-socket
+<socket> --session <session>` (arguments after `--` are `agent-fleet host`'s; the source file must be a
+regular file owned by that user, not a symlink). It copies the token to a root-owned 0600 file, copies this binary to a
+root-owned path the unit runs as root (so nothing the agents can write ever runs as root), pins the
+hub address in the unit (the host never reads it from a data directory its agents can write), and
+writes `/etc/systemd/system/agent-fleet-host.service`. At each start the launcher puts the token in a new session
+keyring as a possessor-only key, drops to your user and starts your `agent-fleet host`; the host takes
 the key once, revokes it and turns non-dumpable, so a same-uid process can neither read the key nor the
-host's memory. Then stop and disable the user unit, delete the token file the host read, and
-`systemctl daemon-reload && systemctl enable --now agent-fleet-host`. Install it only after every
-host runs a binary that has `host-install`: an older host binary would not find the token.
-macOS has no equivalent: the host reads its 0600 file and the risk stays (see PROTOCOL.md, Who can post
-as a host).
+host's memory. Then stop and disable the host's user unit, delete the host token file you passed (only
+that one), and `systemctl daemon-reload && systemctl enable --now agent-fleet-host`. To pick up a new
+launcher, run `host-install` again. Install it only after every host runs a binary that has
+`host-install`. Limit: the host binary the launcher starts is the user's, which self-update
+rewrites; a process that replaces it gets the key at the next start (see PROTOCOL.md). macOS has no
+equivalent: the host reads its 0600 file and the risk stays.
 
 **macOS, launchd.** `KeepAlive` with `SuccessfulExit = false` restarts on a non-zero exit, 75
 included. launchd does not expand `~` and its `PATH` is short, so give full paths and the `PATH`

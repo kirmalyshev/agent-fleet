@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 
 /// Where `host-install` puts the root-owned token the launcher reads.
 pub const SEALED: &str = "/etc/agent-fleet/host.token";
+/// The copy of this binary the unit runs as root, in a directory only root can write.
+pub const LAUNCHER: &str = "/usr/local/libexec/agent-fleet/agent-fleet";
 
 static HELD: OnceLock<String> = OnceLock::new();
 
@@ -20,12 +22,19 @@ pub fn held() -> Option<&'static str> {
     HELD.get().map(String::as_str)
 }
 
-/// Host start: take the sealed token, if the launcher left one, and stop others reading this
-/// process. No key means the unit is not sealed: nothing changes.
+/// Host start: stop others reading this process, then take the sealed token if the launcher
+/// left one. No key means the unit is not sealed: the host keeps reading its token file.
 pub fn adopt() {
-    if let Some(t) = imp::take() {
-        let _ = HELD.set(t);
-        imp::undumpable();
+    // First and always: the exec after setuid left the process dumpable.
+    imp::undumpable();
+    match imp::take() {
+        Some(t) => {
+            let _ = HELD.set(t);
+        }
+        None if cfg!(target_os = "linux") => eprintln!(
+            "agent-fleet host: token read from a file its agents can read; see `host-install` (#547)"
+        ),
+        None => {}
     }
 }
 
@@ -123,13 +132,19 @@ mod imp {
     pub fn undumpable() {}
 }
 
-/// `agent-fleet host-launch`: run as root by the system unit. Reads the root-owned token,
-/// seals it in a new keyring, drops to `user`, and execs this binary with `args` (`host …`).
-pub fn launch(user: Option<&str>, sealed: &Path, args: &[String]) -> Result<()> {
+/// `agent-fleet host-launch`: run as root by the system unit, from the root-owned copy of the
+/// binary. Reads the root-owned token, seals it in a new keyring, drops to `user`, and only
+/// then execs `exe` (the user's binary: never run as root) with `args`.
+pub fn launch(user: Option<&str>, sealed: &Path, exe: &Path, args: &[String]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
     let root = unsafe { libc::geteuid() } == 0;
     if root && user.is_none() {
         bail!("host-launch run as root needs --user: the host never runs as root");
+    }
+    let m = std::fs::metadata(sealed).with_context(|| format!("read {}", sealed.display()))?;
+    if root && (m.uid() != 0 || m.mode() & 0o077 != 0) {
+        bail!("{} must be root-owned and mode 0600", sealed.display());
     }
     let token =
         std::fs::read_to_string(sealed).with_context(|| format!("read {}", sealed.display()))?;
@@ -138,7 +153,7 @@ pub fn launch(user: Option<&str>, sealed: &Path, args: &[String]) -> Result<()> 
         bail!("{} is empty", sealed.display());
     }
     imp::seal(token).context("seal the token in a session keyring")?;
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    let mut cmd = std::process::Command::new(exe);
     cmd.args(args);
     if let (true, Some(u)) = (root, user) {
         let (uid, gid, home) = lookup(u)?;
@@ -151,11 +166,15 @@ pub fn launch(user: Option<&str>, sealed: &Path, args: &[String]) -> Result<()> 
                 bail!("drop to {u}: {}", std::io::Error::last_os_error());
             }
         }
-        cmd.env("HOME", home).env("USER", u).env("LOGNAME", u);
+        cmd.env("HOME", home)
+            .env("USER", u)
+            .env("LOGNAME", u)
+            .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
     }
     Err(cmd.exec()).context("exec the host")
 }
 
+/// A user's uid, gid and home. Never root: the host does not run as root.
 fn lookup(user: &str) -> Result<(u32, u32, String)> {
     let c = std::ffi::CString::new(user)?;
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
@@ -173,55 +192,132 @@ fn lookup(user: &str) -> Result<(u32, u32, String)> {
     if rc != 0 || out.is_null() {
         bail!("no user {user}");
     }
+    if pw.pw_uid == 0 {
+        bail!("{user} is uid 0: the host never runs as root");
+    }
     let home = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }
         .to_string_lossy()
         .into_owned();
     Ok((pw.pw_uid, pw.pw_gid, home))
 }
 
-/// One systemd argument, quoted when it needs it.
-fn quote(a: &str) -> String {
-    if !a.is_empty()
-        && a.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/-_.=:@,+".contains(c))
-    {
-        a.to_string()
-    } else {
-        format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
+/// One systemd word in double quotes: `\`, `"`, `%` and `$` escaped, a control character refused.
+fn quote(a: &str) -> Result<String> {
+    if a.chars().any(char::is_control) {
+        bail!("{a:?} has a control character: it cannot go in a unit file");
     }
+    Ok(format!(
+        "\"{}\"",
+        a.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+            .replace('$', "$$")
+    ))
 }
 
-/// The system unit: root starts the launcher, which hands the host to `user`.
-pub fn unit_text(exe: &str, user: &str, home: &str, host_args: &[String]) -> String {
-    let mut line = format!(
-        "{} host-launch --user {} --sealed {} -- host",
-        quote(exe),
-        quote(user),
-        SEALED
-    );
+/// The system unit. Root runs `launcher`, a root-owned copy of this binary at a path only
+/// root can write; the launcher hands `exe` (the user's binary) to `user` after dropping
+/// privileges. `hub` is pinned: a sealed host never reads the hub's address from a data
+/// directory its agents can write, or they could send the token to themselves.
+pub fn unit_text(
+    launcher: &str,
+    exe: &str,
+    user: &str,
+    home: &str,
+    hub: &str,
+    host_args: &[String],
+) -> Result<String> {
+    let mut words = vec![
+        quote(launcher)?,
+        "host-launch".into(),
+        "--user".into(),
+        quote(user)?,
+        "--sealed".into(),
+        quote(SEALED)?,
+        "--exe".into(),
+        quote(exe)?,
+        "--".into(),
+        "--hub".into(),
+        quote(hub)?,
+        "host".into(),
+    ];
     for a in host_args {
-        line.push(' ');
-        line.push_str(&quote(a));
+        words.push(quote(a)?);
     }
-    format!(
+    let path = quote(&format!(
+        "PATH={home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+    ))?;
+    Ok(format!(
         "[Unit]\nDescription=agent-fleet host (sealed token)\nAfter=network-online.target\n\n\
-         [Service]\nExecStart={line}\n\
-         Environment=PATH={home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin\n\
-         Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n"
-    )
+         [Service]\nExecStart={}\nEnvironment={path}\n\
+         Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
+        words.join(" ")
+    ))
 }
 
-/// `agent-fleet host-install`, run as root once per Linux host: copies the token to a
-/// root-owned 0600 file and writes the system unit. It starts nothing.
-pub fn install(user: &str, token_file: &Path, host_args: &[String]) -> Result<()> {
+/// A directory only root can write, made if missing.
+fn root_dir(d: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::create_dir_all(d)?;
+    let m = std::fs::symlink_metadata(d)?;
+    if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+        bail!(
+            "{} must be a root-owned directory only root can write",
+            d.display()
+        );
+    }
+    Ok(())
+}
+
+/// The source token: a regular file the user owns, opened without following a symlink.
+fn read_source(path: &Path, uid: u32) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open {} (a symlink is refused)", path.display()))?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.uid() != uid {
+        bail!(
+            "{} must be a regular file owned by the host's user",
+            path.display()
+        );
+    }
+    let mut t = String::new();
+    f.read_to_string(&mut t)?;
+    let t = t.trim().to_string();
+    if t.is_empty() {
+        bail!("{} is empty", path.display());
+    }
+    Ok(t)
+}
+
+/// `agent-fleet host-install`, run as root once per Linux host. `token_file` is the host's
+/// own minted `host:<name>` token (not the shared one), `hub` the hub's address. It copies
+/// the token to a root-owned 0600 file, this binary to a root-owned path the unit runs as
+/// root, and writes the system unit. It starts nothing.
+pub fn install(user: &str, token_file: &Path, hub: &str, host_args: &[String]) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if unsafe { libc::geteuid() } != 0 {
         bail!("host-install writes root-owned files: run it with sudo");
     }
-    let (_, _, home) = lookup(user)?;
-    let token = crate::client::read_token(token_file)?;
+    let (uid, _, home) = lookup(user)?;
+    let token = read_source(token_file, uid)?;
+    let exe = std::env::current_exe()?;
+    let launcher = Path::new(LAUNCHER);
+    let unit = unit_text(
+        LAUNCHER,
+        &exe.display().to_string(),
+        user,
+        &home,
+        hub,
+        host_args,
+    )?;
     let sealed = Path::new(SEALED);
-    std::fs::create_dir_all(sealed.parent().unwrap())?;
+    root_dir(sealed.parent().unwrap())?;
+    root_dir(launcher.parent().unwrap())?;
     let _ = std::fs::remove_file(sealed);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -230,13 +326,16 @@ pub fn install(user: &str, token_file: &Path, host_args: &[String]) -> Result<()
         .open(sealed)?;
     std::io::Write::write_all(&mut f, token.as_bytes())?;
     drop(f);
-    std::fs::set_permissions(sealed, std::fs::Permissions::from_mode(0o600))?;
-    let exe = std::env::current_exe()?;
-    let unit = unit_text(&exe.display().to_string(), user, &home, host_args);
+    let tmp = launcher.with_extension("new");
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(&exe, &tmp)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&tmp, launcher)?;
     std::fs::write("/etc/systemd/system/agent-fleet-host.service", unit)?;
     println!(
-        "wrote {SEALED} (0600, root) and /etc/systemd/system/agent-fleet-host.service.\n\
-         Now stop the user unit, delete the token file the host used, and run:\n  \
+        "wrote {SEALED} (0600, root), {LAUNCHER} (root's copy of this binary) and \
+         /etc/systemd/system/agent-fleet-host.service.\nNow stop and disable the host's user unit, \
+         delete the host token file you passed (only that file), and run:\n  \
          systemctl daemon-reload && systemctl enable --now agent-fleet-host"
     );
     Ok(())
@@ -270,20 +369,25 @@ mod tests {
     }
 
     #[test]
-    fn the_unit_starts_the_launcher_and_quotes_arguments() {
+    fn the_unit_runs_the_root_launcher_pins_the_hub_and_quotes() {
         let u = unit_text(
+            LAUNCHER,
             "/h/.cargo/bin/agent-fleet",
             "me",
             "/h",
-            &["--session".into(), "a b".into()],
-        );
+            "http://127.0.0.1:7777",
+            &["--session".into(), "a b%$".into()],
+        )
+        .unwrap();
         assert!(u.contains(
-            "ExecStart=/h/.cargo/bin/agent-fleet host-launch --user me --sealed \
-             /etc/agent-fleet/host.token -- host --session \"a b\"\n"
-        ));
+            "ExecStart=\"/usr/local/libexec/agent-fleet/agent-fleet\" host-launch --user \"me\" \
+             --sealed \"/etc/agent-fleet/host.token\" --exe \"/h/.cargo/bin/agent-fleet\" -- \
+             --hub \"http://127.0.0.1:7777\" host \"--session\" \"a b%%$$\"\n"
+        ), "{u}");
         assert!(
             !u.contains("User="),
             "the launcher drops privileges, not systemd"
         );
+        assert!(quote("a\nb").is_err());
     }
 }
