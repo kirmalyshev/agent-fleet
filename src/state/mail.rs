@@ -483,8 +483,16 @@ impl State {
                 if gone && m.kind == "FYI" {
                     return None;
                 }
+                // #456: a tell to an agent a handoff superseded goes once to its live
+                // replacement, not to the coordinator. The letter keeps the DEADLETTER kind
+                // (older readers fold it the same way) and is never itself rerouted.
+                let heir = self
+                    .superseded(to)
+                    .filter(|by| self.agents.contains_key(by));
                 let why = if m.expired(now) && (mine || self.coordinator_on(host)) {
                     "expired"
+                } else if mine && heir.is_some() && !self.agents.contains_key(to) {
+                    "recipient replaced"
                 } else if mine && gone {
                     "recipient gone"
                 } else if mine
@@ -512,7 +520,7 @@ impl State {
                 Some((
                     id.clone(),
                     MsgSent {
-                        to: COORDINATOR.into(),
+                        to: heir.unwrap_or(COORDINATOR).into(),
                         kind: DEADLETTER.into(),
                         reference: m.reference.clone(),
                         text,
@@ -2083,6 +2091,64 @@ mod tests {
             "neither drops nor relays: {:?}",
             s.quiet_drops("h", now)
         );
+    }
+
+    /// #456: an unread tell to an agent a handoff superseded goes once to its live replacement,
+    /// and never to the coordinator.
+    #[test]
+    fn a_tell_to_a_superseded_agent_is_rerouted_to_its_replacement() {
+        let now = Utc::now();
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut s = State::default();
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "old", "agent": old, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        s.spawns.insert(
+            "r1".into(),
+            crate::state::Spawn::requested(req, "host:h".into(), String::new(), now),
+        );
+        s.spawns.get_mut("r1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: new.into(),
+            old_closed: true,
+        };
+        s.agents
+            .insert_away(old.into(), now - chrono::Duration::minutes(11));
+        s.mail.insert(
+            "t".into(),
+            crate::tell::Mail::sent(Msg {
+                from: "agent:h/s/lead".into(),
+                to: old.into(),
+                kind: "ASK".into(),
+                reference: "r".into(),
+                text: "question".into(),
+                since: now - chrono::Duration::minutes(12),
+            }),
+        );
+        let to = |s: &State| {
+            s.dead_letters("h", now)
+                .into_iter()
+                .map(|(_, m)| m.to)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(to(&s), [COORDINATOR], "no replacement up: as before");
+        s.agents.insert(
+            new.into(),
+            crate::state::Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: now,
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        assert_eq!(to(&s), [new]);
     }
 
     #[test]
