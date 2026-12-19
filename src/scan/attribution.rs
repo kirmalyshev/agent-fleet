@@ -339,7 +339,7 @@ impl<'a> Attrib<'a> {
         let detached = s
             .detached
             .values()
-            .filter(|d| d.host == host)
+            .filter(|d| d.owns() && d.host == host)
             .filter(|d| {
                 // The record is honored only while the leader is still the recorded
                 // process and its environment reads `AGENT_FLEET_JOB` of that agent —
@@ -798,7 +798,8 @@ mod tests {
             cmd: None,
             started: now,
             since: now,
-            confirmed: false,
+            confirmed: true,
+            sid: None,
         };
         let live = |started| {
             let mut p = reparented(30, now);
@@ -1562,6 +1563,11 @@ mod tests {
         };
         let mut s = crate::state::State::default();
         s.apply(&rec(a, a, Some(t0), Some(600)));
+        let mut confirm = rec("host:h", a, Some(t0), None);
+        if let crate::event::Body::Known(Known::ProcessDetached(d)) = &mut confirm.body {
+            d.confirmed = true;
+        }
+        s.apply(&confirm);
         // The leader exits: the host clears the group record; the session stays a's.
         s.apply(&rec("host:h", a, None, None));
         s.apply(&rec(

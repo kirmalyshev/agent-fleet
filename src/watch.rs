@@ -1679,7 +1679,7 @@ fn detached_seen(
     let mut out: Vec<(String, u32)> = s
         .detached
         .values()
-        .filter(|d| d.host == me)
+        .filter(|d| d.owns() && d.host == me)
         .filter(|d| {
             procs
                 .0
@@ -2537,7 +2537,8 @@ mod tests {
                     cmd: None,
                     started: procs.0[&pid].started.unwrap(),
                     since: at(0),
-                    confirmed: false,
+                    confirmed: true,
+                    sid: None,
                 },
             );
         }

@@ -1647,7 +1647,7 @@ async fn stop_detached_in(
     for d in state
         .detached
         .values()
-        .filter(|d| d.host == host && d.agent == agent)
+        .filter(|d| d.owns() && d.host == host && d.agent == agent)
     {
         // The record is honored only while the leader still reads `AGENT_FLEET_JOB` of
         // this agent — an unreadable environment honors nothing.
@@ -4585,7 +4585,8 @@ mod tests {
                 cmd: None,
                 started: Default::default(),
                 since: chrono::Utc::now(),
-                confirmed: false,
+                confirmed: true,
+                sid: None,
             },
         );
     }
@@ -7994,7 +7995,8 @@ profile = "p"
                 cmd: Some("sleep 30".into()),
                 started,
                 since: chrono::Utc::now(),
-                confirmed: false,
+                confirmed: true,
+                sid: None,
             },
         );
         // The stray's cwd is a tree the agent ran in: its spawn's result records it.

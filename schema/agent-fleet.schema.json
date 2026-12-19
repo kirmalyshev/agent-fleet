@@ -4766,6 +4766,15 @@
               "minimum": 0,
               "type": "integer"
             },
+            "sid": {
+              "description": "The session the record claims (#470): it joins `job_sessions` when the host confirms.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "since": {
               "description": "First recorded.",
               "format": "date-time",
