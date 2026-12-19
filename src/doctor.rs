@@ -787,7 +787,13 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             continue;
         }
         for b in s.blockers.values() {
-            if b.task.as_deref() == Some(tid) {
+            // #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned
+            // by the recipient) is answered once the lead told it something since; that is no
+            // hold, so the lead is not rung HELD with the question it already answered.
+            let answered = b.by == id
+                && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
+                && s.told.get(id).is_some_and(|t| *t > b.since);
+            if b.task.as_deref() == Some(tid) && !answered {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
