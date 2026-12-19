@@ -596,11 +596,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// What the log says of a process on this host: `hung`, `orphan`, `waiting` (in a lock's
-    /// queue), `no report` (not hung, or not watched), or `gone`.
+    /// What the log says of a process on this host: `hung`, `kept` (an agent declared it
+    /// intentional, or a service unit owns it: `kept: service <unit>`), `orphan`, `waiting` (in a
+    /// lock's queue), `no report` (not hung, or not watched), or `gone`.
     Proc { pid: u32 },
     /// What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees,
-    /// unpushed commits.
+    /// unpushed commits, runaway process groups no agent or gate owns (`hog`).
     Doctor {
         #[arg(long)]
         json: bool,
