@@ -65,6 +65,14 @@ One process's event ids sort in the order it issued them, also within one millis
 `agent.up`'s id can therefore be compared as a session's opening time, as a decoded ULID (either
 case), never as text.
 
+`agent-fleet api fold <db> [--since-ms T]` prints the state folded from the events of an event log
+whose ULID time is T (unix ms) or later, opened read-only. `agent-fleet api replay <db> --against <binary>
+[--days N]` fixes T once (N days back, default 7), folds that window with this binary and with
+`<binary> api fold --since-ms T` (main's build), prints the state shapes that differ with a count each, and
+exits non-zero if any do. Map keys (agent ids, task ids, slugs) print as `*` and values never print, so
+nothing from the log leaves the host. A merge gate runs it on the hub's host for a PR that changes the
+reducer; the log is private, so it never runs in CI (#1052).
+
 `agent-fleet api schema` prints the JSON Schema of every event and of the state; it is committed as
 [`schema/agent-fleet.schema.json`](../schema/agent-fleet.schema.json) and a test fails when it goes stale.
 The schema describes the shape. The rules below are stricter: required envelope fields per type,

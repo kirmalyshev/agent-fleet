@@ -30,6 +30,7 @@ mod proof;
 mod prs;
 mod queued;
 mod quota;
+mod replay;
 mod retire;
 mod retire_state;
 mod review;
@@ -121,11 +122,12 @@ async fn main() -> Result<()> {
     {
         cli.instance = name;
     }
-    if let Cmd::Api {
-        cmd: ApiCmd::Schema,
-    } = cli.cmd
-    {
-        println!("{}", serde_json::to_string_pretty(&api_schema())?);
+    if let Cmd::Api { cmd } = &cli.cmd {
+        match cmd {
+            ApiCmd::Schema => println!("{}", serde_json::to_string_pretty(&api_schema())?),
+            ApiCmd::Fold { db, since_ms } => println!("{}", replay::fold(db, *since_ms)?),
+            ApiCmd::Replay { db, days, against } => replay::run_replay(db, *days, against)?,
+        }
         return Ok(());
     }
     if let Cmd::Hook { cmd } = &cli.cmd {
