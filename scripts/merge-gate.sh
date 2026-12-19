@@ -58,7 +58,6 @@ cargo clippy --all-targets -- -D warnings || fail "cargo clippy failed on the me
 step "cargo test"
 # shellcheck disable=SC2086
 cargo test -- $skip || fail "cargo test failed on the merge result"
-step "passed at $(git rev-parse --short HEAD)"
 
 # The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
 if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
@@ -72,12 +71,19 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     fi
     (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd &&
         cargo build -q) || fail "cannot build the base tip for the replay"
-    if target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
-        --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"; then
+    # It exits 1 on a difference and on any error: only its "places differ" line is a difference.
+    rc=0
+    out=$(target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
+        --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) || rc=$?
+    echo "$out"
+    if [ "$rc" = 0 ]; then
         step "replay: no difference"
     else
+        echo "$out" | grep -Eq '^replay: [0-9]+ places differ' ||
+            fail "the replay did not run to the end (exit $rc)"
         gh pr view "$n" --repo "${pr%#*}" --json body --jq .body | grep -Eq '^replay: expected' ||
             fail "the fold of the event log changed (paths above); name it with a 'replay: expected' line in the PR body if intended"
         step "replay: the difference is named as expected"
     fi
 fi
+step "passed at $(git rev-parse --short HEAD)"

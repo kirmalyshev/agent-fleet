@@ -78,7 +78,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\nmkdir -p target/debug\nprintf '#!/bin/sh\\nexit %s\\n' \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
         .status()
         .unwrap()
@@ -180,6 +180,11 @@ fn a_reducer_pr_is_refused_on_a_changed_fold_unless_the_body_names_it() {
     let db = t.path().join("events.db");
     let db = db.to_str().unwrap();
     let run = |exit: &'static str, body: &'static str| {
+        let says = if exit == "1" {
+            "replay: 3 places differ in 1 shapes"
+        } else {
+            "replay: no difference"
+        };
         gate_with(
             t.path(),
             &work,
@@ -188,6 +193,7 @@ fn a_reducer_pr_is_refused_on_a_changed_fold_unless_the_body_names_it() {
             &[
                 ("AGENT_FLEET_REPLAY_DB", db),
                 ("FAKE_REPLAY_EXIT", exit),
+                ("FAKE_REPLAY_SAYS", says),
                 ("FAKE_BODY", body),
             ],
         )
