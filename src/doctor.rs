@@ -825,11 +825,14 @@ pub fn legacy_proof_permits(
     match s.proof(host, pid) {
         None => true,
         Some(p) if p.kept().is_some_and(|k| !s.keep_live(k, now)) => true,
-        // An ended attempt's tombstone says nothing about a process that started since.
+        // An ended attempt's tombstone says nothing about a process that started after the
+        // tombstone was written. A merely different start reading is not that: a stepped
+        // clock moves the same process's start. No recorded start never passes.
         Some(crate::state::ProcProof {
+            at,
             state: crate::proof::ProofState::Unproved { last_started },
             ..
-        }) if live_started.is_some() && *last_started != live_started => true,
+        }) if last_started.is_some() && live_started.is_some_and(|l| l > *at) => true,
         Some(p) => crate::proof::may_kill(Some(p), live_started).is_ok(),
     }
 }
