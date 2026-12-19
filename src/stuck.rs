@@ -1483,6 +1483,137 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
     }
 }
 
+/// What `devin_logs` remembers between passes: the bytes read of each (agent, pid) log, and the
+/// reset already reported per agent.
+#[derive(Default)]
+pub struct DevinLogs {
+    offsets: HashMap<(String, u32), u64>,
+    reported: HashMap<String, DateTime<Utc>>,
+}
+
+/// The reset a devin log line proves, when it is the CLI's own `ACP: agent error` about the
+/// free model's rate limit, written at or after `since` and not yet over at `now`. The line
+/// opens with an RFC 3339 time; its `(at HH:MM UTC)` is the reset, else its `reset in N minutes`.
+fn devin_log_reset(line: &str, since: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if !line.contains("ACP: agent error") || !line.to_lowercase().contains("rate limit") {
+        return None;
+    }
+    let at: DateTime<Utc> = line.split_whitespace().next()?.parse().ok()?;
+    if at < since {
+        return None;
+    }
+    let until = reset_at(line, at).or_else(|| retry_in(line).map(|w| at + w))?;
+    (until > now).then_some(until)
+}
+
+/// The log of devin process `pid` in `dir`: its `devin_<start>_<pid>.log`, found by the pid alone.
+fn devin_log_of(dir: &std::path::Path, pid: u32) -> Option<std::path::PathBuf> {
+    let tail = format!("_{pid}.log");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("devin_") && n.ends_with(&tail))
+        })
+}
+
+/// A devin whose model rate limit is only in the CLI's log (the notice is not on its screen)
+/// still stops every prompt. Read the new bytes of the log of each `devin` process under the
+/// agent's pane, by pid and no other attribution, and publish the `rate_limit` signal the screen
+/// path publishes, so `quota_block_reason` holds every devin on the host until the reset (#1045).
+pub async fn devin_logs(host: &Host, state: &State, logs: &mut DevinLogs) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(dir) = crate::quota::devin_logs() else {
+        return;
+    };
+    let devins: Vec<(&String, &Agent)> = state
+        .agents
+        .iter()
+        .filter(|(_, a)| a.host == host.cfg.host && a.kind.as_deref() == Some("devin"))
+        .collect();
+    if devins.is_empty() {
+        return;
+    }
+    let Ok(shells) = host.pane_shells().await else {
+        return;
+    };
+    let procs = crate::scan::Procs::read();
+    let now = Utc::now();
+    logs.offsets
+        .retain(|(id, _), _| state.agents.contains_key(id));
+    logs.reported.retain(|id, _| state.agents.contains_key(id));
+    for (id, a) in devins {
+        let Some((_, shell)) = shells.iter().find(|(agent, _)| agent == id) else {
+            continue;
+        };
+        for pid in procs
+            .tree(*shell)
+            .into_iter()
+            .filter(|p| procs.0.get(p).is_some_and(|p| p.name == "devin"))
+        {
+            let Some(mut file) = devin_log_of(&dir, pid).and_then(|p| std::fs::File::open(p).ok())
+            else {
+                continue;
+            };
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                continue;
+            };
+            // A first sight reads the last 256 KiB: a limit older than that is long over.
+            let key = (id.clone(), pid);
+            let from = logs
+                .offsets
+                .get(&key)
+                .copied()
+                .filter(|o| *o <= len)
+                .unwrap_or(len.saturating_sub(256 * 1024));
+            let mut bytes = Vec::new();
+            if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            // Only complete lines count; a half-written one is read again next pass.
+            let Some(end) = bytes.iter().rposition(|b| *b == b'\n').map(|p| p + 1) else {
+                continue;
+            };
+            let until = String::from_utf8_lossy(&bytes[..end])
+                .lines()
+                .filter_map(|l| devin_log_reset(l, a.since, now))
+                .max();
+            let mut consumed = true;
+            if let Some(until) = until
+                && logs
+                    .reported
+                    .get(id)
+                    .is_none_or(|r| until > *r + Duration::minutes(1))
+            {
+                let mins = ((until - now).num_seconds() + 59) / 60;
+                let detail = format!(
+                    "rate limit resets in {mins} minutes (at {} UTC)",
+                    until.format("%H:%M")
+                );
+                let sent = host
+                    .publish(host.presence(Known::AgentSignal(AgentSignal {
+                        agent: id.clone(),
+                        program: "devin".into(),
+                        signal: "rate_limit".into(),
+                        detail: Some(detail),
+                    })))
+                    .await;
+                if sent {
+                    logs.reported.insert(id.clone(), until);
+                } else {
+                    consumed = false;
+                }
+            }
+            if consumed {
+                logs.offsets.insert(key, from + end as u64);
+            }
+        }
+    }
+}
+
 async fn self_publish_signal(host: &Host, id: &str, detail: &str) -> bool {
     host.publish(host.presence(Known::AgentSignal(AgentSignal {
         agent: id.to_string(),
@@ -2678,7 +2809,48 @@ mod tests {
         run_with, signal, stalled_state,
     };
     use crate::state::Quota;
+    use chrono::TimeZone;
     use std::path::Path;
+
+    const DEVIN_LOG_LIMIT: &str = "2026-12-19T08:42:03.123456Z  WARN chisel_core::translator: ACP: agent error (Unavailable): Reached free model rate limit. Upgrade to Max for higher limits. Your limit will reset in 19 minutes (at 09:01 UTC).";
+
+    #[test]
+    fn a_devin_log_rate_limit_line_names_its_reset() {
+        let at = |h, m| Utc.with_ymd_and_hms(2026, 12, 19, h, m, 0).unwrap();
+        let (since, now) = (at(8, 0), at(8, 43));
+        assert_eq!(devin_log_reset(DEVIN_LOG_LIMIT, since, now), Some(at(9, 1)));
+        // No clock time: the countdown counts from the line's own time.
+        let counted = DEVIN_LOG_LIMIT.replace(" (at 09:01 UTC)", "");
+        assert_eq!(
+            devin_log_reset(&counted, since, now),
+            Some(
+                at(8, 42)
+                    + Duration::minutes(19)
+                    + Duration::seconds(3)
+                    + Duration::microseconds(123456)
+            )
+        );
+        // Over, older than the agent, or not the ACP error: nothing.
+        assert_eq!(devin_log_reset(DEVIN_LOG_LIMIT, since, at(9, 2)), None);
+        assert_eq!(devin_log_reset(DEVIN_LOG_LIMIT, at(8, 50), now), None);
+        let other = DEVIN_LOG_LIMIT.replace("ACP: agent error", "reading about rate limit");
+        assert_eq!(devin_log_reset(&other, since, now), None);
+    }
+
+    #[test]
+    fn a_devin_log_is_found_by_its_pid_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [
+            "devin_20261219-084201_4242.log",
+            "devin_20261219-084201_14242.log",
+            "other_42.log",
+        ] {
+            std::fs::write(dir.path().join(n), "").unwrap();
+        }
+        let found = devin_log_of(dir.path(), 4242).unwrap();
+        assert!(found.ends_with("devin_20261219-084201_4242.log"));
+        assert!(devin_log_of(dir.path(), 42).is_none());
+    }
 
     /// #460: a claude agent herdr shows `done` after its turn failed on its account is read,
     /// so its ACCOUNT tell goes; a plain `done` one is not.
