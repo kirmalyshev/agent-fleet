@@ -2658,6 +2658,9 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
+        // Test trees must not take the machine's umask: `private_dir` refuses group-writable dirs (#740).
+        // SAFETY: umask only sets this process's file-creation mask.
+        unsafe { libc::umask(0o022) };
         let d = std::env::temp_dir().join(format!("af-sweep-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
