@@ -759,6 +759,7 @@ impl Host {
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(true),
+                scanned_at: None,
             }))))
             .await;
         }
@@ -3699,6 +3700,7 @@ pub(crate) mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                 })),
             )
             .into_event();

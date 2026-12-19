@@ -893,6 +893,14 @@
               },
               "type": "array"
             },
+            "scanned_at": {
+              "description": "When the host's last worktree scan began, sent after that scan's `worktree.state` and\n`worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent\nfrom an older host; no writer sends it yet (wire phase 1).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "stats": {
               "anyOf": [
                 {
@@ -5212,6 +5220,14 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "scanned_at": {
+              "description": "When its last worktree scan began, as its last `host.health` said (#801).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "started": {
               "description": "When the host process started: that report's time less its `uptime_s`.",

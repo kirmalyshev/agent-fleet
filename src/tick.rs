@@ -1318,6 +1318,7 @@ mod tests {
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: at(),
                 started: None,
             },

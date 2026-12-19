@@ -299,6 +299,9 @@ pub struct Host {
     /// Its last `host.health` said it follows `agent-fleet rename` (#711).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renames: bool,
+    /// When its last worktree scan began, as its last `host.health` said (#801).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_at: Option<DateTime<Utc>>,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1879,6 +1882,7 @@ impl State {
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
                         renames: d.renames == Some(true),
+                        scanned_at: d.scanned_at,
                         ts,
                         started: d
                             .stats
@@ -5659,6 +5663,7 @@ mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -5695,6 +5700,7 @@ mod tests {
                     commit: Some(commit.into()),
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                     stats: None,
                 })),
             );
@@ -5994,6 +6000,7 @@ mod tests {
                     commit: Some(commit.into()),
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                     stats: None,
                 })),
             );
@@ -6043,6 +6050,7 @@ mod tests {
                     commit: Some("aaa".into()),
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                     stats: None,
                 })),
             );
@@ -6097,6 +6105,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
                 stats: None,
             })),
         )
@@ -6113,6 +6122,7 @@ mod tests {
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: now,
             started: None,
         };
@@ -6187,6 +6197,7 @@ mod tests {
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
                 stats: None,
             })),
         )
@@ -6261,6 +6272,7 @@ mod tests {
             commit: Some("abc".into()),
             behind_since: None,
             renames: None,
+            scanned_at: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());
