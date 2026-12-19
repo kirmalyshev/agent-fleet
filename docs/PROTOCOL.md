@@ -1948,6 +1948,11 @@ where the reparented root's working directory sits in a tree the caller ran — 
 it runs: a detached job or a reparented leftover may run in no recorded worktree at all. A
 named pid whose own environment carries the caller's `AGENT_FLEET_JOB` is the caller's even
 after it left the recorded group (a server that set its own process group and was reparented).
+A job an agent starts on another host over ssh has `sshd` for an ancestor and no pane, so it
+stays attributable only by what the agent gives it (#521): run it in a worktree whose directory
+name is the agent's (or its lead's) short or full name, as `retire` attributes it, and pass the
+mark, `ssh <host> env AGENT_FLEET_JOB=<agent id> sh <script>`. Either one lets the agent, and for
+the tree its lead, `kill` it there. `AGENT_FLEET_AGENT` does not: it attributes nobody.
 One whose environment is unreadable (Linux `PR_SET_DUMPABLE=0`) is the caller's by its session:
 its `/proc/<pid>/stat` session is one a `run --detach` job of the caller started
 (`State.job_sessions`; each job has its own, so the session is the job's subtree and never a
