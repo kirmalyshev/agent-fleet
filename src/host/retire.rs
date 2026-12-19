@@ -3240,7 +3240,17 @@ mod tests {
                 .current_dir(wt)
                 .output()
                 .unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+            let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            // #661: the background `bash -c` execs into the fake shell a moment later; under
+            // load the sweep could read it still as `bash` and stop it as a stranger's process.
+            for _ in 0..500 {
+                let argv = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                if argv.starts_with(b"-zsh\0") {
+                    return pid;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the fake pane shell {pid} never became -zsh");
         };
         let sh1 = shell(&wt1);
         let sh4 = shell(&wt4);
