@@ -284,7 +284,8 @@ pub fn kept_args(
 /// (`Ok(Some(id))`), or `Ok(None)`: queue it. Only a host that is up retries its queue. Work with
 /// no issue is not queued; that it needed a waiting `spawn` to assign its task no longer holds
 /// since the host assigns it (#376), and #423 asks whether to queue it. An entry that `Left`
-/// blocks nothing: its outcome is history.
+/// blocks nothing: its outcome is history. A repeat matches on the target alone, whatever host holds the
+/// entry: two hosts must not each queue and start one issue (#664).
 pub fn admit(
     s: &State,
     host: &str,
@@ -304,7 +305,7 @@ pub fn admit(
     }
     Ok(s.queued
         .iter()
-        .find(|(_, q)| q.request.host == host && q.request.target == target && q.phase.open())
+        .find(|(_, q)| q.request.target == target && q.phase.open())
         .map(|(id, _)| id.clone()))
 }
 
@@ -904,6 +905,10 @@ mod tests {
             .insert("q1".into(), queued("box", "agent:box/s/l", 1, now));
         assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(Some("q1".into())));
         assert_eq!(admit(&s, "box", "o/r#2", true, now), Ok(None));
+        // Another up host repeating the target is told of the entry, not given a second one.
+        let other = s.hosts["box"].clone();
+        s.hosts.insert("box2".into(), other);
+        assert_eq!(admit(&s, "box2", "o/r#1", true, now), Ok(Some("q1".into())));
     }
 
     #[test]
