@@ -1764,6 +1764,10 @@ pub async fn check(
     if let Some(why) = blocked {
         cause = Cause::simple(StuckCause::Permission, why);
     }
+    // An idle pane with a selection dialog up is waiting on an answer, not idle (#832).
+    if matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown) && dialog_open(&screen) {
+        cause = Cause::simple(StuckCause::Permission, "dialog open");
+    }
     // Without the host's `quota` signal (#335), the notice itself names the cause.
     if let Some(sc) = &notice
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
@@ -5778,6 +5782,33 @@ profile = "work"
             next_escalation(&s, "agent:h/s/a", min, now + min),
             None,
             "a late delivery of an older episode's push is refused"
+        );
+    }
+
+    /// #832: an idle pane with a selection dialog up is a permission-kind stop, not `waiting`.
+    #[tokio::test]
+    async fn an_idle_pane_with_a_dialog_open_is_not_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[(
+                "agent.read",
+                vec![pane_read(
+                    "Which?\n❯ 1. A\n  2. B\n\nEnter to select · Esc to cancel",
+                )],
+            )],
+        )
+        .await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.episodes.clear();
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            evs.iter().any(|e| matches!(&e.body,
+                Body::Known(Known::AgentStuck(st))
+                    if st.cause == Some(crate::event::StuckCause::Permission) && st.detail == "dialog open")),
+            "{evs:?}"
         );
     }
 
