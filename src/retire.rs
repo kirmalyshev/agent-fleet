@@ -3059,6 +3059,11 @@ async fn try_path(
     // What the records add past spawn results and the marker (#903): up holders by their
     // recorded cwds, and the scan's own `worktree.state` when a fleet PR ended on its head.
     let att = attributed(h.state, h.host, &wt, h.prs);
+    // An incarnation a later one replaced (#640) is no holder, only a leftover pane closed
+    // before the tree goes (#691): `superseded` is a positive handoff proof, so the live
+    // current incarnation still refuses.
+    let superseded = superseded_up_in(h.state, h.host, &wt, me.unwrap_or_default());
+    let stale = |id: &str| superseded.iter().any(|(s, _)| *s == id);
     // Nobody up may claim it: not an agent's assigned worktree (its first cwd may sit inside
     // the tree), and no agent's usage puts it inside either — a live agent's tree is refused,
     // whoever made it.
@@ -3066,7 +3071,7 @@ async fn try_path(
         .state
         .assigned_worktrees(h.host)
         .into_iter()
-        .filter(|(who, _)| Some(who.as_str()) != me)
+        .filter(|(who, _)| Some(who.as_str()) != me && !stale(who))
         .find(|(_, t)| {
             t.as_deref().is_some_and(|a| {
                 let a = crate::scan::real(a);
@@ -3080,7 +3085,7 @@ async fn try_path(
         );
     }
     if let Some(who) = h.state.agents.iter().find_map(|(id, a)| {
-        if Some(id.as_str()) == me {
+        if Some(id.as_str()) == me || stale(id) {
             return None;
         }
         a.usage
@@ -3097,7 +3102,11 @@ async fn try_path(
     // A first cwd the fleet wrote names a holder the same way (#903): a pane that came up in
     // the tree, or in a checkout that holds it. `me` is the retiring agent's own claim — the
     // fleet-made proof below, not a refusal.
-    if let Some(who) = att.holders.iter().find(|id| Some(id.as_str()) != me) {
+    if let Some(who) = att
+        .holders
+        .iter()
+        .find(|id| Some(id.as_str()) != me && !stale(id))
+    {
         left!(
             Some(&repo),
             "{wt} is {who}'s worktree, and {who} is up; retire {who} first, then this worktree; nothing removed"
@@ -3229,6 +3238,17 @@ async fn try_path(
         })
         .unwrap_or_default();
     let retiring = me;
+    if !superseded.is_empty() {
+        if let Some(d) = refused_by(recheck) {
+            return Ok(d);
+        }
+        for (id, pane) in &superseded {
+            let sock = up.and_then(|(_, s)| s);
+            close_pane(id, *pane, sock)
+                .await
+                .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
+        }
+    }
     let plan = Plan {
         checkout: &repo,
         script: cfg.as_ref().and_then(|c| c.retire_script()),
@@ -6586,6 +6606,41 @@ profile = "p"
         let u = unrecorded(&s, "agent:h/s1/t-1", "h").unwrap().unwrap();
         assert_eq!(u.agent, "agent:h/s1/t-1");
         assert_eq!(u.tree, None, "no first cwd names no tree");
+    }
+
+    /// #691: a retire by path counts no superseded incarnation as a holder — its leftover
+    /// pane closes (identity-checked) before the tree goes — while the live current one
+    /// still refuses.
+    #[tokio::test]
+    async fn a_retire_by_path_ignores_a_superseded_up_agent_but_not_the_current_one() {
+        let f = fx();
+        let (old, new) = ("agent:h/s/dv", "agent:h/s/t-1");
+        f.mark(new);
+        let (mut s, _) = spawned_in(&f, old);
+        marked_replaced(&mut s, "agent:h/s/dv-2");
+        add_up(&mut s, new, f.wt());
+        s.first_cwd.insert(new.into(), f.wt().into());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"dv","workspace_id":"w9"}}}"#,
+        );
+        let d = retire_unrecorded(&f, &s, new, &sock).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(!f.wt.exists(), "{}", d.text);
+        assert!(
+            calls.lock().unwrap().iter().any(|c| c == "pane.close"),
+            "{calls:?}"
+        );
+        // Not superseded: the same agent, still the current incarnation, refuses.
+        let f = fx();
+        f.mark(new);
+        let (mut s, _) = spawned_in(&f, old);
+        add_up(&mut s, new, f.wt());
+        s.first_cwd.insert(new.into(), f.wt().into());
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let d = retire_unrecorded(&f, &s, new, &sock).await;
+        assert!(f.wt.exists(), "{}", d.text);
+        assert!(d.text.contains("dv is up"), "{}", d.text);
     }
 
     #[tokio::test]
