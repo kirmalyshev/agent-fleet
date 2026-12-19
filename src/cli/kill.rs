@@ -112,6 +112,8 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let assigned: Vec<_> = s
                 .assigned_worktree_details(&host)
                 .into_iter()
+                // A borrowing reviewer's own processes are its marked ones; the tree stays its author's (#582).
+                .filter(|a| !a.borrowed)
                 .map(|a| (a.agent, a.worktree, a.in_place))
                 .collect();
             // Held trees and process cwds are resolved paths: the trees, mains and

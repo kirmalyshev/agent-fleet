@@ -10,6 +10,9 @@ pub struct AssignedWorktree {
     pub agent: String,
     pub worktree: Option<String>,
     pub in_place: bool,
+    /// The spawn is a reviewer working in its author's tree (#582): that tree is the author's,
+    /// not this agent's home.
+    pub borrowed: bool,
 }
 
 pub(super) fn respawned(
@@ -981,6 +984,7 @@ impl State {
     pub fn assigned_worktrees(&self, host: &str) -> Vec<(String, Option<String>)> {
         self.assigned_worktree_details(host)
             .into_iter()
+            .filter(|a| !a.borrowed)
             .map(|a| (a.agent, a.worktree))
             .collect()
     }
@@ -1012,32 +1016,36 @@ impl State {
             home_by_event.insert(event.as_str(), home);
             lineage.insert(agent, (tree, home));
         }
-        let mut out: BTreeMap<&str, (DateTime<Utc>, Option<String>, bool)> = BTreeMap::new();
+        // (since, worktree, in_place, borrowed)
+        type Slot = (DateTime<Utc>, Option<String>, bool, bool);
+        let mut out: BTreeMap<&str, Slot> = BTreeMap::new();
         for (event, s) in self.spawns.iter() {
             let agent = s.request.agent.as_str();
             if s.request.host != host || s.by == agent || !self.agents.contains_key(agent) {
                 continue;
             }
             let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
-                out.entry(agent).or_insert((s.since, None, false));
+                out.entry(agent).or_insert((s.since, None, false, false));
                 continue;
             };
-            let slot = out.entry(agent).or_insert((s.since, None, false));
+            let slot = out.entry(agent).or_insert((s.since, None, false, false));
             if slot.1.is_none() || s.since >= slot.0 {
                 let home = home_by_event.get(event.as_str()).copied().unwrap_or(false);
-                *slot = (s.since, Some(tree), home);
+                *slot = (s.since, Some(tree), home, crate::state::borrowed(self, s));
             }
         }
         for (id, a) in &self.agents {
             if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id)) {
-                out.entry(id).or_insert((a.since, Some(cwd.clone()), false));
+                out.entry(id)
+                    .or_insert((a.since, Some(cwd.clone()), false, false));
             }
         }
         out.into_iter()
-            .map(|(a, (_, worktree, in_place))| AssignedWorktree {
+            .map(|(a, (_, worktree, in_place, borrowed))| AssignedWorktree {
                 agent: a.to_string(),
                 worktree,
                 in_place,
+                borrowed,
             })
             .collect()
     }
@@ -1613,6 +1621,7 @@ mod tests {
                 agent: "agent:h/s/a".into(),
                 worktree: Some("/checkout/main".into()),
                 in_place: false,
+                borrowed: false,
             }
         );
         let mut in_place = req;
@@ -1624,6 +1633,61 @@ mod tests {
         assert!(
             s.assigned_worktree_details("h")[0].in_place,
             "the latest successful spawn carries the home rule"
+        );
+    }
+
+    #[test]
+    fn a_borrowing_reviewer_is_marked_and_dropped_from_assigned_worktrees() {
+        let up = |s: &mut State, id: &str| {
+            s.agents.insert(
+                id.into(),
+                Agent {
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Idle,
+                    since: Utc::now(),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+        };
+        let mut s = State::default();
+        up(&mut s, "agent:h/s/rev");
+        up(&mut s, "agent:h/s/dev");
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "rev", "agent": "agent:h/s/rev", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        req.worktree = Some("/wt/dev".into());
+        req.why = format!(
+            "dev READY r#1 at {}; {}",
+            "a".repeat(40),
+            crate::state::MADE
+        );
+        let result = |agent: &str| SpawnResult {
+            agent: agent.into(),
+            ok: true,
+            pane: None,
+            worktree: Some("/wt/dev".into()),
+            error: None,
+        };
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn::requested(req, "host:h".into(), "p".into(), Utc::now())
+                .with_answer_for_test(Some(result("agent:h/s/rev")), None),
+        );
+        let d = s.assigned_worktree_details("h");
+        assert!(d.iter().any(|a| a.agent == "agent:h/s/rev" && a.borrowed));
+        assert!(
+            s.assigned_worktrees("h")
+                .iter()
+                .all(|(a, _)| a != "agent:h/s/rev"),
+            "the author's tree is not the reviewer's"
         );
     }
 
