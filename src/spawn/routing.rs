@@ -605,7 +605,11 @@ pub fn decide(
                 why.join("; ")
             );
         }
-        match &cfg.profiles[&listed[0]].fallback {
+        // The first listed profile with a fallback names the chain's tail (#1135).
+        match listed
+            .iter()
+            .find_map(|l| cfg.profiles[l].fallback.as_ref())
+        {
             Some(f) => profile = f.clone(),
             None => bail!("no profile can take it ({})", why.join("; ")),
         }
@@ -1519,6 +1523,14 @@ profile = ["devin", "codex", "agy"]
             "{}",
             d.why
         );
+        // devin names no fallback: the tail of the list (agy) does (#1135)
+        let tail = cfg(&LIST.replace("fallback = \"sonnet\"\n", "").replace(
+            "prefix = \"ag-\"",
+            "prefix = \"ag-\"\nfallback = \"sonnet\"",
+        ))
+        .unwrap();
+        let d = decide(&tail, &issue("x", &[]), &Overrides::default(), &s2, "h").unwrap();
+        assert_eq!(d.profile, "sonnet");
         // a one-element list is the single-name rule
         let one = cfg(&LIST.replace("[\"devin\", \"codex\", \"agy\"]", "[\"codex\"]")).unwrap();
         assert_eq!(one.rules[0].profile, ["codex"]);
