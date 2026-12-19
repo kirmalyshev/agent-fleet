@@ -528,8 +528,23 @@ fn escalation(a: &crate::state::Ask) -> bool {
     a.by.starts_with("host:") && a.cause.is_some()
 }
 
+/// Who an ask the Inbox does not hold goes to at once: the asker's lead when it is up, else
+/// the root. `None` for an ask the Inbox holds (a host, or an implementation lead or higher).
+pub(crate) fn ask_target<'a>(s: &'a State, a: &crate::state::Ask) -> Option<&'a str> {
+    let role = s.roles.get(&a.by);
+    if a.by.starts_with("host:")
+        || role.is_some_and(|r| r.level >= crate::event::Level::ImplementationLead)
+    {
+        return None;
+    }
+    role.and_then(|r| r.lead.as_deref())
+        .filter(|l| s.agents.contains_key(l))
+        .or_else(|| s.coordinator())
+}
+
 /// `DECISION` to the root, once per ask open longer than `ask_min`, and once per host
-/// escalation at once (a ring lost on the way is sent again on the next pass).
+/// escalation at once (a ring lost on the way is sent again on the next pass). An ask the
+/// Inbox does not hold also rings its lead, or the root, at once (#920).
 pub fn asks(
     s: &State,
     events: &[crate::event::Event],
@@ -540,30 +555,43 @@ pub fn asks(
     let Some(root) = root_here(s, host) else {
         return Vec::new();
     };
-    s.asks
+    let mut out = Vec::new();
+    for (id, a) in s
+        .asks
         .iter()
         .filter_map(|(id, a)| a.open().map(|a| (id, a)))
-        .filter(|(_, a)| {
-            live_ask(s, a)
-                && (escalation(a) || now - a.since >= Duration::minutes(cfg.ask_min as i64))
-        })
-        .filter(|(id, _)| {
-            !crate::watch::unsent(
+    {
+        if !live_ask(s, a) {
+            continue;
+        }
+        let late = escalation(a) || now - a.since >= Duration::minutes(cfg.ask_min as i64);
+        let mut to = vec![];
+        if late {
+            to.push(root);
+        }
+        if let Some(t) = ask_target(s, a).filter(|t| !to.contains(t)) {
+            to.push(t);
+        }
+        for t in to {
+            if !crate::watch::unsent(
                 events,
-                vec![root.to_string()],
+                vec![t.to_string()],
                 "DECISION",
                 id,
                 DateTime::<Utc>::MIN_UTC,
             )
             .is_empty()
-        })
-        .map(|(id, a)| Notice {
-            to: root.to_string(),
-            kind: "DECISION",
-            reference: id.clone(),
-            text: ask_line(s, id, a, now),
-        })
-        .collect()
+            {
+                out.push(Notice {
+                    to: t.to_string(),
+                    kind: "DECISION",
+                    reference: id.clone(),
+                    text: ask_line(s, id, a, now),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The slow-work digest: per lead, the five open tasks furthest past their expected time;
@@ -2004,12 +2032,85 @@ mod tests {
     }
 
     #[test]
+    fn an_implementers_ask_rings_its_lead_at_once_and_only_once() {
+        let mut log = fixture();
+        log.push(ask(WORKER, 5, Some(TASK)));
+        let got = asks(&fold(&log), &log, "h", at(6), &Config::default());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].to.as_str(), got[0].kind), (LEAD, "DECISION"));
+        log.push(event(
+            "told",
+            6,
+            "r",
+            Known::MsgSent(MsgSent {
+                to: LEAD.into(),
+                kind: "DECISION".into(),
+                reference: "ask1".into(),
+                text: "x".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(asks(&fold(&log), &log, "h", at(7), &Config::default()).is_empty());
+    }
+
+    #[test]
+    fn an_implementers_ask_goes_to_the_root_when_its_lead_is_down_or_missing() {
+        let mut log = fixture();
+        log.retain(|e| e.id != "up-lead" && e.id != "role-worker");
+        log.push(role(
+            "role-worker2",
+            0,
+            WORKER,
+            Level::Implementer,
+            Some(LEAD),
+        ));
+        log.push(ask(WORKER, 5, Some(TASK)));
+        let got = asks(&fold(&log), &log, "h", at(6), &Config::default());
+        assert_eq!(
+            got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
+            [ROOT]
+        );
+        let mut log = fixture();
+        log.retain(|e| e.id != "role-worker");
+        log.push(ask(WORKER, 5, Some(TASK)));
+        let got = asks(&fold(&log), &log, "h", at(6), &Config::default());
+        assert_eq!(
+            got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
+            [ROOT]
+        );
+    }
+
+    #[test]
+    fn the_board_projection_keeps_a_down_askers_role() {
+        let mut log = fixture();
+        log.retain(|e| e.id != "up-worker");
+        log.push(ask(WORKER, 5, None));
+        let p = fold(&log).board_projection(at(6), false);
+        assert!(p.roles.contains_key(WORKER), "{:?}", p.roles.keys());
+    }
+
+    #[test]
+    fn a_lead_level_ask_is_not_rung_early() {
+        let mut log = fixture();
+        log.push(ask(LEAD, 5, Some(TASK)));
+        assert!(asks(&fold(&log), &log, "h", at(6), &Config::default()).is_empty());
+    }
+
+    #[test]
     fn an_open_ask_rings_the_root_after_ask_min_unless_nobody_needs_it() {
         let mut log = fixture();
         log.push(ask(WORKER, 5, Some(TASK)));
         let s = fold(&log);
-        assert!(asks(&s, &log, "h", at(124), &Config::default()).is_empty());
-        let got = asks(&s, &log, "h", at(125), &Config::default());
+        let early = asks(&s, &log, "h", at(124), &Config::default());
+        assert_eq!(
+            early.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
+            [LEAD]
+        );
+        let got: Vec<_> = asks(&s, &log, "h", at(125), &Config::default())
+            .into_iter()
+            .filter(|n| n.to == ROOT)
+            .collect();
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(
             (got[0].kind, got[0].reference.as_str()),

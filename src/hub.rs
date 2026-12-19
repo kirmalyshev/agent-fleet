@@ -3928,12 +3928,16 @@ console.log("ok");
         let harness = r#"
 const assert = (ok, name) => { if (!ok) throw new Error(name); };
 const short = id => String(id ?? "").split("/").pop();
-const s = { roles: {
+const s = { agents: { "agent:h/s/lead": {}, "agent:h/s/root": {} }, roles: {
   "agent:h/s/impl": { level: "implementer", lead: "agent:h/s/lead" },
+  "agent:h/s/downlead": { level: "implementer", lead: "agent:h/s/gone" },
   "agent:h/s/orphan": { level: "implementer" },
-  "agent:h/s/lead": { level: "implementation-lead" } } };
+  "agent:h/s/lead": { level: "implementation-lead" },
+  "agent:h/s/root": { level: "root-coordinator" } } };
 assert(waitsFor(s, "agent:h/s/impl") === "lead", "an implementer's ask waits for its lead");
-assert(waitsFor(s, "agent:h/s/orphan") === "its lead", "no lead named");
+assert(waitsFor(s, "agent:h/s/downlead") === "root", "a down lead falls back to the root");
+assert(waitsFor(s, "agent:h/s/orphan") === "root", "no lead: the root");
+assert(waitsFor(s, "agent:h/s/renamed") === "root", "an unknown asker: the root");
 assert(waitsFor(s, "agent:h/s/lead") === "the principal", "a lead's ask is in the Inbox");
 assert(waitsFor(s, "host:h") === "the principal", "a host escalation is in the Inbox");
 console.log("ok");
