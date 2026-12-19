@@ -781,6 +781,8 @@ impl<'a> Tick<'a> {
             "journalctl" => words().any(|w| flag(w, "--follow", &['f'])),
             "less" => words().any(|w| w == "+F" || w == "--follow-name"),
             "DTServiceHub" | "launchd_sim" | "SimulatorTrampoline" => true,
+            // The Swift macro helper idles between compiler requests while its build runs (#213).
+            "swift-plugin-server" => true,
             // Claude Code's git file-system watcher waits on file events, and the stopper
             // subshell of its `sh -c … "$@"` wrapper (a fork, same argv) on its stdin (#463).
             "git" | "sh" => words()
@@ -3991,6 +3993,35 @@ mod tests {
             [40, 41]
         );
         assert_eq!(hung(&[(40, "git", "git fsmonitor--daemon status")]), [40]);
+    }
+
+    /// #213: `swift-plugin-server` idles between requests under a busy compiler; it is not hung.
+    #[test]
+    fn a_swift_plugin_server_beside_a_compiling_xcodebuild_is_never_hung() {
+        let mut w = Watch::default();
+        let mut v = vec![];
+        for m in [0, 2, 4, 6] {
+            let mut t = tree(&[
+                (40, SHELL, "xcodebuild", "xcodebuild build", 0, 20),
+                (41, 40, "swift-plugin-server", "swift-plugin-server", 0, 20),
+            ]);
+            t.0.extend(
+                table(&[(
+                    42,
+                    40,
+                    "swift-frontend",
+                    "swift-frontend -c",
+                    m as u64 * 60_000,
+                    20,
+                )])
+                .0,
+            );
+            v = w.step(t, at(m), &seen());
+        }
+        assert!(
+            v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
+            "{v:#?}"
+        );
     }
 
     /// #463: a `proc.hung` an older binary logged for a process idle by design clears.
