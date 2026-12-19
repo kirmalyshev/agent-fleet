@@ -80,7 +80,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `waiting`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `bug`.
+    /// `queued`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -1460,6 +1460,13 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
                 ago(now, p.ts),
                 p.command
             ),
+        ));
+    }
+    for w in s.watches.values().filter(|w| !w.ok) {
+        out.push(finding(
+            "watch",
+            format!("host:{}", w.host),
+            format!("{} {} ago: {}", w.name, ago(now, w.ts), w.line),
         ));
     }
     // A pane agent no `spawn` made (started by hand): nothing retires or caps it. Listed once
@@ -4399,6 +4406,30 @@ mod tests {
             f[0].kind == "refused" && f[0].detail.contains("pid 8"),
             "{f:#?}"
         );
+    }
+
+    #[test]
+    fn a_failed_watch_is_a_finding_until_the_next_ok_report() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let put = |s: &mut State, ok: bool| {
+            s.watches.insert(
+                "h:refresh".into(),
+                crate::state::Watch {
+                    host: "h".into(),
+                    name: "refresh".into(),
+                    ok,
+                    line: "refused: dirty tree".into(),
+                    ts: now,
+                },
+            );
+        };
+        put(&mut s, false);
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("watch", "host:h")], "{f:#?}");
+        assert!(f[0].detail.contains("refused: dirty tree"), "{f:#?}");
+        put(&mut s, true);
+        assert!(findings(&s, now).is_empty());
     }
 
     #[test]

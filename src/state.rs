@@ -120,6 +120,9 @@ pub struct State {
     /// most `MAX_REFUSED`.
     #[serde(default)]
     pub refused_panes: Vec<RefusedPane>,
+    /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
+    #[serde(default)]
+    pub watches: BTreeMap<String, Watch>,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -853,6 +856,15 @@ pub struct RefusedPane {
     pub pane: String,
     pub agent: String,
     pub command: String,
+    pub ts: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Watch {
+    pub host: String,
+    pub name: String,
+    pub ok: bool,
+    pub line: String,
     pub ts: DateTime<Utc>,
 }
 
@@ -1668,6 +1680,18 @@ impl State {
                 });
                 let over = self.refused_panes.len().saturating_sub(MAX_REFUSED);
                 self.refused_panes.drain(..over);
+            }
+            Known::WatchReported(d) => {
+                self.watches.insert(
+                    format!("{}:{}", d.host, d.name),
+                    Watch {
+                        host: d.host.clone(),
+                        name: d.name.clone(),
+                        ok: d.ok,
+                        line: d.line.clone(),
+                        ts,
+                    },
+                );
             }
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
@@ -5016,6 +5040,29 @@ mod tests {
         let s = State::fold(&events);
         assert_eq!(s.refused_kills.len(), MAX_REFUSED);
         assert_eq!(s.refused_kills[0].pid, 3);
+    }
+
+    #[test]
+    fn a_snapshot_without_watches_loads_and_the_latest_report_wins() {
+        let mut v = serde_json::to_value(State::default()).unwrap();
+        v.as_object_mut().unwrap().remove("watches");
+        let s: State = serde_json::from_value(v).unwrap();
+        assert!(s.watches.is_empty());
+        let evs: Vec<Event> = [false, true]
+            .into_iter()
+            .map(|ok| {
+                agent_ev(Known::WatchReported(WatchReported {
+                    host: "h".into(),
+                    name: "n".into(),
+                    ok,
+                    line: "l".into(),
+                }))
+                .into_event()
+            })
+            .collect();
+        let s = State::fold(&evs);
+        assert_eq!(s.watches.len(), 1);
+        assert!(s.watches["h:n"].ok);
     }
 
     #[test]

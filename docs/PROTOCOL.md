@@ -95,6 +95,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `resource.limit` | host, name, resources[], max, until? (empty `resources` removes it) | | agent, host |
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
+| | `watch.reported` | host, name, ok, line (a host's latest read of a watched log or unit; the newest per host and name wins; no writer yet, #543) | | host |
 | task | `task.created` | title, url? | task | agent, host |
 | | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses it while no host, or not every host that reported in the week before the event, has said `renames: true` (an older replica skips the event and keeps the old slug), a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
@@ -1188,6 +1189,7 @@ how many worktrees may hold any of a set of resources at once.
 | `queued` | a process waiting 10 min for a resource (`heavy` aside), with who holds it |
 | `waiting` | a `heavy` ticket 30 min in the machine's queue, with its scope and its place |
 | `refused` | `agent-fleet kill` refused a pid in the last hour, with the reason; a pid already gone (`no such process`) is no finding. Also a herdr write into another agent's pane `hook bash` refused in the last hour (`pane.refused`), with the command |
+| `watch` | a host's latest `watch.reported` for a name says not ok (a watched log's last refusal line, a unit's failed state), until a later report says ok |
 | `role` | an agent's declared lead is down, the lead's level is not above its own, or a second root coordinator is up |
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
