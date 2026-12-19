@@ -2,6 +2,7 @@
 //! write goes through the same commands as the CLI, and every action asks first. The command
 //! line (`:`) runs the CLI itself, this binary with the screen's own flags, in the background.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::agent_id::short;
 use crate::doctor::{Finding, findings, worktree_of};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
+use crate::flow::ProjectFlow;
 use crate::state::{State, worktree_key};
 use crate::ui::ago;
 
@@ -26,6 +28,10 @@ use crate::ui::ago;
 pub trait Fleet {
     /// The state, and a warning when it is not live (the hub unreachable, a replica instead).
     async fn snapshot(&self) -> Result<(State, Option<String>)>;
+    /// Per-project flow; empty where the instance cannot say.
+    async fn flow(&self) -> Result<BTreeMap<String, ProjectFlow>> {
+        Ok(BTreeMap::new())
+    }
     /// An ownership write on `task`, sent with `attempt`: the one the operator decided on, read
     /// from the screen's snapshot, so a newer claim made since refuses it.
     async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String>;
@@ -40,6 +46,8 @@ pub trait Fleet {
 }
 
 const REFRESH: Duration = Duration::from_secs(2);
+/// The flow folds the log on the hub: read only while the Flow tab is shown.
+const FLOW_REFRESH: Duration = Duration::from_secs(300);
 const ZEBRA: Color = Color::Indexed(236);
 const DIM: Color = Color::Indexed(244);
 
@@ -52,9 +60,10 @@ enum Tab {
     Resources,
     Asks,
     Hosts,
+    Flow,
 }
 
-const TABS: [(Tab, &str); 7] = [
+const TABS: [(Tab, &str); 8] = [
     (Tab::Agents, "1 Agents"),
     (Tab::Worktrees, "2 Worktrees"),
     (Tab::Tasks, "3 Tasks"),
@@ -62,6 +71,7 @@ const TABS: [(Tab, &str); 7] = [
     (Tab::Resources, "5 Resources"),
     (Tab::Asks, "6 Asks"),
     (Tab::Hosts, "7 Hosts"),
+    (Tab::Flow, "8 Flow"),
 ];
 
 /// An action waiting for `y`.
@@ -173,7 +183,7 @@ fn summary(name: String, got: &Result<(State, Option<String>)>, now: DateTime<Ut
 
 struct App {
     tab: Tab,
-    tables: [TableState; 7],
+    tables: [TableState; 8],
     state: State,
     found: Vec<Finding>,
     warn: Option<String>,
@@ -189,6 +199,9 @@ struct App {
     on: usize,
     /// Every instance, in the order of the fleets; more than one only under `tui --all`.
     instances: Vec<Summary>,
+    /// The instance on screen's per-project flow (#568), read when the Flow tab is shown, at most every `FLOW_REFRESH`: it folds
+    /// the log, so it is not read with the state.
+    flow: BTreeMap<String, ProjectFlow>,
 }
 
 /// The home directory as `~`, also inside `<host>:<path>` keys.
@@ -249,6 +262,7 @@ impl App {
             rx,
             on: 0,
             instances: Vec::new(),
+            flow: BTreeMap::new(),
         }
     }
 
@@ -277,6 +291,7 @@ impl App {
         self.on = (self.on + if forward { 1 } else { n - 1 }) % n;
         self.state = State::default();
         self.found.clear();
+        self.flow.clear();
         self.warn = None;
         self.tables = Default::default();
         self.loaded = None;
@@ -303,6 +318,7 @@ impl App {
             }
             Tab::Asks => self.state.inbox().len(),
             Tab::Hosts => self.state.hosts.len(),
+            Tab::Flow => self.flow.values().map(|f| f.waiting.len()).sum(),
         }
     }
 
@@ -367,7 +383,27 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
     // Each instance's read in flight. They are polled between keys, never awaited, so a hub that
     // is slow to answer holds up neither the keys nor the other instances.
     let mut reading: Vec<_> = fleets.iter().map(|_| None).collect();
+    let mut flowing = None;
+    let mut flow_at: Option<(usize, Instant)> = None;
     loop {
+        if flowing.is_none()
+            && app.tab == Tab::Flow
+            && flow_at.is_none_or(|(i, t)| i != app.on || t.elapsed() >= FLOW_REFRESH)
+        {
+            flow_at = Some((app.on, Instant::now()));
+            flowing = Some((app.on, Box::pin(fleets[app.on].flow())));
+        }
+        if let Some((i, f)) = flowing.as_mut()
+            && let Some(got) = f.now_or_never()
+        {
+            // A read for the instance left since is dropped: its rows never show under another.
+            if *i == app.on
+                && let Ok(got) = got
+            {
+                app.flow = got;
+            }
+            flowing = None;
+        }
         while let Ok(done) = app.rx.try_recv() {
             finished(&mut app, done);
         }
@@ -756,7 +792,7 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
             app.tab = TABS[(app.tab as usize + TABS.len() - 1) % TABS.len()].0
         }
-        KeyCode::Char(c @ '1'..='7') => app.tab = TABS[(c as u8 - b'1') as usize].0,
+        KeyCode::Char(c @ '1'..='8') => app.tab = TABS[(c as u8 - b'1') as usize].0,
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
         KeyCode::Char(c) => action(app, c, fleet).await,
         _ => {}
@@ -1300,6 +1336,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         Tab::Resources => resources(app, now),
         Tab::Asks => asks(app, now),
         Tab::Hosts => hosts(app, now),
+        Tab::Flow => flow(app),
     };
     let rows: Vec<Row> = rows
         .into_iter()
@@ -1379,7 +1416,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
                 Tab::Findings => "Enter Go to · K Kill · ",
                 Tab::Resources => "L Limit · U Unlimit · ",
                 Tab::Asks => "a Answer · A Approve · ",
-                Tab::Hosts => "",
+                Tab::Hosts | Tab::Flow => "",
             };
             let switch = if app.multi() { "[ ] Instance · " } else { "" };
             Line::from(vec![
@@ -2096,6 +2133,65 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
+/// One row per PR waiting for a review, oldest first; the pane summarises each project.
+fn flow(app: &App) -> View<'_> {
+    let age = |s: i64| match s {
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    };
+    let mut waits: Vec<_> = (app.flow.iter())
+        .flat_map(|(p, f)| f.waiting.iter().map(move |w| (p, w)))
+        .collect();
+    waits.sort_by_key(|(_, w)| std::cmp::Reverse(w.age_s));
+    let rows = waits
+        .iter()
+        .map(|(p, w)| {
+            let color = if w.state == "InReview" {
+                Color::Reset
+            } else {
+                Color::Yellow
+            };
+            Row::new(vec![
+                Cell::from(p.to_string()),
+                Cell::from(format!("#{}", w.pr)),
+                Cell::from(w.state.clone()).fg(color),
+                Cell::from(age(w.age_s)),
+                Cell::from(w.why.clone().unwrap_or_default()),
+            ])
+        })
+        .collect();
+    let about = app
+        .flow
+        .iter()
+        .map(|(p, f)| {
+            let lead = if f.lead_min.n == 0 {
+                "none merged".to_string()
+            } else {
+                format!(
+                    "p50 {}m p90 {}m n={} fix rounds {}",
+                    f.lead_min.p50, f.lead_min.p90, f.lead_min.n, f.fix_rounds
+                )
+            };
+            Line::raw(format!(
+                "{p}: READY→merged 7d {lead} · idle seat-hours today {:.1}",
+                f.idle_seat_s as f64 / 3600.0
+            ))
+        })
+        .collect();
+    (
+        vec!["PROJECT", "PR", "STATE", "WAITING", "WHY NO REVIEWER"],
+        vec![
+            Constraint::Length(28),
+            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Length(8),
+            Constraint::Min(20),
+        ],
+        rows,
+        about,
+    )
+}
+
 fn finding_lines<'a>(app: &'a App, subject: &str) -> Vec<Line<'a>> {
     app.findings_for(subject)
         .into_iter()
@@ -2442,7 +2538,7 @@ mod tests {
         .map(ev)
         .collect();
         let state = State::fold(&events);
-        let mut tables: [TableState; 7] = Default::default();
+        let mut tables: [TableState; 8] = Default::default();
         tables[Tab::Resources as usize].select(Some(1));
         let mut app = App {
             tab: Tab::Resources,

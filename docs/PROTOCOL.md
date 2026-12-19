@@ -555,6 +555,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
+| `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
 
 Current hubs answer their own `400`, `413`, `415` and `422` extraction
 rejections with the `{"error"}` body. Older hubs answer those rejections without that body, so
@@ -1067,6 +1068,14 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
 The log is the record, so most numbers are read off it; the hub stamps each event's arrival
 time, and the host agent reports its own vitals in `host.health.stats`. `agent-fleet stats --log`
 shows them, `GET /stats` returns them as JSON.
+
+`agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
+per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
+PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later READYs at another
+sha, over merges of the last 7 days); the PRs waiting for a review now, oldest first, each
+`Ready` (no reviewer; the reason when the lifecycle is `Gone`) or `InReview`; and the seconds
+agents spawned for the project spent `done` or `idle` while up, since UTC midnight. The tui
+reads `/flow` only while its Flow tab is shown, at most every 5 minutes, and so does the board. The hub reads only the last 7 days of the log (an id range) and serves one fold for 60 s to every caller, so a PR whose first READY, or an agent whose spawn, is older than 7 days has no lead time or project. No split by release mode yet: no such mode exists in the config.
 
 `agent-fleet stats [--since 14d] [--by profile|kind] [--json]` is the scorecard: one row per
 routing profile (or agent program, from `agent.up`), read off the log by `src/scorecard.rs`. Spawns

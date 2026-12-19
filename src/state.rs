@@ -25,7 +25,7 @@ mod asks;
 mod episodes;
 mod mail;
 mod org;
-mod pr;
+pub(crate) mod pr;
 mod proofs;
 mod retire;
 mod spawns;
