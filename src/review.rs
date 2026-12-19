@@ -828,6 +828,88 @@ fn pick(
     })
 }
 
+/// The routing facts of a reviewer profile, as one repository's fleet.toml defines them.
+#[derive(Debug, Clone, Default)]
+pub struct RouteProfile {
+    pub kind: String,
+    pub prefix: String,
+    pub host: Option<String>,
+    pub review_ready: bool,
+}
+
+impl From<&crate::fleet_config::Profile> for RouteProfile {
+    fn from(p: &crate::fleet_config::Profile) -> Self {
+        Self {
+            kind: p.kind.clone(),
+            prefix: p.prefix.clone(),
+            host: p.host.clone(),
+            review_ready: p.review_ready,
+        }
+    }
+}
+
+/// Where a fresh reviewer's worktree goes and which repository's profile spawns it.
+#[derive(Debug, Clone)]
+pub struct Route {
+    /// The repository to spawn in, spelled as the executing host's checkout spells it.
+    pub repo: String,
+    pub profile: RouteProfile,
+}
+
+/// The one place that picks the reviewer's checkout and profile; `want` spawns what it says and
+/// `merge` predicts from it, so the two cannot diverge. A fresh reviewer's worktree is in the
+/// PR's repository when the writer has it loaded with the review profile (the spawn reads the
+/// profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository,
+/// fetching the PR there. `loaded(slug)` is that repository's slug as spelled by the writer's
+/// checkout, with the review profile its config defines; none when it is not connected or its
+/// config did not load. Slugs compare as GitHub's do. `borrowed`: a submodule checkout of the
+/// worker's tree is reused, so no fresh tree is needed. None: the worker's repository has no
+/// such profile.
+pub fn route<'a>(
+    s: &State,
+    (worker_host, worker_repo): (&str, &str),
+    pr_repo: &str,
+    borrowed: bool,
+    loaded: impl Fn(&str) -> Option<(&'a str, RouteProfile)>,
+) -> Option<Route> {
+    let at = if borrowed { None } else { loaded(pr_repo) };
+    let worker = || loaded(worker_repo);
+    let (mut repo, mut prof) = match at {
+        Some((k, p)) => (k.to_string(), p),
+        None => {
+            let (k, p) = worker()?;
+            (k.to_string(), p)
+        }
+    };
+    // The preference above is for the writing host's checkout. A pinned reviewer runs on its
+    // pin instead; when that host connects the worker's repository but not the PR's, the fresh
+    // worktree belongs in the repository it can actually open and fetches the pull ref there.
+    if let Some(pin) = prof.host.as_deref().filter(|p| *p != worker_host)
+        && !repo.eq_ignore_ascii_case(worker_repo)
+        && let Some(report) = s.hosts.get(pin)
+        && !report.repos.iter().any(|r| r.eq_ignore_ascii_case(&repo))
+        && report
+            .repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(worker_repo))
+    {
+        let (k, p) = worker()?;
+        (repo, prof) = (k.to_string(), p);
+    }
+    // The executing host finds its checkout by the request's exact spelling: use its own.
+    if let Some(own) = s
+        .hosts
+        .get(prof.host.as_deref().unwrap_or(worker_host))
+        .and_then(|h| h.repos.iter().find(|r| r.eq_ignore_ascii_case(&repo)))
+    {
+        repo = own.clone();
+    }
+    Some(Route {
+        repo,
+        profile: prof,
+    })
+}
+
 fn want(
     s: &State,
     w: &WorkerFacts,
@@ -854,47 +936,16 @@ fn want(
     } else {
         None
     };
-    // A fresh reviewer's worktree is in the PR's repository when this host has it with the
-    // review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there),
-    // else in the worker's, fetching the PR from its repository. Slugs compare as GitHub's do.
-    // A borrowed submodule checkout needs no fresh tree: the worker repository's config spawns it.
-    let at = if borrowed.is_some() {
-        None
-    } else {
+    let Route {
+        repo: spawn_repo,
+        profile: prof,
+    } = route(s, (&w.host, &w.repo), slug, borrowed.is_some(), |k| {
         repos
             .iter()
-            .find(|(k, r)| k.eq_ignore_ascii_case(slug) && r.cfg.profiles.contains_key(rv))
-    };
-    let (mut spawn_repo, mut cfg) = match at {
-        Some((k, r)) => (k.clone(), &r.cfg),
-        None => (w.repo.clone(), &repo.cfg),
-    };
-    let mut prof = cfg.profiles[rv].clone();
-    // The preference above is for the writing host's checkout. A pinned reviewer runs on its
-    // pin instead; when that host connects the worker's repository but not the PR's, the fresh
-    // worktree belongs in the repository it can actually open and fetches the pull ref there.
-    if let Some(pin) = prof.host.as_deref().filter(|p| *p != w.host)
-        && spawn_repo != w.repo
-        && let Some(report) = s.hosts.get(pin)
-        && !report
-            .repos
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(&spawn_repo))
-        && report.repos.iter().any(|r| r.eq_ignore_ascii_case(&w.repo))
-    {
-        spawn_repo = w.repo.clone();
-        cfg = &repo.cfg;
-        prof = cfg.profiles[rv].clone();
-    }
-    // The executing host finds its checkout by the request's exact spelling: use its own.
-    if let Some(report) = s.hosts.get(prof.host.as_deref().unwrap_or(&w.host))
-        && let Some(own) = report
-            .repos
-            .iter()
-            .find(|r| r.eq_ignore_ascii_case(&spawn_repo))
-    {
-        spawn_repo = own.clone();
-    }
+            .find(|(r, _)| r.eq_ignore_ascii_case(k))
+            .and_then(|(r, x)| Some((r.as_str(), x.cfg.profiles.get(rv)?.into())))
+    })
+    .expect("due() only wants a reviewer the worker repository's profile names");
     let sha8 = &sha[..sha.len().min(8)];
     let name = reviewer_name(s, &prof.prefix, worker, slug, pr, sha);
     if let Some(why) = name_problem(&name) {
@@ -2484,6 +2535,30 @@ mod tests {
             "{}",
             w.request.brief
         );
+    }
+
+    /// #623: the reviewer's profile is the PR repository's when this host has it loaded, else the
+    /// worker's repository's. `merge` predicts from the same `route`; its test says the same.
+    #[test]
+    fn the_reviewer_profile_is_the_pr_repositorys_when_loaded_else_the_workers() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        let mut r = repos(TOML, None);
+        let w = oks(&s, &r).remove(0);
+        assert!(w.request.name.starts_with("s-"), "{}", w.request.name);
+        assert_eq!(w.request.repo, "o/r");
+        r.insert(
+            "other/repo".into(),
+            Repo {
+                cfg: FleetConfig::parse(&TOML.replace("prefix = \"s-\"", "prefix = \"p-\""))
+                    .unwrap(),
+                brief: None,
+                dir: std::path::PathBuf::new(),
+            },
+        );
+        let w = oks(&s, &r).remove(0);
+        assert!(w.request.name.starts_with("p-"), "{}", w.request.name);
+        assert_eq!(w.request.repo, "other/repo");
     }
 
     /// When this host connects the PR's own repository and that fleet.toml knows the reviewer,
