@@ -2875,7 +2875,11 @@ pub(crate) fn attributed(
                 && w.state.herdr
                 && crate::scan::real(&w.state.repo) != wt
                 && !given
-                && crate::spawn::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
+                // #242: doctor's own "remove it" proof — a herdr tree with nothing unsaved,
+                // every commit in the default branch — loses nothing, PR or not (trees that
+                // predate the marker).
+                && ((w.state.in_main && w.state.unpushed == 0 && w.state.dirty == 0)
+                    || crate::spawn::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
                     let prefix = format!("{}#", slug.to_ascii_lowercase());
                     // `gh` must name the very PR the log ended on this head — its number,
                     // branch and tip. A tree with none, a detached HEAD's missing branch,
@@ -2895,7 +2899,7 @@ pub(crate) fn attributed(
                             .any(|pr| pr.number == n && pr.branch == b && pr.tip == w.state.head),
                         _ => false,
                     }
-                })
+                }))
         })
         .cloned();
     Attributed { holders, record }
@@ -6008,6 +6012,44 @@ profile = "p"
             !att(&s),
             "the record gone, `given` still holds the tree borrowed"
         );
+    }
+
+    /// #242: a herdr tree that predates the marker, with nothing unsaved and every commit in
+    /// the default branch, is doctor's "remove it" — retire by path accepts it. Unsaved work,
+    /// a tree outside herdr's dir, or a borrowed one keeps the refusal.
+    #[test]
+    fn a_clean_herdr_tree_all_in_main_is_attributed() {
+        let f = fx();
+        let wt = crate::scan::real(f.wt());
+        let now = chrono::Utc::now();
+        let rec = |in_main: bool, unpushed: u32, dirty: u32, herdr: bool| crate::state::Worktree {
+            state: crate::event::WorktreeState {
+                host: "h".into(),
+                path: wt.clone(),
+                repo: f.co.to_string_lossy().into_owned(),
+                branch: Some("old".into()),
+                head: "a".repeat(40),
+                unpushed,
+                dirty,
+                dirty_submodules: 0,
+                files: Vec::new(),
+                last_commit: now,
+                in_main,
+                herdr,
+            },
+            since: now,
+            orphaned: None,
+        };
+        let att = |w| {
+            let mut s = crate::state::State::default();
+            s.worktrees.insert(format!("h:{wt}"), w);
+            attributed(&s, "h", &wt, &|_| vec![]).record.is_some()
+        };
+        assert!(att(rec(true, 0, 0, true)));
+        assert!(!att(rec(false, 0, 0, true)), "commits not in main");
+        assert!(!att(rec(true, 1, 0, true)), "unpushed");
+        assert!(!att(rec(true, 0, 1, true)), "dirty");
+        assert!(!att(rec(true, 0, 0, false)), "not under herdr's dir");
     }
 
     /// #903 review: a pane counts as a holder only when its recorded cwd sits inside the
