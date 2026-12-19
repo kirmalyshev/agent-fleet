@@ -549,36 +549,70 @@ impl State {
         match k {
             Known::AgentRole(d) => {
                 let on_own_host = own_host && host_of(&d.agent) == Some(own);
-                if d.level == Some(crate::event::Level::RootCoordinator) && !root && !on_own_host {
-                    return Some(format!(
-                        "{who} may not declare {} a root coordinator: the root, or the operator's shared token, declares one",
-                        d.agent
-                    ));
+                let is_root = d.level == Some(Level::RootCoordinator);
+                if is_root {
+                    // A host declares a root only for its own agent whose spawn asked for it.
+                    let spawned_root = on_own_host
+                        && self
+                            .spawn_of(&d.agent)
+                            .is_some_and(|s| s.request.level == Some(Level::RootCoordinator));
+                    return (!(root || spawned_root)).then(|| {
+                        format!(
+                            "{who} may not declare {} a root coordinator: only the root, a host for its own agent spawned at that level, or the shared token",
+                            d.agent
+                        )
+                    });
                 }
-                (!(on_own_host || root || who == d.agent || self.chain(&d.agent).contains(&who)))
-                    .then(|| format!("{who} may not set the role of {}", d.agent))
+                // A handoff's host repoints the old lead's reports to its replacement, on any host.
+                let repoint = own_host
+                    && d.lead.as_deref().is_some_and(|l| {
+                        host_of(l) == Some(own)
+                            && self
+                                .roles
+                                .get(&d.agent)
+                                .and_then(|r| r.lead.as_deref())
+                                .is_some_and(|old| self.takes_over(l, old, who))
+                    });
+                (!(on_own_host || repoint || root || who == d.agent || self.chain(&d.agent).contains(&who)))
+                    .then(|| {
+                        format!(
+                            "{who} may not set the role of {}: only that agent, its lead chain, the root, its host, a host handing its lead off, or the shared token",
+                            d.agent
+                        )
+                    })
             }
             Known::AgentDown(d) => host_of(&d.agent)
                 .is_some_and(|h| h != own)
                 .then(|| format!("this token may not end {}: it is not on {own}", d.agent)),
             Known::SpawnRequested(d) => {
-                let root_host = self
-                    .root_coordinator_holder()
-                    .is_some_and(|h| host_of(h) == Some(own));
-                if d.level == Some(crate::event::Level::RootCoordinator)
-                    && !root
-                    && !(own_host && root_host)
-                {
-                    return Some(format!("{who} may not spawn a root coordinator"));
+                let victim = d
+                    .replaces
+                    .as_deref()
+                    .and_then(|r| self.replacement_target(r))
+                    .map(|(_, v)| v.request.agent.as_str());
+                if d.level == Some(Level::RootCoordinator) {
+                    // The root's own host spawns a root only as a handoff of the current root.
+                    let handoff = own_host
+                        && victim.is_some_and(|v| {
+                            self.root_coordinator_holder() == Some(v) && host_of(v) == Some(own)
+                        });
+                    if !(root || handoff) {
+                        return Some(format!(
+                            "{who} may not spawn a root coordinator: only the root, or the root's own host handing it off, or the shared token"
+                        ));
+                    }
                 }
-                let (_, victim) = self.replacement_target(d.replaces.as_deref()?)?;
-                let victim = victim.request.agent.as_str();
+                let victim = victim?;
                 let allowed = if who.starts_with("host:") {
                     own_host && host_of(victim) == Some(own)
                 } else {
                     root || who == victim || self.chain(victim).contains(&who)
                 };
-                (!allowed).then(|| format!("{who} may not replace {victim}"))
+                (!allowed).then(|| {
+                    format!(
+                        "{who} may not replace {victim}: only that agent, its lead chain, the root, its own host, or the shared token"
+                    )
+                })
             }
             _ => None,
         }

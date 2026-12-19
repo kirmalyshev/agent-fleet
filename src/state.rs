@@ -4874,6 +4874,7 @@ mod tests {
         let old = "agent:h/s/old";
         let mut s = State::default();
         s.apply(&spawn_req_ev(old, None));
+        s.apply(&spawn_req_ev("agent:h/s/root", None));
         s.apply(&role("agent:h/s/root", Level::RootCoordinator));
         s.apply(&role_led(old, Level::Implementer, Some("agent:h/s/lead")));
         let role_by = |who: &str, agent: &str, level| {
@@ -4898,7 +4899,18 @@ mod tests {
             r.level = level;
             from(who, Known::SpawnRequested(Box::new(r))).into_event()
         };
+        let (lead, lead2, sub) = ("agent:h/s/lead", "agent:h/s/lead2", "agent:z/s/sub");
+        let replacement = handoff_req_ev(lead2, lead);
+        let mut asked = spawn_by("host:h", None, Some(Level::RootCoordinator));
+        if let Body::Known(Known::SpawnRequested(r)) = &mut asked.body {
+            r.agent = "agent:h/s/x".into();
+        }
+        s.apply(&prior_spawn_req_ev(lead));
+        s.apply(&replacement);
+        s.apply(&spawn_result_ev(&replacement, lead2, true, None));
+        s.apply(&role_led(sub, Level::Implementer, Some(lead)));
         let root = Some(Level::RootCoordinator);
+        let mut s2 = s.clone();
         let refuses = |e: &Event, host| s.refuses_provenance(e, host).is_some();
         let h = Some("h");
         // Roles: a stranger's root, and a stranger's role write, are refused.
@@ -4912,7 +4924,16 @@ mod tests {
             "clears the root"
         );
         // Allowed: a host for its own agent, the root for another, an agent for itself, its lead.
-        assert!(!refuses(&role_by("host:h", "agent:h/s/x", root), h));
+        assert!(
+            refuses(&role_by("host:h", "agent:h/s/x", root), h),
+            "no root spawn of x"
+        );
+        s2.apply(&asked);
+        assert!(
+            s2.refuses_provenance(&role_by("host:h", "agent:h/s/x", root), h)
+                .is_none(),
+            "a host declares the root it spawned"
+        );
         assert!(!refuses(&role_by("agent:h/s/root", "agent:h/s/y", root), h));
         assert!(!refuses(
             &role_by("agent:h/s/x", "agent:h/s/x", Some(Level::Implementer)),
@@ -4927,13 +4948,37 @@ mod tests {
         assert!(refuses(&spawn_by("agent:h/s/x", None, root), h));
         assert!(!refuses(&spawn_by("agent:h/s/root", None, root), h));
         assert!(
-            !refuses(&spawn_by("host:h", None, root), h),
-            "the root's own host"
+            refuses(&spawn_by("host:h", None, root), h),
+            "no handoff of the root"
+        );
+        assert!(
+            !refuses(&spawn_by("host:h", Some("agent:h/s/root"), root), h),
+            "the root's own host handing it off"
+        );
+        assert!(
+            refuses(&spawn_by("host:h", Some(old), root), h),
+            "a handoff of someone else is no root's"
         );
         assert!(
             refuses(&spawn_by("host:z", None, root), Some("z")),
             "a host not the root's"
         );
+        // A handoff's host repoints a sub-agent on another host, never to a root or a stranger.
+        let repoint = |level, to: &str| {
+            from(
+                "host:h",
+                Known::AgentRole(AgentRole {
+                    agent: sub.into(),
+                    level: Some(level),
+                    lead: Some(to.into()),
+                    domain: None,
+                }),
+            )
+            .into_event()
+        };
+        assert!(!refuses(&repoint(Level::Implementer, lead2), h));
+        assert!(refuses(&repoint(Level::RootCoordinator, lead2), h));
+        assert!(refuses(&repoint(Level::Implementer, "agent:h/s/other"), h));
         // Replaces: a stranger is refused; the victim, its lead, the root and its own host pass.
         assert!(refuses(&spawn_by("agent:h/s/x", Some(old), None), h));
         assert!(
