@@ -330,6 +330,8 @@ pub enum Known {
     ProcessUnkept(ProcessUnkept),
     #[serde(rename = "proc.detached")]
     ProcessDetached(ProcessDetached),
+    #[serde(rename = "tree.claim")]
+    TreeClaim(TreeClaim),
     #[serde(rename = "proc.killed")]
     ProcessKilled(ProcessKilled),
     #[serde(rename = "proc.hog")]
@@ -1475,6 +1477,20 @@ pub struct ProcessDetached {
     pub confirmed: bool,
 }
 
+/// A worktree an agent made on `host` — often not its own host, over ssh — claimed as its own
+/// (#884). Only the agent it names writes it, and it names, never proves: retire lists the
+/// claimed trees in its answer and removes nothing on a claim. Readers only until every host
+/// runs this; no writer sends it yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TreeClaim {
+    pub agent: String,
+    /// The host the tree is on.
+    pub host: String,
+    /// The tree's absolute path on `host`.
+    pub tree: String,
+}
+
 /// The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids
 /// and every descendant the process table showed just before the signal. A leftover of that
 /// tree that reparented to init is still the actor's own. `agent-fleet kill` writes it after it signals.
@@ -2151,6 +2167,7 @@ impl Known {
             Self::ProcessKept(_) => "proc.kept",
             Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
+            Self::TreeClaim(_) => "tree.claim",
             Self::ProcessKilled(_) => "proc.killed",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
@@ -2211,6 +2228,7 @@ impl Known {
             Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
+            | Self::TreeClaim(_)
             | Self::ProcessKilled(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
@@ -2435,6 +2453,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::ProcessHung(h) => h.agent.iter().collect(),
         Known::ProcessKept(k) => vec![&k.agent],
         Known::ProcessDetached(d) => vec![&d.agent],
+        Known::TreeClaim(c) => vec![&c.agent],
         Known::AgentSignal(s) => vec![&s.agent],
         _ => vec![],
     };

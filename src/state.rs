@@ -187,6 +187,10 @@ pub struct State {
     /// Detached groups `run --detach` started, keyed `<host>:<leader pid>` — the group id.
     #[serde(default)]
     pub detached: BTreeMap<String, Detached>,
+    /// Trees an agent claimed with `tree.claim` (#884), keyed `<host>:<path>`. A name for
+    /// retire's answer, never a proof a tree may go.
+    #[serde(default)]
+    pub tree_claims: BTreeMap<String, TreeClaimed>,
     /// The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the
     /// group's record clears, so a job that left its group and hides its environment is still
     /// its agent's; dropped on that agent's `agent.down`.
@@ -928,6 +932,13 @@ pub struct KilledProc {
 /// How many killed processes the state remembers.
 pub const MAX_KILLED: usize = 512;
 
+/// A `tree.claim` fold: the agent that said a tree is its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TreeClaimed {
+    pub agent: String,
+    pub since: DateTime<Utc>,
+}
+
 /// The session a detached job started in (#470).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct JobSession {
@@ -938,6 +949,8 @@ pub struct JobSession {
 
 /// How long a `run --detach` record stays: a long job runs days; a record whose host is
 /// down cannot be cleared, so it ages out instead of pinning a pgid forever.
+/// How long a `tree.claim` stays named in a retire answer.
+pub(super) const TREE_CLAIM_KEPT: chrono::Duration = chrono::Duration::days(30);
 pub const DETACHED_KEPT: chrono::Duration = chrono::Duration::days(7);
 
 /// An agent program the host's scan saw outside every herdr pane tree.
@@ -2402,6 +2415,7 @@ impl State {
                     }
                 }
             }
+            Known::TreeClaim(_) => self.fold_retire(e, k),
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its
@@ -4307,6 +4321,35 @@ mod tests {
             .into_event(),
         );
         assert!(s.killed.is_empty(), "gone with its agent");
+    }
+
+    /// #884: a tree an agent claims on another host is folded only from that agent, and retire
+    /// names it from every host but its own.
+    #[test]
+    fn a_tree_claim_names_a_remote_tree_only_from_its_agent() {
+        use crate::event::TreeClaim;
+        let a = "agent:h/s/a";
+        let claim = |kind, who: &str, host: &str| {
+            ev(
+                kind,
+                Known::TreeClaim(TreeClaim {
+                    agent: who.into(),
+                    host: host.into(),
+                    tree: "/w/t".into(),
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&claim(ActorKind::Host, a, "k"));
+        assert!(s.tree_claims.is_empty(), "a host cannot claim for an agent");
+        s.apply(&claim(ActorKind::Agent, a, "k"));
+        assert_eq!(s.claimed_elsewhere(a, "h"), vec!["k:/w/t".to_string()]);
+        assert!(
+            s.claimed_elsewhere(a, "k").is_empty(),
+            "on its own host it is no news"
+        );
+        assert!(s.claimed_elsewhere("agent:h/s/b", "h").is_empty());
     }
 
     /// #483: only the record's own host confirms it, for its agent and start; a repeat of the
@@ -7141,6 +7184,7 @@ mod tests {
             include_str!("state/episodes.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
+            include_str!("state/retire.rs"),
             include_str!("state/spawns.rs"),
             include_str!("state/tasks.rs"),
         ];

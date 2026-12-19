@@ -130,6 +130,40 @@ pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
 pub const TASK_ENDED_RULE: &str = "idle.task_ended";
 
 impl State {
+    /// `tree.claim` counts only from the agent it names; the latest claim of a path wins, and
+    /// claims older than `TREE_CLAIM_KEPT` age out as one arrives. `fold_one` calls it for this
+    /// variant only.
+    // A `match`, as every fold has: the dispatch test reads its arms.
+    #[allow(clippy::single_match)]
+    pub(super) fn fold_retire(&mut self, e: &Event, k: &Known) {
+        match k {
+            Known::TreeClaim(c) => {
+                if e.actor.kind == crate::event::ActorKind::Agent && e.actor.id == c.agent {
+                    self.tree_claims.insert(
+                        format!("{}:{}", c.host, c.tree),
+                        TreeClaimed {
+                            agent: c.agent.clone(),
+                            since: e.ts,
+                        },
+                    );
+                }
+                self.tree_claims
+                    .retain(|_, t| e.ts - t.since <= TREE_CLAIM_KEPT);
+            }
+            _ => {}
+        }
+    }
+
+    /// The `<host>:<path>` of each tree `agent` claimed on a host other than `host` (#884).
+    pub fn claimed_elsewhere(&self, agent: &str, host: &str) -> Vec<String> {
+        let here = format!("{host}:");
+        self.tree_claims
+            .iter()
+            .filter(|(k, c)| c.agent == agent && !k.starts_with(&here))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// The (repo, worktree, issue) to retire when `agent`'s last pane on `host` closes: the worktree of
     /// its latest answered-ok spawn, if the fleet MADE that tree (some spawn with no `worktree`
     /// in its request answered with it) and no newer spawn handed it to another agent. A handoff

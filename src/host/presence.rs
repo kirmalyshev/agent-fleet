@@ -996,6 +996,16 @@ impl Host {
         was: Option<AgentState>,
         state: AgentState,
     ) {
+        // A `done` whose screen shows the agent's own background shell is not a stop (#853).
+        // Read before the lock; an unreadable screen leaves it unset.
+        let bg_job = if state == AgentState::Done {
+            crate::stuck::screen_of(self, pane)
+                .await
+                .is_some_and(|t| crate::stuck::background_shell(&t))
+                .then_some(true)
+        } else {
+            None
+        };
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
         let Some(l) = write.running(pane) else { return };
@@ -1004,7 +1014,7 @@ impl Host {
         }
         let logged = self
             .publish(self.presence(Known::AgentState(AgentStateChanged {
-                bg_job: None,
+                bg_job,
                 session: Some(l.session.clone()),
                 agent: l.agent.clone(),
                 state,
@@ -1200,6 +1210,54 @@ mod tests {
         match last(&host).body {
             Body::Known(Known::AgentDown(d)) => assert_eq!(d.session.as_deref(), Some(&*session)),
             b => panic!("{b:?}"),
+        }
+    }
+
+    /// #853: a `done` whose screen shows the agent's own background shell says so; without one,
+    /// and for any other state, the field stays unset.
+    #[tokio::test]
+    async fn a_done_with_a_background_shell_on_screen_carries_bg_job() {
+        let box_ = "─".repeat(40);
+        let screen = |footer: &str| format!("⏺ Started it.\n\n{box_}\n❯ \n{box_}\n  {footer}\n");
+        let sent = |host: &Host| match host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .body
+        {
+            Body::Known(Known::AgentState(d)) => d.bg_job,
+            b => panic!("{b:?}"),
+        };
+        for (footer, state, want) in [
+            (
+                "bypass permissions on · 1 shell still running",
+                AgentState::Done,
+                Some(true),
+            ),
+            ("bypass permissions on", AgentState::Done, None),
+            (
+                "bypass permissions on · 1 shell still running",
+                AgentState::Working,
+                None,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _fake, _) = host_on_fake_prog(
+                dir.path(),
+                "idle",
+                "FYI",
+                0,
+                "claude",
+                (&screen(footer), false),
+            )
+            .await;
+            let epoch = host.panes.lock().unwrap()["w:1"].epoch();
+            host.observe("w:1", epoch, state).await;
+            assert_eq!(sent(&host), want, "{footer} {state:?}");
         }
     }
 
