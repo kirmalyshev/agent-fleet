@@ -322,8 +322,8 @@ pub(crate) fn handmade_review_note(
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
-    /// Keywords, OR'd: case-insensitive whole words against the issue's title, the `--scope`
-    /// text and its labels; `label:x` matches only a label named x. Absent = the default rule.
+    /// Keywords, OR'd: case-insensitive whole words against the issue's title and
+    /// its labels (`--scope` never routes); `label:x` matches only a label named x. Absent = the default rule.
     #[serde(rename = "match")]
     #[serde(default)]
     pub keywords: Option<Vec<String>>,
