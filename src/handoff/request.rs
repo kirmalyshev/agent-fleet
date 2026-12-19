@@ -2,7 +2,6 @@
 //! takes over, the `spawn.requested` it is, and which worktree it may take.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -655,7 +654,7 @@ pub async fn host_handoff_request(
 /// branch and existing worktree, with `replaces` naming it. Profiles and the brief come from
 /// the repo's OWN checkout, like every handoff.
 pub async fn hand_off(
-    host: &Arc<Host>,
+    host: &Host,
     state: &State,
     old_spawn: &str,
     sp: &Spawn,
@@ -674,7 +673,12 @@ pub async fn hand_off(
         }
         return Ok(());
     }
-    let req = host_handoff_request(host, state, sp, to, extra).await?;
+    let mut req = host_handoff_request(host, state, sp, to, extra).await?;
+    // Only the release handoff names its cause on the wire (#566); the others keep the old
+    // shape, which an older peer reads (wire phase 1).
+    if cause == crate::handoff::Why::Release {
+        req.handoff = Some(cause);
+    }
     // The envelope's project is the original request's, so the task id it feeds is the same
     // convention the requester used.
     match host

@@ -20,7 +20,7 @@
 #                                # Set it only after every host and the hub run a build that knows [review]:
 #                                # fleet.toml refuses unknown keys, so an older host cannot read the file.
 # release = "keep"              # "keep" (default) or "ready" (#566): close a finished implementer's pane once its reviewer works in its tree
-#                                # (clean, pushed; the tree stays). DO NOT SET "ready" YET: the fix agent for review findings is a later change.
+#                                # (clean, pushed; the tree stays). A review with findings then spawns one fix agent into that tree. Try it on one project first.
 brief = "brief.md"               # brief template next to this file; @@KEY@@ placeholders: NAME, KIND, PROGRAM,
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`

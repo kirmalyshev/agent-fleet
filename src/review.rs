@@ -1370,6 +1370,7 @@ pub async fn serve(
         }
     }
     release::run(host, state, &repos, warned).await;
+    release::run_fixes(host, state, &repos, warned).await;
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
         // A skip already said once says nothing new: no GitHub call for it.
         if let Err(e) = &w
@@ -3734,5 +3735,111 @@ mod tests {
         );
         assert!(taken.is_empty(), "{taken:?}");
         let _ = r;
+    }
+
+    /// #566: `running_review`, the reviewer posted `findings` at `sha`, and the released
+    /// implementer is down.
+    fn reviewed_and_released(findings: u64) -> (State, BTreeMap<String, Repo>) {
+        let (_d, tree, sha) = git_tree();
+        let t = tree.to_string_lossy().into_owned();
+        let (mut s, r) = running_review(&t, &sha, RELEASE_TOML);
+        let reviewer = s
+            .spawns
+            .values()
+            .find(|sp| sp.request.name.contains("rv"))
+            .unwrap()
+            .request
+            .agent
+            .clone();
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            &reviewer,
+            Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 12,
+                sha,
+                findings,
+            }),
+        );
+        s.agents.remove("agent:h/s/dv-7");
+        s.agents.insert_away("agent:h/s/dv-7".into(), Utc::now());
+        (s, r)
+    }
+
+    #[test]
+    fn findings_on_a_released_implementers_pr_owe_one_fix_agent_of_its_profile() {
+        let (s, r) = reviewed_and_released(2);
+        let got = release::fix_due(&s, "h", "s", &r);
+        let [f] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            (f.agent.as_str(), f.to.as_str(), f.repo.as_str(), f.pr),
+            ("agent:h/s/dv-7", "devin", "o/r", 12)
+        );
+        assert!(
+            f.note.contains("o/r#12") && f.note.contains("2 findings"),
+            "{}",
+            f.note
+        );
+        assert!(
+            release::fix_due(&s, "other", "s", &r).is_empty(),
+            "another host"
+        );
+        // The fix agent's request names the cause on the wire; the table then refuses a second
+        // request for the same review, whatever the host asks again.
+        let mut asked = s.clone();
+        let sp = asked.spawn_of("agent:h/s/dv-7").unwrap().request.clone();
+        let mut req = sp.clone();
+        req.name = "dv-7-2".into();
+        req.agent = "agent:h/s/dv-7-2".into();
+        req.replaces = Some("agent:h/s/dv-7".into());
+        req.handoff = Some(crate::handoff::Why::Release);
+        apply(
+            &mut asked,
+            ActorKind::Host,
+            "host:h",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        assert!(
+            matches!(
+                asked.spawn_of("agent:h/s/dv-7").unwrap().handoff,
+                crate::handoff::Handoff::Requested {
+                    why: crate::handoff::Why::Release,
+                    ..
+                }
+            ),
+            "{:?}",
+            asked.spawn_of("agent:h/s/dv-7").unwrap().handoff
+        );
+        assert!(
+            release::fix_due(&asked, "h", "s", &r).is_empty(),
+            "never two for one review"
+        );
+    }
+
+    #[test]
+    fn no_fix_agent_for_a_clean_review_keep_or_a_live_implementer() {
+        let (clean, r) = reviewed_and_released(0);
+        assert!(release::fix_due(&clean, "h", "s", &r).is_empty(), "n = 0");
+        let (s, r) = reviewed_and_released(1);
+        assert_eq!(release::fix_due(&s, "h", "s", &r).len(), 1);
+        let keep = repos(TOML, None);
+        assert!(release::fix_due(&s, "h", "s", &keep).is_empty(), "keep");
+        let mut up = s.clone();
+        apply(
+            &mut up,
+            ActorKind::Host,
+            "host:h",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/dv-7".into(),
+                host: "h".into(),
+                kind: None,
+                pane: Some("w:7".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        assert!(release::fix_due(&up, "h", "s", &r).is_empty(), "still up");
     }
 }
