@@ -325,6 +325,7 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             let ft = e.file_type().map_err(|err| unproven(&p, err))?;
             // A bare repository (`HEAD` + `objects/` + `refs/`, any name) is a repo too (#525).
             if ft.is_dir()
+                && !e.file_name().eq_ignore_ascii_case(".git")
                 && p.join("HEAD").is_file()
                 && p.join("objects").is_dir()
                 && p.join("refs").is_dir()
@@ -360,39 +361,75 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
         }
     }
     // The tree's own per-worktree data goes with it: its HEAD reflog and `refs/worktree/*`.
-    // A commit there that no branch, tag, stash, remote or current HEAD (its caller vets that) holds is lost by every removal (#525).
-    let own: Vec<String> = git(tree, &["reflog", "show", "--format=%H", "HEAD"])
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    if !own.is_empty() {
-        let mut a = vec![
-            "rev-list".to_string(),
-            "--count".into(),
-            "--glob=refs/worktree/*".into(),
-        ];
-        a.extend(own);
-        a.extend(
-            [
-                "--not",
-                "--remotes",
-                "--branches",
-                "--tags",
-                "--glob=refs/stash",
-                "HEAD",
-            ]
-            .map(String::from),
-        );
-        let a: Vec<&str> = a.iter().map(String::as_str).collect();
-        let n = git(tree, &a)
-            .and_then(|n| n.trim().parse::<u64>().ok())
+    // A commit there that no remote, branch, tag, stash, branch reflog or current HEAD (its
+    // caller vets that) holds is lost by every removal (#525). A branch reflog holds what an
+    // amend or rebase left behind, which is garbage; a detached HEAD's commits are in none.
+    let lines = |a: &[&str]| {
+        git(tree, a)
+            .map(|o| o.lines().map(str::to_string).collect::<Vec<_>>())
+            .ok_or("unproven: git could not read the tree's own HEAD reflog or refs")
+    };
+    let mut input = String::new();
+    let mut any = false;
+    for sha in lines(&["reflog", "show", "--format=%H", "HEAD"])?
+        .into_iter()
+        .chain(lines(&[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/worktree",
+        ])?)
+    {
+        any = true;
+        input += &format!("{sha}\n");
+    }
+    let safe = lines(&[
+        "for-each-ref",
+        "--format=%(objectname)",
+        "refs/remotes",
+        "refs/heads",
+        "refs/tags",
+        "refs/stash",
+    ])?
+    .into_iter()
+    .chain(lines(&["log", "-g", "--branches", "--format=%H"])?)
+    .chain(lines(&["rev-parse", "HEAD"])?);
+    for sha in safe {
+        input += &format!("^{sha}\n");
+    }
+    if any {
+        let out = Command::new("git")
+            .args(["-c", "core.fsmonitor=false", "-C"])
+            .arg(tree)
+            .args(["rev-list", "--count", "--missing=allow-any", "--stdin"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().expect("piped").write_all(input.as_bytes())?;
+                c.wait_with_output()
+            })
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
             .ok_or("unproven: git could not count the tree's own HEAD reflog")?;
-        if n > 0 {
+        if out > 0 {
             return Err(format!(
-                "{n} commit{} only the HEAD reflog or refs/worktree of {} holds: list them with \
-                 `git -C {} reflog show HEAD`, put what you need on a branch and push it",
-                if n == 1 { "" } else { "s" },
+                "{out} commit{} only the HEAD reflog or refs/worktree of {} holds (made on a \
+                 detached HEAD, or left by a squash): list them with `git -C {} reflog show \
+                 HEAD`, put what you need on a branch and push it, then drop the rest with \
+                 `git -C {} reflog expire --expire-unreachable=now HEAD`",
+                if out == 1 { "" } else { "s" },
+                tree.display(),
                 tree.display(),
                 tree.display()
             ));
@@ -7113,7 +7150,29 @@ profile = "p"
         );
         sh(&f.wt, &["checkout", "-q", "HEAD~1"]);
         let e = repos_pushed(&f.wt, false).unwrap_err();
-        assert!(e.contains("HEAD reflog"), "{e}");
+        assert!(
+            e.contains("HEAD reflog") && e.contains("reflog expire"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn repos_pushed_refuses_a_dirty_nested_clone_and_passes_an_amended_tree() {
+        let f = fx();
+        let n = f.wt.join("ign/n");
+        std::fs::create_dir_all(&n).unwrap();
+        sh(&n, &["init", "-q"]);
+        std::fs::write(n.join("edit.txt"), "x").unwrap();
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("uncommitted or untracked"), "{e}");
+        std::fs::remove_dir_all(f.wt.join("ign")).unwrap();
+        // An amend leaves the old commit only in reflogs a branch reflog also holds.
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        sh(
+            &f.wt,
+            &["commit", "-q", "--amend", "--allow-empty", "-m", "two"],
+        );
+        assert_eq!(repos_pushed(&f.wt, false), Ok(()));
     }
 
     #[tokio::test]

@@ -370,12 +370,13 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
         }
         // The removal below is `--force`: only positive proof that nothing lives only here (#525).
         let tree = p.clone();
-        if !tokio::task::spawn_blocking(move || {
-            crate::retire::repos_pushed(Path::new(&tree), false).is_ok()
+        let proof = tokio::task::spawn_blocking(move || {
+            crate::retire::repos_pushed(Path::new(&tree), false)
         })
         .await
-        .unwrap_or(false)
-        {
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(why) = proof {
+            eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
             return false;
         }
     }
@@ -1208,7 +1209,7 @@ async fn undo_cutoff(host: &Host, r: &SpawnRequested, state: &State) -> Option<S
             let _ = git(co, &["worktree", "prune"]).await;
         } else if !reclaim(host, co, &r.branch, state).await {
             left.push(format!(
-                "its branch {} stays: unpushed commits, a dirty tree or an agent inside",
+                "its branch {} stays: unpushed commits, a dirty tree, work only the tree holds or an agent inside",
                 r.branch
             ));
         }
