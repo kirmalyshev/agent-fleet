@@ -229,12 +229,18 @@ fn parse_uids(s: &str) -> HashMap<u32, u32> {
         .collect()
 }
 
-/// Whether every member runs as a uid other than `own`: an OS daemon or another user's job is
-/// not the fleet's to report (#263). A member with no known uid keeps the group reported.
-pub fn foreign_group(hot: &Hot, uids: &HashMap<u32, u32>, own: u32) -> bool {
-    hot.pids
-        .iter()
-        .all(|p| uids.get(p).is_some_and(|&u| u != own))
+/// Whether every member runs as a uid other than `own`, or from an OS path (`/System`,
+/// `/usr/libexec`, read off argv[0]): an OS daemon or another user's job is not the fleet's to
+/// stop, only to mention (#263). A member with neither proof keeps the group a hog.
+pub fn foreign_group(hot: &Hot, procs: &Procs, uids: &HashMap<u32, u32>, own: u32) -> bool {
+    hot.pids.iter().all(|p| {
+        uids.get(p).is_some_and(|&u| u != own)
+            || procs
+                .0
+                .get(p)
+                .and_then(|p| p.args.as_deref())
+                .is_some_and(|a| a.starts_with("/System/") || a.starts_with("/usr/libexec/"))
+    })
 }
 
 /// The root-first parent chain of `pid`, as `name(pid)` entries. Stops at a missing parent or
@@ -386,22 +392,33 @@ mod tests {
     }
 
     #[test]
-    fn a_group_wholly_owned_by_another_uid_is_not_reported() {
-        let uids = parse_uids("  1     0\n 100     0\n 101 1000\n 200     0\n");
+    fn a_group_wholly_another_uids_or_the_os_is_foreign() {
+        let uids = parse_uids("  1     0\n 100     0\n 101 1000\n 200     0\n 300 1000\n");
+        let mut os = proc(300, 1, 300, "mds", 0);
+        os.1.args = Some("/System/Library/mds -x".into());
+        let procs = table(&[os, proc(101, 1, 101, "mine", 0)]);
         let mut h = hot(200);
         assert!(
-            foreign_group(&h, &uids, 1000),
-            "a uid-0 group at 90% is the OS's"
+            foreign_group(&h, &procs, &uids, 1000),
+            "a uid-0 group is the OS's"
         );
         h.pids = vec![100, 101];
         assert!(
-            !foreign_group(&h, &uids, 1000),
+            !foreign_group(&h, &procs, &uids, 1000),
             "one member of ours keeps it"
         );
         h.pids = vec![300];
-        assert!(!foreign_group(&h, &uids, 1000), "an unknown uid keeps it");
         assert!(
-            !foreign_group(&hot(200), &uids, 0),
+            foreign_group(&h, &procs, &uids, 1000),
+            "an OS path counts at our own uid"
+        );
+        h.pids = vec![400];
+        assert!(
+            !foreign_group(&h, &procs, &uids, 1000),
+            "an unknown uid keeps it"
+        );
+        assert!(
+            !foreign_group(&hot(200), &procs, &uids, 0),
             "root's own groups stay"
         );
     }

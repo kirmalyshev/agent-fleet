@@ -1714,7 +1714,8 @@ impl Host {
             let uids = crate::hog::uids();
             // SAFETY: getuid only reads the process's real user id.
             let own = unsafe { libc::getuid() };
-            hot.retain(|h| !crate::hog::foreign_group(h, &uids, own));
+            // ponytail: dropped, not yet reported as `foreign`; the writer ships in the PR after readers do (wire rule).
+            hot.retain(|h| !crate::hog::foreign_group(h, procs, &uids, own));
         }
         let qualified = hogwatch.scan(&hot, now);
         let mut active: HashSet<u32> = HashSet::new();
@@ -1736,6 +1737,7 @@ impl Host {
                 since: Some(hog.since),
                 stopped: None,
                 stopped_at: None,
+                foreign: false,
             };
             self.publish(self.presence(Known::ProcessHog(report))).await;
             // A hog that is all strays in one live agent's tree is its owner's to stop: tell
@@ -1803,6 +1805,7 @@ impl Host {
                         since: Some(hog.since),
                         stopped: Some(how),
                         stopped_at: Some(Utc::now()),
+                        foreign: false,
                     })))
                     .await;
                 }
@@ -1828,6 +1831,7 @@ impl Host {
                     since: None,
                     stopped: None,
                     stopped_at: None,
+                    foreign: false,
                 })))
                 .await;
             }
@@ -3553,6 +3557,7 @@ pub(crate) mod tests {
                 since: None,
                 stopped: None,
                 stopped_at: None,
+                foreign: false,
             }))
         };
         assert!(host.publish(hog(2)).await);

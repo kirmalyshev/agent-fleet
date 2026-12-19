@@ -1472,6 +1472,10 @@
                 "null"
               ]
             },
+            "foreign": {
+              "description": "Every member runs as another uid or from an OS path: `doctor` gives it one info line, not\na hog finding (#263).",
+              "type": "boolean"
+            },
             "host": {
               "type": "string"
             },
@@ -6621,6 +6625,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "foreign": {
+              "description": "Every member runs as another uid or from an OS path: `doctor` gives it one info line, not\na hog finding (#263).",
+              "type": "boolean"
             },
             "host": {
               "type": "string"
