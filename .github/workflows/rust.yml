@@ -57,6 +57,24 @@ jobs:
       timeout-minutes: 20
       run: cargo test --verbose
 
+  # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
+  # root path no unit test can run. On macOS it checks the install refuses cleanly.
+  host-install:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v4
+    - uses: Swatinem/rust-cache@v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Build
+      run: cargo build
+    - name: Install and launch the host as root
+      run: scripts/host-install-e2e.sh target/debug/agent-fleet
+
   # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
   lint-agents:
     if: github.event_name == 'pull_request'
