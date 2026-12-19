@@ -255,18 +255,35 @@ pub fn unit_text(
     ))
 }
 
-/// A directory only root can write, made if missing.
+/// A directory only root can write, made if missing: it and every ancestor up to `/` must be
+/// owned by root and not group- or other-writable, or whoever can write one could swap what
+/// root later runs or reads from it.
 fn root_dir(d: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
     std::fs::create_dir_all(d)?;
-    let m = std::fs::symlink_metadata(d)?;
-    if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
-        bail!(
-            "{} must be a root-owned directory only root can write",
+    match writable_ancestor(d, 0, Path::new("/"))? {
+        None => Ok(()),
+        Some(bad) => bail!(
+            "{} must be owned by root and not writable by group or others (it is on the path to {})",
+            bad.display(),
             d.display()
-        );
+        ),
     }
-    Ok(())
+}
+
+/// The first of `d` (symlinks resolved) and its ancestors, down from `top`, that is not
+/// owned by `owner` or that group or others can write.
+fn writable_ancestor(d: &Path, owner: u32, top: &Path) -> Result<Option<std::path::PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    for dir in std::fs::canonicalize(d)?.ancestors() {
+        if !dir.starts_with(top) {
+            break;
+        }
+        let m = std::fs::metadata(dir)?;
+        if m.uid() != owner || m.mode() & 0o022 != 0 {
+            return Ok(Some(dir.to_path_buf()));
+        }
+    }
+    Ok(None)
 }
 
 /// The source token: a regular file the user owns, opened without following a symlink.
@@ -365,6 +382,33 @@ mod tests {
             assert_eq!(outside, None, "a thread outside the session sees no key");
             assert_eq!(first.as_deref(), Some("sekrit"));
             assert_eq!(second, None, "taking revokes it");
+        }
+    }
+
+    #[test]
+    fn a_launcher_path_is_refused_when_any_ancestor_is_writable_by_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let me = unsafe { libc::geteuid() };
+        let t = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(t.path()).unwrap();
+        let (a, b) = (top.join("a"), top.join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+        for d in [&top, &a, &b] {
+            mode(d, 0o755).unwrap();
+        }
+        assert_eq!(writable_ancestor(&b, me, &top).unwrap(), None);
+        // An ancestor, not the leaf, is group-writable.
+        mode(&a, 0o775).unwrap();
+        assert_eq!(writable_ancestor(&b, me, &top).unwrap(), Some(a.clone()));
+        mode(&a, 0o755).unwrap();
+        // The topmost directory is other-writable.
+        mode(&top, 0o757).unwrap();
+        assert_eq!(writable_ancestor(&b, me, &top).unwrap(), Some(top.clone()));
+        mode(&top, 0o755).unwrap();
+        // Owned by someone else (root, unless this test runs as root).
+        if me != 0 {
+            assert_eq!(writable_ancestor(&b, 0, &top).unwrap(), Some(b.clone()));
         }
     }
 

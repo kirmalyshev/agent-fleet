@@ -331,7 +331,7 @@ its agents can read, and an agent could post as the host. To close that, run the
 unit started by root. First mint the host its own token (`agent-fleet mint-token host:<name> --out
 <file>` on the hub machine; the shared token or an `agent:` token protects nothing, since every agent
 reads it, and the agents' own `token` file stays where it is). Then, as root:
-`sudo agent-fleet --hub <hub address> --token-file <file> host-install --user <user> -- --herdr-socket
+`sudo <full path of agent-fleet, e.g. $HOME/.cargo/bin/agent-fleet; sudo's secure_path drops cargo's bin> --hub <hub address> --token-file <file> host-install --user <user> -- --herdr-socket
 <socket> --session <session>` (arguments after `--` are `agent-fleet host`'s; the source file must be a
 regular file owned by that user, not a symlink). It copies the token to a root-owned 0600 file, copies this binary to a
 root-owned path the unit runs as root (so nothing the agents can write ever runs as root), pins the
