@@ -1,13 +1,2 @@
 # Tests the merge gate skips (substring match): host-specific failures that pass in CI, #740.
 # They depend on the machine's umask and a held uv cache lock. Remove a line once its test is fixed.
-the_scratch_sweep_never_walks_a_dir_others_may_write_in
-the_scratch_sweep_takes_idle_cargo_targets_left_in_scratchpads
-a_disk_at_the_floor_recovers_from_every_regenerable_class_unasked
-a_head_that_is_a_closed_prs_tip_counts_as_pushed
-busy_orphans_and_shared_trees_are_kept_and_a_failed_removal_is_kept
-an_asked_sweep_runs_at_once_and_answers_the_ask_once
-an_asked_sweep_takes_stale_target_caches_though_the_disk_has_room
-# Same umask cause (all sweep tests pass under umask 022); seen failing under umask 002.
-a_stash_made_during_the_pr_lookup_keeps_the_clone
-the_scratch_sweep_takes_idle_clean_clones_with_nothing_unpushed
-a_retired_agents_extra_trees_go_with_it
