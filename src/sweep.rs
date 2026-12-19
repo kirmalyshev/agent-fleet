@@ -1192,6 +1192,28 @@ pub fn asked_of(
         .collect()
 }
 
+/// The least gap between two asked sweeps of a host: a looping agent would otherwise keep one
+/// running all the time (#527).
+pub const ASK_FLOOR: Duration = Duration::from_secs(5 * 60);
+
+/// How much of `ASK_FLOOR` is left since the last ask that reaches `host` (`None`: every host),
+/// or `None` when the floor has passed.
+pub fn ask_floor_left(
+    s: &State,
+    host: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let floor = chrono::Duration::from_std(ASK_FLOOR).ok()?;
+    s.disk_sweeps
+        .values()
+        // An ask reaches `host` if either names the other's host or one of them is for all.
+        .filter(|a| host.is_none() || a.host.is_none() || a.host.as_deref() == host)
+        .map(|a| a.since + floor - now)
+        .filter(|left| *left > chrono::Duration::zero())
+        .max()
+        .and_then(|left| left.to_std().ok())
+}
+
 /// How long `agent-fleet sweep` waits for the hosts' answers: a sweep runs its GitHub lookups
 /// (20 s each at most) and its repos' and caches' walks first.
 pub const ASK_WAIT: Duration = Duration::from_secs(20 * 60);
@@ -1540,6 +1562,68 @@ async fn sweep_target_caches_with(
     }
 }
 
+/// The headless Chrome profile dir under the cache root, and the leftovers in it (#512).
+const CHROME_HEADLESS: &str = "google-chrome-headless";
+const CHROME_SCOPED_PREFIX: &str = "scoped_dir";
+/// A leftover's newest entry must be this old before it goes.
+const CHROME_SCOPED_IDLE: Duration = Duration::from_secs(3600);
+/// Most leftovers one sweep probes: each costs an open-file probe, and the rest wait for the next.
+const CHROME_SCOPED_PER_RUN: usize = 500;
+
+/// Remove the `scoped_dir*` profiles headless Chrome leaves in `<cache>/google-chrome-headless`:
+/// only a direct real directory, only when nothing in it was touched for an hour (an unreadable
+/// entry leaves its age unproven: it stays), and only when nothing has it open. Not gated on
+/// free disk: they pile up by the thousand (8 299 dirs, 4.2 GB) long before the disk is short.
+pub async fn sweep_chrome_scoped(cache: &Path, probe: Prober, rep: &mut Report) {
+    let root = cache.join(CHROME_HEADLESS);
+    // A root that is no real directory (absent, or a symlink) has nothing of ours in it.
+    if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(CHROME_SCOPED_PREFIX)
+        })
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    let (mut n, mut freed) = (0usize, 0u64);
+    for d in dirs.into_iter().take(CHROME_SCOPED_PER_RUN) {
+        let fresh = SystemTime::now() - CHROME_SCOPED_IDLE;
+        let walk = d.clone();
+        let newest = tokio::task::spawn_blocking(move || newest_under(&walk, fresh))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if newest.is_none_or(|t| t > fresh) {
+            continue;
+        }
+        if let Ok(Some(f)) = crate::cache::remove_unused_with(&d, probe).await {
+            n += 1;
+            freed += f.bytes;
+        }
+    }
+    if n > 0 {
+        eprintln!(
+            "agent-fleet host: removed {n} {CHROME_SCOPED_PREFIX}* in {}",
+            root.display()
+        );
+        rep.freed += freed;
+        rep.removed.push(format!(
+            "{n} {CHROME_SCOPED_PREFIX}* in {} ({:.1} GB)",
+            root.display(),
+            freed as f64 / 1e9
+        ));
+    }
+}
+
 /// How deep under Claude's scratch root a cargo target is looked for: `s/<id>/scratchpad/<dir>/
 /// target` is five down.
 const SCRATCH_DEPTH: usize = 6;
@@ -1804,6 +1888,11 @@ async fn run_repo_clean_with(
 }
 
 async fn uv_prune(rep: &mut Report) {
+    // A test's sweep never prunes the real uv cache: it can wait on a lock another agent
+    // holds, and the sweep job never finishes (#599).
+    if cfg!(test) {
+        return;
+    }
     let mut c = tokio::process::Command::new("uv");
     c.args(["cache", "prune"]);
     match crate::kill::limited(c, UV_LIMIT).await {
@@ -2743,6 +2832,31 @@ mod tests {
             None,
             "a restart is not a daily sweep"
         );
+    }
+
+    #[test]
+    fn asked_sweeps_keep_a_floor_between_them() {
+        let now = chrono::Utc::now();
+        let ask = |host: Option<&str>, ago: i64| crate::state::DiskSweep {
+            by: "agent:h/s/a".into(),
+            since: now - chrono::Duration::seconds(ago),
+            host: host.map(Into::into),
+            results: BTreeMap::new(),
+        };
+        let mut s = State::default();
+        assert_eq!(ask_floor_left(&s, None, now), None);
+        s.disk_sweeps.insert("a".into(), ask(Some("h1"), 60));
+        assert_eq!(
+            ask_floor_left(&s, Some("h1"), now),
+            Some(Duration::from_secs(240))
+        );
+        assert_eq!(ask_floor_left(&s, Some("h2"), now), None, "another host");
+        assert!(
+            ask_floor_left(&s, None, now).is_some(),
+            "all hosts includes h1"
+        );
+        s.disk_sweeps.insert("a".into(), ask(None, 400));
+        assert_eq!(ask_floor_left(&s, Some("h1"), now), None, "floor passed");
     }
 
     #[test]
@@ -4273,6 +4387,34 @@ mod tests {
         sweep_target_caches(&cache, &c, idle_probe(), &mut rep).await;
         assert!(rep.empty() && busy.exists());
     }
+    #[tokio::test]
+    async fn chrome_scoped_leftovers_go_only_when_old_unopened_and_named_so() {
+        let root = tmp("chromescoped");
+        let hl = root.join("cache").join(CHROME_HEADLESS);
+        let mk = |n: &str, aged: bool| {
+            let d = hl.join(n);
+            std::fs::create_dir_all(d.join("p")).unwrap();
+            std::fs::write(d.join("p/f"), vec![0u8; 10]).unwrap();
+            if aged {
+                for x in [d.join("p/f"), d.join("p"), d.clone()] {
+                    ancient(&x);
+                }
+            }
+            d
+        };
+        let stale = mk("scoped_dir1_a", true);
+        let fresh = mk("scoped_dir2_b", false);
+        let other = mk("Default", true);
+        let cache = root.join("cache");
+        let mut rep = Report::default();
+        sweep_chrome_scoped(&cache, busy_probe(), &mut rep).await;
+        assert!(stale.exists() && rep.empty(), "{rep:?}");
+        sweep_chrome_scoped(&cache, idle_probe(), &mut rep).await;
+        assert!(!stale.exists(), "{rep:?}");
+        assert!(fresh.exists() && other.exists());
+        assert_eq!(rep.freed, 10);
+    }
+
     #[test]
     fn the_last_report_is_kept_beside_the_schedule_and_an_old_file_still_loads() {
         let d = tmp("t28note");

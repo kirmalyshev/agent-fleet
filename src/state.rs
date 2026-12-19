@@ -1169,7 +1169,7 @@ impl State {
 
     /// When the `agent.up` `life` (a ULID) was written — an event-id timestamp, no log read.
     /// The epoch for an id that does not parse, so a missing one guards nothing.
-    fn ulid_ts(id: &str) -> DateTime<Utc> {
+    pub(crate) fn ulid_ts(id: &str) -> DateTime<Utc> {
         ulid::Ulid::from_string(id)
             .ok()
             .and_then(|u| DateTime::from_timestamp_millis(u.timestamp_ms() as i64))
@@ -2507,6 +2507,7 @@ impl State {
                 if e.actor.id == format!("host:{}", d.host)
                     && let Some(re) = &e.re
                     && let Some(u) = self.disk_sweeps.get_mut(re)
+                    && u.host.as_deref().is_none_or(|asked| asked == d.host)
                 {
                     u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
                 }
@@ -5859,6 +5860,11 @@ mod tests {
         assert!(
             s.disk_sweeps[&id].results.is_empty(),
             "another host may not answer for h1"
+        );
+        s.apply(&by("host:h2", answer("h2", "bad")).re(&id).into_event());
+        assert!(
+            s.disk_sweeps[&id].results.is_empty(),
+            "a host the ask did not name may not answer it (#527)"
         );
         for r in ["freed 1.0 GB", "again"] {
             s.apply(&by("host:h1", answer("h1", r)).re(&id).into_event());

@@ -148,7 +148,7 @@ pub struct RetireTable {
     #[serde(default)]
     pub script: Option<String>,
     /// `keep` (default) or `delete`: a claude agent's transcript folder and scratch dir go
-    /// with its worktree on retire, and the daily sweep takes their leftovers.
+    /// with its worktree on retire, and the disk sweep takes their leftovers.
     #[serde(default)]
     pub transcripts: Transcripts,
 }

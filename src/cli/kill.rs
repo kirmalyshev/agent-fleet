@@ -49,7 +49,10 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 .is_some_and(|s| crate::scan::keep_covers(s, &live, &host, pid, now));
             let cwd = cwd_of_live(pid).map(|c| c.trim_end_matches(" (deleted)").to_string());
             let here = doctor::proof_cwd_matches(proof, cwd.as_deref());
-            !keep_covered && doctor::proof_attempt(proof, started) && here
+            let permitted = state
+                .as_ref()
+                .is_none_or(|s| doctor::legacy_proof_permits(s, &host, pid, started, now));
+            !keep_covered && permitted && doctor::proof_attempt(proof, started) && here
         })
     };
     // A hung report is only a claim: any process that can read the host's token file can
@@ -109,6 +112,8 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let assigned: Vec<_> = s
                 .assigned_worktree_details(&host)
                 .into_iter()
+                // A borrowing reviewer's own processes are its marked ones; the tree stays its author's (#582).
+                .filter(|a| !a.borrowed)
                 .map(|a| (a.agent, a.worktree, a.in_place))
                 .collect();
             // Held trees and process cwds are resolved paths: the trees, mains and
@@ -367,7 +372,12 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         } else {
             ""
         };
-        let unconfirmed = if left.contains(&pid) && !killed.contains(&pid) {
+        let unconfirmed = if left.contains(&pid)
+            && !killed.contains(&pid)
+            && running.0.get(&pid).is_some_and(|p| p.zombie)
+        {
+            "; died on TERM, a zombie until its parent reaps it"
+        } else if left.contains(&pid) && !killed.contains(&pid) {
             "; KILL skipped: the pid no longer proves to be the same process"
         } else {
             ""

@@ -88,6 +88,25 @@ impl State {
 
     /// Test fixtures may place a keep directly; production writes use `write_proof`.
     #[cfg(test)]
+    pub(crate) fn insert_test_tombstone(
+        &mut self,
+        host: &str,
+        pid: u32,
+        last_started: Option<DateTime<Utc>>,
+        at: DateTime<Utc>,
+    ) {
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host: host.into(),
+                pid,
+                at,
+                state: crate::proof::ProofState::Unproved { last_started },
+            },
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn insert_test_keep(&mut self, keep: Kept) {
         let host = keep.host.clone();
         let pid = keep.pid;
@@ -640,19 +659,22 @@ mod tests {
         .into_event();
         let re = req.id.clone();
         s.apply(&req);
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::RetireResult(RetireResult {
-                    agent: "agent:h/s/a".into(),
-                    ok: true,
-                    outcome: None,
-                    text: "done".into(),
-                }),
-            )
-            .re(re)
-            .into_event(),
-        );
+        // another session's `expired` first; the retire that ran replaces it (#572)
+        for (outcome, ok) in [(Some(RetireOutcome::Expired), false), (None, true)] {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::RetireResult(RetireResult {
+                        agent: "agent:h/s/a".into(),
+                        ok,
+                        outcome,
+                        text: "done".into(),
+                    }),
+                )
+                .re(re.clone())
+                .into_event(),
+            );
+        }
         let mut left: Vec<String> = s.kepts().map(|k| format!("{}:{}", k.host, k.pid)).collect();
         left.sort();
         assert_eq!(

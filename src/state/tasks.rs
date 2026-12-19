@@ -2554,7 +2554,7 @@ mod tests {
     #[test]
     fn a_retired_owner_releases_open_tasks_but_a_refused_retire_does_not() {
         let owner = "agent:h/s/a";
-        let retire = |outcome: RetireOutcome, re_up: bool| {
+        let retire = |outcomes: &[RetireOutcome], re_up: bool| {
             let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
                 expect: None,
                 agent: owner.into(),
@@ -2580,12 +2580,14 @@ mod tests {
                 }),
             );
             let id = req.id.clone();
-            let result = by(
-                "host:h",
-                Known::RetireResult(RetireResult::new(owner.into(), outcome, "t".into())),
-            )
-            .re(&id)
-            .into_event();
+            let results = outcomes.iter().map(|outcome| {
+                by(
+                    "host:h",
+                    Known::RetireResult(RetireResult::new(owner.into(), *outcome, "t".into())),
+                )
+                .re(&id)
+                .into_event()
+            });
             let up = |pane: &str| {
                 by(
                     "host:h",
@@ -2603,7 +2605,7 @@ mod tests {
             if re_up {
                 events.push(up("p2"));
             }
-            events.push(result);
+            events.extend(results);
             State::fold(&events)
         };
         // Kept, refused and expired answers release nothing; nor does a late `retired` for
@@ -2613,15 +2615,21 @@ mod tests {
             (RetireOutcome::Expired, false),
             (RetireOutcome::Retired, true),
         ] {
-            let s = retire(outcome, re_up);
+            let s = retire(&[outcome], re_up);
             assert_eq!(s.owner_of("task:p/1"), Some(owner), "{outcome:?} {re_up}");
         }
-        let refused = retire(RetireOutcome::Refused, false);
+        let refused = retire(&[RetireOutcome::Refused], false);
         assert_eq!(refused.owner_of("task:p/1"), Some(owner));
         assert_eq!(refused.blockers.len(), 1);
-        let retired = retire(RetireOutcome::Retired, false);
+        let retired = retire(&[RetireOutcome::Retired], false);
         assert_eq!(retired.owner_of("task:p/1"), None);
         assert!(retired.blockers.is_empty());
+        // A retire that ran after another session said `expired` releases all the same (#572).
+        let late = retire(&[RetireOutcome::Expired, RetireOutcome::Retired], false);
+        assert_eq!(late.owner_of("task:p/1"), None);
+        assert!(late.blockers.is_empty());
+        let replaced = retire(&[RetireOutcome::Expired, RetireOutcome::Retired], true);
+        assert_eq!(replaced.owner_of("task:p/1"), Some(owner));
     }
 
     #[test]
