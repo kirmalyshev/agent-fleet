@@ -1003,8 +1003,15 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     for (id, a) in &s.agents {
         let wt = worktree_of(s, a);
         // A READY reviewer in its author's tree (#569) is there on purpose.
-        if let Some((key, _)) = wt
-            && !crate::spawn::find_spawn(s, id).is_some_and(|sp| crate::review::borrowed(s, sp))
+        // A lead spawned `--in-place`, or a domain lead or the root in its repository's main
+        // checkout, shares it on purpose (#702, #775).
+        if let Some((key, w)) = wt
+            && !crate::spawn::find_spawn(s, id)
+                .is_some_and(|sp| crate::review::borrowed(s, sp) || sp.request.in_place)
+            && !(w.state.path == w.state.repo
+                && s.roles
+                    .get(id)
+                    .is_some_and(|r| matches!(r.level, Level::DomainLead | Level::RootCoordinator)))
         {
             occupied.entry(key).or_default().push(id);
         }
@@ -3892,6 +3899,63 @@ mod tests {
             "{:?}",
             kinds(&findings(&s, now))
         );
+    }
+
+    /// #775: in-place leads and the root share their repository's main checkout on purpose;
+    /// an implementer spawned there without `--in-place` still reports.
+    #[test]
+    fn in_place_leads_in_the_main_checkout_are_not_duplicate_work() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let mut t = tree("/r/main", &[], 0, 0, now);
+        t.state.repo = "/r/main".into();
+        s.worktrees.insert(worktree_key("h", "/r/main"), t);
+        let spawn = |name: &str, in_place: bool| {
+            let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": name, "agent": format!("agent:h/s/{name}"), "host": "h", "session": "s",
+                "repo": "o/r", "branch": "x", "profile": "sonnet", "brief": "", "why": "t",
+                "in_place": in_place
+            }))
+            .unwrap();
+            crate::state::Spawn::requested(req, "host:h".into(), "r".into(), now)
+        };
+        for (i, n) in ["ui", "voice", "api"].iter().enumerate() {
+            s.agents.insert(
+                format!("agent:h/s/{n}"),
+                agent(AgentState::Working, now, "/r/main", 50, 1),
+            );
+            s.spawns.insert(format!("e{i}"), spawn(n, true));
+        }
+        s.agents.insert(
+            "agent:h/s/root".into(),
+            agent(AgentState::Working, now, "/r/main", 50, 1),
+        );
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "h".into(),
+                since: now,
+            },
+        );
+        assert!(
+            kinds(&findings(&s, now)).is_empty(),
+            "{:?}",
+            kinds(&findings(&s, now))
+        );
+        s.agents.insert(
+            "agent:h/s/impl".into(),
+            agent(AgentState::Working, now, "/r/main", 50, 1),
+        );
+        s.agents.insert(
+            "agent:h/s/impl2".into(),
+            agent(AgentState::Working, now, "/r/main", 50, 1),
+        );
+        s.spawns.insert("e8".into(), spawn("impl", false));
+        s.spawns.insert("e9".into(), spawn("impl2", false));
+        assert_eq!(kinds(&findings(&s, now)), vec![("duplicate", "h:/r/main")]);
     }
 
     #[test]
