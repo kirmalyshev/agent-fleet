@@ -80,7 +80,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `bug`.
+    /// `queued`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -495,6 +495,89 @@ pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
             })
         })
         .collect()
+}
+
+/// The debug port of the shared browser agents drive through chrome-devtools-mcp.
+pub const BROWSER_PORT: u16 = 9222;
+/// Tabs named one by one; the rest are counted.
+const BROWSER_MAX: usize = 20;
+
+/// The page tabs of the browser on `port`, as `(target id, url)`. `None` when nothing answers:
+/// a machine without that browser has nothing to report.
+pub fn browser_tabs(port: u16) -> Option<Vec<(String, String)>> {
+    use std::io::{Read, Write};
+    let t = std::time::Duration::from_secs(2);
+    let mut c = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), t).ok()?;
+    c.set_read_timeout(Some(t)).ok()?;
+    c.write_all(b"GET /json/list HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .ok()?;
+    let mut raw = String::new();
+    c.read_to_string(&mut raw).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.split_once("\r\n\r\n")?.1).ok()?;
+    Some(
+        v.as_array()?
+            .iter()
+            .filter(|t| t["type"] == "page")
+            .filter_map(|t| {
+                Some((
+                    t["id"].as_str()?.to_string(),
+                    t["url"].as_str()?.to_string(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// `browser`: page tabs in the shared browser while no chrome-devtools-mcp process is up on
+/// this machine and the process table shows the automation browser on `port` (argv has
+/// `--remote-debugging-port=<port>` and `--user-data-dir=`). Every opener of a tab is gone, so the tab outlived it. CDP gives a tab no
+/// owner and no age, so while one MCP process is up no tab is called an orphan, and nothing is
+/// closed: the finding carries the command that closes it.
+pub fn browser_findings(
+    tabs: &[(String, String)],
+    procs: &crate::scan::Procs,
+    host: &str,
+    port: u16,
+) -> Vec<Finding> {
+    let argv = |p: &&crate::scan::Proc| !p.zombie;
+    let flag = format!("--remote-debugging-port={port}");
+    // Only the automation browser itself: a person's own browser has no such pair of flags.
+    let ours = procs.0.values().filter(argv).any(|p| {
+        p.args
+            .as_deref()
+            .is_some_and(|a| a.split(' ').any(|w| w == flag) && a.contains("--user-data-dir="))
+    });
+    let mcp_up = procs.0.values().filter(argv).any(|p| {
+        p.args
+            .as_deref()
+            .is_some_and(|a| a.contains("chrome-devtools-mcp"))
+    });
+    if !ours || mcp_up {
+        return Vec::new();
+    }
+    let mut out: Vec<Finding> = tabs
+        .iter()
+        .take(BROWSER_MAX)
+        .map(|(id, url)| {
+            // No query or fragment: they carry tokens and session ids.
+            let url = url.split(['?', '#']).next().unwrap_or_default();
+            finding(
+                "browser",
+                format!("{host}:browser:{id}"),
+                format!(
+                    "tab {url} outlived its agent (no chrome-devtools-mcp is up); close it: curl http://127.0.0.1:{port}/json/close/{id}"
+                ),
+            )
+        })
+        .collect();
+    if tabs.len() > BROWSER_MAX {
+        out.push(finding(
+            "browser",
+            format!("{host}:browser"),
+            format!("{} more tabs not listed", tabs.len() - BROWSER_MAX),
+        ));
+    }
+    out
 }
 
 /// `cache`: each cache directory directly under this machine's cache root whose name a
@@ -1973,6 +2056,68 @@ mod tests {
     use super::*;
     use crate::event::WorktreeState;
     use crate::state::{Usage, worktree_key};
+
+    const BROWSER: &str = "chrome --remote-debugging-port=9222 --user-data-dir=/p";
+
+    fn browser_procs(args: &[&str]) -> crate::scan::Procs {
+        crate::scan::Procs(
+            args.iter()
+                .zip(7..)
+                .map(|(a, pid)| {
+                    let p = crate::scan::Proc {
+                        args: Some(a.to_string()),
+                        ..Default::default()
+                    };
+                    (pid, p)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn browser_tabs_are_orphans_only_when_no_mcp_is_up() {
+        let tabs = vec![("T1".to_string(), "http://x/".to_string())];
+        let none = browser_procs(&[BROWSER, "node unrelated"]);
+        let got = browser_findings(&tabs, &none, "h", 9222);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0]
+                .detail
+                .ends_with("curl http://127.0.0.1:9222/json/close/T1")
+        );
+        let up = browser_procs(&[BROWSER, "node /x/chrome-devtools-mcp --browser-url=y"]);
+        assert!(browser_findings(&tabs, &up, "h", 9222).is_empty());
+    }
+
+    #[test]
+    fn a_browser_that_is_not_the_automation_one_gets_no_close_lines() {
+        let tabs = vec![("T1".to_string(), "http://x/p?token=s#frag".to_string())];
+        for argv in [
+            "chrome",
+            "chrome --remote-debugging-port=9222",
+            "chrome --user-data-dir=/p",
+            "chrome --remote-debugging-port=9223 --user-data-dir=/p",
+        ] {
+            assert!(browser_findings(&tabs, &browser_procs(&[argv]), "h", 9222).is_empty());
+        }
+        let got = browser_findings(&tabs, &browser_procs(&[BROWSER]), "h", 9222);
+        assert!(
+            got[0].detail.contains("tab http://x/p outlived"),
+            "{}",
+            got[0].detail
+        );
+        assert!(!got[0].detail.contains("token"));
+    }
+
+    #[test]
+    fn browser_findings_bound_the_listed_tabs() {
+        let tabs: Vec<_> = (0..25)
+            .map(|i| (format!("T{i}"), "u".to_string()))
+            .collect();
+        let got = browser_findings(&tabs, &browser_procs(&[BROWSER]), "h", 9222);
+        assert_eq!(got.len(), BROWSER_MAX + 1);
+        assert!(got[BROWSER_MAX].detail.starts_with("5 more"));
+    }
 
     #[test]
     fn a_respawning_lead_is_still_addressed_and_only_a_dead_one_escalates() {
