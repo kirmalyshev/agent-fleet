@@ -1883,6 +1883,9 @@ impl Host {
         loop {
             tick.tick().await;
             for (name, dir) in &self.cfg.locks {
+                if scan::release_dead(dir) {
+                    eprintln!("agent-fleet host: lock {name}: holder and owner dead, released");
+                }
                 let now = scan::read_lock(dir);
                 let had: BTreeSet<_> = seen
                     .get(name)
