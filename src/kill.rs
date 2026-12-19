@@ -15,7 +15,7 @@ mod hook;
 mod limited;
 
 pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal};
-pub(crate) use limited::{limited, limited_cap, limited_in_group};
+pub(crate) use limited::{limited, limited_cap, limited_in_group, limited_sync};
 
 #[derive(Debug, Clone)]
 pub struct Proc {

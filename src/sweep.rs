@@ -923,7 +923,8 @@ async fn submodules_pushed_blocking(tree: &Path) -> Option<bool> {
 }
 
 /// How long one PR lookup may take: a hung `gh` must not hold the sweep job, and so every
-/// later sweep.
+/// later sweep. Not `worktree::GH_LIST_LIMIT` (60s): that one lists up to 1000 PRs, this one
+/// asks for a single commit's PRs, so the two limits stay apart (#925).
 const GH_LIMIT: Duration = Duration::from_secs(20);
 
 /// `PrHead` asked of GitHub (`AGENT_FLEET_GH` names `gh`): `gh api
