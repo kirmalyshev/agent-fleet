@@ -205,9 +205,11 @@ impl State {
     /// Why a rename `e` would split the replicas: a host that reported in the week before it
     /// has not said it follows renames, so it would fold the rename the old way (`must`: a host
     /// that has to have said so, whenever it last reported), or no host has said so at all. The
-    /// event's own time keeps the fold pure; a host silent longer does not hold renames back.
+    /// newest host report keeps the fold pure; a host silent longer does not hold renames back.
     fn renames_unfollowed(&self, e: &Event, must: Option<&str>) -> Option<String> {
-        let recent = e.ts - chrono::Duration::days(7);
+        // The newest host report, not `e.ts`: the writer sets that and the hub does not bound it (#757).
+        let newest = self.hosts.values().map(|h| h.ts).max().unwrap_or(e.ts);
+        let recent = newest - chrono::Duration::days(7);
         let old: Vec<&str> = self
             .hosts
             .iter()
@@ -1328,6 +1330,13 @@ mod tests {
         // Silent for over a week, it does not.
         s.hosts.get_mut("h2").unwrap().ts = Utc::now() - chrono::Duration::days(8);
         assert_eq!(s.refuses_task_rename(&rename(owner, "task:p/x")), None);
+        // A rename dated 8 days ahead does not push the recent host out of the window (#757).
+        let mut ahead = rename(owner, "task:p/x");
+        ahead.ts = Utc::now() + chrono::Duration::days(8);
+        s.hosts.get_mut("h2").unwrap().ts = Utc::now();
+        let why = s.refuses_task_rename(&ahead).unwrap();
+        assert!(why.contains("host h2 does not follow renames"), "{why}");
+        s.hosts.get_mut("h2").unwrap().ts = Utc::now() - chrono::Duration::days(8);
         let why = s
             .refuses_task_rename(&rename(stranger, "task:p/x"))
             .unwrap();
