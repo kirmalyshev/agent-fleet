@@ -645,8 +645,6 @@ pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option
 /// #483: the host's check of a `proc.detached` record before it counts for ownership: the
 /// leader is alive with the recorded start, and where its environment reads it carries the
 /// job mark of the agent the record names (an unreadable environment is unknown, not a miss).
-// Phase 1 of two (the wire rule): the host writes the confirmation once every host reads it.
-#[allow(dead_code)]
 pub fn detached_confirmable(
     procs: &Procs,
     d: &crate::state::Detached,
