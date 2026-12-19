@@ -9,6 +9,7 @@ use std::path::Path;
 use chrono::Utc;
 
 use super::{Repo, agent_place, find_spawn, lead_of, pr_of};
+use crate::event::AgentState;
 use crate::fleet_config::Release;
 use crate::pr_lifecycle::{PrLifecycle, ReviewState, same_sha};
 use crate::presence::Life;
@@ -29,7 +30,7 @@ pub(crate) struct Due {
 
 /// The implementers this host owes a release: the PR's review is `Running` at the sha of the
 /// implementer's newest READY, its repository sets `release = "ready"`, its profile names a
-/// `review` profile (it cannot review itself), it is up on this host, and the reviewer works in
+/// `review` profile (it cannot review itself), it is up on this host and at rest (idle or done), and the reviewer works in
 /// the implementer's own tree (#569). A claude author reviews itself and never appears.
 pub(crate) fn due(
     s: &State,
@@ -59,6 +60,14 @@ pub(crate) fn due(
             continue;
         };
         if agent_place(worker) != Some((host, session)) || s.life(worker, now) != Life::Up {
+            continue;
+        }
+        // A working or blocked agent is mid-turn: closing its pane would cut it off.
+        if !s
+            .agents
+            .get(worker)
+            .is_some_and(|a| matches!(a.state, AgentState::Idle | AgentState::Done))
+        {
             continue;
         }
         let Some(sp) = find_spawn(s, worker).filter(|sp| !sp.request.in_place) else {
@@ -145,8 +154,12 @@ pub(crate) async fn run(
         let why = match refusal(&d.tree, &d.sha).await {
             Some(why) => why,
             None => {
-                match crate::retire::close_pane(&d.agent, d.pane.as_deref(), Some(&host.cfg.mux))
-                    .await
+                match crate::retire::close_pane_only(
+                    &d.agent,
+                    d.pane.as_deref(),
+                    Some(&host.cfg.mux),
+                )
+                .await
                 {
                     Ok(()) => {
                         eprintln!(

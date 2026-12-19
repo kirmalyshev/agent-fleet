@@ -3566,6 +3566,18 @@ mod tests {
             }));
         }
         tell(&mut s, "READY", "o/r#12", sha);
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/dv-7".into(),
+                host: "h".into(),
+                kind: None,
+                pane: Some("w:7".into()),
+                state: AgentState::Idle,
+            }),
+        );
         let r = repos(toml, None);
         let w = oks(&s, &r).remove(0);
         let host_actor = |body| {
@@ -3630,6 +3642,23 @@ mod tests {
         assert!(
             release::due(&cs, "h", "s", &repos(&claude, None)).is_empty(),
             "claude"
+        );
+        // Mid-turn (working or blocked): not at rest, not released.
+        for state in [
+            AgentState::Working,
+            AgentState::Blocked,
+            AgentState::Unknown,
+        ] {
+            let mut busy = s.clone();
+            busy.agents.get_mut("agent:h/s/dv-7").unwrap().state = state;
+            assert!(release::due(&busy, "h", "s", &r).is_empty(), "{state:?}");
+        }
+        let mut done = s.clone();
+        done.agents.get_mut("agent:h/s/dv-7").unwrap().state = AgentState::Done;
+        assert_eq!(
+            release::due(&done, "h", "s", &r).len(),
+            1,
+            "done is at rest"
         );
         // Already released (its pane gone, so it is not up): never closed twice.
         let mut down = s.clone();
