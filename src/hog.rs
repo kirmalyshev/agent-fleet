@@ -52,6 +52,8 @@ struct Tracked {
 #[derive(Debug, Default)]
 pub struct Watch {
     hot: HashMap<u32, Tracked>,
+    /// Groups whose live owner was already told, by identity (`started`), so one hog is told once.
+    told: HashMap<u32, Option<DateTime<Utc>>>,
 }
 
 impl Watch {
@@ -60,6 +62,7 @@ impl Watch {
     pub fn scan(&mut self, hot: &[Hot], now: DateTime<Utc>) -> Vec<Hog> {
         let current: HashSet<u32> = hot.iter().map(|h| h.pgid).collect();
         self.hot.retain(|pgid, _| current.contains(pgid));
+        self.told.retain(|pgid, _| current.contains(pgid));
         let mut out = Vec::new();
         for h in hot {
             let tracked = match self.hot.get_mut(&h.pgid) {
@@ -93,6 +96,39 @@ impl Watch {
         }
         out
     }
+}
+
+impl Watch {
+    /// Whether `hog`'s live owner is yet to be told: true once per group identity.
+    pub fn first_tell(&mut self, hog: &Hog) -> bool {
+        self.told.insert(hog.pgid, hog.started) != Some(hog.started)
+    }
+}
+
+/// The one live agent a hot group is all strays of: every member carries a `LIVE_WHY` proof and
+/// a cwd inside a worktree `homes` (agent, path) assigns to that agent. Anything else — a member
+/// unproved, outside every home, or in two agents' homes — is nobody's to tell.
+pub fn live_owner<'a>(
+    hog: &Hog,
+    procs: &Procs,
+    proved: &HashMap<u32, String>,
+    homes: &'a [(String, String)],
+) -> Option<&'a str> {
+    let mut owner = None;
+    for pid in &hog.pids {
+        if proved.get(pid).map(String::as_str) != Some(crate::scan::LIVE_WHY) {
+            return None;
+        }
+        let cwd = procs.0.get(pid)?.cwd.as_deref()?;
+        let (agent, _) = homes
+            .iter()
+            .filter(|(_, path)| crate::scan::inside(cwd, path))
+            .max_by_key(|(_, path)| path.len())?;
+        if *owner.get_or_insert(agent.as_str()) != agent.as_str() {
+            return None;
+        }
+    }
+    owner
 }
 
 /// The processes a hog scan must never blame: every pane-tree pid the host already collected,
@@ -241,6 +277,51 @@ mod tests {
 
     fn table(list: &[(u32, Proc)]) -> Procs {
         Procs(list.iter().cloned().collect())
+    }
+
+    #[test]
+    fn a_hog_of_live_strays_has_one_owner_and_is_told_once() {
+        let mut list = vec![proc(100, 1, 100, "python", 0), proc(101, 1, 100, "sh", 0)];
+        for (_, p) in &mut list {
+            p.cwd = Some("/w/a/sub".into());
+        }
+        let procs = table(&list);
+        let hog = Hog {
+            pgid: 100,
+            pids: vec![100, 101],
+            cpu_pct: 90,
+            chain: vec![],
+            started: Some(at(0)),
+            since: at(0),
+            samples: 3,
+        };
+        let live = |pids: &[u32]| -> HashMap<u32, String> {
+            pids.iter()
+                .map(|p| (*p, crate::scan::LIVE_WHY.to_string()))
+                .collect()
+        };
+        let homes = vec![("agent:a".to_string(), "/w/a".to_string())];
+        assert_eq!(
+            live_owner(&hog, &procs, &live(&[100, 101]), &homes),
+            Some("agent:a")
+        );
+        // one member unproved, or not a live-tree stray: nobody's to tell
+        assert_eq!(live_owner(&hog, &procs, &live(&[100]), &homes), None);
+        let mut dead = live(&[100, 101]);
+        dead.insert(101, "orphan".into());
+        assert_eq!(live_owner(&hog, &procs, &dead, &homes), None);
+        // two agents' homes
+        let mut two = homes.clone();
+        two.push(("agent:b".into(), "/w/a/sub".into()));
+        assert_eq!(
+            live_owner(&hog, &procs, &live(&[100, 101]), &two),
+            Some("agent:b")
+        );
+        assert_eq!(live_owner(&hog, &procs, &live(&[100, 101]), &[]), None);
+
+        let mut w = Watch::default();
+        assert!(w.first_tell(&hog));
+        assert!(!w.first_tell(&hog));
     }
 
     #[test]
