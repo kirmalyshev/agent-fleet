@@ -3195,7 +3195,7 @@ Everything of an instance lives in one data directory: `AGENT_FLEET_HOME`, or th
 directory (`directories` crate) for the default instance and `instances/<name>` under it for
 the others: `hub.db`, `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
 `hub-tokens` (the hub's scoped tokens), `hub` (the
-hub's URL), and the lock files `spool.lock` and `spool.flush`. `AGENT_FLEET_TOKEN_FILE` and `agent-fleet hub --db` move
+hub's URL, written by `agent-fleet hub` unless `--db` names another db), and the lock files `spool.lock` and `spool.flush`. `AGENT_FLEET_TOKEN_FILE` and `agent-fleet hub --db` move
 the token and the hub database elsewhere.
 
 ## Not in v1

@@ -59,7 +59,7 @@ pub(crate) enum Cmd {
         /// Repeat to bind several addresses; clients on this host get the loopback one.
         #[arg(long, default_value = "127.0.0.1:7710")]
         listen: Vec<SocketAddr>,
-        /// [default: <data dir>/hub.db]
+        /// [default: <data dir>/hub.db]. Any other db leaves the instance's `hub` file alone.
         #[arg(long)]
         db: Option<PathBuf>,
         /// Read the log and fold it, read-only, and exit 0 when this binary can run it. A hub

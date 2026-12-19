@@ -1083,14 +1083,23 @@ async fn followable_with(
         })
 }
 
-/// Serves the hub on every address in `listen`. Once bound, writes one URL to `hub_file`, where
-/// this instance's clients look: the loopback one when given, so a client on this host does not
+/// The pointer file a hub on `db` writes: the instance's own `hub` file for its own db (or none
+/// given), else none, so a test or copy never repoints the instance's clients (#809).
+pub fn hub_file_for(db: Option<&Path>, paths: &crate::client::Paths) -> Option<PathBuf> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    db.is_none_or(|d| canon(d) == canon(&paths.hub_db()))
+        .then(|| paths.hub_file())
+}
+
+/// Serves the hub on every address in `listen`. Once bound, writes one URL to `hub_file` when
+/// given (#809: not for a hub on a db that is not the instance's), where this instance's clients
+/// look: the loopback one when given, so a client on this host does not
 /// depend on the network the other addresses ride (3 Nov: a Tailscale blip cut the hub off from
 /// its own host).
 pub async fn serve(
     listen: &[SocketAddr],
     db: &Path,
-    hub_file: &Path,
+    hub_file: Option<&Path>,
     tokens: Tokens,
     open_asks: bool,
 ) -> Result<()> {
@@ -1144,7 +1153,9 @@ pub async fn serve(
         db.display(),
         shown.join(", ")
     );
-    std::fs::write(hub_file, format!("http://{}\n", hub_file_addr(&bound)?))?;
+    if let Some(f) = hub_file {
+        std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
+    }
     let shared: Shared = Arc::new(Mutex::new(hub));
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
@@ -4673,10 +4684,9 @@ console.log("ok");
             .map(|a| a.parse().unwrap())
             .collect();
         let (db, hf) = (dir.path().join("h.db"), hub_file.clone());
-        let task =
-            tokio::spawn(
-                async move { serve(&addrs, &db, &hf, Tokens::new("t".into()), false).await },
-            );
+        let task = tokio::spawn(async move {
+            serve(&addrs, &db, Some(&hf), Tokens::new("t".into()), false).await
+        });
         for _ in 0..100 {
             if std::fs::read_to_string(&hub_file).is_ok_and(|s| s.ends_with('\n')) {
                 break;
@@ -4687,6 +4697,26 @@ console.log("ok");
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
         assert!(!task.is_finished(), "hub exited: {:?}", task.await);
         task.abort();
+    }
+
+    /// #809: only the instance's own db (however spelled) repoints the instance's clients.
+    #[test]
+    fn only_the_instances_own_db_gets_the_hub_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::client::Paths {
+            dir: dir.path().to_path_buf(),
+        };
+        let own = Some(paths.hub_file());
+        assert_eq!(hub_file_for(None, &paths), own);
+        assert_eq!(hub_file_for(Some(&paths.hub_db()), &paths), own);
+        std::fs::write(paths.hub_db(), "").unwrap();
+        let dotted = dir.path().join(".").join("hub.db");
+        assert_eq!(hub_file_for(Some(&dotted), &paths), own);
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            hub_file_for(Some(&other.path().join("hub.db")), &paths),
+            None
+        );
     }
 
     #[test]
@@ -4710,7 +4740,7 @@ console.log("ok");
             let err = serve(
                 &addrs,
                 &dir.path().join("h.db"),
-                &dir.path().join("hub"),
+                Some(&dir.path().join("hub")),
                 Tokens::new("t".into()),
                 false,
             )
