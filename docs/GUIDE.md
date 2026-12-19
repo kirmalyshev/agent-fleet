@@ -105,7 +105,7 @@ the fallback chain), and a comment on every key. If `omp` (Oh My Pi) is on `PATH
 separate `omp` profile. It is the default only when no other supported program is found.
 Otherwise use `agent-fleet spawn owner/repo#123 --profile omp`; installing OMP does not change
 the other profiles' routing or fallbacks. The target host's herdr must support `agent.start`
-with kind `omp` for that spawn to work; tmux starts only claude and codex, so on a tmux host omp
+with kind `omp` for that spawn to work; tmux starts only claude, codex, devin and agy, so on a tmux host omp
 is not a working default, and whether Orca detects it is untested. It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type

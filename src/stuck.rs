@@ -567,6 +567,24 @@ pub(crate) fn devin_screen(
     Some((state, Some(until), fixed.is_some()))
 }
 
+/// What an agy screen says: its input box (`>` between two rules) with `esc to cancel` in the
+/// footer under it is `Working`; an empty box is `Idle`. `None`: no box, or text typed in it.
+/// agy's blocked screens are not read (none observed).
+pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let rule = |l: &str| l.starts_with(&"─".repeat(10));
+    let top = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
+        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
+    })?;
+    if lines[top + 2..].iter().any(|l| l.contains("esc to cancel")) {
+        Some(AgentState::Working)
+    } else if lines[top].trim() == ">" {
+        Some(AgentState::Idle)
+    } else {
+        None
+    }
+}
+
 /// Devin's `(at 15:01 UTC)`: the reset as a clock time, from 20 h before `now` to 4 h after.
 fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let rest = &line[line.find("(at ")? + 4..];
