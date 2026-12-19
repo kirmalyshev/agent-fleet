@@ -1572,7 +1572,11 @@ impl Host {
             let started = procs.0.get(&pid).and_then(|p| p.started);
             seen_services.insert(pid);
             // A standing keep refuses a service report of its pid: it would be refused again.
-            if started.is_none() || state.keep(&self.cfg.host, pid).is_some() {
+            if started.is_none()
+                || state
+                    .keep_unexpired(&self.cfg.host, pid, chrono::Utc::now())
+                    .is_some()
+            {
                 continue;
             }
             if state

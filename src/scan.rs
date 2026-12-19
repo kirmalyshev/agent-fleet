@@ -934,7 +934,7 @@ pub fn spare_kept(
     now: DateTime<Utc>,
 ) {
     proved.retain(|pid, _| {
-        state.keep(host, *pid).is_none()
+        state.keep_unexpired(host, *pid, now).is_none()
             && !keep_covers_for_automation(state, procs, host, *pid, now)
     });
 }
@@ -1731,6 +1731,32 @@ pub(crate) mod tests {
             proved.keys().copied().collect::<BTreeSet<_>>(),
             [70].into_iter().collect(),
             "only the unrelated stray keeps its proof: {proved:?}"
+        );
+    }
+
+    #[test]
+    fn an_expired_keep_record_does_not_spare_its_proof() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let t = procs(&[(60, 1, 60, "worker")]);
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            start: None,
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now - chrono::Duration::minutes(1)),
+            started,
+            cwd: None,
+            since: started,
+        });
+        let mut proved = HashMap::from([(60, "orphan".to_string())]);
+        spare_kept(&s, &t, "h", &mut proved, now);
+        assert!(
+            proved.contains_key(&60),
+            "expired keep spared it: {proved:?}"
         );
     }
 
