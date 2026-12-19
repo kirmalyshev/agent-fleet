@@ -3807,7 +3807,13 @@ mod tests {
                 .await
                 .unwrap();
             assert!(r.status().is_success());
-            let board: Value = r.json().await.unwrap();
+            let body = r.bytes().await.unwrap();
+            assert!(
+                body.len() < 300_000,
+                "the first snapshot grew: {} bytes",
+                body.len()
+            );
+            let board: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(board["state"]["tasks"].as_object().unwrap().len(), 600);
             assert!(
                 t.elapsed() < Duration::from_secs(2),
@@ -3815,6 +3821,12 @@ mod tests {
                 t.elapsed()
             );
         }
+    }
+
+    /// #774: a long kanban column paints a capped slice, not hundreds of cards.
+    #[test]
+    fn the_kanban_caps_long_columns() {
+        assert!(BOARD.contains("const KCAP = 50;") && BOARD.contains("data-more"));
     }
 
     fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
