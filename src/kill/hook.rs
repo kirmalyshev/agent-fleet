@@ -30,15 +30,21 @@ fn heredoc_marker(w: &str) -> Option<Option<String>> {
 fn commands(line: &str) -> Vec<Vec<String>> {
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
+    // Set after an unquoted redirect operator: the next word is its target, not an argument.
+    let mut skip = false;
     // Heredoc delimiters queued by `<<` markers; while set, whole lines are body, not commands.
     let mut heredoc: std::collections::VecDeque<String> = Default::default();
     let mut chars = line.chars().peekable();
-    let end_word = |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool| {
-        if !word.is_empty() || *quoted {
-            cmd.push(std::mem::take(word));
-        }
-        *quoted = false;
-    };
+    let end_word =
+        |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool, skip: &mut bool| {
+            if !word.is_empty() || *quoted {
+                let w = std::mem::take(word);
+                if !std::mem::take(skip) {
+                    cmd.push(w);
+                }
+            }
+            *quoted = false;
+        };
     loop {
         if let Some(d) = heredoc.front() {
             // The whole line is heredoc body (or the delimiter that ends it).
@@ -78,12 +84,34 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                 }
             }
             '\\' => word.extend(chars.next()),
-            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted),
+            // An unquoted redirect (`2>&1`, `>f`, `< f`) is the shell's, no argument of the
+            // command. `<<` (heredoc, here-string) and `<(`/`>(` stay as they were.
+            '<' | '>'
+                if !(c == '<' && (chars.peek() == Some(&'<') || word.ends_with('<')))
+                    && chars.peek() != Some(&'(') =>
+            {
+                if word.bytes().all(|b| b.is_ascii_digit()) && !quoted {
+                    word.clear(); // the fd: `2>`
+                } else {
+                    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                }
+                if c == '>' && matches!(chars.peek(), Some('>' | '|')) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next(); // `>&1`, `>&-`: a descriptor, not a file
+                    while chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {}
+                } else {
+                    skip = true;
+                }
+            }
+            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted, &mut skip),
             ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}' => {
                 if c == '(' && word == "$" {
                     word.clear();
                 }
-                end_word(&mut cmd, &mut word, &mut quoted);
+                end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                skip = false;
                 if !cmd.is_empty() {
                     let mut it = cmd
                         .iter()
@@ -105,7 +133,7 @@ fn commands(line: &str) -> Vec<Vec<String>> {
             _ => word.push(c),
         }
     }
-    end_word(&mut cmd, &mut word, &mut quoted);
+    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
     if !cmd.is_empty() {
         cmds.push(cmd);
     }
@@ -1046,6 +1074,10 @@ mod tests {
             ),
             ("herdr agent prompt --until idle reviewer go", "reviewer"),
             ("herdr agent send-keys reviewer y", "reviewer"),
+            (
+                "herdr agent send-keys reviewer y 2>&1 | tail -1",
+                "reviewer",
+            ),
             ("herdr pane send-keys w1:p2 enter h i enter", "w1:p2"),
             ("herdr agent send-keys reviewer ctrl+c", "reviewer"),
             ("/opt/homebrew/bin/herdr pane send-text p1 x", "p1"),
@@ -1070,6 +1102,8 @@ mod tests {
             "herdr pane send-text --current hi",
             // repairing a terminal's input: named keys only, no text
             "herdr agent send-keys reviewer enter",
+            "herdr agent send-keys reviewer enter 2>&1 | tail -1",
+            "herdr --session eait agent send-keys reviewer enter > /dev/null 2>/dev/null",
             "herdr pane send-keys w1:p2 Esc",
             "herdr agent send-keys reviewer esc esc up enter",
             "herdr --machine box pane send-text p1 x",
