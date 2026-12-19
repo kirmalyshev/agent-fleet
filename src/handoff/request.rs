@@ -223,7 +223,13 @@ pub fn handoff_request(
         },
         |i| i.to_string(),
     );
-    let name = format!("{}{}", p.prefix, suffix);
+    // A longer prefix than the old one pushes a 32-character name over herdr's limit: cut the
+    // suffix (not an issue number) to fit.
+    let mut name = format!("{}{}", p.prefix, suffix);
+    if name.len() > 32 && name.is_ascii() {
+        name.truncate(32);
+        name.truncate(name.trim_end_matches(['-', '_']).len());
+    }
     // Every handoff (CLI, quota, stuck) comes through here: a name herdr would refuse fails
     // now, not at the host after `spawn.requested` (#338).
     if let Some(why) = name_problem(&name) {
@@ -232,7 +238,6 @@ pub fn handoff_request(
     // A handoff to the agent's own profile is a fresh session of it (#457): the next free
     // `<name>-N`, never the agent it replaces nor one up, down or spawned under that name.
     let id_of = |n: &str| format!("agent:{}/{}/{n}", old.host, cfg.session);
-    let mut name = name;
     if old.name == name || old.name.starts_with(&format!("{name}-")) {
         let taken = |id: &str| {
             id == old.agent
@@ -1608,6 +1613,22 @@ mod tests {
         sp.request.name = "dv-1.2".into();
         let e = to(&sp).unwrap_err().to_string();
         assert!(e.contains("herdr wants a lowercase letter first"), "{e}");
+        // A longer new prefix (#1036): the derived name is cut to 32, not refused.
+        sp.request.name = "s-directory-sort-new-options-and".into();
+        sp.request.profile = "sonnet".into();
+        let n = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "devin",
+            "",
+            "",
+            None,
+        )
+        .unwrap()
+        .name;
+        assert_eq!(n, "dv-directory-sort-new-options-an");
     }
 
     #[test]
