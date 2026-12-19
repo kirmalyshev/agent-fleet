@@ -209,7 +209,7 @@ fn part_path(dir: &Path, name: &str) -> PathBuf {
 /// Whether `id` is a ULID in its one canonical spelling (upper case), the only form that names a
 /// picture directory.
 fn canonical(id: &str) -> bool {
-    ulid::Ulid::from_string(id).is_ok_and(|u| u.to_string() == id)
+    event::is_canonical_ulid(id)
 }
 
 fn image_type(name: &str) -> &'static str {
@@ -4921,9 +4921,10 @@ console.log("ok");
         )
         .unwrap();
         twin["id"] = ask.to_lowercase().into();
-        h.submit(&twin).unwrap();
+        // The hub refuses the twin at the door (#766), so it never reaches the log.
+        assert!(matches!(h.submit(&twin), Err(Reject::BadRequest(_))));
         let lower = ask.to_lowercase();
-        assert!(h.state.asks.contains_key(&lower));
+        assert!(!h.state.asks.contains_key(&lower));
         assert!(matches!(
             h.attach_image(&lower, PNG, &own),
             Err(Reject::BadRequest(_))

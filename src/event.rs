@@ -2265,6 +2265,13 @@ pub enum Reject {
 
 /// Strict validation for writes: a known type at a known version, no unknown fields, an allowed
 /// actor, and the envelope fields the type needs.
+/// Whether `id` is a ULID in its one canonical spelling (upper case). The parser accepts lower
+/// case too, but the log compares ids by bytes and a case-insensitive disk maps two spellings
+/// to one path (#766).
+pub fn is_canonical_ulid(id: &str) -> bool {
+    ulid::Ulid::from_string(id).is_ok_and(|u| u.to_string() == id)
+}
+
 pub fn parse_strict(raw: &Value) -> Result<Envelope<Known>, Reject> {
     parse(raw, false)
 }
@@ -2299,8 +2306,11 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
     }
     let e: Envelope<Known> =
         serde_json::from_value(raw.clone()).map_err(|err| Reject::BadRequest(err.to_string()))?;
-    if ulid::Ulid::from_string(&e.id).is_err() {
-        return Err(Reject::BadRequest(format!("id {:?} is not a ULID", e.id)));
+    if !is_canonical_ulid(&e.id) {
+        return Err(Reject::BadRequest(format!(
+            "id {:?} is not a ULID in upper case",
+            e.id
+        )));
     }
     if e.v != TYPE_VERSION {
         return Err(Reject::BadRequest(format!(
