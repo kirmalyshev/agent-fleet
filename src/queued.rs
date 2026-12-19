@@ -282,10 +282,11 @@ pub fn kept_args(
 
 /// Why a spawn refused for the limits is not queued (`Err`), or the queued spawn it repeats
 /// (`Ok(Some(id))`), or `Ok(None)`: queue it. Only a host that is up retries its queue. Work with
-/// no issue is not queued; that it needed a waiting `spawn` to assign its task no longer holds
-/// since the host assigns it (#376), and #423 asks whether to queue it. An entry that `Left`
-/// blocks nothing: its outcome is history. A repeat matches on the target alone, whatever host holds the
-/// entry: two hosts must not each queue and start one issue (#664).
+/// no issue is queued too (#423): the host assigns its task (#376), and the retry re-runs the
+/// `--title`. An entry that `Left` blocks nothing: its outcome is history. A repeat matches on the
+/// target alone, whatever host holds the entry: two hosts must not each queue and start one issue
+/// (#664). Work with no issue has the repo as target, which names no one piece of work, so it has
+/// no repeat to find.
 pub fn admit(
     s: &State,
     host: &str,
@@ -293,9 +294,6 @@ pub fn admit(
     has_issue: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<String>, String> {
-    if !has_issue {
-        return Err("work with no issue is not queued".into());
-    }
     let up = |h: &str| {
         s.hosts
             .get(h)
@@ -303,6 +301,9 @@ pub fn admit(
     };
     if !up(host) {
         return Err(format!("no `agent-fleet host` up on {host} to retry it"));
+    }
+    if !has_issue {
+        return Ok(None);
     }
     Ok(s.queued
         .iter()
@@ -905,9 +906,13 @@ mod tests {
         assert!(admit(&s, "box", "o/r#1", true, now).is_err(), "stale host");
         s.hosts.get_mut("box").unwrap().ts = now;
         assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(None));
-        assert!(admit(&s, "box", "o/r", false, now).is_err(), "no issue");
         s.queued
             .insert("q1".into(), queued("box", "agent:box/s/l", 1, now));
+        // No issue: queued, and never matched to an entry of the same repo.
+        assert_eq!(admit(&s, "box", "o/r", false, now), Ok(None));
+        s.queued.get_mut("q1").unwrap().request.target = "o/r".into();
+        assert_eq!(admit(&s, "box", "o/r", false, now), Ok(None));
+        s.queued.get_mut("q1").unwrap().request.target = "o/r#1".into();
         assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(Some("q1".into())));
         assert_eq!(admit(&s, "box", "o/r#2", true, now), Ok(None));
         // Another up host repeating the target is told of the entry, not given a second one.

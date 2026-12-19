@@ -2620,8 +2620,8 @@ tell's own fold marks `told`, so a lost tell is re-sent.
 unqueue <id>` lets the requester drop one; a drop while a retry runs does not stop that retry —
 if the request folded first the drop is refused. A refusal is queued only when `agent-fleet host`
 is up on this host
-(a `host.health` in the last 3 min) and the target is an issue; the same target already queued on
-this host is named, not queued twice. The host stops a pass at the first refusal for the limits,
+(a `host.health` in the last 3 min); an issue target already queued on
+this host is named, not queued twice (a `--title` spawn has no issue, so it is always queued). The host stops a pass at the first refusal for the limits,
 so nothing younger jumps the queue. The `[chores.queue]` passes `--no-queue`: it has its own
 retry. The host runs an entry only in
 the shape `spawn` writes — `--instance`/`--project` with values, then `spawn <target>` with the
