@@ -270,9 +270,18 @@ fn choose_host(
     why: &mut Vec<String>,
 ) -> Result<String> {
     let preferred = rule.preferred().to_string();
-    let preferred_pressure = host_pressure(cfg, state, &preferred);
+    // A host that stopped reporting is down, not loaded: a plain refusal, never `OverLimits`
+    // (which `spawn` queues for a host that would come back) (#109).
+    let down = host_down(state, &preferred, Utc::now());
+    let preferred_pressure = match &down {
+        Some(d) => vec![d.clone()],
+        None => host_pressure(cfg, state, &preferred),
+    };
     if preferred_pressure.is_empty() {
         return Ok(preferred);
+    }
+    if let (Some(d), HostRule::Strict(_)) = (&down, rule) {
+        bail!("{d}");
     }
     let mut detail = format!(
         "host {preferred} is over its spawn limits: {}",
@@ -330,7 +339,24 @@ fn choose_host(
         ));
         return Ok(host);
     }
+    if let Some(d) = down {
+        bail!("{d}; no allowed host can take it");
+    }
     Err(OverLimits(format!("{detail}; no allowed host can take it")).into())
+}
+
+/// A host's `host.health` comes every minute: none for this long and it is down. A host the
+/// hub never heard of proves nothing (a fresh hub), so it is not named down.
+const HOST_DOWN_AFTER: chrono::Duration = chrono::Duration::minutes(3);
+
+fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<String> {
+    let h = state.hosts.get(host)?;
+    (now - h.ts > HOST_DOWN_AFTER).then(|| {
+        format!(
+            "host {host} is down (last seen {} ago)",
+            crate::ui::ago(now, h.ts)
+        )
+    })
 }
 
 /// Pick the rule (or the `--profile` override), then walk fallbacks past a profile at `cap` or
@@ -684,6 +710,17 @@ mod tests {
         assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
         let e = e.to_string();
         assert!(e.contains("host laptop is over its spawn limits"), "{e}");
+
+        // A host that stopped reporting is down: refused at once, not queued as OverLimits.
+        s.hosts.get_mut("laptop").unwrap().ts = Utc::now() - chrono::Duration::minutes(12);
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_none(), "{e:#}");
+        assert!(
+            e.to_string()
+                .contains("host laptop is down (last seen 12m ago)"),
+            "{e:#}"
+        );
+        s.hosts.get_mut("laptop").unwrap().ts = Utc::now();
 
         // A rule's host list permits the reroute: first choice first, then the others by load.
         let open = cfg(&CFG.replace(
