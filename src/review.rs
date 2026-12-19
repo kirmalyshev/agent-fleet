@@ -1,8 +1,8 @@
 //! An independent reviewer at READY (#369), for a worker that cannot run review subagents: a
 //! profile's `review = "<profile>"` makes its agent's `READY <owner/repo>#<pr> ... <sha>` spawn one
 //! reviewer of that profile for the PR at that sha. It borrows the worker's own worktree when
-//! that tree can hold the PR (#569), including through an initialized submodule checkout at the
-//! PR commit in it (#617), and otherwise gets a fresh worktree of the PR head (#616). The
+//! that tree can hold the PR (#569), and otherwise (a PR of another repository, a submodule's
+//! included, #756) gets a fresh worktree of the PR head (#616). The
 //! reviewer posts one PR comment ending
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), writes the durable `review.posted`, marks
 //! its task done and tells the worker's lead `DONE`; the lead still decides and merges. Once the
@@ -492,9 +492,8 @@ pub(crate) struct Placement {
 }
 
 /// The host and tree a reviewer of `prof` gets. The reviewer borrows the author's tree on the
-/// author's host (#569) only when that tree can hold the PR: same repository, or a different
-/// repository whose initialized submodule checkout inside it the caller proved (#617), and no
-/// host pin. A pin elsewhere, or a PR of another repository without such a checkout, instead
+/// author's host (#569) only when that tree can hold the PR: the same repository, and no host
+/// pin; a submodule checkout inside it is never borrowed (#756). A pin elsewhere, or a PR of another repository, instead
 /// gives the reviewer its own fresh worktree on the pinned or author's host (#616). Claude Code
 /// asks "Is this a project you trust?" in a checkout it was never told to trust, and the fleet
 /// never answers (#487): a claude reviewer goes only where the target host's last `host.health`
@@ -509,7 +508,7 @@ pub(crate) fn reviewer_place(
     let pinned = pin.filter(|p| *p != worker_host);
     let host = pinned.unwrap_or(worker_host).to_string();
     // The light form is the universal fallback (#713): a tree that cannot be borrowed — a pin
-    // elsewhere, another repository without a proven submodule checkout, a missing tree or one
+    // elsewhere, a PR of another repository, a missing tree or one
     // at the wrong commit — never blocks the review; it moves it into the reviewer's own
     // detached worktree at the PR head.
     let fresh = pinned.is_some() || !borrowable_tree;
@@ -609,158 +608,6 @@ pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
             .is_some_and(|u| u.iter().any(|r| r.eq_ignore_ascii_case(repo)))
 }
 
-/// The checkout inside `tree` of the submodule whose repository is `slug`, when `tree` is a
-/// checkout of `parent`. Only an initialized gitlink checkout whose top level is that path and
-/// whose HEAD is `sha` counts: a nested repository the parent's index does not register as this
-/// submodule's gitlink would otherwise pass as the checkout, and a checkout at another commit
-/// would only block the review. Paths escaping the worker's tree are never borrowed; the
-/// canonical path is the one borrowed.
-pub(crate) fn submodule_checkout(
-    tree: &str,
-    parent: &str,
-    slug: &str,
-    sha: &str,
-) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args([
-            "-C",
-            tree,
-            "config",
-            "--file",
-            ".gitmodules",
-            "--get-regexp",
-            r"submodule\..*\.(path|url)",
-        ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let mut paths = BTreeMap::new();
-    let mut urls = BTreeMap::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some((key, value)) = line.split_once(' ') else {
-            continue;
-        };
-        let Some(name) = key.strip_prefix("submodule.") else {
-            continue;
-        };
-        if let Some(name) = name.strip_suffix(".path") {
-            paths.insert(name.to_string(), value.to_string());
-        } else if let Some(name) = name.strip_suffix(".url") {
-            urls.insert(name.to_string(), value.to_string());
-        }
-    }
-    let root = Path::new(tree);
-    let real_root = std::fs::canonicalize(root).ok()?;
-    for (name, rel) in paths {
-        let Some(url) = urls.get(&name) else {
-            continue;
-        };
-        if !crate::merge::github_slug(url, parent).is_some_and(|s| s.eq_ignore_ascii_case(slug)) {
-            continue;
-        }
-        // `git submodule init` copies this key into the tree's config. A directory at the path
-        // without it was never initialized as this submodule, however it got there.
-        let initialized = std::process::Command::new("git")
-            .args([
-                "-C",
-                tree,
-                "config",
-                "--local",
-                "--get",
-                &format!("submodule.{name}.url"),
-            ])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if !initialized {
-            continue;
-        }
-        let rel_path = Path::new(&rel);
-        if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            continue;
-        }
-        let candidate = root.join(rel_path);
-        let Ok(real) = std::fs::canonicalize(&candidate) else {
-            continue;
-        };
-        if real == real_root || !real.starts_with(&real_root) {
-            continue;
-        }
-        // The parent's index must register the path as a gitlink too: `.gitmodules` and a
-        // nested repository alone can be written around any submodule, so they prove nothing.
-        let gitlink = std::process::Command::new("git")
-            .args([
-                "-C",
-                tree,
-                "ls-files",
-                "-s",
-                "-z",
-                "--",
-                &format!(":(top,literal){rel}"),
-            ])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .is_ok_and(|out| {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout)
-                        .split_terminator('\0')
-                        .any(|l| {
-                            l.starts_with("160000 ")
-                                && l.split_once('\t').is_some_and(|(_, path)| path == rel)
-                        })
-            });
-        if !gitlink {
-            continue;
-        }
-        let real_at = real.to_string_lossy().into_owned();
-        let top = std::process::Command::new("git")
-            .args(["-C", &real_at, "rev-parse", "--show-toplevel"])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output();
-        if top.is_ok_and(|top| {
-            top.status.success()
-                && std::fs::canonicalize(String::from_utf8_lossy(&top.stdout).trim())
-                    .is_ok_and(|top| top == real)
-        }) {
-            let head = std::process::Command::new("git")
-                .args(["-C", &real_at, "rev-parse", "HEAD"])
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .output();
-            if head.is_ok_and(|head| {
-                head.status.success()
-                    && String::from_utf8_lossy(&head.stdout)
-                        .trim()
-                        .eq_ignore_ascii_case(sha)
-            }) {
-                return Some(real.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
 /// `git rev-parse HEAD` of `tree` is the commit under review: the live spawn-time check the
 /// borrowed form depends on (#713). Neither a spawn record's nor a scan's word for it is fresh
 /// — the author may have moved the tree since either was written.
@@ -797,7 +644,7 @@ Never commit, push, stash, reset or edit anything in this tree; leave `git statu
         )
     } else {
         format!(
-            "You work in {worker}'s own worktree (or the submodule checkout inside it when the PR is in a submodule's repository), which is theirs: they may still be working in it.
+            "You work in {worker}'s own worktree, which is theirs: they may still be working in it.
 
 Never check out, switch, commit, stash, reset or edit anything in this tree; leave `git status` as you found it."
         )
@@ -927,17 +774,15 @@ pub struct Route {
 /// profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository,
 /// fetching the PR there. `loaded(slug)` is that repository's slug as spelled by the writer's
 /// checkout, with the review profile its config defines; none when it is not connected or its
-/// config did not load. Slugs compare as GitHub's do. `borrowed`: a submodule checkout of the
-/// worker's tree is reused, so no fresh tree is needed. None: the worker's repository has no
+/// config did not load. Slugs compare as GitHub's do. None: the worker's repository has no
 /// such profile.
 pub fn route<'a>(
     s: &State,
     (worker_host, worker_repo): (&str, &str),
     pr_repo: &str,
-    borrowed: bool,
     loaded: impl Fn(&str) -> Option<(&'a str, RouteProfile)>,
 ) -> Option<Route> {
-    let at = if borrowed { None } else { loaded(pr_repo) };
+    let at = loaded(pr_repo);
     let worker = || loaded(worker_repo);
     let (mut repo, mut prof) = match at {
         Some((k, p)) => (k.to_string(), p),
@@ -984,27 +829,13 @@ fn want(
 ) -> Result<Want, Skip> {
     let worker = w.id.as_str();
     let repo = &repos[&w.repo];
-    // A different-repository PR can still borrow the worker's tree when the PR repository is an
-    // initialized submodule checkout inside it (#617). A host pin elsewhere cannot use that tree,
-    // so only an unpinned review looks for one.
-    let unpinned = repo
-        .cfg
-        .profiles
-        .get(rv)
-        .is_some_and(|p| p.host.as_deref().filter(|p| *p != w.host).is_none());
-    let borrowed = if unpinned
-        && !w.force_light
-        && !slug.eq_ignore_ascii_case(&w.repo)
-        && let Some((tree, _)) = &w.tree
-    {
-        submodule_checkout(tree, &w.repo, slug, sha)
-    } else {
-        None
-    };
+    // A PR of another repository never borrows a submodule checkout inside the worker's tree
+    // (#756): Claude never trusted that path, so the reviewer stopped at the folder-trust prompt.
+    // It gets a fresh worktree of the PR's own repository instead.
     let Route {
         repo: spawn_repo,
         profile: prof,
-    } = route(s, (&w.host, &w.repo), slug, borrowed.is_some(), |k| {
+    } = route(s, (&w.host, &w.repo), slug, |k| {
         repos
             .iter()
             .find(|(r, _)| r.eq_ignore_ascii_case(k))
@@ -1032,13 +863,9 @@ fn want(
                 .as_ref()
                 .is_some_and(|(tree, _)| tree_at_head(tree, sha))
     } else {
-        borrowed.is_some()
+        false
     };
-    let opened_repo = if borrowed.is_some() {
-        slug
-    } else {
-        spawn_repo.as_str()
-    };
+    let opened_repo = spawn_repo.as_str();
     let place = reviewer_place(
         s,
         (&prof.kind, prof.host.as_deref()),
@@ -1075,7 +902,7 @@ fn want(
             .tree
             .clone()
             .ok_or_else(|| skip(format!("{worker} has no worktree of its own to review in")))?;
-        (Some(borrowed.unwrap_or(tree)), branch)
+        (Some(tree), branch)
     };
     let host = place.host;
     let remote = if !place.fresh || slug.eq_ignore_ascii_case(&spawn_repo) {
@@ -2475,11 +2302,10 @@ mod tests {
         );
     }
 
-    /// #617: when the different-repository PR is already an initialized submodule checkout in
-    /// the worker's tree, the reviewer borrows that checkout instead of making a fresh tree. The
-    /// worker repository still spawns it, even when the submodule's repository is connected too.
+    /// #756: a PR in a submodule's repository never borrows the checkout inside the worker's
+    /// tree (Claude never trusted that path): the reviewer gets a fresh worktree.
     #[test]
-    fn a_ready_for_a_pr_in_a_worktree_submodule_uses_that_checkout() {
+    fn a_ready_for_a_pr_in_a_worktree_submodule_gets_a_fresh_reviewer() {
         let (_d, tree, sub, sha) = submodule_tree();
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
@@ -2500,9 +2326,8 @@ mod tests {
         );
 
         let w = due(&s, "h", "s", &rr).remove(0).unwrap();
-        assert_eq!(w.request.repo, "o/super", "the worker repository's config");
         assert_eq!(w.request.host, "h");
-        assert_eq!(
+        assert_ne!(
             w.request.worktree.as_deref(),
             Some(
                 std::fs::canonicalize(&sub)
@@ -2510,24 +2335,10 @@ mod tests {
                     .to_string_lossy()
                     .as_ref()
             ),
-            "the submodule checkout holding the PR commit"
+            "never the submodule checkout"
         );
-        assert_eq!(
-            w.request.branch, "dv-7",
-            "the author's branch, no fresh one"
-        );
-        assert!(
-            w.request.brief.contains("own worktree")
-                && !w.request.brief.contains("your own light review worktree"),
-            "{}",
-            w.request.brief
-        );
-
-        // The trust check is for the submodule repository the reviewer opens, not the parent
-        // repository whose fleet.toml spawns it.
-        health(&mut s, "h", &["o/super", "o/sub"], &["o/sub"]);
-        let e = due(&s, "h", "s", &rr).remove(0).unwrap_err();
-        assert!(e.why.contains("trust o/sub on h"), "{e:?}");
+        assert!(w.request.worktree.is_none(), "a fresh worktree of its own");
+        assert_ne!(w.request.branch, "dv-7", "not the author's branch");
     }
 
     /// A usable borrowed checkout is at the PR commit. At any other HEAD the reviewer falls
@@ -2583,113 +2394,6 @@ mod tests {
 
     /// The resolver never follows a submodule path out of the worker's tree, and even a nested
     /// repository inside the parent is no checkout until the parent's index registers its gitlink.
-    #[test]
-    fn a_submodule_checkout_stays_inside_the_tree_and_is_its_own_repository() {
-        let d = tempfile::tempdir().unwrap();
-        let tree = d.path().join("tree");
-        let outside = d.path().join("outside");
-        for x in [&tree, &outside] {
-            std::fs::create_dir_all(x).unwrap();
-            sh(x, &["init", "-q", "-b", "main"]);
-        }
-        std::fs::create_dir_all(tree.join("src/plain")).unwrap();
-        sh(&tree.join("src/plain"), &["init", "-q", "-b", "main"]);
-        std::fs::write(
-            tree.join(".gitmodules"),
-            "[submodule \"root\"]\n\tpath = .\n\turl = https://github.com/o/sub.git\n[submodule \"out\"]\n\tpath = ../outside\n\turl = https://github.com/o/sub.git\n[submodule \"plain\"]\n\tpath = src/plain\n\turl = https://github.com/o/sub.git\n",
-        )
-        .unwrap();
-        for name in ["root", "out", "plain"] {
-            sh(
-                &tree,
-                &[
-                    "config",
-                    &format!("submodule.{name}.url"),
-                    "https://github.com/o/sub.git",
-                ],
-            );
-        }
-        // A gitlink below the path is not a gitlink at the path: without an exact index match
-        // this ordinary nested repository would masquerade as the submodule.
-        sh(
-            &tree,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000,0123456789012345678901234567890123456789,src/plain/nested",
-            ],
-        );
-        assert_eq!(
-            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
-            None
-        );
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, tree.join("link")).unwrap();
-            std::fs::write(
-                tree.join(".gitmodules"),
-                "[submodule \"link\"]\n\tpath = link\n\turl = https://github.com/o/sub.git\n",
-            )
-            .unwrap();
-            sh(
-                &tree,
-                &[
-                    "config",
-                    "submodule.link.url",
-                    "https://github.com/o/sub.git",
-                ],
-            );
-            sh(
-                &tree,
-                &[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    "160000,0123456789012345678901234567890123456789,link",
-                ],
-            );
-            assert_eq!(
-                submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
-                None,
-                "a symlink out of the worker's tree is not borrowed"
-            );
-        }
-    }
-
-    /// `.gitmodules` and a gitlink alone do not initialize the checkout: without the tree's own
-    /// `submodule.<name>.url` (`git submodule init` ran), the nested repository is not borrowed.
-    #[test]
-    fn a_submodule_checkout_never_initialized_is_not_borrowed() {
-        let d = tempfile::tempdir().unwrap();
-        let tree = d.path().join("tree");
-        let sub = tree.join("src/platform");
-        std::fs::create_dir_all(&sub).unwrap();
-        sh(&tree, &["init", "-q", "-b", "main"]);
-        sh(&sub, &["init", "-q", "-b", "main"]);
-        std::fs::write(
-            tree.join(".gitmodules"),
-            "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
-        )
-        .unwrap();
-        sh(
-            &tree,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000,0123456789012345678901234567890123456789,src/platform",
-            ],
-        );
-        assert_eq!(
-            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
-            None
-        );
-    }
-
-    /// A pinned cross-repository review falls back to the worker's repository when the pinned
-    /// host connects that but not the PR's: the worktree only needs somewhere to fetch the ref.
     #[test]
     fn a_pinned_cross_repository_review_uses_a_repository_its_host_connects() {
         let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
