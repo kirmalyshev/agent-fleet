@@ -685,6 +685,25 @@ impl State {
     /// Folds `by`'s answer `d` at `at` into spawn `id`: only the host it names may answer, for
     /// the agent it asked for, only where the spawn table lists the move (#503), and never a
     /// success for a tree a retire owns (#505).
+    /// A failed answer from another host for a request whose own host was silent since before
+    /// the request and for `HOST_DOWN_AFTER` up to this answer: the host cannot answer, so a
+    /// live one may (#109). A later ok from the host itself still corrects it. Judged on event
+    /// times only, so the fold stays pure.
+    fn answered_for_silent_host(
+        &self,
+        s: &Spawn,
+        by: &str,
+        d: &SpawnResult,
+        at: DateTime<Utc>,
+    ) -> bool {
+        !d.ok
+            && by.starts_with("host:")
+            && self
+                .hosts
+                .get(&s.request.host)
+                .is_some_and(|h| h.ts < s.since && at - h.ts > crate::spawn::HOST_DOWN_AFTER)
+    }
+
     pub(super) fn answer_spawn(
         &mut self,
         id: &str,
@@ -702,7 +721,11 @@ impl State {
         if self
             .spawns
             .get(id)
-            .is_some_and(|s| by == format!("host:{}", s.request.host) && d.agent == s.request.agent)
+            .is_some_and(|s| {
+                d.agent == s.request.agent
+                    && (by == format!("host:{}", s.request.host)
+                        || self.answered_for_silent_host(s, by, d, at))
+            })
             && spawn_next(self.spawn_phase(id), step).is_some()
             && let Some(s) = self.spawns.get_mut(id)
             // A retire owns the tree this spawn claims: a success for it is refused (#505).
@@ -1270,6 +1293,47 @@ mod tests {
             worktree: Some("/w".into()),
             error: None,
         }
+    }
+
+    #[test]
+    fn a_live_host_answers_failed_for_a_host_silent_since_before_the_request() {
+        let (req, re) = spawn_asked();
+        let fail = |by: &str| {
+            let mut r = spawn_ok("p");
+            r.ok = false;
+            r.pane = None;
+            r.error = Some("host h is down".into());
+            spawn_answer(by, &re, r)
+        };
+        let phase = |host_ts: Option<chrono::Duration>, e: &Event| {
+            let mut s = State::fold(std::slice::from_ref(&req));
+            if let Some(age) = host_ts {
+                let mut h = crate::spawn::tests::machine_host(0.0);
+                h.ts = Utc::now() - age;
+                s.hosts.insert("h".into(), h);
+            }
+            s.apply(e);
+            s.spawns[&re].result().is_some()
+        };
+        let silent = Some(chrono::Duration::minutes(10));
+        assert!(
+            phase(silent, &fail("other")),
+            "silent host: another host may answer"
+        );
+        assert!(
+            !phase(None, &fail("other")),
+            "a host never heard of proves nothing"
+        );
+        assert!(
+            !phase(Some(chrono::Duration::seconds(0)), &fail("other")),
+            "a host heard from lately answers for itself"
+        );
+        let mut ok = spawn_ok("p");
+        ok.agent = "agent:h/s/dv-1".into();
+        assert!(
+            !phase(silent, &spawn_answer("other", &re, ok)),
+            "never an ok"
+        );
     }
 
     #[test]

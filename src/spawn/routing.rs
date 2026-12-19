@@ -347,7 +347,7 @@ fn choose_host(
 
 /// A host's `host.health` comes every minute: none for this long and it is down. A host the
 /// hub never heard of proves nothing (a fresh hub), so it is not named down.
-const HOST_DOWN_AFTER: chrono::Duration = chrono::Duration::minutes(3);
+pub(crate) const HOST_DOWN_AFTER: chrono::Duration = chrono::Duration::minutes(3);
 
 fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<String> {
     let h = state.hosts.get(host)?;
