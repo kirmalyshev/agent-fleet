@@ -3151,7 +3151,7 @@ processes left in one (only those still running there, so a reused pid is never 
 **Repository hook.** A repository knows what fleet cannot: which database, caches and
 simulators a worktree holds, and how its stack stops. If its main checkout has an executable
 `.agent-fleet/hook`, removing a worktree runs `.agent-fleet/hook retire <path>` instead of
-`git worktree remove`; the hook does the repository's own teardown and exits non-zero to refuse.
+`git worktree remove`; the hook does the repository's own teardown and exits non-zero to refuse. Before either runs, the removal takes the retire locks and refuses a tree with real uncommitted changes, as `agent-fleet retire` does; the pre-spawn stale sweep does the same.
 
 **Cleaning worktrees.** `agent-fleet dev ls|clean [--execute] [--repo owner/repo]` reads the
 worktrees and local branches of the machine's `[repos]`, of the main checkouts the host reports
