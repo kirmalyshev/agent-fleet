@@ -2460,7 +2460,11 @@ trust dialog: the operator trusts the repository once there, by starting claude 
 it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
 missing ("no reviewer host") at once. The worker's host also logs and tells the lead `BLOCKED`
 once when the worker's repository is unknown or not connected there; `merge` keeps waiting for
-that review. It has no issue (the
+that review, because that case does not refuse the placement: `merge` predicts a reviewer
+(a fresh tree when the worker's tree cannot be borrowed, so a missing tree never blocks it) and
+reports the review missing ("no reviewer host") only when the placement is refused — the pin
+and trust cases above — or when the worker's host is not live (no report within one liveness
+window, or none past it since the READY), so that no writer is left that can owe the spawn. It has no issue (the
 worker keeps its task) and the worker's lead as lead. An existing task, agent or spawn of that name holds off a duplicate. A
 new `READY` at the same sha does nothing while that review is still due, requested or running; once it is posted or gone, a fresh `READY` asks the next attempt, and a `READY` at a new sha always starts a new reviewer. A `READY`
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
@@ -2941,7 +2945,12 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>` and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
    own process group; exit 0 passes, 60 min kills the group. Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
-   one must pass; anything else refuses.
+   one must pass; anything else refuses. One exception (#320): a required check in the `cancel`
+   bucket whose job record shows no step ever ran (cancelled in the runner queue or while the
+   runner set up) is re-run once through GitHub Actions (`POST repos/<repo>/actions/jobs/<job>/rerun`,
+   so `merge` can write to GitHub Actions here) and then awaited like any running check. A job
+   that ran a step, one whose record cannot be read, and a check cancelled again after its
+   re-run refuse.
 9. The head, the verdict and the independent-review evidence are read again — the latter two
    from a fresh hub read, so a push, a verdict or a fresh READY written during the gate refuses —
    then `gh pr merge --squash --match-head-commit
