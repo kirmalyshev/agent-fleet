@@ -371,6 +371,36 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
     out
 }
 
+/// `fleet-toml`: a connected checkout whose `.agent-fleet/fleet.toml` has no local edit but
+/// differs from the default branch's (`origin/HEAD`, as of the last fetch): the host reads the
+/// working tree, so the change on the default branch does nothing until the checkout is pulled (#258).
+pub fn stale_fleet_toml_findings(
+    checkouts: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Vec<Finding> {
+    const F: &str = ".agent-fleet/fleet.toml";
+    checkouts
+        .iter()
+        .filter_map(|(repo, dir)| {
+            let git = |a: &[&str]| crate::worktree::git(dir, a);
+            let base = git(&["rev-parse", "--abbrev-ref", "origin/HEAD"])?;
+            let theirs = git(&["show", &format!("{base}:{F}")])?;
+            let ours = std::fs::read_to_string(dir.join(F)).ok()?;
+            // A local edit is the operator's own; only a plain lag is stale.
+            let edited = git(&["status", "--porcelain", "--", F]).is_none_or(|s| !s.is_empty());
+            (theirs.trim() != ours.trim() && !edited).then(|| {
+                finding(
+                    "fleet-toml",
+                    repo,
+                    format!(
+                        "{F} in {} differs from {base}; the host reads the checkout: pull it",
+                        dir.display()
+                    ),
+                )
+            })
+        })
+        .collect()
+}
+
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
 pub const TARGET_MAX: u64 = 5 << 30;
 
@@ -4507,6 +4537,49 @@ mod tests {
         );
         assert!(f[0].detail.contains("5h 95% used until"), "{}", f[0].detail);
         assert!(f[1].detail.contains("out of quota"), "{}", f[1].detail);
+    }
+
+    #[test]
+    fn a_checkout_behind_the_default_branch_fleet_toml_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let sh = |d: &std::path::Path, a: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(a)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{a:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let (origin, co, other) = (t.path().join("o"), t.path().join("c"), t.path().join("p"));
+        std::fs::create_dir(&origin).unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        let put = |d: &std::path::Path, body: &str| {
+            std::fs::create_dir_all(d.join(".agent-fleet")).unwrap();
+            std::fs::write(d.join(".agent-fleet/fleet.toml"), body).unwrap();
+        };
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "p"]);
+        put(&other, "a = 1\n");
+        sh(&other, &["add", "."]);
+        sh(&other, &["commit", "-qm", "one"]);
+        sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "c"]);
+        let repos = std::collections::BTreeMap::from([("o/r".to_string(), co.clone())]);
+        assert!(stale_fleet_toml_findings(&repos).is_empty());
+        put(&other, "a = 2\n");
+        sh(&other, &["commit", "-qam", "two"]);
+        sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+        sh(&co, &["fetch", "-q", "origin"]);
+        let f = stale_fleet_toml_findings(&repos);
+        assert_eq!(kinds(&f), vec![("fleet-toml", "o/r")], "{f:#?}");
+        // A local edit is the operator's own.
+        put(&co, "a = 3\n");
+        assert!(stale_fleet_toml_findings(&repos).is_empty());
     }
 
     #[test]
