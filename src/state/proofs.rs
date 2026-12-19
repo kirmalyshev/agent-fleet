@@ -48,6 +48,13 @@ impl State {
         self.proof(host, pid).and_then(ProcProof::kept)
     }
 
+    /// The keep record of `<host>:<pid>` unless its own deadline passed: an expired record
+    /// must not suppress the fresh positive report whose fold ends it (#784).
+    pub fn keep_unexpired(&self, host: &str, pid: u32, now: DateTime<Utc>) -> Option<&Kept> {
+        self.keep(host, pid)
+            .filter(|k| !k.until.is_some_and(|u| u <= now))
+    }
+
     /// The service record of `<host>:<pid>`, when that is the proof state.
     pub fn service(&self, host: &str, pid: u32) -> Option<&Service> {
         self.proof(host, pid).and_then(ProcProof::service)
