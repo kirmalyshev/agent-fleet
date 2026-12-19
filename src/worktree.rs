@@ -238,10 +238,17 @@ pub fn repos(
 /// sweep job; a timeout reads as `None`, which every caller treats as unproven (#925).
 const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// A first `git fetch` of a big repository may outlast `GIT_LIMIT`; its timeout only adds a note.
+const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    git_within(dir, args, GIT_LIMIT)
+}
+
+fn git_within(dir: &Path, args: &[&str], limit: std::time::Duration) -> Option<String> {
     let mut c = std::process::Command::new("git");
     c.arg("-C").arg(dir).args(args);
-    let out = crate::kill::limited_sync(c, GIT_LIMIT).ok()?;
+    let out = crate::kill::limited_sync(c, limit).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -365,7 +372,7 @@ fn scan(
     groups: &Procs,
 ) -> Result<Scan> {
     let mut notes = Vec::new();
-    if git(dir, &["fetch", "origin", "--prune", "--quiet"]).is_none() {
+    if git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT).is_none() {
         notes.push("fetch failed, origin may be stale".into());
     }
     let base = git(dir, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
@@ -400,8 +407,9 @@ fn scan(
             .get(&path)
             .map(|r| lock_note(r, dir, &path, crate::scan::alive));
         let agents = workers.get(&key).cloned().unwrap_or_default();
-        let dirty =
-            git(Path::new(&path), &["status", "--porcelain"]).map_or(0, |o| o.lines().count());
+        // An unreadable status (a timeout too) is not a clean tree (#902).
+        let status = git(Path::new(&path), &["status", "--porcelain"]);
+        let dirty = status.as_deref().map_or(0, |o| o.lines().count());
         let tree = tree_at(
             s,
             host,
@@ -418,7 +426,9 @@ fn scan(
             dirty,
             &guarded,
         );
-        let block = block.or_else(|| procs.is_none().then(|| "processes unknown".to_string()));
+        let block = block
+            .or_else(|| status.is_none().then(|| "status unreadable".to_string()))
+            .or_else(|| procs.is_none().then(|| "processes unknown".to_string()));
         let reason = branch.as_deref().and_then(|b| why(b, &tip));
         let verdict = verdict(reason, block, stops);
         let pr = branch

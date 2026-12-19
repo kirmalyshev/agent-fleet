@@ -40,6 +40,8 @@ pub fn limited_sync(
     let o = drain(Box::new(child.stdout.take().unwrap()));
     let e = drain(Box::new(child.stderr.take().unwrap()));
     let start = std::time::Instant::now();
+    // Backoff: a git read of a few ms must not wait out a fixed tick.
+    let mut tick = std::time::Duration::from_millis(1);
     let status = loop {
         if let Some(s) = child.try_wait().context("wait")? {
             break s;
@@ -55,7 +57,8 @@ pub fn limited_sync(
                 limit.as_secs()
             )
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(tick);
+        tick = (tick * 2).min(std::time::Duration::from_millis(50));
     };
     Ok(std::process::Output {
         status,
