@@ -1373,10 +1373,18 @@ fn handoff_transferable(s: &State, r: &SpawnRequested, task: &str, by: &str) -> 
         .flatten();
     match t.owner() {
         Some(owner) => proof.is_some_and(|(_, target)| owner == target.request.agent),
-        None => {
-            proof.is_some_and(|(_, target)| t.orphaned_during(&target.request.agent, target.since))
-                || spawn_task(r).as_deref() == Some(task)
-        }
+        None => match proof {
+            Some((_, target)) => {
+                let (old, since) = (&target.request.agent, target.since);
+                t.orphaned_during(old, since)
+                    // Same rule as `handoff_moves`: the spawn's own task is not this handoff's
+                    // when it is an earlier incarnation's orphan, inside the skew window or not.
+                    || (spawn_task(r).as_deref() == Some(task)
+                        && !(t.owner_or_last_owner() == Some(old.as_str())
+                            && !t.orphaned_during(old, since)))
+            }
+            None => spawn_task(r).as_deref() == Some(task),
+        },
     }
 }
 
@@ -3332,6 +3340,55 @@ profile = "devin"
             !handoff_transferable(&s, &r, task, "host:h"),
             "without the handoff's successful proof the orphan is not the replacement's to take"
         );
+    }
+
+    /// #746: a handoff's old issue id is also the spawn's own task id. An orphan an earlier
+    /// same-id incarnation released is not this handoff's to take, however close to it.
+    pub(crate) fn earlier_orphan_state(secs_before_since: i64) -> (State, SpawnRequested, String) {
+        let old_agent = "agent:h/s/dv-7";
+        let t0 = Utc::now();
+        let second_at = t0 + chrono::Duration::hours(1);
+        let mut r = req(None);
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        r.replaces = Some(old_agent.into());
+        let task = spawn_task(&r).unwrap();
+        let mut second = spawned_old(old_agent);
+        second[0].ts = second_at;
+        second[1].ts = second_at + chrono::Duration::seconds(1);
+        let mut asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        asked.ts = second_at + chrono::Duration::seconds(2);
+        let mut answered = replacement_answered(&asked, &r);
+        answered.ts = second_at + chrono::Duration::seconds(3);
+        let mut s = State::default();
+        for e in second.iter().chain([&asked, &answered]) {
+            s.apply(e);
+        }
+        let since = s.current_handoff_target_of_request(&r).unwrap().1.since;
+        let assigned = task_assign(old_agent, &task).into_event();
+        let mut release = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: old_agent.into(),
+            },
+            "p",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .task(&task)
+        .re(&assigned.id)
+        .into_event();
+        release.ts = since - chrono::Duration::seconds(secs_before_since);
+        s.apply(&assigned);
+        s.apply(&release);
+        (s, r, task)
+    }
+
+    #[test]
+    fn the_spawns_own_task_is_not_transferred_when_an_earlier_incarnation_orphaned_it() {
+        let (s, r, task) = earlier_orphan_state(3600);
+        assert!(!handoff_transferable(&s, &r, &task, "host:h"));
+        assert!(handoff_moves(&s, &r).tasks.is_empty());
     }
 
     /// #722: a `--title` agent has no issue to read a title from; its handoff's brief takes the
