@@ -932,7 +932,11 @@ retries with backoff instead of misreading events; replica sync and delivery kee
 - One `pane.agent_status_changed` subscription per agent drives `agent.state`, on change only.
   Right after subscribing it reads the agent's current state, so a change made before the
   subscription existed is not missed. A dropped subscription is re-armed with backoff.
-  Presence is push, not polling.
+  Pushed events wake presence at once; they do not replace the read. With no event, the host
+  re-reads herdr's `agent.list` every 30 s and reconciles it as at start (a rename or an agent
+  leaving its pane that herdr never pushed), keeping the watcher of an agent still up under its
+  session. Orca and tmux are the same read every 2 s, as diffs (`mux::feed`); making herdr's the
+  same snapshot-and-diff feed is the rest of #725.
 - A Devin pane's screen overrides herdr's status, which stays `working` (or turns `done`) after a
   rate-limit notice while the pane waits at its input box. Each pass of the host's 5 s loop reads
   every Devin pane: the notice (`▲` … `rate limit` … `reset in N minutes (at HH:MM UTC)`) as the

@@ -2907,6 +2907,10 @@ pub(crate) mod tests {
                             let list = json!({ "type": "agent_list", "agents": agents });
                             wr.write_all(reply(list).as_bytes()).await.unwrap();
                         }
+                        "ping" => {
+                            let pong = json!({ "type": "pong", "protocol": HERDR_PROTOCOL });
+                            wr.write_all(reply(pong).as_bytes()).await.unwrap();
+                        }
                         "pane.process_info" => {
                             if *fake.info_fails.lock().unwrap() {
                                 let e = json!({ "id": "fleet", "error": { "code": "x", "message": "no" } });
