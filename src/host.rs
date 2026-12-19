@@ -1807,6 +1807,7 @@ impl Host {
     /// that could not be written is sent again on the next read.
     async fn lock_loop(self: Arc<Self>) {
         let mut seen: HashMap<String, scan::Lock> = HashMap::new();
+        let mut told: HashSet<(String, u32, chrono::DateTime<chrono::Utc>)> = HashSet::new();
         let mut tick = tokio::time::interval(LOCKS_EVERY);
         loop {
             tick.tick().await;
@@ -1838,8 +1839,61 @@ impl Host {
                     }
                 }
                 if ok {
+                    self.tell_held(name, &now, &mut told).await;
                     seen.insert(name.clone(), now);
                 }
+            }
+        }
+    }
+
+    /// #246: one tell to the root coordinator per admission hold (`crate::held`) older than
+    /// `held::AFTER`, naming who is behind the load. Once per seat while this host runs; a tell
+    /// still pending to the coordinator for the same seat is not repeated after a restart.
+    async fn tell_held(
+        &self,
+        name: &str,
+        lock: &scan::Lock,
+        told: &mut HashSet<(String, u32, chrono::DateTime<chrono::Utc>)>,
+    ) {
+        let now = chrono::Utc::now();
+        let due: Vec<_> = lock
+            .waiting
+            .iter()
+            .map(|s| crate::state::Hold::from(&hold_wire(&self.cfg.host, name, s)))
+            .filter(|h| crate::held::is_held(h) && now - h.since >= crate::held::AFTER)
+            .filter(|h| !told.contains(&(name.to_string(), h.pid, h.since)))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let Ok(view) = self.view() else { return };
+        let Some(root) = crate::orphanpr::root_of(&view.state) else {
+            return;
+        };
+        for h in due {
+            let key = format!(
+                "held:{}:{name}:{}:{}",
+                self.cfg.host,
+                h.pid,
+                h.since.timestamp()
+            );
+            told.insert((name.to_string(), h.pid, h.since));
+            if crate::orphanpr::already_told(&view.state, &root, &key) {
+                continue;
+            }
+            let text = crate::held::text(&view.state, &self.cfg.host, name, &h, now);
+            let group = ulid::Ulid::new().to_string();
+            let by = self.actor().id;
+            for m in crate::broadcast::letters(
+                std::slice::from_ref(&root),
+                "host load",
+                &by,
+                "HELD",
+                &key,
+                &text,
+                &group,
+            ) {
+                self.publish(self.presence(Known::MsgSent(m))).await;
             }
         }
     }

@@ -78,7 +78,7 @@ pub fn repo_of(s: &State, agent: &str, checkouts: &Checkouts) -> Option<String> 
 }
 
 /// The agent on `host` whose tree contains `cwd`.
-fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a String> {
+pub(crate) fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a String> {
     s.agents
         .iter()
         .filter(|(_, a)| a.host == host)
