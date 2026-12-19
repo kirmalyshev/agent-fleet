@@ -1530,7 +1530,7 @@ pub struct ContextSnapshot {
 }
 
 /// A snapshot older than this is a dead hook's or a closed pane's, not a context size.
-const SNAPSHOT_FRESH: chrono::Duration = chrono::Duration::minutes(10);
+pub(crate) const SNAPSHOT_FRESH: chrono::Duration = chrono::Duration::minutes(10);
 
 /// Agent ids hold `:` and `/`; the snapshot file name may not.
 fn safe_name(agent: &str) -> String {

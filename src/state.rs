@@ -976,7 +976,8 @@ pub struct Unmanaged {
 /// How long a dropped size's program session is refused: the host's 10 min snapshot freshness
 /// (`rotate::SNAPSHOT_FRESH`) and a minute, past which no re-send of the predecessor's snapshot
 /// exists. A session Claude keeps across `--resume` is refused no longer than that (#855).
-const CONTEXT_DROPPED_KEPT: chrono::Duration = chrono::Duration::minutes(11);
+const CONTEXT_DROPPED_KEPT: chrono::Duration =
+    chrono::Duration::minutes(crate::rotate::SNAPSHOT_FRESH.num_minutes() + 1);
 
 /// An agent's context size: tokens, the program session they are of, and when it was read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
