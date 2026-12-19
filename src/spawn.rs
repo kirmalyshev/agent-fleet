@@ -368,6 +368,16 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
         if !dirty.trim().is_empty() {
             return false;
         }
+        // The removal below is `--force`: only positive proof that nothing lives only here (#525).
+        let tree = p.clone();
+        if !tokio::task::spawn_blocking(move || {
+            crate::retire::repos_pushed(Path::new(&tree), false).is_ok()
+        })
+        .await
+        .unwrap_or(false)
+        {
+            return false;
+        }
     }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
     if let Ok(list) = herdr_call(&host.cfg.mux, "worktree.list", json!({ "cwd": checkout })).await {

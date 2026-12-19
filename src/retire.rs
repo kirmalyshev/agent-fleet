@@ -323,7 +323,15 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             let e = e.map_err(|e| unproven(&d, e))?;
             let p = e.path();
             let ft = e.file_type().map_err(|err| unproven(&p, err))?;
-            if e.file_name() == ".git" {
+            // A bare repository (`HEAD` + `objects/` + `refs/`, any name) is a repo too (#525).
+            if ft.is_dir()
+                && p.join("HEAD").is_file()
+                && p.join("objects").is_dir()
+                && p.join("refs").is_dir()
+            {
+                let g = std::fs::canonicalize(&p).unwrap_or(p);
+                gitdirs.insert(g, None);
+            } else if e.file_name().eq_ignore_ascii_case(".git") {
                 if d == tree {
                     continue; // the tree's own pointer: its caller vets its HEAD
                 }
@@ -349,6 +357,45 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             } else if ft.is_dir() {
                 walk.push(p);
             }
+        }
+    }
+    // The tree's own per-worktree data goes with it: its HEAD reflog and `refs/worktree/*`.
+    // A commit there that no branch, tag, stash, remote or current HEAD (its caller vets that) holds is lost by every removal (#525).
+    let own: Vec<String> = git(tree, &["reflog", "show", "--format=%H", "HEAD"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    if !own.is_empty() {
+        let mut a = vec![
+            "rev-list".to_string(),
+            "--count".into(),
+            "--glob=refs/worktree/*".into(),
+        ];
+        a.extend(own);
+        a.extend(
+            [
+                "--not",
+                "--remotes",
+                "--branches",
+                "--tags",
+                "--glob=refs/stash",
+                "HEAD",
+            ]
+            .map(String::from),
+        );
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        let n = git(tree, &a)
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .ok_or("unproven: git could not count the tree's own HEAD reflog")?;
+        if n > 0 {
+            return Err(format!(
+                "{n} commit{} only the HEAD reflog or refs/worktree of {} holds: list them with \
+                 `git -C {} reflog show HEAD`, put what you need on a branch and push it",
+                if n == 1 { "" } else { "s" },
+                tree.display(),
+                tree.display()
+            ));
         }
     }
     let count = |g: &Path, args: &[&str]| {
@@ -421,8 +468,10 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             )
         } else {
             format!(
-                "{on_refs} commit{} of {} on no remote: {shown}; push {}",
+                "{on_refs} commit{} of {} on no remote: {shown} (all: `git -C {} log --all \
+                 --reflog --not --remotes`); push {}",
                 s(on_refs),
+                g.display(),
                 g.display(),
                 if on_refs == 1 { "it" } else { "them" }
             )
@@ -7036,6 +7085,35 @@ profile = "p"
             script: None,
             ..f.plan()
         }
+    }
+
+    #[test]
+    fn repos_pushed_sees_bare_repos_and_the_trees_own_head_reflog() {
+        let f = fx();
+        // A bare repo holding a commit on no remote, under an ignored dir, in any case of name.
+        let src = f.wt.join("src-repo");
+        std::fs::create_dir_all(&src).unwrap();
+        sh(&src, &["init", "-q"]);
+        sh(&src, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        let bare = f.wt.join("ign/keep.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        sh(
+            &f.wt,
+            &["clone", "-q", "--bare", "src-repo", "ign/keep.git"],
+        );
+        std::fs::remove_dir_all(&src).unwrap();
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("keep.git") && e.contains("log --all"), "{e}");
+        std::fs::remove_dir_all(f.wt.join("ign")).unwrap();
+        // A commit made on the tree's own detached HEAD, then moved away.
+        sh(&f.wt, &["checkout", "-q", "--detach"]);
+        sh(
+            &f.wt,
+            &["commit", "-q", "--allow-empty", "-m", "own reflog"],
+        );
+        sh(&f.wt, &["checkout", "-q", "HEAD~1"]);
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("HEAD reflog"), "{e}");
     }
 
     #[tokio::test]
