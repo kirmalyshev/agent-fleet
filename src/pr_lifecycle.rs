@@ -355,6 +355,9 @@ pub enum PrEvent {
     ReviewerSpawnResult {
         spawn: String,
         ok: bool,
+        /// The id the host's answer names: the agent that actually runs, which a post is
+        /// judged against (#883). Empty when the answer names none.
+        agent: String,
         error: Option<String>,
         at: DateTime<Utc>,
     },
@@ -779,6 +782,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
         PrEvent::ReviewerSpawnResult {
             spawn,
             ok,
+            agent,
             error,
             at,
         } => match open.review.clone() {
@@ -792,6 +796,14 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 down_since,
             } if id == *spawn => {
                 open.review = if *ok {
+                    // The answer names who ran, not who the request named (#883).
+                    let reviewer = if crate::event::is_agent_id(agent)
+                        && independent_reviewer(&open, agent, &worker)
+                    {
+                        agent.clone()
+                    } else {
+                        reviewer
+                    };
                     ReviewState::Running {
                         sha,
                         worker,
@@ -1249,6 +1261,55 @@ mod tests {
         }
     }
 
+    /// #883: the reviewer is who the host's answer names, so a post from the host that ran it
+    /// counts even when the request named another host.
+    #[test]
+    fn a_review_from_the_agent_the_answer_names_is_counted() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp1".into(),
+                worker: "agent:h/s/dv".into(),
+                sha: SHA.into(),
+                task: "task:r/rv".into(),
+                reviewer: "agent:h/s/rv".into(),
+                at: at(10),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawnResult {
+                spawn: "sp1".into(),
+                ok: true,
+                agent: "agent:h2/s/rv".into(),
+                error: None,
+                at: at(15),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewPosted {
+                sha: SHA.into(),
+                findings: 0,
+                by: "agent:h2/s/rv".into(),
+                at: at(20),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Reviewed { .. }),
+            "{:?}",
+            open.review
+        );
+    }
+
     /// #713: a borrowed-tree reviewer that stops on a HEAD mismatch failed its attempt rather
     /// than finishing it. The review is due again once per sha — the host forces the retry
     /// into the light form — and a second mismatch stays a lead's problem.
@@ -1267,6 +1328,7 @@ mod tests {
         let result = |id: &str, seconds: i64| PrEvent::ReviewerSpawnResult {
             spawn: id.into(),
             ok: true,
+            agent: String::new(),
             error: None,
             at: at(seconds),
         };
@@ -1501,6 +1563,7 @@ mod tests {
             &PrEvent::ReviewerSpawnResult {
                 spawn: "sp".into(),
                 ok: true,
+                agent: String::new(),
                 error: None,
                 at: at(3),
             },
@@ -1598,6 +1661,7 @@ mod tests {
             &PrEvent::ReviewerSpawnResult {
                 spawn: "sp".into(),
                 ok: true,
+                agent: String::new(),
                 error: None,
                 at: at(3),
             },
@@ -1772,6 +1836,7 @@ mod tests {
         let running = PrEvent::ReviewerSpawnResult {
             spawn: "sp".into(),
             ok: true,
+            agent: String::new(),
             error: None,
             at: at(3),
         };
@@ -1837,6 +1902,7 @@ mod tests {
             &PrEvent::ReviewerSpawnResult {
                 spawn: "sp".into(),
                 ok: true,
+                agent: String::new(),
                 error: None,
                 at: at(4),
             },
@@ -1863,6 +1929,7 @@ mod tests {
         let result = |id: &str, at_s: i64| PrEvent::ReviewerSpawnResult {
             spawn: id.into(),
             ok: true,
+            agent: String::new(),
             error: None,
             at: at(at_s),
         };
@@ -1982,6 +2049,7 @@ mod tests {
             &PrEvent::ReviewerSpawnResult {
                 spawn: "sp".into(),
                 ok: true,
+                agent: String::new(),
                 error: None,
                 at: at(4),
             },
@@ -2028,6 +2096,7 @@ mod tests {
             &PrEvent::ReviewerSpawnResult {
                 spawn: "sp".into(),
                 ok: false,
+                agent: String::new(),
                 error: Some("brief did not start".into()),
                 at: at(4),
             },
@@ -2074,6 +2143,7 @@ mod tests {
             &PrEvent::ReviewerSpawnResult {
                 spawn: "sp2".into(),
                 ok: true,
+                agent: String::new(),
                 error: None,
                 at: at(7),
             },

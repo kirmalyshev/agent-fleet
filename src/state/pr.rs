@@ -441,6 +441,7 @@ impl State {
                             PrEvent::ReviewerSpawnResult {
                                 spawn: e.id.clone(),
                                 ok: result.ok,
+                                agent: result.agent,
                                 error: result.error,
                                 at: sp.answered().unwrap_or(ts),
                             },
@@ -465,6 +466,7 @@ impl State {
                         PrEvent::ReviewerSpawnResult {
                             spawn: re.clone(),
                             ok: d.ok,
+                            agent: d.agent.clone(),
                             error: d.error.clone(),
                             at: ts,
                         },
@@ -808,6 +810,7 @@ impl State {
                             &PrEvent::ReviewerSpawnResult {
                                 spawn: id,
                                 ok: result.ok,
+                                agent: result.agent,
                                 error: result.error,
                                 at: sp.answered().unwrap_or(sp.since),
                             },
