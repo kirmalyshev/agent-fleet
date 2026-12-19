@@ -1,0 +1,142 @@
+//! `scripts/merge-gate.sh` (#1084): it builds the merge of the PR head into the base tip itself,
+//! so a base that moved after the PR opened is in the result and a conflict refuses.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn commit(dir: &Path, file: &str, body: &str) -> String {
+    std::fs::write(dir.join(file), body).unwrap();
+    git(dir, &["add", file]);
+    git(dir, &["commit", "-q", "-m", file]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// `<t>/origin.git`, a checkout `<t>/work` on main, and a fake `cargo` that records the files of
+/// the tree it runs in. Returns (work, head sha of PR #7 opened on the first base).
+fn setup(t: &Path) -> (PathBuf, String) {
+    let origin = t.join("origin.git");
+    git(
+        t,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    let work = t.join("work");
+    git(
+        t,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    git(&work, &["checkout", "-q", "-b", "main"]);
+    commit(&work, "base.txt", "1");
+    git(&work, &["push", "-q", "origin", "main"]);
+    git(&work, &["checkout", "-q", "-b", "pr"]);
+    let head = commit(&work, "pr.txt", "pr");
+    git(&work, &["push", "-q", "origin", "pr:refs/pull/7/head"]);
+    git(&work, &["checkout", "-q", "main"]);
+    std::fs::create_dir_all(work.join("scripts")).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/merge-gate.sh"),
+        work.join("scripts/merge-gate.sh"),
+    )
+    .unwrap();
+    std::fs::write(work.join("scripts/merge-gate.known-failures"), "").unwrap();
+    let bin = t.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let cargo = bin.join("cargo");
+    // Written by a child shell, as `write_script` in main.rs does: a descriptor held here would
+    // make the exec fail with "Text file busy" when another test thread forks meanwhile.
+    let ok = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\n")
+        .arg(&cargo)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    (work, head)
+}
+
+fn gate(t: &Path, work: &Path, head: &str) -> (bool, String) {
+    let path = format!(
+        "{}:{}",
+        t.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let out = Command::new("sh")
+        .arg("scripts/merge-gate.sh")
+        .arg(head)
+        .current_dir(work)
+        .env("PATH", path)
+        .env("AGENT_FLEET_MERGE_PR", "o/r#7")
+        .env("FAKE_CARGO_LOG", t.join("cargo.log"))
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn the_gate_builds_the_head_on_a_base_that_moved_after_the_pr_opened() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    commit(&work, "later.txt", "2");
+    git(&work, &["push", "-q", "origin", "main"]);
+    let (ok, err) = gate(t.path(), &work, &head);
+    assert!(ok, "{err}");
+    let seen = std::fs::read_to_string(t.path().join("cargo.log")).unwrap();
+    for f in ["base.txt", "later.txt", "pr.txt"] {
+        assert!(
+            seen.contains(f),
+            "{f} missing from the merge result: {seen}"
+        );
+    }
+    // A second run reuses the warm tree.
+    assert!(gate(t.path(), &work, &head).0);
+}
+
+#[test]
+fn a_conflict_refuses_and_a_moved_head_refuses() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    commit(&work, "pr.txt", "base wrote it too");
+    git(&work, &["push", "-q", "origin", "main"]);
+    let (ok, err) = gate(t.path(), &work, &head);
+    assert!(!ok && err.contains("does not merge cleanly"), "{err}");
+    let (ok, err) = gate(t.path(), &work, &"0".repeat(40));
+    assert!(!ok && err.contains("not 0000"), "{err}");
+}

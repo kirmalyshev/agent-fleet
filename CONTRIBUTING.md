@@ -174,7 +174,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
 | `src/scorecard.rs` | `stats`: the per-profile scorecard (speed, quality, predictability), pure over the event log. |
 | `build.rs` | Embeds the commit the binary is built from. |
-| `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests GitHub's merge ref of the PR into the base; `merge-gate.known-failures` lists the #740 tests it skips. |
+| `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084); `merge-gate.known-failures` lists the #740 tests it skips. |
 | `tests/` | Tests that run the built binary, the README diagram check, and the [state machine example](docs/STATE-MACHINES.md). |
 | `docs/images/` | Screenshots, and the README's animated diagrams: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. |
 
