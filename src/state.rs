@@ -1262,7 +1262,9 @@ impl State {
         let event = match d.kind.as_str() {
             "UNMANAGED" => None,
             _ if a.state == AgentState::Working || !a.is_stretch(re) => return,
-            "HELD" => Some(RingEvent::HostHeld {
+            // A `WAKE` to the agent is the ring's own record: it is not sent twice, and the
+            // lead's `HELD` waits its base gap after it, so it is rung only if still idle (#183).
+            "HELD" | "WAKE" => Some(RingEvent::HostHeld {
                 at: ts,
                 text: &d.text,
             }),
@@ -1296,7 +1298,7 @@ impl State {
             return None;
         };
         let (agent, ends_on_work) = match k {
-            Known::MsgSent(d) if ["IDLE", "HELD"].contains(&d.kind.as_str()) => {
+            Known::MsgSent(d) if ["IDLE", "HELD", "WAKE"].contains(&d.kind.as_str()) => {
                 (&d.reference, true)
             }
             Known::MsgSent(d) if d.kind == "UNMANAGED" => (&d.reference, false),
@@ -2096,7 +2098,9 @@ impl State {
                             w.rung = true;
                         }
                     }
-                    ActorKind::Host if ["IDLE", "HELD", "UNMANAGED"].contains(&d.kind.as_str()) => {
+                    ActorKind::Host
+                        if ["IDLE", "HELD", "UNMANAGED", "WAKE"].contains(&d.kind.as_str()) =>
+                    {
                         self.host_ring(d, e.re.as_deref(), ts);
                     }
                     ActorKind::Host

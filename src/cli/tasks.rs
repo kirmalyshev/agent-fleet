@@ -749,6 +749,7 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         what,
         owner,
         until,
+        wake_at,
         pid,
     } = &ctx.cli.cmd
     else {
@@ -765,7 +766,7 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         what: what.clone(),
         owner: owner.clone(),
         unblocks_when: until.clone(),
-        wake_at: None,
+        wake_at: *wake_at,
         pid: *pid,
         started,
     };

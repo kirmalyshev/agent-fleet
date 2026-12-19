@@ -193,6 +193,10 @@ pub(crate) enum Cmd {
         /// The condition that clears it.
         #[arg(long)]
         until: Option<String>,
+        /// When the hold ends (HH:MM today, or RFC 3339): the host tells you `WAKE` then, and
+        /// your lead hears `HELD` only if you are still idle after it.
+        #[arg(long, value_parser = parse_until)]
+        wake_at: Option<DateTime<Utc>>,
         /// A local process it waits on (a lock holder): resolved once that process is gone.
         #[arg(long)]
         pid: Option<u32>,

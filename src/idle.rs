@@ -66,6 +66,20 @@ pub enum Act {
     RetireEnded,
 }
 
+/// The earliest wake time of a blocker on an open task the agent owns, with what it waits on.
+fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
+    s.tasks
+        .iter()
+        .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
+        .flat_map(|(tid, _)| {
+            s.blockers
+                .values()
+                .filter(move |b| b.task.as_deref() == Some(tid))
+        })
+        .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
+        .min()
+}
+
 /// Whether its lead told it something it has not reported on since.
 pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
     s.told
@@ -235,6 +249,26 @@ pub fn due(
                 out.push((id.clone(), Act::RetireEnded));
             }
             if !asked || open {
+                continue;
+            }
+        }
+        // A hold with a wake time rings nobody before it; at it the agent itself is told once,
+        // and the lead hears `HELD` only if the agent is still idle after (#183).
+        if let Some((at, what)) = wake_of(s, id) {
+            if now < at {
+                continue;
+            }
+            let text = format!("your hold ended at {}: {what}", at.format("%H:%M UTC"));
+            if !matches!(s.idle.get(id).map(|e| e.ring()), Some(Ring::Held { text: t, .. }) if *t == text)
+            {
+                out.push((
+                    id.clone(),
+                    Act::Ring {
+                        to: id.clone(),
+                        kind: "WAKE",
+                        text,
+                    },
+                ));
                 continue;
             }
         }
@@ -1712,6 +1746,7 @@ mod tests {
                 what: "login for the operator".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "x".into(),
@@ -1755,6 +1790,7 @@ mod tests {
             what: what.into(),
             owner: None,
             unblocks_when: None,
+            wake_at: None,
             pid: None,
             started: None,
             by: "x".into(),
@@ -1782,6 +1818,60 @@ mod tests {
         let rings = acts(&s, 10_000, Config::default());
         assert_eq!(rings.len(), 1, "new text is news");
         assert!(matches!(rings[0].1, Act::Ring { kind: "HELD", .. }));
+    }
+
+    /// #183: a hold with a wake time rings nobody before it; at it the agent is told once, and
+    /// the lead hears `HELD` only if the agent is still idle after.
+    #[test]
+    fn a_hold_with_a_wake_time_wakes_the_agent_and_rings_the_lead_only_after() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.tasks.insert(
+            "t1".into(),
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        s.blockers.insert(
+            "b1".into(),
+            crate::state::Blocker {
+                task: Some("t1".into()),
+                what: "verify the posts".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: Some(t0() + Duration::minutes(120)),
+                pid: None,
+                started: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        assert!(
+            acts(&s, 100, Config::default()).is_empty(),
+            "no HELD before it"
+        );
+        let woke = acts(&s, 130, Config::default());
+        let [(_, Act::Ring { to, kind, text })] = &woke[..] else {
+            panic!("{woke:?}")
+        };
+        assert_eq!((to.as_str(), *kind), ("agent:h/s/a", "WAKE"));
+        held_rung(
+            &mut s,
+            "agent:h/s/a",
+            t0() + Duration::minutes(130),
+            text,
+            1,
+        );
+        assert!(acts(&s, 135, Config::default()).is_empty(), "told once");
+        let later = acts(&s, 400, Config::default());
+        assert!(
+            matches!(later[..], [(_, Act::Ring { kind: "HELD", .. })]),
+            "{later:?}"
+        );
     }
 
     #[test]
@@ -2180,6 +2270,7 @@ mod tests {
                 what: "book review".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "x".into(),

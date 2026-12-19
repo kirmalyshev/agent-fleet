@@ -4492,6 +4492,7 @@ mod tests {
                 what: "waits for the perf run".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "agent:h/s/x".into(),
