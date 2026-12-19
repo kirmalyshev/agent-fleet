@@ -19,7 +19,7 @@
 # max_waiting = 3                # queue a new implementer spawn while this many PRs of the repo wait for review.
 #                                # Set it only after every host and the hub run a build that knows [review]:
 #                                # fleet.toml refuses unknown keys, so an older host cannot read the file.
-# release = "keep"              # "keep" (default) or "ready" (#566): release a finished implementer at READY. Read only so far.
+# release = "keep"              # "keep" (default) or "ready" (#566): close a finished implementer's pane once its reviewer works in its tree (clean, pushed); the tree stays.
 brief = "brief.md"               # brief template next to this file; @@KEY@@ placeholders: NAME, KIND, PROGRAM,
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`

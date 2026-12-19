@@ -1850,7 +1850,7 @@ fn superseded_up_in<'a>(
 
 /// The pane close of one still-up `agent`: the error a caller reports as its refusal,
 /// phrased for its own context.
-async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Result<()> {
+pub(crate) async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Result<()> {
     let step = pane_step(true, pane, sock).map_err(|e| anyhow::anyhow!("{agent}: {e}"))?;
     if let Some((p, s)) = step {
         close_leftover(agent, p, s, true)
