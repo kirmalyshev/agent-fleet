@@ -2488,7 +2488,9 @@ names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional prof
 opt-in, and `browser` (see Browser
 tools) — and `[[rules]]`, first
 match wins, a rule with no `match` being the default. A rule's `host` is one host or a list of
-hosts it allows: the first is preferred and the rest are reroute candidates. `match` keywords are
+hosts it allows: the spawn goes to the allowed host under the load, disk, memory and swap limits
+with the lowest 5-minute load per core from its latest `host.health` (a stale report is skipped);
+list order breaks ties within 0.1 per core, and `spawn --dry-run` prints each candidate's load. `match` keywords are
 case-insensitive whole words against the issue's title and labels — never the `--scope` text, which narrows the
 work and never picks the worker; `label:x` matches only
 a label named x. Config errors name the line that is wrong: an unknown profile, a fallback

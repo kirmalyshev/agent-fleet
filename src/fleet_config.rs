@@ -348,7 +348,8 @@ pub struct Rule {
     #[serde(deserialize_with = "one_or_many")]
     pub profile: Vec<String>,
     /// The host to spawn on, or several hosts the rule allows [default: the host running the CLI].
-    /// A list routes away from one whose machine load or free disk is over the fleet's limits.
+    /// A list takes the host under the fleet's load and disk limits with the lowest 5-minute
+    /// load per core; list order breaks ties within 0.1 per core (#738).
     #[serde(default, deserialize_with = "one_or_many")]
     pub host: Vec<String>,
     /// The `agent.role` level declared for the new agent [default: implementer].
