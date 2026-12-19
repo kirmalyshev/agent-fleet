@@ -258,15 +258,20 @@ pub fn due(
             if now < at {
                 continue;
             }
-            let text = format!("your hold ended at {}: {what}", at.format("%H:%M UTC"));
-            if !matches!(s.idle.get(id).map(|e| e.ring()), Some(Ring::Held { text: t, .. }) if *t == text)
+            // Once: only while the episode has rung nothing since the wake time. `Ring` keeps
+            // the latest ring only, so a lead's `HELD` after the `WAKE` must end it, or the two
+            // alternate and the #456 backoff never grows.
+            if s.idle
+                .get(id)
+                .and_then(|e| e.ring().at())
+                .is_none_or(|t| t < at)
             {
                 out.push((
                     id.clone(),
                     Act::Ring {
                         to: id.clone(),
                         kind: "WAKE",
-                        text,
+                        text: format!("your hold ended at {}: {what}", at.format("%H:%M UTC")),
                     },
                 ));
                 continue;
@@ -1872,6 +1877,20 @@ mod tests {
             matches!(later[..], [(_, Act::Ring { kind: "HELD", .. })]),
             "{later:?}"
         );
+        // The HELD ended the wake: no second WAKE, and the same HELD is never rung again.
+        held_rung(
+            &mut s,
+            "agent:h/s/a",
+            t0() + Duration::minutes(400),
+            "a: held: verify the posts",
+            1,
+        );
+        for at in [401, 600, 10_000] {
+            assert!(
+                acts(&s, at, Config::default()).is_empty(),
+                "nothing at {at}"
+            );
+        }
     }
 
     #[test]
