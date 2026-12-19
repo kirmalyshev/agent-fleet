@@ -3,7 +3,7 @@
 //! as process groups whose pids, logs and env live in the data dir; infra runs once for all.
 //! `docs/DEV.md` is the reference.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -1402,6 +1402,16 @@ fn keys(root: &Path) -> Vec<String> {
 /// The services of the state dir `state` still running as started; `None` when
 /// nothing can be proved either way — never "nothing running".
 fn running_in(state: &Path, procs: &Procs) -> Option<Vec<String>> {
+    Some(
+        running_groups(state, procs)?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect(),
+    )
+}
+
+/// `running_in` with each service's group id.
+fn running_groups(state: &Path, procs: &Procs) -> Option<Vec<(String, u32)>> {
     if !inspectable(procs) {
         return None;
     }
@@ -1409,10 +1419,47 @@ fn running_in(state: &Path, procs: &Procs) -> Option<Vec<String>> {
     Some(
         rec.running
             .iter()
-            .filter(|(_, r)| r.group().is_some_and(|g| ours(g, procs)))
-            .map(|(n, _)| n.clone())
+            .filter_map(|(n, r)| {
+                r.group()
+                    .filter(|g| ours(g, procs))
+                    .map(|g| (n.clone(), g.pid as u32))
+            })
             .collect(),
     )
+}
+
+/// The pids of the services `dev up` runs for the worktree at `root`: members of a recorded
+/// group that is still provably the one it started. Empty when nothing can be proved. The host
+/// scan uses it only to stay quiet about them — it never makes a process killable.
+pub fn service_pids(root: &Path, procs: &Procs) -> HashSet<u32> {
+    let Some((dir, _)) = dirs().ok() else {
+        return HashSet::new();
+    };
+    service_pids_in(&dir, root, procs)
+}
+
+fn service_pids_in(dir: &Path, root: &Path, procs: &Procs) -> HashSet<u32> {
+    let Some(claims) = claims_in(dir).ok() else {
+        return HashSet::new();
+    };
+    let Some((key, slot)) = keys(root)
+        .into_iter()
+        .find_map(|k| claims.get(&k).and_then(|c| c.slot().map(|s| (k, s))))
+    else {
+        return HashSet::new();
+    };
+    let state = dir.join(format!("{slot}-{}", id_of(Path::new(&key))));
+    let pgids: HashSet<u32> = running_groups(&state, procs)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, g)| g)
+        .collect();
+    procs
+        .0
+        .iter()
+        .filter(|(_, p)| p.pgid.is_some_and(|g| pgids.contains(&g)))
+        .map(|(&pid, _)| pid)
+        .collect()
 }
 
 /// `dev ls`'s line for the worktree at `root` (`main`: the main checkout, slot 0): its slot,
@@ -2296,6 +2343,43 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             "released slot 3, stopped app"
         );
         assert!(prune(&reg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_running_services_group_members_are_its_worktrees_service_pids() {
+        let data = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let reg = Registry {
+            dir: data.path(),
+            shared: shared.path(),
+        };
+        let key = root.path().display().to_string();
+        let slot = reg.claim(&key, 5).unwrap();
+        let state = data
+            .path()
+            .join(format!("{slot}-{}", id_of(Path::new(&key))));
+        fs::create_dir_all(&state).unwrap();
+        let pid = group();
+        let started = Procs::read().0[&pid].started.unwrap();
+        let g = Group {
+            pid: pid as i32,
+            started,
+            env: BTreeMap::new(),
+        };
+        let mut rec = Recorded::default();
+        rec.running.insert("web".into(), Run::Running(g.clone()));
+        write_json(&state.join("state.json"), &rec).unwrap();
+        let procs = Procs::read();
+        assert_eq!(
+            service_pids_in(data.path(), root.path(), &procs),
+            HashSet::from([pid])
+        );
+        // A worktree with no slot has none.
+        let other = tempfile::tempdir().unwrap();
+        assert!(service_pids_in(data.path(), other.path(), &procs).is_empty());
+        stop(&g);
     }
 
     #[test]

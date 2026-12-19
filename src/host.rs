@@ -1608,11 +1608,17 @@ impl Host {
             })
             .cloned()
             .collect();
+        // A service `dev up` runs here is the tree's own dev server, not a stray: skipped, only
+        // from this report-only scan.
+        let mut quiet = exclude.clone();
+        for t in &linked_assigned {
+            quiet.extend(crate::dev::service_pids(Path::new(t), procs));
+        }
         for (pid, why) in scan::live_strays(
             procs,
             before,
             &linked_assigned,
-            exclude,
+            &quiet,
             chrono::Utc::now(),
             scan::ORPHAN_MIN,
         ) {
