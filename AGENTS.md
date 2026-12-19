@@ -30,8 +30,10 @@
   [docs/STATE-MACHINES.md](docs/STATE-MACHINES.md).
 - Disk pressure is the fleet's job: never ask a person to delete regenerable data (build
   output, caches, a retired agent's scratch, a clean pushed worktree). Under the floor the host
-  deletes it itself (`sweep::relieve`); a person decides only on unique work. Never make a
-  second private build dir: build in the shared `CARGO_TARGET_DIR`.
+  deletes it itself (`sweep::relieve`); a person decides only on unique work. Each worktree builds in its
+  own `target/` (`.agent-fleet/ready.sh`, #590: a shared target dir ran one tree's test binary in
+  another and reported it green); retire removes it with the tree. Never set `CARGO_TARGET_DIR`
+  (it overrides the tree's config) and never make another build dir.
 - Before a commit: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
 - This repo is public. No hostnames, user or home paths, tokens, or private project names in
   code, docs, tests or commit messages.
