@@ -572,6 +572,14 @@
                 "null"
               ]
             },
+            "wake_at": {
+              "description": "When the hold ends, as an instant (#183). Readers only for now: no writer sets it until\nthe hub and every host read it, so an older binary never meets the field.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "what": {
               "type": "string"
             }
@@ -1008,6 +1016,26 @@
             "pid",
             "name",
             "reason"
+          ],
+          "type": "object"
+        },
+        "KilledPid": {
+          "additionalProperties": false,
+          "description": "One process of a killed tree: `started` pins it against pid reuse.",
+          "properties": {
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pid",
+            "started"
           ],
           "type": "object"
         },
@@ -1645,6 +1673,26 @@
             "agent",
             "why",
             "started"
+          ],
+          "type": "object"
+        },
+        "ProcessKilled": {
+          "additionalProperties": false,
+          "description": "The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids\nand every descendant the process table showed just before the signal. A leftover of that\ntree that reparented to init is still the actor's own. Readers only until the hub and every\nhost run this; no writer sends it yet.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "pids": {
+              "items": {
+                "$ref": "#/$defs/KilledPid"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "host",
+            "pids"
           ],
           "type": "object"
         },
@@ -4033,6 +4081,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/ProcessKilled"
+            },
+            "type": {
+              "const": "proc.killed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ProcessHog"
             },
             "type": {
@@ -5332,6 +5396,28 @@
             "agent",
             "by",
             "why",
+            "started",
+            "since"
+          ],
+          "type": "object"
+        },
+        "KilledProc": {
+          "description": "A process an agent's kill took down, pinned by its start (#143).",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "started": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
             "started",
             "since"
           ],
@@ -9768,6 +9854,14 @@
           },
           "default": {},
           "description": "The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the\ngroup's record clears, so a job that left its group and hides its environment is still\nits agent's; dropped on that agent's `agent.down`.",
+          "type": "object"
+        },
+        "killed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/KilledProc"
+          },
+          "default": {},
+          "description": "Processes an agent's `kill` signalled, with their descendants (`proc.killed`, #143), keyed\n`<host>:<pid>`: their leftovers are that agent's own. Dropped on its `agent.down`; at most\n`MAX_KILLED`, oldest first out.",
           "type": "object"
         },
         "last": {

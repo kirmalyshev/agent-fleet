@@ -334,6 +334,7 @@ mod tests {
             what: "sim".into(),
             owner: None,
             unblocks_when: None,
+            wake_at: None,
             pid: None,
             started: None,
         }));

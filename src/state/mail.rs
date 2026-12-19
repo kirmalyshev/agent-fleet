@@ -2986,6 +2986,7 @@ mod tests {
                 what: "w".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
             }),

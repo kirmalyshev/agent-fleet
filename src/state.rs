@@ -192,6 +192,11 @@ pub struct State {
     /// its agent's; dropped on that agent's `agent.down`.
     #[serde(default)]
     pub job_sessions: BTreeMap<String, JobSession>,
+    /// Processes an agent's `kill` signalled, with their descendants (`proc.killed`, #143), keyed
+    /// `<host>:<pid>`: their leftovers are that agent's own. Dropped on its `agent.down`; at most
+    /// `MAX_KILLED`, oldest first out.
+    #[serde(default)]
+    pub killed: BTreeMap<String, KilledProc>,
     /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
     #[serde(default)]
     pub hogs: BTreeMap<String, Hog>,
@@ -900,6 +905,17 @@ pub struct Detached {
     #[serde(default)]
     pub confirmed: bool,
 }
+
+/// A process an agent's kill took down, pinned by its start (#143).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct KilledProc {
+    pub agent: String,
+    pub started: DateTime<Utc>,
+    pub since: DateTime<Utc>,
+}
+
+/// How many killed processes the state remembers.
+pub const MAX_KILLED: usize = 512;
 
 /// The session a detached job started in (#470).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1812,6 +1828,7 @@ impl State {
                 }
                 self.first_cwd.remove(&d.agent);
                 self.job_sessions.retain(|_, j| j.agent != d.agent);
+                self.killed.retain(|_, k| k.agent != d.agent);
                 self.episode_move(&d.agent, EpisodeInput::Gone);
                 self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                 self.never_started_move(&d.agent, None, crate::stall::NeverStartedInput::Gone);
@@ -2338,6 +2355,35 @@ impl State {
             }
             Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
                 self.fold_proofs(e, k)
+            }
+            // A killed tree: the killing agent's own record, from its own host only; a later
+            // record of a key replaces it (a reused pid).
+            Known::ProcessKilled(d) => {
+                if e.actor.kind == crate::event::ActorKind::Agent
+                    && agent_host(&e.actor.id) == Some(d.host.as_str())
+                {
+                    for p in &d.pids {
+                        self.killed.insert(
+                            format!("{}:{}", d.host, p.pid),
+                            KilledProc {
+                                agent: e.actor.id.clone(),
+                                started: p.started,
+                                since: ts,
+                            },
+                        );
+                    }
+                    while self.killed.len() > MAX_KILLED {
+                        let Some(old) = self
+                            .killed
+                            .iter()
+                            .min_by_key(|(_, k)| k.since)
+                            .map(|(key, _)| key.clone())
+                        else {
+                            break;
+                        };
+                        self.killed.remove(&old);
+                    }
+                }
             }
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
@@ -4110,6 +4156,73 @@ mod tests {
             s.job_sessions.is_empty(),
             "a's record is no newer than itself"
         );
+    }
+
+    /// #143: a killed tree is the killing agent's own record, from its own host only, and ends with
+    /// the agent; a state or event written before `proc.killed` still reads.
+    #[test]
+    fn a_killed_tree_is_recorded_for_the_killing_agent_on_its_host() {
+        use crate::event::{KilledPid, ProcessKilled};
+        let t0 = Utc::now() - chrono::Duration::minutes(5);
+        let kill = |kind, host: &str| {
+            ev(
+                kind,
+                Known::ProcessKilled(ProcessKilled {
+                    host: host.into(),
+                    pids: vec![KilledPid {
+                        pid: 7,
+                        started: t0,
+                    }],
+                }),
+            )
+        };
+        let mut s = State::default();
+        s.apply(&kill(ActorKind::Host, "h").into_event());
+        s.apply(&kill(ActorKind::Agent, "other").into_event());
+        assert!(s.killed.is_empty(), "only an agent of that host writes it");
+        s.apply(&kill(ActorKind::Agent, "h").into_event());
+        assert_eq!(s.killed["h:7"].agent, "agent:h/s/a");
+        assert!(crate::kill::killed_by(
+            &s.killed,
+            "h",
+            "agent:h/s/a",
+            7,
+            Some(t0)
+        ));
+        let b = "agent:h/s/b";
+        assert!(!crate::kill::killed_by(&s.killed, "h", b, 7, Some(t0)));
+        let later = Some(t0 + chrono::Duration::seconds(1));
+        assert!(!crate::kill::killed_by(
+            &s.killed,
+            "h",
+            "agent:h/s/a",
+            7,
+            later
+        ));
+        // A state saved before the field existed loads with it empty.
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("killed");
+        let old: State = serde_json::from_value(old).unwrap();
+        assert!(old.killed.is_empty());
+        // The event type, as written, reads back.
+        let wire = r#"{"host":"h","pids":[{"pid":7,"started":"2026-01-01T00:00:00Z"}]}"#;
+        assert_eq!(
+            serde_json::from_str::<ProcessKilled>(wire).unwrap().pids[0].pid,
+            7
+        );
+        s.apply(&up_ev("agent:h/s/a"));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/s/a".into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.killed.is_empty(), "gone with its agent");
     }
 
     /// #483: only the record's own host confirms it, for its agent and start; a repeat of the

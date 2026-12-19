@@ -765,6 +765,7 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         what: what.clone(),
         owner: owner.clone(),
         unblocks_when: until.clone(),
+        wake_at: None,
         pid: *pid,
         started,
     };
@@ -1038,6 +1039,7 @@ mod tests {
                     what: "wait".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),

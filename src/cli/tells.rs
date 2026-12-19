@@ -354,6 +354,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                         what: said.clone(),
                         owner: Some(to.clone()),
                         unblocks_when: None,
+                        wake_at: None,
                         pid: None,
                         started: None,
                     })
