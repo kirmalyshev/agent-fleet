@@ -281,7 +281,9 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         bail!("not <owner/repo>#<pr>: {target}");
     };
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    let cfg = merge::plan(&gh, &repo, pr).await?;
+    let machine = spawn::machine_dir(&ctx.cli.instance);
+    let machine_cfg = merge::machine_config(machine.as_deref())?;
+    let cfg = merge::plan(&gh, &repo, pr, &machine_cfg).await?;
     let host = ctx.host_name();
     if let Some(there) = cfg.host.filter(|h| *h != host) {
         let body = Known::MergeRequested(event::MergeRequested {
@@ -305,7 +307,6 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         }
         return Ok(());
     }
-    let machine = spawn::machine_dir(&ctx.cli.instance);
     let here = git_toplevel().ok().map(PathBuf::from);
     let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
     let hub = ctx.state().await.ok();
@@ -332,6 +333,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         skip_review: skip_review.as_deref(),
         hub: hub.as_ref(),
         hub_now: Some(&hub_now),
+        machine: &machine_cfg,
         checkout: &co,
         tick: std::time::Duration::from_secs(1),
     };

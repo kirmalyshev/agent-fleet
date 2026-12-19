@@ -114,7 +114,8 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
-    /// branch through `gh`, never from this copy, so a PR cannot change its own gate.
+    /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
+    /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
     #[serde(default)]
     #[allow(dead_code)]
     pub merge: crate::merge::Config,
