@@ -1444,12 +1444,22 @@ async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)
     // the jobs re-run: a poll still showing one of those jobs is the old attempt, not news.
     let mut rerun = Rerun::default();
     for _ in 0..27 {
-        let out = gh(a.gh, &args, &[1, 8]).await.map_err(|e| {
-            anyhow!(
+        let out = match gh(a.gh, &args, &[1, 8]).await {
+            Ok(out) => out,
+            // A repository with no checks at all: gh exits 1, empty stdout, and says so on stderr.
+            Err(e)
+                if {
+                    let e = format!("{e:#}");
+                    e.contains("no checks reported") || e.contains("no required checks reported")
+                } =>
+            {
+                "[]".to_string()
+            }
+            Err(e) => bail!(
                 "#{}: the required checks are unreadable ({e:#}); nothing proves the head",
                 a.pr
-            )
-        })?;
+            ),
+        };
         let v: Value = serde_json::from_str(&out).context("gh pr checks: bad JSON")?;
         match checks(&v) {
             Ok(None) => return Ok(()),
@@ -1990,6 +2000,7 @@ case "$*" in
       n=$(($(cat $d/polls 2>/dev/null || echo 0) + 1)); echo $n > $d/polls
       [ $n -ge 2 ] && mv $d/checks2 $d/checks
     fi
+    [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
   "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
@@ -3537,6 +3548,18 @@ prefix = \"s-\"
         f.put("checks", "");
         f.put("checks_rc", "1");
         refused(f, H, "unreadable").await;
+
+        // gh's real answer for a repository with no checks: exit 1, empty stdout, stderr only.
+        for said in [
+            "no checks reported on the 'main' branch",
+            "no required checks reported on the 'main' branch",
+        ] {
+            let f = Fake::new();
+            f.put("checks", "");
+            f.put("checks_rc", "1");
+            f.put("checks_err", said);
+            refused(f, H, "no [merge] gate and no required checks").await;
+        }
     }
 
     #[tokio::test]
@@ -4150,6 +4173,13 @@ prefix = \"s-\"
         let f = fx(0, None);
         f.put("checks", "[]");
         f.put("checks_rc", "1");
+        let (r, _) = f.run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        // ...also when gh says so the way it really does: exit 1, empty stdout, words on stderr.
+        let f = fx(0, None);
+        f.put("checks", "");
+        f.put("checks_rc", "1");
+        f.put("checks_err", "no checks reported on the 'main' branch");
         let (r, _) = f.run(H, None).await;
         assert!(r.is_ok(), "{r:?}");
         // A repository file without a gate wins: the machine's failing gate never runs.
