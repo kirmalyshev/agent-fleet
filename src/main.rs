@@ -716,6 +716,11 @@ async fn main() -> Result<()> {
                     &ctx.host_name(),
                     std::path::Path::new(&home),
                 ));
+                f.extend(doctor::devin_mail_hooks(
+                    &state,
+                    &ctx.host_name(),
+                    std::path::Path::new(&home),
+                ));
             }
             // Only from inside a herdr pane: that session's herdr is the one to compare with.
             if let (Some(sock), Ok(session)) = (
