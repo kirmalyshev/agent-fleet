@@ -2828,6 +2828,12 @@ pub(crate) fn gh_prs(slug: &str) -> Vec<crate::worktree::Pr> {
 pub(crate) struct Attributed {
     pub(crate) holders: Vec<String>,
     pub(crate) record: Option<crate::state::Worktree>,
+    /// #242: doctor's "remove it" proof — a herdr tree, not the main checkout, not borrowed,
+    /// nothing unsaved, every commit in the default branch. It loses nothing, but it names
+    /// no fleet maker, so only the explicit `retire --worktree` reads it; the host's
+    /// automatic sweep reads `record` alone (a person's or another instance's clean tree
+    /// looks the same).
+    pub(crate) clean_in_main: bool,
 }
 
 pub(crate) fn attributed(
@@ -2866,6 +2872,16 @@ pub(crate) fn attributed(
                     .as_deref()
                     .is_some_and(|w| crate::scan::real(w) == wt)
         });
+    let clean_in_main = !given
+        && s.worktrees.values().any(|w| {
+            w.state.host == host
+                && crate::scan::real(&w.state.path) == wt
+                && w.state.herdr
+                && crate::scan::real(&w.state.repo) != wt
+                && w.state.in_main
+                && w.state.unpushed == 0
+                && w.state.dirty == 0
+        });
     let record = s
         .worktrees
         .values()
@@ -2875,11 +2891,7 @@ pub(crate) fn attributed(
                 && w.state.herdr
                 && crate::scan::real(&w.state.repo) != wt
                 && !given
-                // #242: doctor's own "remove it" proof — a herdr tree with nothing unsaved,
-                // every commit in the default branch — loses nothing, PR or not (trees that
-                // predate the marker).
-                && ((w.state.in_main && w.state.unpushed == 0 && w.state.dirty == 0)
-                    || crate::spawn::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
+                && crate::spawn::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
                     let prefix = format!("{}#", slug.to_ascii_lowercase());
                     // `gh` must name the very PR the log ended on this head — its number,
                     // branch and tip. A tree with none, a detached HEAD's missing branch,
@@ -2899,10 +2911,14 @@ pub(crate) fn attributed(
                             .any(|pr| pr.number == n && pr.branch == b && pr.tip == w.state.head),
                         _ => false,
                     }
-                }))
+                })
         })
         .cloned();
-    Attributed { holders, record }
+    Attributed {
+        holders,
+        record,
+        clean_in_main,
+    }
 }
 
 async fn try_path(
@@ -3097,6 +3113,7 @@ async fn try_path(
     if !spawned
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
         && att.record.is_none()
+        && !att.clean_in_main
     {
         left!(
             Some(&repo),
@@ -6015,10 +6032,10 @@ profile = "p"
     }
 
     /// #242: a herdr tree that predates the marker, with nothing unsaved and every commit in
-    /// the default branch, is doctor's "remove it" — retire by path accepts it. Unsaved work,
-    /// a tree outside herdr's dir, or a borrowed one keeps the refusal.
+    /// the default branch, is doctor's "remove it": `clean_in_main` — read only by the
+    /// explicit `retire --worktree`, never `record`, which the host's sweep trusts.
     #[test]
-    fn a_clean_herdr_tree_all_in_main_is_attributed() {
+    fn a_clean_herdr_tree_all_in_main_is_clean_in_main_not_attributed() {
         let f = fx();
         let wt = crate::scan::real(f.wt());
         let now = chrono::Utc::now();
@@ -6043,7 +6060,9 @@ profile = "p"
         let att = |w| {
             let mut s = crate::state::State::default();
             s.worktrees.insert(format!("h:{wt}"), w);
-            attributed(&s, "h", &wt, &|_| vec![]).record.is_some()
+            let a = attributed(&s, "h", &wt, &|_| vec![]);
+            assert!(a.record.is_none(), "never a maker proof");
+            a.clean_in_main
         };
         assert!(att(rec(true, 0, 0, true)));
         assert!(!att(rec(false, 0, 0, true)), "commits not in main");

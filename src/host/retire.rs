@@ -3452,10 +3452,34 @@ mod tests {
         let (co3, wt3) = repo_tree(&root, "held");
         let (co4, wt4) = repo_tree(&root, "given");
         let (co5, wt5) = repo_tree(&root, "forgotten");
+        let (co6, wt6) = repo_tree(&root, "cleanmain");
         record(&wt1, &co1, 7);
         record(&wt2, &co2, 8);
         record(&wt3, &co3, 9);
         record(&wt4, &co4, 10);
+        // wt6: a clean herdr tree, every commit in main, no marker, no ended PR — doctor's
+        // "remove it" (#242). Only an explicit `retire --worktree` takes it; the sweep cannot
+        // tell it from a person's or another instance's tree and leaves it.
+        let mut w6 = Envelope::new(
+            host_actor(),
+            "p",
+            Known::WorktreeState(crate::event::WorktreeState {
+                host: "h".into(),
+                path: wt6.to_string_lossy().into_owned(),
+                repo: co6.to_string_lossy().into_owned(),
+                branch: Some("feat".into()),
+                head: head(&wt6),
+                unpushed: 0,
+                dirty: 0,
+                dirty_submodules: 0,
+                files: Vec::new(),
+                last_commit: old,
+                in_main: true,
+                herdr: true,
+            }),
+        );
+        w6.ts = chrono::Utc::now();
+        put(w6);
         // wt5's spawn marker names an agent the log forgot — down so long its records
         // pruned — and no `worktree.state` covers it. Nobody inside, clean and pushed: the
         // marker's own mtime orphans it and the sweep takes it (#903).
@@ -3544,9 +3568,9 @@ mod tests {
         );
         usage.ts = old + chrono::Duration::seconds(1);
         put(usage);
-        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5]
+        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5, &wt6]
             .into_iter()
-            .zip([&co1, &co2, &co3, &co4, &co5])
+            .zip([&co1, &co2, &co3, &co4, &co5, &co6])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
         let mut by_lead = BTreeMap::new();
@@ -3590,6 +3614,10 @@ mod tests {
         assert!(
             wt4.exists() && rep.removed.iter().all(|l| !l.contains("given-wt")),
             "a tree a spawn was given is borrowed, never the fleet's to sweep: {rep:?}"
+        );
+        assert!(
+            wt6.exists() && rep.removed.iter().all(|l| !l.contains("cleanmain-wt")),
+            "a clean in-main herdr tree proves no maker: the sweep leaves it: {rep:?}"
         );
         // wt5: the marker's forgotten agent leaves it orphaned; clean and pushed, it goes.
         // A same-uid process /proc hides keeps it only when it started after the marker:
