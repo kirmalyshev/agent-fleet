@@ -1180,6 +1180,7 @@ pub async fn serve(
     tokens: Tokens,
     open_asks: bool,
 ) -> Result<()> {
+    crate::host::init_path().await;
     if let Some(a) = listen.iter().find(|a| a.ip().is_unspecified()) {
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
     }
