@@ -446,7 +446,7 @@ impl Hub {
         }
         if let Some(why) = self
             .state
-            .refuses_provenance(&e.clone().into_event(), scope)
+            .refuses_provenance(&e.clone().into_event(), scope.host())
         {
             return Err(Reject::Forbidden(why));
         }

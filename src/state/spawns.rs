@@ -529,46 +529,55 @@ impl State {
     }
 
     /// #574: why the hub refuses a lifecycle, role or replacement fact the writer was not
-    /// entitled to assert. The shared (operator) token asserts anything; a scoped token may not
-    /// make a root coordinator unless a host declares one of its own agents or the writer is
-    /// already root, may only end agents on its own host, and may replace only its own agent,
-    /// one it leads, or as a host or root.
-    pub fn refuses_provenance(&self, e: &Event, scope: &crate::hub::Scope) -> Option<String> {
-        let own = scope.host()?;
+    /// entitled to assert. `own` is the host a scoped token speaks for; the shared (operator)
+    /// token (`None`) asserts anything. A scoped writer may make a root coordinator (by role or
+    /// by spawn level) only as the root, or as a host for its own agent or the root's own host;
+    /// may set or clear another agent's role only as that agent, its lead chain, the root or
+    /// its own host; may only end agents on its own host; and may replace only the agent itself,
+    /// its lead chain, the root, or a host replacing its own agent.
+    pub fn refuses_provenance(&self, e: &Event, own: Option<&str>) -> Option<String> {
+        let own = own?;
         let who = e.actor.id.as_str();
-        let host_of = |agent: &str| {
-            agent
-                .strip_prefix("agent:")?
-                .split('/')
-                .next()
-                .map(str::to_string)
+        fn host_of(agent: &str) -> Option<&str> {
+            agent.strip_prefix("agent:")?.split('/').next()
+        }
+        let own_host = who.strip_prefix("host:") == Some(own);
+        let root = self.is_root(who);
+        let crate::event::Body::Known(k) = &e.body else {
+            return None;
         };
-        match &e.body {
-            crate::event::Body::Known(Known::AgentRole(d))
+        match k {
+            Known::AgentRole(d) => {
+                let on_own_host = own_host && host_of(&d.agent) == Some(own);
+                if d.level == Some(crate::event::Level::RootCoordinator) && !root && !on_own_host {
+                    return Some(format!(
+                        "{who} may not declare {} a root coordinator: the root, or the operator's shared token, declares one",
+                        d.agent
+                    ));
+                }
+                (!(on_own_host || root || who == d.agent || self.chain(&d.agent).contains(&who)))
+                    .then(|| format!("{who} may not set the role of {}", d.agent))
+            }
+            Known::AgentDown(d) => host_of(&d.agent)
+                .is_some_and(|h| h != own)
+                .then(|| format!("this token may not end {}: it is not on {own}", d.agent)),
+            Known::SpawnRequested(d) => {
+                let root_host = self
+                    .root_coordinator_holder()
+                    .is_some_and(|h| host_of(h) == Some(own));
                 if d.level == Some(crate::event::Level::RootCoordinator)
-                    && !self.is_root(who)
-                    && !(who.starts_with("host:") && host_of(&d.agent).as_deref() == Some(own)) =>
-            {
-                Some(format!(
-                    "{who} may not declare {} a root coordinator",
-                    d.agent
-                ))
-            }
-            crate::event::Body::Known(Known::AgentDown(d))
-                if host_of(&d.agent).is_some_and(|h| h != own) =>
-            {
-                Some(format!(
-                    "this token may not end {}: it is not on {own}",
-                    d.agent
-                ))
-            }
-            crate::event::Body::Known(Known::SpawnRequested(d)) => {
+                    && !root
+                    && !(own_host && root_host)
+                {
+                    return Some(format!("{who} may not spawn a root coordinator"));
+                }
                 let (_, victim) = self.replacement_target(d.replaces.as_deref()?)?;
                 let victim = victim.request.agent.as_str();
-                let allowed = who.starts_with("host:")
-                    || self.is_root(who)
-                    || who == victim
-                    || self.chain(victim).contains(&who);
+                let allowed = if who.starts_with("host:") {
+                    own_host && host_of(victim) == Some(own)
+                } else {
+                    root || who == victim || self.chain(victim).contains(&who)
+                };
                 (!allowed).then(|| format!("{who} may not replace {victim}"))
             }
             _ => None,

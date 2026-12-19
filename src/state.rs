@@ -4868,6 +4868,84 @@ mod tests {
         ev(ActorKind::Host, Known::SpawnRequested(Box::new(r))).into_event()
     }
 
+    /// #574: what a scoped token may assert about roots and replacements.
+    #[test]
+    fn a_scoped_writer_cannot_mint_a_root_or_replace_a_stranger() {
+        let old = "agent:h/s/old";
+        let mut s = State::default();
+        s.apply(&spawn_req_ev(old, None));
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(old, Level::Implementer, Some("agent:h/s/lead")));
+        let role_by = |who: &str, agent: &str, level| {
+            from(
+                who,
+                Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level,
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event()
+        };
+        let spawn_by = |who: &str, replaces: Option<&str>, level: Option<Level>| {
+            let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "new", "agent": "agent:h/s/new", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            r.replaces = replaces.map(str::to_string);
+            r.level = level;
+            from(who, Known::SpawnRequested(Box::new(r))).into_event()
+        };
+        let root = Some(Level::RootCoordinator);
+        let refuses = |e: &Event, host| s.refuses_provenance(e, host).is_some();
+        let h = Some("h");
+        // Roles: a stranger's root, and a stranger's role write, are refused.
+        assert!(refuses(&role_by("agent:h/s/x", "agent:h/s/x", root), h));
+        assert!(
+            refuses(&role_by("agent:h/s/x", old, None), h),
+            "clears another's role"
+        );
+        assert!(
+            refuses(&role_by("agent:h/s/x", "agent:h/s/root", None), h),
+            "clears the root"
+        );
+        // Allowed: a host for its own agent, the root for another, an agent for itself, its lead.
+        assert!(!refuses(&role_by("host:h", "agent:h/s/x", root), h));
+        assert!(!refuses(&role_by("agent:h/s/root", "agent:h/s/y", root), h));
+        assert!(!refuses(
+            &role_by("agent:h/s/x", "agent:h/s/x", Some(Level::Implementer)),
+            h
+        ));
+        assert!(!refuses(&role_by("agent:h/s/lead", old, None), h));
+        assert!(
+            !refuses(&role_by("agent:h/s/x", "agent:h/s/x", root), None),
+            "shared token"
+        );
+        // Spawn level: a scoped agent may not spawn a root; the root may.
+        assert!(refuses(&spawn_by("agent:h/s/x", None, root), h));
+        assert!(!refuses(&spawn_by("agent:h/s/root", None, root), h));
+        assert!(
+            !refuses(&spawn_by("host:h", None, root), h),
+            "the root's own host"
+        );
+        assert!(
+            refuses(&spawn_by("host:z", None, root), Some("z")),
+            "a host not the root's"
+        );
+        // Replaces: a stranger is refused; the victim, its lead, the root and its own host pass.
+        assert!(refuses(&spawn_by("agent:h/s/x", Some(old), None), h));
+        assert!(
+            refuses(&spawn_by("host:z", Some(old), None), Some("z")),
+            "a foreign host"
+        );
+        assert!(!refuses(&spawn_by(old, Some(old), None), h));
+        assert!(!refuses(&spawn_by("agent:h/s/lead", Some(old), None), h));
+        assert!(!refuses(&spawn_by("agent:h/s/root", Some(old), None), h));
+        assert!(!refuses(&spawn_by("host:h", Some(old), None), h));
+    }
+
     pub(super) fn handoff_req_ev(agent: &str, replaces: &str) -> Event {
         spawn_req_ev(agent, Some(replaces))
     }
