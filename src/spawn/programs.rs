@@ -184,6 +184,48 @@ pub(super) fn codex_start_args(worktree: &str) -> [String; 4] {
     ]
 }
 
+/// agy asks "Do you trust this folder?" in every folder its settings do not list (#628), and the
+/// brief would wait on that dialog until the spawn times out. Add the worktree, as given and as
+/// resolved, to `trustedWorkspaces` in `settings` (agy's `settings.json`) before it starts. Other
+/// keys stay; entries are never removed (the list only grows); a settings file that is not a JSON object is left alone and fails the spawn.
+pub(super) fn agy_trust_worktree(settings: &Path, worktree: &str) -> Result<()> {
+    // Spawns run concurrently in one host process: an unlocked read-modify-write loses an entry.
+    // ponytail: other processes writing agy's settings are not covered.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Value = match std::fs::read_to_string(settings) {
+        Ok(s) => serde_json::from_str(&s)
+            .ok()
+            .filter(Value::is_object)
+            .with_context(|| format!("{} is not a JSON object", settings.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e).with_context(|| format!("read {}", settings.display())),
+    };
+    let list = v["trustedWorkspaces"].take();
+    let mut list = match list {
+        Value::Null => Vec::new(),
+        Value::Array(a) => a,
+        _ => bail!("{}: trustedWorkspaces is not a list", settings.display()),
+    };
+    let mut changed = false;
+    for key in [worktree.to_string(), crate::scan::real(worktree)] {
+        if !list.iter().any(|x| x.as_str() == Some(&key)) {
+            list.push(Value::String(key));
+            changed = true;
+        }
+    }
+    v["trustedWorkspaces"] = Value::Array(list);
+    if changed {
+        if let Some(dir) = settings.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = settings.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+        std::fs::rename(&tmp, settings).with_context(|| format!("write {}", settings.display()))?;
+    }
+    Ok(())
+}
+
 /// An MCP server whose name, command, args or url holds one of these (any case) is a browser.
 const BROWSER_MCP: &[&str] = &[
     "chrome-devtools",
@@ -303,7 +345,7 @@ pub(crate) fn claude_untrusted(
             let reviewers: BTreeSet<&str> = cfg
                 .profiles
                 .values()
-                .filter_map(|p| p.review.as_deref())
+                .flat_map(|p| p.review.iter().map(String::as_str))
                 .collect();
             cfg.profiles
                 .iter()
@@ -779,6 +821,37 @@ mod tests {
     }
 
     #[test]
+    fn agy_trusts_its_worktree_and_keeps_the_rest_of_its_settings() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("g/settings.json");
+        agy_trust_worktree(&f, "/w/a").unwrap();
+        std::fs::write(&f, r#"{"theme":"x","trustedWorkspaces":["/old","/w/a"]}"#).unwrap();
+        agy_trust_worktree(&f, "/w/a").unwrap();
+        agy_trust_worktree(&f, "/w/b").unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["theme"], "x");
+        assert_eq!(v["trustedWorkspaces"], json!(["/old", "/w/a", "/w/b"]));
+        std::fs::write(&f, "not json").unwrap();
+        assert!(agy_trust_worktree(&f, "/w/c").is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "not json");
+    }
+
+    #[test]
+    fn concurrent_agy_trusts_lose_no_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("settings.json");
+        let hs: Vec<_> = (0..8)
+            .map(|i| {
+                let f = f.clone();
+                std::thread::spawn(move || agy_trust_worktree(&f, &format!("/w/{i}")).unwrap())
+            })
+            .collect();
+        hs.into_iter().for_each(|h| h.join().unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["trustedWorkspaces"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
     fn agy_gets_a_host_owned_per_agent_log_file() {
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("sock"), false);
@@ -794,7 +867,7 @@ mod tests {
             handoff_min: None,
             host: None,
             browser: false,
-            review: None,
+            review: Vec::new(),
             review_ready: false,
         };
         agy_log_arg(&host, "ag-7", &mut prof).unwrap();
@@ -815,7 +888,7 @@ mod tests {
             handoff_min: None,
             host: None,
             browser: false,
-            review: None,
+            review: Vec::new(),
             review_ready: false,
         };
         agy_log_arg(&host, "ag-7", &mut next).unwrap();

@@ -323,7 +323,18 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             let e = e.map_err(|e| unproven(&d, e))?;
             let p = e.path();
             let ft = e.file_type().map_err(|err| unproven(&p, err))?;
-            if e.file_name() == ".git" {
+            // A bare repository (`HEAD` + `objects/` + `refs/`, any name) is a repo too (#525).
+            if ft.is_dir()
+                && !e.file_name().eq_ignore_ascii_case(".git")
+                && p.join("HEAD").is_file()
+                && p.join("objects").is_dir()
+                && p.join("refs").is_dir()
+            {
+                // Walked into too: a dir git does not take as a repo may hold real checkouts.
+                walk.push(p.clone());
+                let g = std::fs::canonicalize(&p).unwrap_or(p);
+                gitdirs.insert(g, None);
+            } else if e.file_name().eq_ignore_ascii_case(".git") {
                 if d == tree {
                     continue; // the tree's own pointer: its caller vets its HEAD
                 }
@@ -349,6 +360,94 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             } else if ft.is_dir() {
                 walk.push(p);
             }
+        }
+    }
+    // The tree's own per-worktree data goes with it: its HEAD reflog and `refs/worktree/*`.
+    // A commit there that no remote, branch, tag, stash, branch reflog or current HEAD (its
+    // caller vets that) holds is lost by every removal (#525). A branch reflog holds what an
+    // amend or rebase left behind, which is garbage; a detached HEAD's commits are in none.
+    let lines = |a: &[&str]| {
+        git(tree, a)
+            .map(|o| o.lines().map(str::to_string).collect::<Vec<_>>())
+            .ok_or("unproven: git could not read the tree's own HEAD reflog or refs")
+    };
+    // `git reflog show` exits 0 on a log it cannot read: read it here, only a missing one is empty.
+    let log = lines(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "logs/HEAD",
+    ])?;
+    let log = Path::new(log.first().map_or("", String::as_str));
+    if let Err(e) = std::fs::read(log)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(unproven(log, e));
+    }
+    let mut input = String::new();
+    let mut any = false;
+    for sha in lines(&["reflog", "show", "--format=%H", "HEAD"])?
+        .into_iter()
+        .chain(lines(&[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/worktree",
+        ])?)
+    {
+        any = true;
+        input += &format!("{sha}\n");
+    }
+    let safe = lines(&[
+        "for-each-ref",
+        "--format=%(objectname)",
+        "refs/remotes",
+        "refs/heads",
+        "refs/tags",
+        "refs/stash",
+    ])?
+    .into_iter()
+    .chain(lines(&["log", "-g", "--branches", "--format=%H"])?)
+    .chain(lines(&["rev-parse", "HEAD"])?);
+    for sha in safe {
+        input += &format!("^{sha}\n");
+    }
+    if any {
+        let out = Command::new("git")
+            .args(["-c", "core.fsmonitor=false", "-C"])
+            .arg(tree)
+            .args(["rev-list", "--count", "--missing=allow-any", "--stdin"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().expect("piped").write_all(input.as_bytes())?;
+                c.wait_with_output()
+            })
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .ok_or("unproven: git could not count the tree's own HEAD reflog")?;
+        if out > 0 {
+            return Err(format!(
+                "{out} commit{} only the HEAD reflog or refs/worktree of {} holds (made on a \
+                 detached HEAD, or left by a squash): list them with `git -C {} reflog show \
+                 HEAD`, put what you need on a branch and push it, then drop the rest with \
+                 `git -C {} reflog expire --expire-unreachable=now HEAD`",
+                if out == 1 { "" } else { "s" },
+                tree.display(),
+                tree.display(),
+                tree.display()
+            ));
         }
     }
     let count = |g: &Path, args: &[&str]| {
@@ -421,8 +520,10 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             )
         } else {
             format!(
-                "{on_refs} commit{} of {} on no remote: {shown}; push {}",
+                "{on_refs} commit{} of {} on no remote: {shown} (all: `git -C {} log --all \
+                 --reflog --not --remotes`); push {}",
                 s(on_refs),
+                g.display(),
                 g.display(),
                 if on_refs == 1 { "it" } else { "them" }
             )
@@ -1614,6 +1715,46 @@ pub async fn guarded(
     }
 }
 
+/// For a removal that stays its caller's own (the TUI `x`, `dev clean`, the pre-spawn stale
+/// sweep): the retire locks, held while the caller removes `wt`, once `assess` finds no real
+/// uncommitted change. `Ok(None)`: the tree is already gone. `hook`: the caller's own script
+/// judges the tree, as a `retire` script does for `read`. Err is the line to show (#120).
+pub async fn hold(
+    checkout: &Path,
+    wt: &str,
+    base: &str,
+    hook: bool,
+    wait: Duration,
+) -> std::result::Result<Option<(Held, Held)>, String> {
+    let tree = Path::new(wt);
+    if !tree.exists() {
+        return Ok(None);
+    }
+    let patches = PathBuf::new(); // unused: no decision is made here
+    let plan = Plan {
+        checkout,
+        script: hook.then_some(".agent-fleet/hook"),
+        base,
+        patches: &patches,
+        decide_cmd: "agent-fleet retire --worktree <path>",
+        cache: &[],
+        extra: &[],
+        merged: &none_merged,
+        reviewer: false,
+        transcripts: &[],
+        protect: None,
+        agent: None,
+    };
+    let held = locks(checkout, tree, wait)
+        .await
+        .map_err(|e| format!("{e:#}; nothing removed"))?;
+    match assess(&plan, wt, None) {
+        Ready::Go => Ok(Some(held)),
+        Ready::Gone | Ready::Kept => Ok(None),
+        Ready::Refused(why) => Err(why),
+    }
+}
+
 // ---------- `agent-fleet retire`, on the agent's host ----------
 
 /// What a retire on this host needs: the CLI fills it from its own process, the host from its
@@ -2727,6 +2868,12 @@ pub(crate) fn gh_prs(slug: &str) -> Vec<crate::worktree::Pr> {
 pub(crate) struct Attributed {
     pub(crate) holders: Vec<String>,
     pub(crate) record: Option<crate::state::Worktree>,
+    /// #242: doctor's "remove it" proof — a herdr tree, not the main checkout, not borrowed,
+    /// nothing unsaved, every commit in the default branch. It loses nothing, but it names
+    /// no fleet maker, so only the explicit `retire --worktree` reads it; the host's
+    /// automatic sweep reads `record` alone (a person's or another instance's clean tree
+    /// looks the same).
+    pub(crate) clean_in_main: bool,
 }
 
 pub(crate) fn attributed(
@@ -2765,6 +2912,16 @@ pub(crate) fn attributed(
                     .as_deref()
                     .is_some_and(|w| crate::scan::real(w) == wt)
         });
+    let clean_in_main = !given
+        && s.worktrees.values().any(|w| {
+            w.state.host == host
+                && crate::scan::real(&w.state.path) == wt
+                && w.state.herdr
+                && crate::scan::real(&w.state.repo) != wt
+                && w.state.in_main
+                && w.state.unpushed == 0
+                && w.state.dirty == 0
+        });
     let record = s
         .worktrees
         .values()
@@ -2797,7 +2954,11 @@ pub(crate) fn attributed(
                 })
         })
         .cloned();
-    Attributed { holders, record }
+    Attributed {
+        holders,
+        record,
+        clean_in_main,
+    }
 }
 
 async fn try_path(
@@ -2992,6 +3153,7 @@ async fn try_path(
     if !spawned
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
         && att.record.is_none()
+        && !att.clean_in_main
     {
         left!(
             Some(&repo),
@@ -4426,6 +4588,7 @@ mod tests {
     #[test]
     fn a_test_daemon_in_the_tree_is_the_retires_own_stop() {
         let daemon = |pid: u32, ppid: u32, cwd: &str, args: &str| crate::scan::Proc {
+            start: None,
             ppid,
             cpu_ms: 0,
             rss_kb: 0,
@@ -4515,6 +4678,7 @@ mod tests {
     #[test]
     fn a_test_hub_in_the_retired_agents_scratch_is_stopped_and_in_anothers_refused() {
         let hub = |pid: u32| crate::scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,
@@ -4559,6 +4723,7 @@ mod tests {
     #[test]
     fn a_default_named_test_hub_counts_only_in_a_per_agent_ground() {
         let hub = |pid: u32| crate::scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,
@@ -5006,6 +5171,7 @@ profile = "p"
         s.agents.insert(
             "agent:h/s/dv-1-x".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5393,6 +5559,7 @@ profile = "p"
         let now = chrono::Utc::now();
         let mut state = crate::state::State::default();
         state.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: stray,
             agent: "agent:h/s/other".into(),
@@ -5453,6 +5620,7 @@ profile = "p"
         s.agents.insert(
             id.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5903,6 +6071,46 @@ profile = "p"
             !att(&s),
             "the record gone, `given` still holds the tree borrowed"
         );
+    }
+
+    /// #242: a herdr tree that predates the marker, with nothing unsaved and every commit in
+    /// the default branch, is doctor's "remove it": `clean_in_main` — read only by the
+    /// explicit `retire --worktree`, never `record`, which the host's sweep trusts.
+    #[test]
+    fn a_clean_herdr_tree_all_in_main_is_clean_in_main_not_attributed() {
+        let f = fx();
+        let wt = crate::scan::real(f.wt());
+        let now = chrono::Utc::now();
+        let rec = |in_main: bool, unpushed: u32, dirty: u32, herdr: bool| crate::state::Worktree {
+            state: crate::event::WorktreeState {
+                host: "h".into(),
+                path: wt.clone(),
+                repo: f.co.to_string_lossy().into_owned(),
+                branch: Some("old".into()),
+                head: "a".repeat(40),
+                unpushed,
+                dirty,
+                dirty_submodules: 0,
+                files: Vec::new(),
+                last_commit: now,
+                in_main,
+                herdr,
+            },
+            since: now,
+            orphaned: None,
+        };
+        let att = |w| {
+            let mut s = crate::state::State::default();
+            s.worktrees.insert(format!("h:{wt}"), w);
+            let a = attributed(&s, "h", &wt, &|_| vec![]);
+            assert!(a.record.is_none(), "never a maker proof");
+            a.clean_in_main
+        };
+        assert!(att(rec(true, 0, 0, true)));
+        assert!(!att(rec(false, 0, 0, true)), "commits not in main");
+        assert!(!att(rec(true, 1, 0, true)), "unpushed");
+        assert!(!att(rec(true, 0, 1, true)), "dirty");
+        assert!(!att(rec(true, 0, 0, false)), "not under herdr's dir");
     }
 
     /// #903 review: a pane counts as a holder only when its recorded cwd sits inside the
@@ -7114,6 +7322,90 @@ profile = "p"
             script: None,
             ..f.plan()
         }
+    }
+
+    #[test]
+    fn repos_pushed_sees_bare_repos_and_the_trees_own_head_reflog() {
+        let f = fx();
+        // A bare repo holding a commit on no remote, under an ignored dir, in any case of name.
+        let src = f.wt.join("src-repo");
+        std::fs::create_dir_all(&src).unwrap();
+        sh(&src, &["init", "-q"]);
+        sh(&src, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        let bare = f.wt.join("ign/keep.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        sh(
+            &f.wt,
+            &["clone", "-q", "--bare", "src-repo", "ign/keep.git"],
+        );
+        std::fs::remove_dir_all(&src).unwrap();
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("keep.git") && e.contains("log --all"), "{e}");
+        std::fs::remove_dir_all(f.wt.join("ign")).unwrap();
+        // A commit made on the tree's own detached HEAD, then moved away.
+        sh(&f.wt, &["checkout", "-q", "--detach"]);
+        sh(
+            &f.wt,
+            &["commit", "-q", "--allow-empty", "-m", "own reflog"],
+        );
+        sh(&f.wt, &["checkout", "-q", "HEAD~1"]);
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(
+            e.contains("HEAD reflog") && e.contains("reflog expire"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn repos_pushed_refuses_a_dirty_nested_clone_and_passes_an_amended_tree() {
+        let f = fx();
+        let n = f.wt.join("ign/n");
+        std::fs::create_dir_all(&n).unwrap();
+        sh(&n, &["init", "-q"]);
+        std::fs::write(n.join("edit.txt"), "x").unwrap();
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("uncommitted or untracked"), "{e}");
+        std::fs::remove_dir_all(f.wt.join("ign")).unwrap();
+        // An amend leaves the old commit only in reflogs a branch reflog also holds.
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        sh(
+            &f.wt,
+            &["commit", "-q", "--amend", "--allow-empty", "-m", "two"],
+        );
+        assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+    }
+
+    #[test]
+    fn repos_pushed_walks_into_a_bare_shaped_dir_and_refuses_an_unreadable_head_log() {
+        let f = fx();
+        // `HEAD`, `objects/`, `refs/` that is no repo, holding a dirty clone.
+        let d = f.wt.join("ign/fake");
+        std::fs::create_dir_all(d.join("objects")).unwrap();
+        std::fs::create_dir_all(d.join("refs")).unwrap();
+        std::fs::write(d.join("HEAD"), "ref: refs/heads/x\n").unwrap();
+        let n = d.join("clone");
+        std::fs::create_dir_all(&n).unwrap();
+        sh(&n, &["init", "-q"]);
+        std::fs::write(n.join("edit.txt"), "x").unwrap();
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("uncommitted or untracked"), "{e}");
+        std::fs::remove_dir_all(f.wt.join("ign")).unwrap();
+        // A HEAD log that is not a readable file is unproven, not empty.
+        let log = git(
+            &f.wt,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "logs/HEAD",
+            ],
+        )
+        .unwrap();
+        let log = std::path::PathBuf::from(log.trim());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("unproven"), "{e}");
     }
 
     #[tokio::test]

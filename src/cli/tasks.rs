@@ -662,6 +662,9 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 );
             }
             let to = new_slug.as_ref().map(|slug| format!("{project}/{slug}"));
+            if to.as_deref() == Some(id.as_str()) && title.is_none() {
+                bail!("{id} already has that slug: nothing changed");
+            }
             let body = Known::TaskRenamed(event::TaskRenamed {
                 to: to.clone(),
                 title: title.clone(),
@@ -691,6 +694,19 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Whether a spooled event creates `id` (`task.created`, or a rename to it).
+fn spool_creates(spool: &std::path::Path, id: &str) -> bool {
+    std::fs::read_to_string(spool)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Envelope<Known>>(l).ok())
+        .any(|e| match &e.body {
+            Known::TaskCreated(_) => e.task.as_deref() == Some(id),
+            Known::TaskRenamed(r) => r.to.as_deref() == Some(id),
+            _ => false,
+        })
+}
+
 pub(crate) async fn dep(ctx: &Ctx) -> Result<()> {
     let Cmd::Dep { cmd } = &ctx.cli.cmd else {
         unreachable!()
@@ -709,6 +725,20 @@ pub(crate) async fn dep(ctx: &Ctx) -> Result<()> {
             }),
         ),
     };
+    // The hub refuses a dep on a task it has never seen ("no task X"), so a spooled one would be
+    // rejected later after the CLI said it replays (#608). Offline, the replica plus the tasks
+    // the spool will create are what the hub will have when it replays in order.
+    if let Ok((state, _)) = ctx.snapshot_state().await {
+        let id = ctx.task_id(task);
+        if !state.tasks.contains_key(&id)
+            && state.renamed_to(&id).is_none()
+            && !spool_creates(&ctx.paths.spool(), &id)
+        {
+            bail!(
+                "no task {id}: create it first (`task add`); if it was created elsewhere, retry when the hub is back"
+            );
+        }
+    }
     ctx.task_event(task, body).await?;
     Ok(())
 }
@@ -719,6 +749,7 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         what,
         owner,
         until,
+        wake_at,
         pid,
     } = &ctx.cli.cmd
     else {
@@ -735,10 +766,57 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         what: what.clone(),
         owner: owner.clone(),
         unblocks_when: until.clone(),
+        wake_at: *wake_at,
         pid: *pid,
         started,
     };
     ctx.task_event(task, Known::BlockerRaised(body)).await?;
+    Ok(())
+}
+
+/// `wait`: one task-less blocker of the agent's own, replacing its earlier one (#254).
+pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
+    let Cmd::Wait {
+        reason,
+        until,
+        clear,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    let reason = match (reason, clear) {
+        (Some(r), false) => Some(r),
+        (None, true) => None,
+        _ => bail!("give a reason, or --clear"),
+    };
+    let me = ctx.me().await?;
+    let s = ctx.client()?.state().await?;
+    for (id, b) in &s.blockers {
+        if b.task.is_none() && b.owner.is_none() && b.by == me.id {
+            let e = Envelope::new(
+                me.clone(),
+                &ctx.cli.project,
+                Known::BlockerResolved(BlockerResolved { note: None }),
+            );
+            ctx.write(e.re(id)).await?;
+        }
+    }
+    if let Some(what) = reason {
+        let body = BlockerRaised {
+            what: what.clone(),
+            owner: None,
+            unblocks_when: until.clone(),
+            pid: None,
+            started: None,
+            wake_at: None,
+        };
+        ctx.write(Envelope::new(
+            me,
+            &ctx.cli.project,
+            Known::BlockerRaised(body),
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -844,6 +922,43 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// #608: a dep on a task a spooled event creates is not refused offline.
+    #[tokio::test]
+    async fn spool_creates_a_task_a_spooled_event_creates_or_renames_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let c = Client::new("http://127.0.0.1:9", "t".into(), spool.clone());
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/a".into(),
+        };
+        assert!(!spool_creates(&spool, "task:p/new"));
+        let created = Envelope::new(
+            me.clone(),
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: "t".into(),
+                url: None,
+            }),
+        );
+        assert!(matches!(
+            c.write(&created.task("task:p/new")).await.unwrap(),
+            Sent::Spooled(_)
+        ));
+        let renamed = Envelope::new(
+            me,
+            "p",
+            Known::TaskRenamed(event::TaskRenamed {
+                to: Some("task:p/newer".into()),
+                title: None,
+            }),
+        );
+        c.write(&renamed.task("task:p/new")).await.unwrap();
+        assert!(spool_creates(&spool, "task:p/new"));
+        assert!(spool_creates(&spool, "task:p/newer"));
+        assert!(!spool_creates(&spool, "task:p/other"));
+    }
+
     #[test]
     fn task_add_reclaims_a_finished_task_by_naming_its_terminal_state() {
         let a = "agent:h/s/a";
@@ -926,6 +1041,7 @@ mod tests {
                     what: "wait".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),
@@ -1151,6 +1267,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
             })),
         ))
         .await
@@ -1268,6 +1385,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
             })),
         );
         report.ts = Utc::now() - chrono::Duration::minutes(30);

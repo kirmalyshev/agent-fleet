@@ -1283,6 +1283,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/root".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -1318,6 +1319,7 @@ mod tests {
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: at(),
                 started: None,
             },

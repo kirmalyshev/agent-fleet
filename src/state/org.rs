@@ -21,29 +21,7 @@ impl State {
         let Some(from) = r.from.as_deref() else {
             return Some("a rename names the agent it renames (`from`)".into());
         };
-        let Some(a) = self.agents.get(from) else {
-            return Some(format!("{from} is not up"));
-        };
-        let base = |id: &str| id.rsplit_once('/').map(|(b, _)| b.to_string());
-        let (old_base, name) = (base(from), crate::spawn::short(&r.agent));
-        if base(&r.agent) != old_base {
-            return Some(format!("{} is not on {from}'s host and session", r.agent));
-        }
-        if let Some(why) = crate::spawn::name_problem(name) {
-            return Some(why);
-        }
-        if self.agents.contains_key(&r.agent) {
-            return Some(format!("{name} is already up"));
-        }
-        if self.mentions(&r.agent) {
-            return Some(format!(
-                "{name} still names an earlier agent's records (a role, tells, keeps): pick another name"
-            ));
-        }
-        if a.pane.as_deref() != Some(r.pane.as_str()) {
-            return Some(format!("{from} is not in pane {}", r.pane));
-        }
-        if let Some(why) = self.renames_unfollowed(e, Some(&a.host)) {
+        if let Some(why) = self.rename_problem(from, &r.agent, &r.pane, e.ts) {
             return Some(why);
         }
         let by = e.actor.id.as_str();
@@ -64,6 +42,43 @@ impl State {
         })
     }
 
+    /// Why `from` cannot be renamed to `to` in `pane`, whoever asks: the part of the hub's check
+    /// that does not depend on the writer. `doctor` runs it before suggesting a rename (#759).
+    pub fn rename_problem(
+        &self,
+        from: &str,
+        to: &str,
+        pane: &str,
+        ts: DateTime<Utc>,
+    ) -> Option<String> {
+        let Some(a) = self.agents.get(from) else {
+            return Some(format!("{from} is not up"));
+        };
+        let base = |id: &str| id.rsplit_once('/').map(|(b, _)| b.to_string());
+        let (old_base, name) = (base(from), crate::spawn::short(to));
+        if base(to) != old_base {
+            return Some(format!("{} is not on {from}'s host and session", to));
+        }
+        if let Some(why) = crate::spawn::name_problem(name) {
+            return Some(why);
+        }
+        if self.agents.contains_key(to) {
+            return Some(format!("{name} is already up"));
+        }
+        if self.mentions(to) {
+            return Some(format!(
+                "{name} still names an earlier agent's records (a role, tells, keeps): pick another name"
+            ));
+        }
+        if a.pane.as_deref() != Some(pane) {
+            return Some(format!("{from} is not in pane {}", pane));
+        }
+        if let Some(why) = self.renames_unfollowed(ts, Some(&a.host)) {
+            return Some(why);
+        }
+        None
+    }
+
     /// Why the hub refuses a `task.renamed` (#711): the task must exist, the new id be free and
     /// in the same project, and an owned task is its owner's, its lead chain's or the root
     /// coordinator's to rename.
@@ -74,7 +89,7 @@ impl State {
         let Some(id) = e.task.as_deref() else {
             return Some("a task rename names its task".into());
         };
-        if let Some(why) = self.renames_unfollowed(e, None) {
+        if let Some(why) = self.renames_unfollowed(e.ts, None) {
             return Some(why);
         }
         let Some(t) = self.tasks.get(id) else {
@@ -85,6 +100,9 @@ impl State {
         }
         if r.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return Some("the title is empty".into());
+        }
+        if r.to.as_deref() == Some(id) && r.title.is_none() {
+            return Some(format!("{id} already has that slug: nothing changed"));
         }
         if let Some(to) = r.to.as_deref().filter(|to| *to != id) {
             let project = |t: &str| t.rsplit_once('/').map(|(p, _)| p.to_string());
@@ -206,9 +224,9 @@ impl State {
     /// has not said it follows renames, so it would fold the rename the old way (`must`: a host
     /// that has to have said so, whenever it last reported), or no host has said so at all. The
     /// newest host report keeps the fold pure; a host silent longer does not hold renames back.
-    fn renames_unfollowed(&self, e: &Event, must: Option<&str>) -> Option<String> {
+    fn renames_unfollowed(&self, ts: DateTime<Utc>, must: Option<&str>) -> Option<String> {
         // The newest host report, not `e.ts`: the writer sets that and the hub does not bound it (#757).
-        let newest = self.hosts.values().map(|h| h.ts).max().unwrap_or(e.ts);
+        let newest = self.hosts.values().map(|h| h.ts).max().unwrap_or(ts);
         let recent = newest - chrono::Duration::days(7);
         let old: Vec<&str> = self
             .hosts
@@ -540,7 +558,7 @@ impl State {
     }
 
     /// `from` is `agent`'s recorded lead, or the coordinator when it has none.
-    pub(super) fn is_lead_of(&self, from: &str, agent: &str) -> bool {
+    pub(crate) fn is_lead_of(&self, from: &str, agent: &str) -> bool {
         let lead = self.roles.get(agent).and_then(|r| r.lead.as_deref());
         lead == Some(from) || (lead.is_none() && self.coordinator() == Some(from))
     }
@@ -923,6 +941,7 @@ mod tests {
             &from(
                 old,
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid: 42,
                     agent: old.into(),
@@ -988,6 +1007,43 @@ mod tests {
         s.apply(&rename_by(new, new, old, "w1:p1"));
         assert_eq!(s.renamed_to(new).map(String::as_str), Some(old));
         assert_eq!(s.renamed_to(old), None, "{:?}", s.renamed);
+    }
+
+    #[test]
+    fn a_rename_during_a_handoff_or_a_retire_moves_what_they_name() {
+        let (old, new) = ("agent:h/s/old-1", "agent:h/s/new-1");
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(old, "w1:p1"));
+        let retiring = from(
+            "host:h",
+            Known::WorktreeRetiring(crate::event::WorktreeRetiring {
+                host: "h".into(),
+                path: "/w/a".into(),
+                by: "h".into(),
+                at: Utc::now(),
+                agent: Some(old.into()),
+            }),
+        )
+        .into_event();
+        s.apply(&retiring);
+        assert_eq!(s.refuses_rename(&rename_by(old, old, new, "w1:p1")), None);
+        s.apply(&rename_by(old, old, new, "w1:p1"));
+        let tree = s.retiring.values().next().unwrap();
+        assert_eq!(tree.agent.as_deref(), Some(new), "the retire's agent");
+        // A handoff written to the old name after the rename reaches the renamed agent.
+        let mut handoff = from(
+            "agent:h/s/lead",
+            Known::Handoff(crate::event::Handoff {
+                to: old.into(),
+                next: "continue".into(),
+                done: None,
+                evidence: Vec::new(),
+                learned: None,
+            }),
+        );
+        s.canonical(&mut handoff);
+        assert!(matches!(&handoff.body, Known::Handoff(h) if h.to == new));
     }
 
     fn role_ev(
@@ -1341,6 +1397,21 @@ mod tests {
             .refuses_task_rename(&rename(stranger, "task:p/x"))
             .unwrap();
         assert!(why.contains("may not rename"), "{why}");
+        // The same slug changes nothing (#759); with a title it is a retitle.
+        let same = |title: Option<&str>| {
+            from(
+                owner,
+                Known::TaskRenamed(crate::event::TaskRenamed {
+                    to: Some("task:p/7".into()),
+                    title: title.map(str::to_string),
+                }),
+            )
+            .task("task:p/7")
+            .into_event()
+        };
+        let why = s.refuses_task_rename(&same(None)).unwrap();
+        assert!(why.contains("nothing changed"), "{why}");
+        assert_eq!(s.refuses_task_rename(&same(Some("t"))), None);
         let taken = s
             .refuses_task_rename(&rename(owner, "task:p/other"))
             .unwrap();

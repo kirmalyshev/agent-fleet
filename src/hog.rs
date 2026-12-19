@@ -52,6 +52,8 @@ struct Tracked {
 #[derive(Debug, Default)]
 pub struct Watch {
     hot: HashMap<u32, Tracked>,
+    /// Groups whose live owner was already told, by identity (`started`), so one hog is told once.
+    told: HashMap<u32, Option<DateTime<Utc>>>,
 }
 
 impl Watch {
@@ -60,6 +62,7 @@ impl Watch {
     pub fn scan(&mut self, hot: &[Hot], now: DateTime<Utc>) -> Vec<Hog> {
         let current: HashSet<u32> = hot.iter().map(|h| h.pgid).collect();
         self.hot.retain(|pgid, _| current.contains(pgid));
+        self.told.retain(|pgid, _| current.contains(pgid));
         let mut out = Vec::new();
         for h in hot {
             let tracked = match self.hot.get_mut(&h.pgid) {
@@ -93,6 +96,39 @@ impl Watch {
         }
         out
     }
+}
+
+impl Watch {
+    /// Whether `hog`'s live owner is yet to be told: true once per group identity.
+    pub fn first_tell(&mut self, hog: &Hog) -> bool {
+        self.told.insert(hog.pgid, hog.started) != Some(hog.started)
+    }
+}
+
+/// The one live agent a hot group is all strays of: every member carries a `LIVE_WHY` proof and
+/// a cwd inside a worktree `homes` (agent, path) assigns to that agent. Anything else — a member
+/// unproved, outside every home, or in two agents' homes — is nobody's to tell.
+pub fn live_owner<'a>(
+    hog: &Hog,
+    procs: &Procs,
+    proved: &HashMap<u32, String>,
+    homes: &'a [(String, String)],
+) -> Option<&'a str> {
+    let mut owner = None;
+    for pid in &hog.pids {
+        if proved.get(pid).map(String::as_str) != Some(crate::scan::LIVE_WHY) {
+            return None;
+        }
+        let cwd = procs.0.get(pid)?.cwd.as_deref()?;
+        let (agent, _) = homes
+            .iter()
+            .filter(|(_, path)| crate::scan::inside(cwd, path))
+            .max_by_key(|(_, path)| path.len())?;
+        if *owner.get_or_insert(agent.as_str()) != agent.as_str() {
+            return None;
+        }
+    }
+    owner
 }
 
 /// The processes a hog scan must never blame: every pane-tree pid the host already collected,
@@ -174,6 +210,39 @@ pub fn hot_groups(procs: &Procs, before: &Procs, gap_ms: u64, owned: &HashSet<u3
     out
 }
 
+/// pid → uid from `ps -axo pid=,uid=` (the same on Linux and macOS). Empty when `ps` fails, so
+/// nothing is dismissed as another user's.
+pub fn uids() -> HashMap<u32, u32> {
+    std::process::Command::new("ps")
+        .args(["-axo", "pid=,uid="])
+        .output()
+        .map(|o| parse_uids(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_uids(s: &str) -> HashMap<u32, u32> {
+    s.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Whether every member runs as a uid other than `own`, or from an OS path (`/System`,
+/// `/usr/libexec`, read off argv[0]): an OS daemon or another user's job is not the fleet's to
+/// stop, only to mention (#263). A member with neither proof keeps the group a hog.
+pub fn foreign_group(hot: &Hot, procs: &Procs, uids: &HashMap<u32, u32>, own: u32) -> bool {
+    hot.pids.iter().all(|p| {
+        uids.get(p).is_some_and(|&u| u != own)
+            || procs
+                .0
+                .get(p)
+                .and_then(|p| p.args.as_deref())
+                .is_some_and(|a| a.starts_with("/System/") || a.starts_with("/usr/libexec/"))
+    })
+}
+
 /// The root-first parent chain of `pid`, as `name(pid)` entries. Stops at a missing parent or
 /// a cycle rather than inventing ancestry.
 pub fn chain(procs: &Procs, pid: u32) -> Vec<String> {
@@ -222,6 +291,7 @@ mod tests {
         (
             pid,
             Proc {
+                start: None,
                 ppid,
                 cpu_ms,
                 rss_kb: 0,
@@ -240,6 +310,51 @@ mod tests {
 
     fn table(list: &[(u32, Proc)]) -> Procs {
         Procs(list.iter().cloned().collect())
+    }
+
+    #[test]
+    fn a_hog_of_live_strays_has_one_owner_and_is_told_once() {
+        let mut list = vec![proc(100, 1, 100, "python", 0), proc(101, 1, 100, "sh", 0)];
+        for (_, p) in &mut list {
+            p.cwd = Some("/w/a/sub".into());
+        }
+        let procs = table(&list);
+        let hog = Hog {
+            pgid: 100,
+            pids: vec![100, 101],
+            cpu_pct: 90,
+            chain: vec![],
+            started: Some(at(0)),
+            since: at(0),
+            samples: 3,
+        };
+        let live = |pids: &[u32]| -> HashMap<u32, String> {
+            pids.iter()
+                .map(|p| (*p, crate::scan::LIVE_WHY.to_string()))
+                .collect()
+        };
+        let homes = vec![("agent:a".to_string(), "/w/a".to_string())];
+        assert_eq!(
+            live_owner(&hog, &procs, &live(&[100, 101]), &homes),
+            Some("agent:a")
+        );
+        // one member unproved, or not a live-tree stray: nobody's to tell
+        assert_eq!(live_owner(&hog, &procs, &live(&[100]), &homes), None);
+        let mut dead = live(&[100, 101]);
+        dead.insert(101, "orphan".into());
+        assert_eq!(live_owner(&hog, &procs, &dead, &homes), None);
+        // two agents' homes
+        let mut two = homes.clone();
+        two.push(("agent:b".into(), "/w/a/sub".into()));
+        assert_eq!(
+            live_owner(&hog, &procs, &live(&[100, 101]), &two),
+            Some("agent:b")
+        );
+        assert_eq!(live_owner(&hog, &procs, &live(&[100, 101]), &[]), None);
+
+        let mut w = Watch::default();
+        assert!(w.first_tell(&hog));
+        assert!(!w.first_tell(&hog));
     }
 
     #[test]
@@ -273,6 +388,38 @@ mod tests {
         assert!(
             hot_groups(&now, &before, 1_000, &owned).is_empty(),
             "one owned member makes the whole group the owner's job"
+        );
+    }
+
+    #[test]
+    fn a_group_wholly_another_uids_or_the_os_is_foreign() {
+        let uids = parse_uids("  1     0\n 100     0\n 101 1000\n 200     0\n 300 1000\n");
+        let mut os = proc(300, 1, 300, "mds", 0);
+        os.1.args = Some("/System/Library/mds -x".into());
+        let procs = table(&[os, proc(101, 1, 101, "mine", 0)]);
+        let mut h = hot(200);
+        assert!(
+            foreign_group(&h, &procs, &uids, 1000),
+            "a uid-0 group is the OS's"
+        );
+        h.pids = vec![100, 101];
+        assert!(
+            !foreign_group(&h, &procs, &uids, 1000),
+            "one member of ours keeps it"
+        );
+        h.pids = vec![300];
+        assert!(
+            foreign_group(&h, &procs, &uids, 1000),
+            "an OS path counts at our own uid"
+        );
+        h.pids = vec![400];
+        assert!(
+            !foreign_group(&h, &procs, &uids, 1000),
+            "an unknown uid keeps it"
+        );
+        assert!(
+            !foreign_group(&hot(200), &procs, &uids, 0),
+            "root's own groups stay"
         );
     }
 

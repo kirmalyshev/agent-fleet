@@ -569,6 +569,9 @@ mod tests {
     use super::*;
     use crate::host::tests::*;
 
+    /// Above every platform's pid_max (macOS 99999, Linux 4194304), so never a live process.
+    const DEAD_PID: u32 = 999_999_999;
+
     #[cfg(unix)]
     #[tokio::test]
     async fn an_agy_probe_keeps_output_when_the_login_wait_is_killed() {
@@ -995,7 +998,7 @@ mod tests {
                 session: old_session.clone(),
                 attempt: 1,
                 agent: root.into(),
-                pid: 4242,
+                pid: DEAD_PID,
                 pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
                 started: Utc::now(),
                 handover: "handover".into(),
@@ -1106,7 +1109,7 @@ mod tests {
                 session: old_session.clone(),
                 attempt: 1,
                 agent: root.into(),
-                pid: 4242,
+                pid: DEAD_PID,
                 pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
                 started: Utc::now(),
                 handover: "handover".into(),
@@ -1198,7 +1201,7 @@ mod tests {
                 session: session.clone(),
                 attempt: 1,
                 agent: root.into(),
-                pid: 4242,
+                pid: DEAD_PID,
                 pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
                 started: Utc::now(),
                 handover: "handover".into(),
@@ -1413,7 +1416,7 @@ mod tests {
                 session: session.clone(),
                 attempt: 1,
                 agent: root.into(),
-                pid: 4242,
+                pid: DEAD_PID,
                 pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
                 started: Utc::now(),
                 handover: "handover".into(),
@@ -1524,7 +1527,7 @@ mod tests {
                 session: session.clone(),
                 attempt: 1,
                 agent: root.into(),
-                pid: 4242,
+                pid: DEAD_PID,
                 pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
                 started: Utc::now(),
                 handover: "handover".into(),
@@ -1618,7 +1621,7 @@ mod tests {
                 session: session.clone(),
                 attempt: 1,
                 agent: root.into(),
-                pid: 4242,
+                pid: DEAD_PID,
                 pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
                 started: Utc::now(),
                 handover: "handover".into(),

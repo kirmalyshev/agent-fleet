@@ -453,6 +453,9 @@ pub struct HogGroup {
     /// When the first hot sample in this run was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
+    /// The report said every member is another uid's or the OS's (#263).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
 }
 
 /// The `Hog` phases: only `Stopped` has data of its own — what the stop path reported.
@@ -509,6 +512,7 @@ impl From<HogWire> for Hog {
                 chain: d.chain,
                 started: d.started,
                 since: d.since,
+                foreign: false,
             },
             phase,
             ts,
@@ -539,6 +543,7 @@ impl From<Hog> for HogWire {
                 since: g.since,
                 stopped,
                 stopped_at,
+                foreign: g.foreign,
             },
             ts,
         }
@@ -584,6 +589,7 @@ pub(super) fn hog_next(prev: Option<&Hog>, d: &ProcessHog, ts: DateTime<Utc>) ->
             .and_then(|h| h.group.since)
             .or(d.since)
             .or(Some(ts)),
+        foreign: d.foreign,
     };
     if d.cpu_pct.is_none() && d.stopped.is_none() {
         // A clear names the start it clears; an older binary's names nothing and still
@@ -1438,9 +1444,14 @@ pub(crate) fn quota_block_reason(
     }
     let q = q?;
     if kind != "agy" {
-        return q
-            .exhausted_at(now)
-            .then(|| format!("{kind} quota exhausted"));
+        return if q.exhausted_at(now) {
+            Some(format!("{kind} quota exhausted"))
+        } else if q.state_at(now) == crate::state::QuotaState::Unknown {
+            // Held until a reading taken after the reset arrives (#1077).
+            Some(format!("{kind} quota reading predates its reset"))
+        } else {
+            None
+        };
     }
     if now - q.read_at > AGY_QUOTA_STALE {
         return Some("agy quota report is stale".into());
@@ -2097,6 +2108,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: "agent:h/s/a".into(),
                     state,
                     session: None,
@@ -2402,6 +2414,7 @@ mod tests {
                     since: None,
                     stopped: stopped.map(str::to_string),
                     stopped_at: stopped.map(|_| Utc::now()),
+                    foreign: false,
                 }),
             )
             .into_event()
@@ -2442,6 +2455,7 @@ mod tests {
                     since: None,
                     stopped: stopped.map(str::to_string),
                     stopped_at: stopped.map(|_| Utc::now()),
+                    foreign: false,
                 }),
             )
             .into_event()
@@ -2528,6 +2542,7 @@ mod tests {
                 since: None,
                 stopped: None,
                 stopped_at: None,
+                foreign: false,
             })
         };
         let mut s = State::default();
@@ -2585,6 +2600,7 @@ mod tests {
             pane: None,
         }));
         let idle = host(Known::AgentState(AgentStateChanged {
+            bg_job: None,
             agent: a.clone(),
             state: AgentState::Idle,
             session: None,
@@ -2945,6 +2961,7 @@ mod tests {
             60,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(s2.clone()),
@@ -2962,6 +2979,7 @@ mod tests {
             65,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Idle,
                 session: Some(s2.clone()),
@@ -3293,6 +3311,7 @@ mod tests {
             35,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Done,
                 session: Some(ses.clone()),
@@ -3362,6 +3381,7 @@ mod tests {
             57,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(ses.clone()),
@@ -3375,6 +3395,7 @@ mod tests {
             58,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Done,
                 session: Some(ses.clone()),
@@ -3402,6 +3423,7 @@ mod tests {
             60,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(ses),
@@ -3563,6 +3585,7 @@ mod tests {
             15,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(s2.clone()),
@@ -3654,6 +3677,7 @@ mod tests {
             35,
             None,
             Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 agent: a.into(),
                 state: AgentState::Working,
                 session: Some(s4.clone()),
@@ -3768,6 +3792,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let agent = |host: &str| crate::state::Agent {
+            bg_job: false,
             life: String::new(),
             host: host.into(),
             kind: Some("devin".into()),

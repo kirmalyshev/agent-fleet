@@ -29,6 +29,9 @@ pub struct Config {
     pub nudge: Option<NudgeCfg>,
     pub queue: Option<QueueCfg>,
     pub sweep: Option<SweepCfg>,
+    /// `[chores.watch.<name>]`: things on this host whose failure doctor should show.
+    #[serde(default)]
+    pub watch: BTreeMap<String, WatchCfg>,
 }
 
 /// `[chores.nudge]`: which agents get the nudges, and what else counts as an unsent prompt.
@@ -59,13 +62,17 @@ pub struct QueueCfg {
     /// `owner/repo#12`. The longest matching prefix wins; the rest of the word must be digits.
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
-    /// The profile every entry spawns with; its `cap` is the number of seats.
-    pub profile: String,
+    /// Optional admission limit: while this profile's `cap` is used up for the repository, the
+    /// queue spawns nothing. It never picks the spawn's profile: the rules do, as for
+    /// `spawn <ref>`, and `spawn` itself refuses a rule-selected profile at its own cap.
+    #[serde(default)]
+    pub profile: Option<String>,
     /// Only the host with this name drains the queue; absent, every host that has the file.
     #[serde(default)]
     pub on: Option<String>,
-    /// Where a queued agent is spawned (`spawn --host`); absent, on the host that drains the queue.
+    /// Ignored since #486: the rules choose the host. Still read so an old fleet.toml loads.
     #[serde(default)]
+    #[allow(dead_code)]
     pub spawn_host: Option<String>,
     /// The agent the spawns are written as (`spawn --as`), and so the new agent's lead:
     /// `agent:<host>/<session>/<name>`. The host has no agent identity of its own.
@@ -90,6 +97,86 @@ fn default_every() -> u64 {
     5
 }
 
+/// `[chores.watch.<name>]`: one thing a host reports as `watch.reported` when it changes. Set
+/// exactly one of `log` and `unit`. Names are unique per host.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchCfg {
+    /// A log file (absolute, or `~/…`): not ok while its last non-empty line holds `bad`.
+    #[serde(default)]
+    pub log: Option<String>,
+    /// The text that marks a bad last line of `log`.
+    #[serde(default)]
+    pub bad: Option<String>,
+    /// A systemd user unit: not ok while its ActiveState is `failed`.
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// Only the host with this name reports it; absent, every host that serves the checkout.
+    #[serde(default)]
+    pub on: Option<String>,
+}
+
+const WATCH_LINE: usize = 300;
+
+/// The last non-empty line of a log's tail and whether it is clean. No line is clean.
+fn judge_log(tail: &str, bad: &str) -> (bool, String) {
+    let line = tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    (
+        !line.contains(bad),
+        line.trim().chars().take(WATCH_LINE).collect(),
+    )
+}
+
+/// `systemctl show -p ActiveState -p Result` output: not ok while the unit is `failed`.
+fn judge_unit(show: &str) -> (bool, String) {
+    let ok = !show.lines().any(|l| l.trim() == "ActiveState=failed");
+    let line = show.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    (ok, line.chars().take(WATCH_LINE).collect())
+}
+
+/// What one watch reads now; `None` when the read itself failed (no report either way).
+async fn read_watch(w: &WatchCfg) -> Option<(bool, String)> {
+    if let (Some(log), Some(bad)) = (&w.log, &w.bad) {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = match std::fs::File::open(expand(log)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Some((true, String::new()));
+            }
+            Err(e) => {
+                eprintln!("agent-fleet host: watch {log}: {e}");
+                return None;
+            }
+        };
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(8192))).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        return Some(judge_log(&String::from_utf8_lossy(&buf), bad));
+    }
+    let unit = w.unit.as_ref()?;
+    let mut c = tokio::process::Command::new("systemctl");
+    c.args(["--user", "show", unit, "-p", "ActiveState", "-p", "Result"]);
+    match crate::kill::limited(c, Wait::from_secs(5)).await {
+        Ok(o) if o.status.success() => Some(judge_unit(&String::from_utf8_lossy(&o.stdout))),
+        Ok(o) => {
+            eprintln!(
+                "agent-fleet host: watch {unit}: systemctl exited {}",
+                o.status
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("agent-fleet host: watch {unit}: {e:#}");
+            None
+        }
+    }
+}
+
 impl Config {
     /// What fleet.toml may not say: an empty command, a zero interval.
     pub fn check(&self, profiles: &BTreeMap<String, crate::spawn::Profile>) -> Result<(), String> {
@@ -98,13 +185,23 @@ impl Config {
         {
             return Err("[chores.sweep] needs a `run` command and every_min >= 1".into());
         }
-        if let Some(q) = &self.queue {
-            match profiles.get(&q.profile) {
-                None => return Err(format!("[chores.queue] profile {:?} is unknown", q.profile)),
+        for (name, w) in &self.watch {
+            let log_ok = w.log.is_some()
+                && w.unit.is_none()
+                && w.bad.as_ref().is_some_and(|b| !b.is_empty());
+            let unit_ok = w.unit.is_some() && w.log.is_none() && w.bad.is_none();
+            if name.is_empty() || !(log_ok || unit_ok) {
+                return Err(format!(
+                    "[chores.watch.{name}] needs `log` with a non-empty `bad`, or `unit` alone"
+                ));
+            }
+        }
+        if let Some(pr) = self.queue.as_ref().and_then(|q| q.profile.as_ref()) {
+            match profiles.get(pr) {
+                None => return Err(format!("[chores.queue] profile {pr:?} is unknown")),
                 Some(p) if p.cap.is_none() => {
                     return Err(format!(
-                        "[chores.queue] profile {:?} has no `cap`: the queue needs a seat count",
-                        q.profile
+                        "[chores.queue] profile {pr:?} has no `cap`: a queue limit needs a seat count"
                     ));
                 }
                 _ => {}
@@ -697,6 +794,8 @@ pub struct Seen {
     /// Each queue file's slots, the working copy: the file beside it only restores them after
     /// a restart, so a failed write loses no cooldown.
     slots: HashMap<PathBuf, Slots>,
+    /// The last (ok, line) each watch reported, by name: only a change is written.
+    watched: Arc<std::sync::Mutex<HashMap<String, (bool, String)>>>,
 }
 
 fn expand(p: &str) -> PathBuf {
@@ -837,24 +936,14 @@ async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
 /// The arguments of the `agent-fleet spawn` that takes one queue entry.
 fn spawn_args(e: &Entry, cfg: &QueueCfg) -> Vec<String> {
     // The queue has its own retry and cooldown: a refusal for the limits stays its own.
-    let mut a: Vec<String> = [
-        "spawn",
-        &e.target,
-        "--no-wait",
-        "--no-queue",
-        "--profile",
-        &cfg.profile,
-    ]
-    .map(String::from)
-    .into();
+    let mut a: Vec<String> = ["spawn", &e.target, "--no-wait", "--no-queue"]
+        .map(String::from)
+        .into();
     if let Some(sc) = &e.scope {
         a.extend(["--scope".into(), sc.clone()]);
     }
     if let Some(n) = &e.name {
         a.extend(["--name".into(), n.clone(), "--branch".into(), n.clone()]);
-    }
-    if let Some(h) = &cfg.spawn_host {
-        a.extend(["--host".into(), h.clone()]);
     }
     if let Some(w) = &cfg.write_as {
         a.extend(["--as".into(), w.clone()]);
@@ -1346,15 +1435,19 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             .as_ref()
             .filter(|q| on_here(&q.on, host, "queue", &repo, seen))
         {
-            let cap = fc.profiles.get(&q.profile).and_then(|p| p.cap).unwrap_or(0) as usize;
-            // Seats are the profile's cap for THIS repo, as `spawn` counts them: live agents
-            // plus requests not yet answered.
-            let used = holders(s, now)
-                .iter()
-                .filter(|sp| sp.request.repo == repo && sp.request.profile == q.profile)
-                .count();
+            // Seats of the optional limit profile for THIS repo, as `spawn` counts them: live
+            // agents plus requests not yet answered. Without one, `spawn` checks the cap of
+            // the profile its rules pick.
+            let free = q.profile.as_ref().map_or(1, |lp| {
+                let cap = fc.profiles.get(lp).and_then(|p| p.cap).unwrap_or(0) as usize;
+                let used = holders(s, now)
+                    .iter()
+                    .filter(|sp| sp.request.repo == repo && &sp.request.profile == lp)
+                    .count();
+                cap.saturating_sub(used)
+            });
             // One spawn per pass: a hung `spawn` must not hold the host's loop for long.
-            let seats = cap.saturating_sub(used).min(1);
+            let seats = free.min(1);
             match std::env::current_exe() {
                 Ok(exe) => {
                     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
@@ -1362,6 +1455,38 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 }
                 Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),
             }
+        }
+        let watches: Vec<_> = c
+            .watch
+            .iter()
+            .filter(|(n, w)| on_here(&w.on, host, &format!("watch {n}"), &repo, seen))
+            .map(|(n, w)| (n.clone(), w.clone()))
+            .collect();
+        if !watches.is_empty() {
+            let (h, seen_w, project) = (host.clone(), seen.watched.clone(), repo.clone());
+            tokio::spawn(async move {
+                for (name, w) in watches {
+                    let Some(now) = read_watch(&w).await else {
+                        continue;
+                    };
+                    if seen_w.lock().is_ok_and(|mut m| {
+                        m.insert(name.clone(), now.clone()).as_ref() == Some(&now)
+                    }) {
+                        continue;
+                    }
+                    h.publish(Envelope::new(
+                        h.actor(),
+                        project.clone(),
+                        Known::WatchReported(crate::event::WatchReported {
+                            host: h.cfg.host.clone(),
+                            name,
+                            ok: now.0,
+                            line: now.1,
+                        }),
+                    ))
+                    .await;
+                }
+            });
         }
         if let Some(sw) = c
             .sweep
@@ -1398,6 +1523,27 @@ mod tests {
 
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    }
+
+    #[test]
+    fn a_log_is_bad_by_its_last_line_only_and_a_unit_only_when_failed() {
+        let (ok, l) = judge_log("refused: dirty tree\nok pulled\n\n", "refused");
+        assert!(ok && l == "ok pulled");
+        let (ok, l) = judge_log("ok\nrefused: dirty tree\n", "refused");
+        assert!(!ok && l == "refused: dirty tree");
+        assert_eq!(judge_log("", "refused"), (true, String::new()));
+        assert!(!judge_unit("ActiveState=failed\nResult=exit-code\n").0);
+        assert!(judge_unit("ActiveState=inactive\nResult=success\n").0);
+    }
+
+    #[test]
+    fn a_watch_names_a_log_with_bad_or_a_unit_alone() {
+        let c = |t: &str| toml::from_str::<Config>(t).unwrap().check(&BTreeMap::new());
+        assert!(c("[watch.a]\nlog = \"~/x.log\"\nbad = \"refused\"").is_ok());
+        assert!(c("[watch.a]\nunit = \"u\"").is_ok());
+        assert!(c("[watch.a]\nlog = \"x\"").is_err());
+        assert!(c("[watch.a]\nunit = \"u\"\nlog = \"x\"\nbad = \"b\"").is_err());
+        assert!(c("[watch.a]").is_err());
     }
 
     const BOX: &str = "────────────────────────────────────────\n ❭ fix the login test\n────────────────────────────────────────\nModel: x  Context: 1 / 2 tokens (3%)";
@@ -1505,7 +1651,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_args_carry_scope_short_name_and_host() {
+    fn spawn_args_carry_scope_and_name_but_leave_profile_and_host_to_the_rules() {
         let cfg: QueueCfg = toml::from_str(
             "file = \"q\"\nprofile = \"d\"\nspawn_host = \"b\"\nas = \"agent:h/s/lead\"",
         )
@@ -1517,26 +1663,24 @@ mod tests {
             "o/r#5",
             "--no-wait",
             "--no-queue",
-            "--profile",
-            "d",
             "--scope",
             "docs only",
             "--name",
             "dv-5",
             "--branch",
             "dv-5",
-            "--host",
-            "b",
             "--as",
             "agent:h/s/lead",
         ]
         .map(String::from)
         .into();
         assert_eq!(spawn_args(&e[0], &cfg), want);
+        assert!(!want.iter().any(|w| w == "--profile" || w == "--host"));
         let plain = spawn_args(&e[1], &cfg);
         assert!(!plain.contains(&"--name".to_string()));
         // without `as` no --as is passed (the environment may name the agent)
-        let bare: QueueCfg = toml::from_str("file = \"q\"\nprofile = \"d\"").unwrap();
+        let bare: QueueCfg = toml::from_str("file = \"q\"").unwrap();
+        assert!(bare.profile.is_none());
         assert!(!spawn_args(&e[1], &bare).contains(&"--as".to_string()));
     }
 
@@ -2127,6 +2271,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                scanned_at: None,
             })),
         ))
         .await
@@ -2170,6 +2315,7 @@ mod tests {
                     what: "waiting on a review".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),

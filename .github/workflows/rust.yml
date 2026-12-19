@@ -56,3 +56,40 @@ jobs:
     - name: Run tests
       timeout-minutes: 20
       run: cargo test --verbose
+    # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
+    # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
+    - name: Host install refuses off Linux
+      timeout-minutes: 3
+      run: scripts/host-install-e2e.sh target/debug/agent-fleet
+
+  # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
+  # root path no unit test can run. Linux only; macOS runs its check in `build-macos`.
+  host-install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v4
+    - uses: Swatinem/rust-cache@v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Build
+      run: cargo build
+    - name: Install and launch the host as root
+      run: scripts/host-install-e2e.sh target/debug/agent-fleet
+
+  # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
+  lint-agents:
+    if: github.event_name == 'pull_request'
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Lint
+      env:
+        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
+      run: scripts/lint-agents.sh

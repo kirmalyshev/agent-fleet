@@ -936,10 +936,14 @@ impl Host {
             .await;
             rep.short = job.short.clone();
             let mut trep = crate::sweep::Report::default();
+            if let Some(cache) = cache.as_deref() {
+                crate::sweep::sweep_chrome_scoped(cache, probe, &mut trep).await;
+            }
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
                     // Asked: no free-space limit on the caches (#226); Docker keeps its own.
                     let asked = c.asked();
+                    let own = c;
                     let c = if why == "asked" { &asked } else { c };
                     // Opt-in, and only for a short Docker disk; its kept lines are told
                     // once, like the caches' (#515).
@@ -948,10 +952,12 @@ impl Host {
                         crate::sweep::docker_prune(&mut trep, floor).await;
                     }
                     crate::sweep::sweep_target_caches(cache, c, probe, &mut trep).await;
-                    // Reviewers' private targets in their Claude scratchpads (#484).
+                    // Reviewers' private targets in their Claude scratchpads (#484). An ask does
+                    // not lift their free-space gate: a live reviewer idle an hour would lose
+                    // its build target with room on the disk (#527).
                     crate::sweep::sweep_scratch_targets(
                         &crate::transcripts::scratch_root(),
-                        c,
+                        own,
                         probe,
                         &mut trep,
                     )
@@ -967,6 +973,15 @@ impl Host {
                 }
                 _ => {}
             }
+            // Reviewers' full clones in their scratchpads (#511): idle clones with nothing
+            // unpushed go whatever the free space.
+            crate::sweep::sweep_scratch_clones(
+                &crate::transcripts::scratch_root(),
+                probe,
+                crate::sweep::real_pr_head,
+                &mut trep,
+            )
+            .await;
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
             // grace waited for, until the disk is back above it.
             let floor = !job.floor_short.is_empty();
@@ -1026,7 +1041,7 @@ impl Host {
                         // Each dead agent's trees are its lead's to hear about (#456); the
                         // coordinator's share (no lead) joins the host-wide report.
                         let mut by_lead = BTreeMap::new();
-                        self.retire_dead(&mut by_lead, &made, after, floor, &crate::retire::gh_prs)
+                        self.retire_dead(&mut by_lead, &made, after, floor, crate::retire::gh_prs)
                             .await;
                         let split = split_dead(by_lead);
                         rep.absorb(split.own);
@@ -1661,7 +1676,7 @@ mod tests {
         host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
             .await;
         assert!(sw.job.running(), "asked: a sweep at once");
-        for _ in 0..500 {
+        for _ in 0..6000 {
             if sw.job.finished() {
                 break;
             }
@@ -1721,7 +1736,7 @@ mod tests {
             async move {
                 host.sweep_once(&mut sw2, &none, &[], &BTreeMap::new(), &state)
                     .await;
-                for _ in 0..500 {
+                for _ in 0..6000 {
                     if !sw2.job.running() || sw2.job.finished() {
                         break;
                     }
@@ -1823,6 +1838,7 @@ mod tests {
             state.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,

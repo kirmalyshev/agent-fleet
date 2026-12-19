@@ -36,6 +36,9 @@ pub struct Proc {
     pub args: Option<String>,
     /// When the process started, when the platform reports it.
     pub started: Option<DateTime<Utc>>,
+    /// The start's boot identity (Linux only): boot id and start ticks, which a wall-clock
+    /// step cannot move.
+    pub start: Option<crate::proof::BootStart>,
     /// The process-group id — the group leader's pid — when the platform reports it.
     pub pgid: Option<u32>,
     /// The session id (Linux `/proc/<pid>/stat`, readable even under `PR_SET_DUMPABLE=0`);
@@ -65,6 +68,10 @@ impl Procs {
         let boot = std::fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|s| parse_btime(&s));
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         // The unit this scan itself runs in never exempts: a ready-script leftover
         // reparented into the host's own service must stay provable.
         let own = std::fs::read_to_string("/proc/self/cgroup")
@@ -118,6 +125,10 @@ impl Procs {
                     deleted,
                     args,
                     started,
+                    start: boot_id.clone().map(|boot_id| crate::proof::BootStart {
+                        boot_id,
+                        ticks: boot_ticks,
+                    }),
                     pgid: Some(pgid),
                     sid: Some(sid),
                     zombie: stat_zombie(&stat),
@@ -341,6 +352,7 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
             Some((
                 pid,
                 Proc {
+                    start: None,
                     ppid,
                     cpu_ms,
                     rss_kb,
@@ -387,6 +399,7 @@ fn parse_ps_time(s: &str) -> Option<u64> {
 
 /// `/proc/<pid>/stat` → (ppid, utime + stime + cutime + cstime ticks, rss pages,
 /// starttime ticks since boot, pgrp).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux reads /proc; tests parse it everywhere
 pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32, u32)> {
     // The command name may hold spaces and parens; the fields after the last `)` do not.
     let f: Vec<&str> = s[s.rfind(')')? + 1..].split_whitespace().collect();
@@ -574,12 +587,21 @@ pub fn stray(
     let age = now - p.started?;
     if age >= STRAY_LEADER_MIN
         && p.pgid
-            .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
+            .is_some_and(|g| g != pid && !procs.0.contains_key(&g) && !group_has_live_job(procs, g))
     {
         return Some("group leader dead");
     }
     let dev = p.args.as_deref().and_then(device_of)?;
     (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
+}
+
+/// A live non-tool member of group `g` (a `make`, a script): the group's job still runs, its
+/// leader was only a `nohup` shell that exited (#157).
+fn group_has_live_job(procs: &Procs, g: u32) -> bool {
+    procs
+        .0
+        .values()
+        .any(|m| m.pgid == Some(g) && !m.zombie && !device_tool(m))
 }
 
 /// An ssh ControlMaster: one ControlPersist backgrounded (ssh retitles it `ssh: <ControlPath>
@@ -857,8 +879,12 @@ pub fn keep_covers(
             host,
             pid,
             p.started,
+            p.start.as_ref(),
             |k| {
-                procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+                procs
+                    .0
+                    .get(&k.pid)
+                    .is_some_and(|x| k.names(x.started, x.start.as_ref()))
                     && procs.under_any(pid, &HashSet::from([k.pid]))
             },
             now,
@@ -882,8 +908,12 @@ fn covering_keeps_for_automation<'a>(
         host,
         pid,
         p.started,
+        p.start.as_ref(),
         |k| {
-            procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+            procs
+                .0
+                .get(&k.pid)
+                .is_some_and(|x| k.names(x.started, x.start.as_ref()))
                 && procs.under_any(pid, &HashSet::from([k.pid]))
         },
         now,
@@ -913,7 +943,7 @@ pub fn spare_kept(
     now: DateTime<Utc>,
 ) {
     proved.retain(|pid, _| {
-        state.keep(host, *pid).is_none()
+        state.keep_unexpired(host, *pid, now).is_none()
             && !keep_covers_for_automation(state, procs, host, *pid, now)
     });
 }
@@ -967,8 +997,62 @@ pub fn keep_protected_except(
 
 /// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
 /// `/private/var`); as given when it cannot be resolved.
+///
+/// Each component also takes the casing the directory entry has, so a miscased spelling
+/// and the true one give the same string on a case-insensitive filesystem (#621).
 pub fn real(dir: &str) -> String {
-    std::fs::canonicalize(dir).map_or_else(|_| dir.to_string(), |p| p.to_string_lossy().into())
+    let Ok(p) = std::fs::canonicalize(dir) else {
+        return dir.to_string();
+    };
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::Normal(n) => {
+                let n = n.to_string_lossy();
+                let swapped: String = n
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_lowercase() {
+                            ch.to_uppercase().next().unwrap_or(ch)
+                        } else {
+                            ch.to_lowercase().next().unwrap_or(ch)
+                        }
+                    })
+                    .collect();
+                // Only a filesystem that answers to the swapped casing can misspell it;
+                // elsewhere (case-sensitive) the entry is read as is, with no directory read.
+                let name = if swapped != *n && out.join(&*swapped).exists() {
+                    entry_cased(&out, &n)
+                } else {
+                    n.to_string()
+                };
+                out.push(name);
+            }
+            c => out.push(c),
+        }
+    }
+    out.to_string_lossy().into()
+}
+
+/// The name of the entry in `parent` that is `name` or, failing an exact one, equals it
+/// ignoring case; `name` when neither exists.
+fn entry_cased(parent: &Path, name: &str) -> String {
+    let names: Vec<String> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names
+        .iter()
+        .find(|n| *n == name)
+        .or_else(|| {
+            names
+                .iter()
+                .find(|n| n.to_lowercase() == name.to_lowercase())
+        })
+        .cloned()
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// `pid` and its ancestors in `procs`.
@@ -1159,6 +1243,22 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
     p.pgid
         .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
         && parent.is_none_or(|x| x.zombie)
+}
+
+/// Whether the live table still shows `pid` as part of an orphan tree: it is reparented itself,
+/// or it runs under a reparented process that is itself a proof root in `roots` (#547). Every
+/// proof kind `kill` accepts starts from a reparented process, so a proof a same-uid agent
+/// forged for a process that is attached to a shell or a pane fails here.
+pub fn in_live_orphan_tree(procs: &Procs, roots: &HashSet<u32>, pid: u32) -> bool {
+    reparented(procs, pid)
+        || procs.under_any(
+            pid,
+            &roots
+                .iter()
+                .copied()
+                .filter(|&r| reparented(procs, r))
+                .collect(),
+        )
 }
 
 /// The floor for the worktree proofs, as `STRAY_LEADER_MIN`'s: long enough that a process
@@ -1403,6 +1503,29 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn entry_cased_gives_the_directory_entrys_casing() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("realwt")).unwrap();
+        assert_eq!(entry_cased(d.path(), "REALWT"), "realwt");
+        assert_eq!(entry_cased(d.path(), "realwt"), "realwt");
+        assert_eq!(entry_cased(d.path(), "gone"), "gone");
+        // Two entries differing by case (case-sensitive fs): the exact one wins.
+        if std::fs::create_dir(d.path().join("RealWt")).is_ok() {
+            assert_eq!(entry_cased(d.path(), "RealWt"), "RealWt");
+        }
+    }
+
+    #[test]
+    fn real_keeps_a_case_sensitive_path_as_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("Mixed").join("realwt");
+        std::fs::create_dir_all(&p).unwrap();
+        let p = real(&p.to_string_lossy());
+        assert_eq!(real(&p), p);
+        assert!(p.ends_with("Mixed/realwt"));
+    }
+
+    #[test]
     fn embedded_udids_reads_ids_inside_paths_and_values() {
         let id = "01234567-89ab-cdef-0123-456789abcdef";
         let upper = id.to_ascii_uppercase();
@@ -1449,6 +1572,7 @@ pub(crate) mod tests {
                     (
                         pid,
                         Proc {
+                            start: None,
                             ppid,
                             cpu_ms: 0,
                             rss_kb: 0,
@@ -1503,6 +1627,7 @@ pub(crate) mod tests {
         t.0.get_mut(&60).unwrap().started = Some(started);
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1550,6 +1675,7 @@ pub(crate) mod tests {
         let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1603,6 +1729,7 @@ pub(crate) mod tests {
         let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1633,6 +1760,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_expired_keep_record_does_not_spare_its_proof() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let t = procs(&[(60, 1, 60, "worker")]);
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            start: None,
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now - chrono::Duration::minutes(1)),
+            started,
+            cwd: None,
+            since: started,
+        });
+        let mut proved = HashMap::from([(60, "orphan".to_string())]);
+        spare_kept(&s, &t, "h", &mut proved, now);
+        assert!(
+            proved.contains_key(&60),
+            "expired keep spared it: {proved:?}"
+        );
+    }
+
+    #[test]
     fn a_dead_kept_process_covers_no_descendant() {
         let now = Utc::now();
         let started = now - chrono::Duration::minutes(5);
@@ -1642,6 +1795,7 @@ pub(crate) mod tests {
         child.cwd = Some("/".into());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1682,6 +1836,7 @@ pub(crate) mod tests {
         t.0.get_mut(&61).unwrap().cwd = Some("/".into());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1717,6 +1872,7 @@ pub(crate) mod tests {
             now - crate::state::KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
         );
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1764,6 +1920,7 @@ pub(crate) mod tests {
         child.cwd = None;
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -1802,6 +1959,7 @@ pub(crate) mod tests {
         child.started = Some(child_started);
         child.cwd = Some("/repo/backend".into());
         let keep = |pid: u32, agent: &str, started| crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid,
             agent: agent.into(),
@@ -1842,6 +2000,7 @@ pub(crate) mod tests {
         // device-gone proof, orphaned all the same.
         let now = Utc::now();
         let tool = |_pid, ppid, pgid, name: &str, args: &str, m: i64| Proc {
+            start: None,
             ppid,
             cpu_ms: 0,
             rss_kb: 0,
@@ -1885,6 +2044,7 @@ pub(crate) mod tests {
             None,
             "java is a tool only when maestro's args say so"
         );
+        t.0.remove(&65814); // a live non-tool member would now shield the group (#157)
         let s = |pid, min, table: &Procs| {
             let p = tool(pid, 1, 45872, "xcodebuild", "xcodebuild test", min);
             let mut t = Procs(table.0.clone());
@@ -1923,6 +2083,12 @@ pub(crate) mod tests {
         let mut t4 = Procs(t4.0.clone());
         t4.0.insert(7, p);
         assert_eq!(stray(&t4, 7, None, now), Some("group leader dead"));
+        // #157: a live make in the dead leader's group means the job runs on.
+        let mut t5 = Procs(t4.0.clone());
+        t5.0.insert(8, tool(8, 1, 45872, "make", "make release-gate", 9));
+        assert_eq!(stray(&t5, 7, None, now), None, "live group member");
+        t5.0.get_mut(&8).unwrap().zombie = true;
+        assert_eq!(stray(&t5, 7, None, now), Some("group leader dead"));
     }
 
     #[test]
@@ -2185,6 +2351,7 @@ pub(crate) mod tests {
 
     pub(super) fn proc(ppid: u32, cpu_ms: u64, cwd: &str, deleted: bool) -> Proc {
         Proc {
+            start: None,
             ppid,
             cpu_ms,
             rss_kb: 10,
@@ -2421,6 +2588,26 @@ pub(crate) mod tests {
                 "tmux: server",
                 "zsh"
             ]
+        );
+    }
+
+    #[test]
+    fn a_proof_holds_only_for_a_process_still_in_a_live_orphan_tree() {
+        // 20 hangs off init; 21 runs under it; 30 is a person's program under a pane shell
+        // that sits under a (reparented) herdr server, which is no proof root.
+        let t = Procs(HashMap::from([
+            (20, proc(1, 0, "/w", false)),
+            (21, proc(20, 0, "/w", false)),
+            (10, proc(1, 0, "/w", false)),
+            (11, proc(10, 0, "/w", false)),
+            (30, proc(11, 0, "/w", false)),
+        ]));
+        let roots = HashSet::from([20, 21, 30]);
+        assert!(in_live_orphan_tree(&t, &roots, 20), "itself reparented");
+        assert!(in_live_orphan_tree(&t, &roots, 21), "under a proof root");
+        assert!(
+            !in_live_orphan_tree(&t, &roots, 30),
+            "attached to a live parent, its reparented ancestor proves nothing"
         );
     }
 

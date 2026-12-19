@@ -235,11 +235,11 @@ h2 .dim { font-weight: 400; }
 <script>
 "use strict";
 const KEY = "agent-fleet-token";
-const TABS = ["inbox", "kanban", "tree", "agents", "worktrees", "tasks", "resources", "findings", "doorbells", "hosts"];
-const LABEL = { inbox: "Inbox", kanban: "Kanban", tree: "Tree", agents: "Agents", worktrees: "Worktrees", tasks: "Tasks", resources: "Resources", findings: "Findings", doorbells: "Doorbells", hosts: "Hosts" };
+const TABS = ["inbox", "kanban", "tree", "agents", "worktrees", "tasks", "resources", "findings", "flow", "doorbells", "hosts"];
+const LABEL = { inbox: "Inbox", kanban: "Kanban", tree: "Tree", agents: "Agents", worktrees: "Worktrees", tasks: "Tasks", resources: "Resources", findings: "Findings", flow: "Flow", doorbells: "Doorbells", hosts: "Hosts" };
 const TERMINAL = ["completed", "failed", "canceled"];
 const openState = {};
-let token = null, data = null, stats = null, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false;
+let token = null, data = null, stats = null, flow = null, flowAt = 0, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false;
 let etags = {};
 let dataPath = null;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
@@ -358,6 +358,11 @@ async function refresh() {
         .then(v => { stats = v; render(); })
         .catch(() => { statsAt = 0; })
         .finally(() => { statsBusy = false; });
+    }
+    // The flow folds the log on the hub: asked only while its tab is shown, at most every 5 min.
+    if (tab === "flow" && Date.now() - flowAt > 300000) {
+      flowAt = Date.now();
+      get("/flow").then(v => { flow = v; render(); }).catch(() => { flowAt = 0; });
     }
     err = null; loadedAt = Date.now();
   } catch (e) { err = e.message || "The hub is unreachable."; }
@@ -843,6 +848,19 @@ function doorbellsTab(s) {
       ["Every delivered doorbell is read", "A message waits here from its delivery until its recipient runs agent-fleet read."]);
 }
 
+// Per project (#568): READY → merged lead time, PRs waiting for a review, idle seat-hours today.
+function flowTab() {
+  const age = s => s < 3600 ? Math.floor(s / 60) + "m" : Math.floor(s / 3600) + "h " + String(Math.floor(s % 3600 / 60)).padStart(2, "0") + "m";
+  if (!flow) return `<p class="dim">Reading the log…</p>`;
+  return Object.entries(flow).filter(([p]) => match(p)).map(([p, f]) => `<h2>${esc(p)}</h2><div class="cards">
+    ${card(f.lead_min.n ? f.lead_min.p50 + " min" : "–", "READY → merged, median, 7 d")}${card(f.lead_min.n ? f.lead_min.p90 + " min" : "–", "p90 (" + plural(f.lead_min.n, "merge") + ", " + plural(f.fix_rounds, "fix round") + ")")}
+    ${card(f.waiting.length, "PRs waiting for review", f.waiting.length > 0)}${card((f.idle_seat_s / 3600).toFixed(1) + " h", "idle seat-hours today")}</div>` +
+    table([["PR"], ["State"], ["Waiting", "r"], ["Why no reviewer"]], f.waiting.map(w =>
+      `<tr><td class="mono">#${w.pr}</td><td>${esc(w.state)}</td><td class="r num">${age(w.age_s)}</td><td class="wrap">${esc(w.why || "")}</td></tr>`),
+      ["No PR waits for a review", "A READY PR is listed here until its review posts, oldest first."])).join("") ||
+    `<p class="dim">No flow in the log yet.</p>`;
+}
+
 function hostsTab(s) {
   const hs = stats?.log?.hosts || {}, hub = stats?.hub;
   const cards = hub ? `<div class="cards">${card(dur(hub.uptime_s * 1000), "hub up")}${card(mb(hub.max_rss_kb), "hub memory")}
@@ -923,7 +941,7 @@ function render() {
   for (const w of waits) alerts.unshift(
     `<div class="banner warn">${ICON.alert}<div><b>waiting for ${esc(waitsFor(s, w.by))}</b> · <span class="mono">${esc(short(w.who))}</span>, ${ago(w.since)}<div class="sub">${esc(w.text)}</div></div></div>`);
   if (err) alerts.unshift(`<div class="banner warn">${ICON.alert}<div><b>Showing data from ${ago(new Date(loadedAt).toISOString())} ago.</b><div class="sub">${esc(err)} Retrying every 3 seconds.</div></div></div>`);
-  const body = { inbox: inboxTab, kanban: kanbanTab, tree: treeTab, agents: agentsTab, worktrees: worktreesTab, tasks: tasksTab, resources: resourcesTab, findings: findingsTab, doorbells: doorbellsTab, hosts: hostsTab }[tab](s);
+  const body = { inbox: inboxTab, kanban: kanbanTab, tree: treeTab, agents: agentsTab, worktrees: worktreesTab, tasks: tasksTab, resources: resourcesTab, findings: findingsTab, flow: flowTab, doorbells: doorbellsTab, hosts: hostsTab }[tab](s);
   app.innerHTML = shell(n, statsBar, body, alerts);
   bind(focused, caret);
   if (draftId) {

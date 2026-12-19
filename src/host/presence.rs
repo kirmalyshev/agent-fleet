@@ -553,7 +553,11 @@ impl Host {
             let a = view.state.agents.get(&old)?;
             (a.pane.as_deref() == Some(pane)).then(|| a.session.clone())
         });
-        if let Some(new) = new.filter(|n| *n != old && !held) {
+        // No session known: the hub has nothing up under `old` in this pane, so there is no
+        // down to write (#574: a down names the session it ends).
+        if let Some(new) = new.filter(|n| *n != old && !held)
+            && session.is_some()
+        {
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 agent: old,
                 reason: Some(format!("adopted as {}", crate::spawn::short(&new))),
@@ -902,8 +906,10 @@ impl Host {
             if at_shell.contains(&agent) {
                 self.publish_cleared(&agent).await;
             }
+            // A legacy record with no session: a down must name one (#574).
+            let Some(session) = session else { continue };
             self.publish(self.presence(Known::AgentDown(AgentDown {
-                session,
+                session: Some(session),
                 agent,
                 reason: Some("gone from herdr".into()),
             })))
@@ -998,6 +1004,7 @@ impl Host {
         }
         let logged = self
             .publish(self.presence(Known::AgentState(AgentStateChanged {
+                bg_job: None,
                 session: Some(l.session.clone()),
                 agent: l.agent.clone(),
                 state,
@@ -2156,6 +2163,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
         let info = json!({ "name": "b", "agent": "claude", "agent_status": "idle" });
+        let session = up_session(&host).unwrap();
         host.adopted("w:1", &info).await;
         assert_eq!(host.panes.lock().unwrap()["w:1"].agent(), "agent:h/s/b");
         let downs: Vec<_> = host
@@ -2166,13 +2174,44 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|e| match e.body {
-                Body::Known(Known::AgentDown(d)) => Some((d.agent, d.reason)),
+                Body::Known(Known::AgentDown(d)) => Some((d.agent, d.reason, d.session)),
+                _ => None,
+            })
+            .collect();
+        // #574: the down names the session it ends.
+        assert_eq!(
+            downs,
+            [(
+                "agent:h/s/a".to_string(),
+                Some("adopted as b".to_string()),
+                Some(session)
+            )]
+        );
+    }
+
+    /// #574: the down of an agent herdr no longer lists names the session the hub has it in.
+    #[tokio::test]
+    async fn the_down_of_an_unlisted_agent_names_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        let session = up_session(&host).unwrap();
+        *fake.list.lock().unwrap() = Vec::new();
+        host.inventory().await.unwrap();
+        let downs: Vec<_> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::AgentDown(d)) => Some((d.reason, d.session)),
                 _ => None,
             })
             .collect();
         assert_eq!(
             downs,
-            [("agent:h/s/a".to_string(), Some("adopted as b".to_string()))]
+            [(Some("gone from herdr".to_string()), Some(session))]
         );
     }
 

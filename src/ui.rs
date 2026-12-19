@@ -212,7 +212,7 @@ pub fn ps_in(
     roots: &[DetachedRoot],
 ) -> String {
     let mut out = format!(
-        "{:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
+        "{:<44} {:<13} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
         "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
     );
     for (id, a) in &s.agents {
@@ -226,8 +226,12 @@ pub fn ps_in(
         let role = s.roles.get(id);
         let _ = writeln!(
             out,
-            "{id:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
-            state_name(a.state),
+            "{id:<44} {:<13} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
+            if a.state == crate::event::AgentState::Done && a.bg_job {
+                "done (bg job)".to_string()
+            } else {
+                state_name(a.state)
+            },
             s.episodes
                 .get(id)
                 .map(|st| st.cause.kind().name())
@@ -866,6 +870,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: Some("claude".into()),
@@ -963,6 +968,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             },
@@ -985,6 +991,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/impl-1".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1078,6 +1085,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 55,
             agent: "agent:h/s/a".into(),
@@ -1114,6 +1122,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1169,6 +1178,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -1337,6 +1347,7 @@ mod tests {
         s.agents.insert(
             id.into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

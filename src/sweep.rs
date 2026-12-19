@@ -923,7 +923,8 @@ async fn submodules_pushed_blocking(tree: &Path) -> Option<bool> {
 }
 
 /// How long one PR lookup may take: a hung `gh` must not hold the sweep job, and so every
-/// later sweep.
+/// later sweep. Not `worktree::GH_LIST_LIMIT` (60s): that one lists up to 1000 PRs, this one
+/// asks for a single commit's PRs, so the two limits stay apart (#925).
 const GH_LIMIT: Duration = Duration::from_secs(20);
 
 /// `PrHead` asked of GitHub (`AGENT_FLEET_GH` names `gh`): `gh api
@@ -1190,6 +1191,28 @@ pub fn asked_of(
         })
         .map(|(id, _)| id.clone())
         .collect()
+}
+
+/// The least gap between two asked sweeps of a host: a looping agent would otherwise keep one
+/// running all the time (#527).
+pub const ASK_FLOOR: Duration = Duration::from_secs(5 * 60);
+
+/// How much of `ASK_FLOOR` is left since the last ask that reaches `host` (`None`: every host),
+/// or `None` when the floor has passed.
+pub fn ask_floor_left(
+    s: &State,
+    host: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let floor = chrono::Duration::from_std(ASK_FLOOR).ok()?;
+    s.disk_sweeps
+        .values()
+        // An ask reaches `host` if either names the other's host or one of them is for all.
+        .filter(|a| host.is_none() || a.host.is_none() || a.host.as_deref() == host)
+        .map(|a| a.since + floor - now)
+        .filter(|left| *left > chrono::Duration::zero())
+        .max()
+        .and_then(|left| left.to_std().ok())
 }
 
 /// How long `agent-fleet sweep` waits for the hosts' answers: a sweep runs its GitHub lookups
@@ -1540,6 +1563,68 @@ async fn sweep_target_caches_with(
     }
 }
 
+/// The headless Chrome profile dir under the cache root, and the leftovers in it (#512).
+const CHROME_HEADLESS: &str = "google-chrome-headless";
+const CHROME_SCOPED_PREFIX: &str = "scoped_dir";
+/// A leftover's newest entry must be this old before it goes.
+const CHROME_SCOPED_IDLE: Duration = Duration::from_secs(3600);
+/// Most leftovers one sweep probes: each costs an open-file probe, and the rest wait for the next.
+const CHROME_SCOPED_PER_RUN: usize = 500;
+
+/// Remove the `scoped_dir*` profiles headless Chrome leaves in `<cache>/google-chrome-headless`:
+/// only a direct real directory, only when nothing in it was touched for an hour (an unreadable
+/// entry leaves its age unproven: it stays), and only when nothing has it open. Not gated on
+/// free disk: they pile up by the thousand (8 299 dirs, 4.2 GB) long before the disk is short.
+pub async fn sweep_chrome_scoped(cache: &Path, probe: Prober, rep: &mut Report) {
+    let root = cache.join(CHROME_HEADLESS);
+    // A root that is no real directory (absent, or a symlink) has nothing of ours in it.
+    if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(CHROME_SCOPED_PREFIX)
+        })
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    let (mut n, mut freed) = (0usize, 0u64);
+    for d in dirs.into_iter().take(CHROME_SCOPED_PER_RUN) {
+        let fresh = SystemTime::now() - CHROME_SCOPED_IDLE;
+        let walk = d.clone();
+        let newest = tokio::task::spawn_blocking(move || newest_under(&walk, fresh))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if newest.is_none_or(|t| t > fresh) {
+            continue;
+        }
+        if let Ok(Some(f)) = crate::cache::remove_unused_with(&d, probe).await {
+            n += 1;
+            freed += f.bytes;
+        }
+    }
+    if n > 0 {
+        eprintln!(
+            "agent-fleet host: removed {n} {CHROME_SCOPED_PREFIX}* in {}",
+            root.display()
+        );
+        rep.freed += freed;
+        rep.removed.push(format!(
+            "{n} {CHROME_SCOPED_PREFIX}* in {} ({:.1} GB)",
+            root.display(),
+            freed as f64 / 1e9
+        ));
+    }
+}
+
 /// How deep under Claude's scratch root a cargo target is looked for: `s/<id>/scratchpad/<dir>/
 /// target` is five down.
 const SCRATCH_DEPTH: usize = 6;
@@ -1660,6 +1745,196 @@ async fn sweep_scratch_targets_with(
                 "age unproven".into(),
             )),
         }
+    }
+}
+
+/// The full git clones (a real `.git` directory, not a linked worktree's file) under `dir`
+/// (private, `level` down from the scratch root): from `SCRATCH_MIN_DEPTH` to `SCRATCH_DEPTH`,
+/// same private-dir walk as `cargo_targets`. A clone is not descended into.
+fn scratch_clones(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
+    if level >= SCRATCH_MIN_DEPTH
+        && std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir())
+    {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if level >= SCRATCH_DEPTH {
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.metadata().is_ok_and(|m| private_dir(&m)) {
+            scratch_clones(&e.path(), level + 1, out);
+        }
+    }
+}
+
+/// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
+/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
+/// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
+async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
+    let gitdir = dir.join(".git");
+    if [
+        "rebase-merge",
+        "rebase-apply",
+        "BISECT_LOG",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+    ]
+    .iter()
+    .any(|f| gitdir.join(f).exists())
+    {
+        return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
+    }
+    if dir.join(".gitmodules").exists() {
+        return Err("has submodules".into());
+    }
+    // Ignored files can be the only copy of a `.env` or review notes: only regenerable build
+    // output may be among them.
+    let status = [
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignored=matching",
+    ];
+    for l in git(dir, &status).await?.lines() {
+        let regenerable = l
+            .strip_prefix("!! ")
+            .is_some_and(|p| ["target/", "node_modules/", ".venv/"].contains(&p));
+        if !regenerable {
+            let why = if l.starts_with("!! ") {
+                "has ignored files"
+            } else {
+                "dirty"
+            };
+            return Err(why.into());
+        }
+    }
+    if !git(dir, &["stash", "list"]).await?.trim().is_empty() {
+        return Err("has a stash".into());
+    }
+    let wt = git(dir, &["worktree", "list", "--porcelain"]).await?;
+    if wt.lines().filter(|l| l.starts_with("worktree ")).count() > 1 {
+        return Err("has linked worktrees".into());
+    }
+    let head = git(dir, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    let extra = git(dir, &["rev-list", "--count", "--all", "--not", "--remotes"]).await?;
+    if extra.trim() != "0" {
+        // Commits on no remote are fine only as the head of a merged or closed PR.
+        let refs = git(dir, &["for-each-ref", "--format=%(refname) %(objectname)"]).await?;
+        let tips: BTreeSet<&str> = refs
+            .lines()
+            .filter(|l| !l.starts_with("refs/remotes/"))
+            .filter_map(|l| l.rsplit(' ').next())
+            .chain([head.as_str()])
+            .collect();
+        for tip in tips {
+            if git(dir, &["branch", "-r", "--contains", tip])
+                .await?
+                .trim()
+                .is_empty()
+            {
+                match pr_head(dir, tip).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err("unpushed".into()),
+                    Err(e) => return Err(format!("unpushed; PR lookup failed: {e}")),
+                }
+            }
+        }
+    }
+    Ok(head)
+}
+
+/// The clones among `clones` that another of them borrows objects from (`objects/info/alternates`):
+/// deleting one would corrupt the borrower.
+fn lent(clones: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    for c in clones {
+        let objects = c.join(".git/objects");
+        let Ok(t) = std::fs::read_to_string(objects.join("info/alternates")) else {
+            continue;
+        };
+        for l in t.lines().filter(|l| !l.starts_with('#')) {
+            if let Ok(a) = std::fs::canonicalize(objects.join(l.trim())) {
+                out.extend(
+                    clones
+                        .iter()
+                        .filter(|o| a.starts_with(o.join(".git")))
+                        .cloned(),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The newest mtime of a clone's root and its `.git`'s HEAD, index and reflog.
+fn clone_touch(dir: &Path) -> Option<SystemTime> {
+    let g = dir.join(".git");
+    [
+        dir.to_path_buf(),
+        g.clone(),
+        g.join("HEAD"),
+        g.join("index"),
+        g.join("logs/HEAD"),
+    ]
+    .iter()
+    .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+    .max()
+}
+
+/// #511: the full clones reviewers leave in their Claude scratchpads (under `root`). Neither
+/// the orphan sweep (linked worktrees only) nor `sweep_scratch_targets` takes them. One goes
+/// when it was untouched for `TREE_IDLE`, nothing has it open and `judge_clone` proves nothing
+/// in it exists nowhere else. Not gated on free disk: each is gigabytes, and idle for hours.
+pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, rep: &mut Report) {
+    // Like the targets: only a root this user made and no one else may write in is walked.
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| private_dir(&m)) {
+        return;
+    }
+    let walk = root.to_path_buf();
+    let mut clones = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        scratch_clones(&walk, 0, &mut out);
+        out
+    })
+    .await
+    .unwrap_or_default();
+    clones.sort();
+    let lent = lent(&clones);
+    for c in clones {
+        let path = c.display().to_string();
+        if lent.contains(&c) {
+            rep.kept
+                .push((path, 0, "another clone borrows its objects".into()));
+            continue;
+        }
+        let Some(touched) = clone_touch(&c) else {
+            rep.kept.push((path, 0, "unproven: no mtime".into()));
+            continue;
+        };
+        if touched.elapsed().unwrap_or_default() < TREE_IDLE {
+            continue;
+        }
+        let verdict = match probe(&c).await {
+            Err(e) => Err(format!("unproven: {e}")),
+            Ok(p) if !p.holders.is_empty() => Err("in use".into()),
+            Ok(_) => judge_clone(&c, pr_head).await,
+        };
+        let vetted = match verdict {
+            Ok(v) => v,
+            Err(why) => {
+                rep.kept.push((path, 0, why));
+                continue;
+            }
+        };
+        // The PR lookups take time: the whole proof is read again right before the move.
+        if judge_clone(&c, pr_head).await.as_deref() != Ok(vetted.as_str()) {
+            rep.kept.push((path, 0, "changed since the proof".into()));
+            continue;
+        }
+        reap_target(&c, probe, None, rep).await;
     }
 }
 
@@ -1804,6 +2079,11 @@ async fn run_repo_clean_with(
 }
 
 async fn uv_prune(rep: &mut Report) {
+    // A test's sweep never prunes the real uv cache: it can wait on a lock another agent
+    // holds, and the sweep job never finishes (#599).
+    if cfg!(test) {
+        return;
+    }
     let mut c = tokio::process::Command::new("uv");
     c.args(["cache", "prune"]);
     match crate::kill::limited(c, UV_LIMIT).await {
@@ -2543,6 +2823,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/x-1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2596,6 +2877,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/x-1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2653,6 +2935,7 @@ mod tests {
             s.agents.insert(
                 a.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -2743,6 +3026,31 @@ mod tests {
             None,
             "a restart is not a daily sweep"
         );
+    }
+
+    #[test]
+    fn asked_sweeps_keep_a_floor_between_them() {
+        let now = chrono::Utc::now();
+        let ask = |host: Option<&str>, ago: i64| crate::state::DiskSweep {
+            by: "agent:h/s/a".into(),
+            since: now - chrono::Duration::seconds(ago),
+            host: host.map(Into::into),
+            results: BTreeMap::new(),
+        };
+        let mut s = State::default();
+        assert_eq!(ask_floor_left(&s, None, now), None);
+        s.disk_sweeps.insert("a".into(), ask(Some("h1"), 60));
+        assert_eq!(
+            ask_floor_left(&s, Some("h1"), now),
+            Some(Duration::from_secs(240))
+        );
+        assert_eq!(ask_floor_left(&s, Some("h2"), now), None, "another host");
+        assert!(
+            ask_floor_left(&s, None, now).is_some(),
+            "all hosts includes h1"
+        );
+        s.disk_sweeps.insert("a".into(), ask(None, 400));
+        assert_eq!(ask_floor_left(&s, Some("h1"), now), None, "floor passed");
     }
 
     #[test]
@@ -4026,6 +4334,7 @@ mod tests {
         up.agents.insert(
             a.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -4273,6 +4582,34 @@ mod tests {
         sweep_target_caches(&cache, &c, idle_probe(), &mut rep).await;
         assert!(rep.empty() && busy.exists());
     }
+    #[tokio::test]
+    async fn chrome_scoped_leftovers_go_only_when_old_unopened_and_named_so() {
+        let root = tmp("chromescoped");
+        let hl = root.join("cache").join(CHROME_HEADLESS);
+        let mk = |n: &str, aged: bool| {
+            let d = hl.join(n);
+            std::fs::create_dir_all(d.join("p")).unwrap();
+            std::fs::write(d.join("p/f"), vec![0u8; 10]).unwrap();
+            if aged {
+                for x in [d.join("p/f"), d.join("p"), d.clone()] {
+                    ancient(&x);
+                }
+            }
+            d
+        };
+        let stale = mk("scoped_dir1_a", true);
+        let fresh = mk("scoped_dir2_b", false);
+        let other = mk("Default", true);
+        let cache = root.join("cache");
+        let mut rep = Report::default();
+        sweep_chrome_scoped(&cache, busy_probe(), &mut rep).await;
+        assert!(stale.exists() && rep.empty(), "{rep:?}");
+        sweep_chrome_scoped(&cache, idle_probe(), &mut rep).await;
+        assert!(!stale.exists(), "{rep:?}");
+        assert!(fresh.exists() && other.exists());
+        assert_eq!(rep.freed, 10);
+    }
+
     #[test]
     fn the_last_report_is_kept_beside_the_schedule_and_an_old_file_still_loads() {
         let d = tmp("t28note");
@@ -4451,6 +4788,136 @@ mod tests {
             cache.join(".c-target").exists(),
             "a dot-name is never taken"
         );
+    }
+
+    /// #511: a full clone in a scratchpad goes only when idle and every commit, change and ref
+    /// in it is safe elsewhere.
+    #[tokio::test]
+    async fn the_scratch_sweep_takes_idle_clean_clones_with_nothing_unpushed() {
+        let root = tmp("t511");
+        let mk = |n: &str| {
+            let d = root.join(format!("s/1/scratchpad/{n}"));
+            std::fs::create_dir_all(&d).unwrap();
+            sh(&d, &["init", "-q", "-b", "main"]);
+            sh(&d, &["commit", "-q", "--allow-empty", "-m", "c"]);
+            sh(&d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            d
+        };
+        let age = |d: &Path| {
+            for f in ["", ".git", ".git/HEAD", ".git/index", ".git/logs/HEAD"] {
+                let f = d.join(f);
+                if f.exists() {
+                    ancient(&f);
+                }
+            }
+        };
+        let good = mk("good");
+        let fresh = mk("fresh");
+        let dirty = mk("dirty");
+        std::fs::write(dirty.join("f"), "x").unwrap();
+        let stash = mk("stash");
+        std::fs::write(stash.join("f"), "x").unwrap();
+        sh(&stash, &["add", "f"]);
+        sh(&stash, &["stash", "-q"]);
+        let unpushed = mk("unpushed");
+        sh(&unpushed, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        let merged = mk("merged");
+        sh(&merged, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        let linked = mk("linked");
+        sh(
+            &linked,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &root.join("wt").to_string_lossy(),
+            ],
+        );
+        let busy = mk("busy");
+        let ignored = mk("ignored");
+        std::fs::write(ignored.join(".gitignore"), ".env\n").unwrap();
+        sh(&ignored, &["add", ".gitignore"]);
+        sh(&ignored, &["commit", "-q", "-m", "ig"]);
+        sh(
+            &ignored,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        std::fs::write(ignored.join(".env"), "secret").unwrap();
+        let notes = mk("notes");
+        sh(&notes, &["notes", "add", "-m", "n"]);
+        let merging = mk("merging");
+        std::fs::write(merging.join(".git/MERGE_HEAD"), "0".repeat(40)).unwrap();
+        // `built` has only build output ignored; `lender` is borrowed from by `borrower`.
+        let built = mk("built");
+        std::fs::write(built.join(".gitignore"), "target/\n").unwrap();
+        sh(&built, &["add", ".gitignore"]);
+        sh(&built, &["commit", "-q", "-m", "ig"]);
+        sh(&built, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::create_dir(built.join("target")).unwrap();
+        std::fs::write(built.join("target/o"), "x").unwrap();
+        let lender = mk("lender");
+        let borrower = mk("borrower");
+        std::fs::create_dir_all(borrower.join(".git/objects/info")).unwrap();
+        std::fs::write(
+            borrower.join(".git/objects/info/alternates"),
+            format!("{}\n", lender.join(".git/objects").display()),
+        )
+        .unwrap();
+        for d in [
+            &ignored, &notes, &merging, &built, &lender, &borrower, &good, &dirty, &stash,
+            &unpushed, &merged, &linked, &busy,
+        ] {
+            age(d);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut rep = Report::default();
+        sweep_scratch_clones(&root, busy_probe(), no_pr, &mut rep).await;
+        assert!(good.exists() && busy.exists(), "in use: {rep:?}");
+        sweep_scratch_clones(&root, idle_probe(), no_pr, &mut rep).await;
+        assert!(!good.exists() && !busy.exists(), "{rep:?}");
+        for d in [
+            &fresh, &dirty, &stash, &unpushed, &merged, &linked, &ignored, &notes, &merging,
+            &lender,
+        ] {
+            assert!(d.exists(), "{}", d.display());
+        }
+        assert!(!built.exists(), "only build output is ignored: {rep:?}");
+        // A closed PR's head proves the local commit.
+        sweep_scratch_clones(&root, idle_probe(), a_pr, &mut rep).await;
+        assert!(!merged.exists() && !unpushed.exists(), "{rep:?}");
+        assert!(dirty.exists() && stash.exists() && linked.exists() && fresh.exists());
+    }
+
+    /// #511 review: the PR lookup takes time; a stash made during it is caught by the second
+    /// proof.
+    #[tokio::test]
+    async fn a_stash_made_during_the_pr_lookup_keeps_the_clone() {
+        fn stashes_then_yes<'a>(dir: &'a Path, _: &'a str) -> Answer<'a> {
+            std::fs::write(dir.join("f"), "x").unwrap();
+            sh(dir, &["add", "f"]);
+            sh(dir, &["stash", "-q"]);
+            Box::pin(async { Ok(true) })
+        }
+        let root = tmp("t511race");
+        let d = root.join("s/1/scratchpad/c");
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q", "-b", "main"]);
+        sh(&d, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        sh(&d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        sh(&d, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        for f in ["", ".git", ".git/HEAD", ".git/index", ".git/logs/HEAD"] {
+            if d.join(f).exists() {
+                ancient(&d.join(f));
+            }
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut rep = Report::default();
+        sweep_scratch_clones(&root, idle_probe(), stashes_then_yes, &mut rep).await;
+        assert!(d.exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, "changed since the proof", "{rep:?}");
     }
 
     /// #484: under disk pressure, a cargo target an agent left in its Claude scratchpad goes once
@@ -4867,6 +5334,7 @@ mod tests {
                     (
                         pid,
                         crate::scan::Proc {
+                            start: None,
                             ppid,
                             cpu_ms: 0,
                             rss_kb: 0,
@@ -4955,6 +5423,7 @@ mod tests {
         s.agents.insert(
             a.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5120,6 +5589,7 @@ mod tests {
         let now = chrono::Utc::now();
         let born = now - chrono::Duration::hours(2);
         let proc = |pid: u32, started| crate::scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,

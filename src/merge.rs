@@ -35,6 +35,10 @@ pub struct Config {
     /// host runs a binary that knows the key: an older one refuses the whole table.
     #[serde(default)]
     pub up_to_date: bool,
+    /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
+    /// in place of the machine-wide keys. A repository's file refuses it.
+    #[serde(default)]
+    pub repos: BTreeMap<String, Config>,
 }
 
 /// The profiles' review routing in fleet.toml, parsed without validating the rest of the file:
@@ -43,14 +47,34 @@ pub struct Config {
 #[derive(Debug, Clone, Default)]
 struct ReviewConfig {
     profiles: BTreeMap<String, ReviewProfile>,
+    /// Other repositories' configs by slug, read for the worker's repository when it is not the
+    /// PR's: the profiles `review::want` resolves from there (#623).
+    others: BTreeMap<String, BTreeMap<String, ReviewProfile>>,
+    /// Other repositories whose fleet.toml could not be fetched or parsed, with why: the review
+    /// they owe is unknown, so the gate refuses it as misplaced instead of finding none due.
+    unreadable: BTreeMap<String, String>,
+}
+
+impl ReviewConfig {
+    /// The profiles of `slug`'s config, the PR repository's own or a fetched other one.
+    fn of(&self, pr_repo: &str, slug: &str) -> Option<&BTreeMap<String, ReviewProfile>> {
+        if slug.eq_ignore_ascii_case(pr_repo) {
+            Some(&self.profiles)
+        } else {
+            self.others
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(slug))
+                .map(|(_, p)| p)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ReviewProfile {
     #[serde(default)]
     kind: String,
-    #[serde(default)]
-    review: Option<String>,
+    #[serde(default, deserialize_with = "crate::fleet_config::one_or_many")]
+    review: Vec<String>,
     #[serde(default)]
     prefix: String,
     #[serde(default)]
@@ -65,11 +89,20 @@ fn review_config_of(src: &str) -> Result<ReviewConfig> {
     }
     Ok(ReviewConfig {
         profiles: toml::from_str::<File>(src)?.profiles,
+        ..Default::default()
     })
 }
 
 /// The `[merge]` table of a fleet.toml's text; the rest of the file is not this command's.
 pub fn config_of(src: &str) -> Result<Config> {
+    let c = file_merge(src)?;
+    if !c.repos.is_empty() {
+        bail!("[merge.repos] is read only from the machine fleet.toml");
+    }
+    Ok(c)
+}
+
+fn file_merge(src: &str) -> Result<Config> {
     #[derive(Deserialize)]
     struct File {
         #[serde(default)]
@@ -230,6 +263,8 @@ pub struct Ask<'a> {
     /// verdict written meanwhile (a CHANGES, a READY at another sha) must still refuse. `None`
     /// reuses `hub`; a read that fails refuses.
     pub hub_now: Option<&'a HubNow>,
+    /// The machine fleet.toml's `[merge]`: used only when `repo`'s base branch has no fleet.toml.
+    pub machine: &'a Config,
     /// This machine's checkout of `repo`, asked for when a gate is configured or a READY
     /// must be carried across merges of the base.
     pub checkout: &'a (dyn Fn() -> Result<PathBuf> + Sync),
@@ -331,12 +366,17 @@ async fn pr_view(a: &Ask<'_>) -> Result<Pr> {
     Ok(pr)
 }
 
-/// fleet.toml on the PR's base branch; `None` only when GitHub says it is not there.
+/// fleet.toml on `base` (the default branch when `base` is empty); `None` only when GitHub says
+/// it is not there.
 async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<String>> {
-    let path = format!(
-        "repos/{repo}/contents/.agent-fleet/fleet.toml?ref={}",
-        enc(base)
-    );
+    let path = if base.is_empty() {
+        format!("repos/{repo}/contents/.agent-fleet/fleet.toml")
+    } else {
+        format!(
+            "repos/{repo}/contents/.agent-fleet/fleet.toml?ref={}",
+            enc(base)
+        )
+    };
     match gh(
         gh_bin,
         &[
@@ -355,13 +395,47 @@ async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<Strin
     }
 }
 
-/// fleet.toml's `[merge]` on the PR's base branch; none when the file is not there.
-pub async fn config(gh_bin: &str, repo: &str, base: &str) -> Result<Config> {
+/// The `[merge]` of the machine's own fleet.toml in `dir` that `repo` merges by when it has no
+/// fleet.toml of its own on its base branch (#1051): its `[merge.repos."owner/repo"]` table
+/// (slug compared case-insensitively, #1062), else the machine-wide `[merge]` keys. Absent file
+/// or table: the default. A table is never merged into another.
+pub fn machine_config(dir: Option<&Path>, repo: &str) -> Result<Config> {
+    let Some(file) = dir.map(|d| d.join("fleet.toml")).filter(|f| f.exists()) else {
+        return Ok(Config::default());
+    };
+    let src = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+    machine_config_of(&src, repo).with_context(|| file.display().to_string())
+}
+
+fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
+    let mut c = file_merge(src)?;
+    let Some(k) = c
+        .repos
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(repo))
+        .cloned()
+    else {
+        c.repos.clear();
+        return Ok(c);
+    };
+    let own = c.repos.remove(&k).unwrap_or_default();
+    if !own.repos.is_empty() {
+        bail!("[merge.repos.{k:?}] cannot hold [merge.repos]");
+    }
+    if let Some(g) = &own.gate {
+        crate::spawn::check_ready(g).map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
+    }
+    Ok(own)
+}
+
+/// fleet.toml's `[merge]` on the PR's base branch; `machine`'s when the file is not there. A
+/// repository file wins wholesale, and neither file comes from the PR head.
+pub async fn config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> Result<Config> {
     match fleet_toml(gh_bin, repo, base).await? {
         Some(src) => {
             config_of(&src).with_context(|| format!("{repo}'s .agent-fleet/fleet.toml on {base}"))
         }
-        None => Ok(Config::default()),
+        None => Ok(machine.clone()),
     }
 }
 
@@ -372,9 +446,12 @@ struct BaseConfig {
     review: ReviewConfig,
 }
 
-async fn base_config(gh_bin: &str, repo: &str, base: &str) -> Result<BaseConfig> {
+async fn base_config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> Result<BaseConfig> {
     let Some(src) = fleet_toml(gh_bin, repo, base).await? else {
-        return Ok(BaseConfig::default());
+        return Ok(BaseConfig {
+            merge: machine.clone(),
+            ..BaseConfig::default()
+        });
     };
     let at = || format!("{repo}'s .agent-fleet/fleet.toml on {base}");
     Ok(BaseConfig {
@@ -384,7 +461,7 @@ async fn base_config(gh_bin: &str, repo: &str, base: &str) -> Result<BaseConfig>
 }
 
 /// The PR's base branch and its `[merge]`: where `agent-fleet merge` decides which host runs.
-pub async fn plan(gh_bin: &str, repo: &str, pr: u64) -> Result<Config> {
+pub async fn plan(gh_bin: &str, repo: &str, pr: u64, machine: &Config) -> Result<Config> {
     let n = pr.to_string();
     let out = gh(
         gh_bin,
@@ -396,7 +473,7 @@ pub async fn plan(gh_bin: &str, repo: &str, pr: u64) -> Result<Config> {
     let Some(base) = v["baseRefName"].as_str().filter(|b| !b.is_empty()) else {
         bail!("gh pr view {n} -R {repo}: no base branch in {out}");
     };
-    config(gh_bin, repo, base).await
+    config(gh_bin, repo, base, machine).await
 }
 
 /// The verdict check: the hub's kept `review.verdict` (a comment never proves one, #434). Ok
@@ -446,6 +523,9 @@ enum ReviewDue {
     },
     /// The reviewer is gone without posting one, with why.
     Gone { sha: String, why: String },
+    /// No reviewer can be placed: a pin or trust configuration mistake, not an unavailable
+    /// reviewer, so the review is not waived (#629).
+    Misplaced { sha: String, why: String },
     /// The reviewer wrote `review.posted` at this sha, with this findings count.
     Reviewed { sha: String, findings: u64 },
 }
@@ -474,15 +554,6 @@ fn reviewer_candidate(
     now: DateTime<Utc>,
     merge_host: &str,
 ) -> ReviewDue {
-    let reviewer = cfg.profiles.get(reviewer_profile);
-    let name = crate::review::reviewer_name(
-        state,
-        reviewer.map(|p| p.prefix.as_str()).unwrap_or_default(),
-        worker,
-        repo,
-        pr,
-        sha,
-    );
     let Some((worker_host, session)) = worker_place(worker) else {
         return ReviewDue::Gone {
             sha: sha.into(),
@@ -521,22 +592,10 @@ fn reviewer_candidate(
     // it connects one and its fleet.toml knows the reviewer profile, or in the worker's
     // repository fetching the PR there. Claude's trust question is about the checkout the
     // reviewer actually opens, so the gate mirrors that choice.
-    let pin = reviewer.and_then(|p| p.host.as_deref());
-    let pinned = pin.filter(|p| *p != worker_host);
-    let borrowed = if pinned.is_none()
-        && !worker_repo.eq_ignore_ascii_case(repo)
-        && merge_host == worker_host
-        && let Some(tree) = tree
-    {
-        crate::review::submodule_checkout(tree, worker_repo, repo, sha)
-    } else {
-        None
-    };
-    let running_host = pinned.unwrap_or(worker_host);
-    // Away from the worker this process cannot inspect its tree for a borrowed checkout, so it
-    // judges the fresh placement instead. That keeps a cross-repository merge bounded when no
-    // fresh reviewer can start; only the borrowed-placement detail is approximate (#617), as is
-    // the base-branch copy of the review profile's pin.
+    // `review::route` is the one resolver of the reviewer's checkout and profile; what the
+    // writer has loaded is what the PR's and the worker's fleet.toml, read here, define for the
+    // repositories its host reports connected. A repository whose file could not be read here
+    // counts as not loaded (#623).
     let connected = |host: &str, slug: &str| {
         state.hosts.get(host).and_then(|h| {
             h.repos
@@ -545,20 +604,56 @@ fn reviewer_candidate(
                 .map(String::as_str)
         })
     };
-    let writer_pr = connected(worker_host, repo);
-    let target_pr = connected(running_host, repo);
-    let target_worker = connected(running_host, worker_repo).is_some();
+    let loaded = |slug: &str| {
+        let p = cfg.of(repo, slug)?.get(reviewer_profile)?;
+        let at = connected(worker_host, slug)?;
+        Some((
+            at,
+            crate::review::RouteProfile {
+                kind: p.kind.clone(),
+                prefix: p.prefix.clone(),
+                host: p.host.clone(),
+                review_ready: false,
+            },
+        ))
+    };
+    // review::want borrows a proven initialized submodule checkout for a cross-repository PR
+    // (#617) when the review is not pinned away from the worker's host. Away from the worker
+    // this process cannot inspect its tree for one, so it judges the fresh placement instead;
+    // only the borrowed-placement detail is approximate.
+    let unpinned = loaded(worker_repo)
+        .and_then(|(_, p)| p.host)
+        .filter(|p| p != worker_host)
+        .is_none();
+    let borrowed = if unpinned
+        && !worker_repo.eq_ignore_ascii_case(repo)
+        && merge_host == worker_host
+        && let Some(tree) = tree
+    {
+        crate::review::submodule_checkout(tree, worker_repo, repo, sha)
+    } else {
+        None
+    };
+    let Some(route) = crate::review::route(
+        state,
+        (worker_host, worker_repo),
+        repo,
+        borrowed.is_some(),
+        loaded,
+    ) else {
+        return ReviewDue::Misplaced {
+            sha: sha.into(),
+            why: format!(
+                "no reviewer profile {reviewer_profile:?} is loaded for {worker_repo} on {worker_host}"
+            ),
+        };
+    };
+    let name = crate::review::reviewer_name(state, &route.profile.prefix, worker, repo, pr, sha);
+    let pin = route.profile.host.as_deref();
     let checkout_repo = if borrowed.is_some() {
         repo
-    } else if !worker_repo.eq_ignore_ascii_case(repo) && cfg.profiles.contains_key(reviewer_profile)
-    {
-        match (writer_pr, target_pr, target_worker) {
-            (Some(at), Some(_), _) => at,
-            (Some(at), None, false) => at,
-            _ => worker_repo,
-        }
     } else {
-        worker_repo
+        route.repo.as_str()
     };
     let borrowable_tree = if worker_repo.eq_ignore_ascii_case(repo) {
         tree.is_some()
@@ -567,7 +662,7 @@ fn reviewer_candidate(
     };
     match crate::review::reviewer_place(
         state,
-        (reviewer.map(|p| p.kind.as_str()).unwrap_or_default(), pin),
+        (route.profile.kind.as_str(), pin),
         worker_host,
         checkout_repo,
         borrowable_tree,
@@ -578,7 +673,7 @@ fn reviewer_candidate(
             since,
             spawned: false,
         },
-        Err(why) => ReviewDue::Gone {
+        Err(why) => ReviewDue::Misplaced {
             sha: sha.into(),
             why: format!("no reviewer host: {why}"),
         },
@@ -662,7 +757,14 @@ fn review_due(
             let profile = ready.profile.as_deref().or_else(|| {
                 crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
             })?;
-            let reviewer_profile = cfg.profiles.get(profile)?.review.as_ref()?;
+            let wr = worker_repo_of(state, repo, ready);
+            if let Some(why) = cfg.unreadable.get(&wr) {
+                return Some(ReviewDue::Misplaced {
+                    sha: ready.sha.clone(),
+                    why: format!("{wr}'s .agent-fleet/fleet.toml cannot be read: {why}"),
+                });
+            }
+            let reviewer_profile = cfg.of(repo, &wr)?.get(profile)?.review.first()?;
             Some(reviewer_candidate(
                 state,
                 repo,
@@ -670,7 +772,7 @@ fn review_due(
                 &ready.sha,
                 &ready.worker,
                 ready.at,
-                ready.repo.as_deref(),
+                Some(&wr),
                 reviewer_profile,
                 cfg,
                 now,
@@ -678,6 +780,19 @@ fn review_due(
             ))
         }
     }
+}
+
+/// The repository the READY's worker was spawned in: its spawn record's, else the READY's own,
+/// else the PR's.
+fn worker_repo_of(
+    state: &crate::state::State,
+    repo: &str,
+    ready: &crate::pr_lifecycle::Ready,
+) -> String {
+    crate::spawn::find_spawn(state, &ready.worker)
+        .map(|sp| sp.request.repo.clone())
+        .or_else(|| ready.repo.clone())
+        .unwrap_or_else(|| repo.to_string())
 }
 
 /// `7m`, `1h2m` or `45s`: how long a review has run, compact enough for a refusal line.
@@ -744,6 +859,11 @@ async fn review_gate(
             ));
             Ok(())
         }
+        Some(ReviewDue::Misplaced { sha, why }) => bail!(
+            "#{p}: review at {} cannot be placed: {why}; fix the configuration, or use --skip-review <reason>",
+            sha8(&sha),
+            p = a.pr
+        ),
         Some(ReviewDue::Waiting {
             agent,
             sha,
@@ -1176,11 +1296,13 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
 
 /// The gate process itself, in its own process group. The caller owns any worktree cleanup,
 /// so an error here cannot skip it.
+#[allow(clippy::too_many_arguments)] // one process spawn: each is a distinct argument or env
 async fn gate_output(
     script: &Path,
     cwd: &Path,
     gate: &str,
     head: &str,
+    base_sha: &str,
     merge_pr: &str,
     allow_pin_rewind: Option<&str>,
     pr: u64,
@@ -1189,6 +1311,7 @@ async fn gate_output(
     cmd.arg(head)
         .current_dir(cwd)
         .env("AGENT_FLEET_MERGE_PR", merge_pr)
+        .env("AGENT_FLEET_MERGE_BASE", base_sha)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1269,16 +1392,28 @@ async fn run_gate(
         gate_root.display()
     ));
     let merge_pr = format!("{}#{}", a.repo, a.pr);
-    let out = gate_output(
-        &script,
-        &gate_root,
-        gate,
-        head,
-        &merge_pr,
-        a.allow_pin_rewind,
-        a.pr,
+    // The fetched base tip, not the tree's HEAD: a checkout on the base branch may lag it.
+    let out = match git(
+        &checkout,
+        &["rev-parse", &format!("refs/remotes/origin/{base}")],
     )
-    .await;
+    .await
+    {
+        Ok(base_sha) => {
+            gate_output(
+                &script,
+                &gate_root,
+                gate,
+                head,
+                &base_sha,
+                &merge_pr,
+                a.allow_pin_rewind,
+                a.pr,
+            )
+            .await
+        }
+        Err(e) => Err(anyhow!("git rev-parse origin/{base}: {e}")),
+    };
     let cleanup = tree.cleanup(&checkout).await;
     let out = match (out, cleanup) {
         (Err(gate), Err(c)) => bail!("{gate:#}; base worktree cleanup: {c}"),
@@ -1305,7 +1440,10 @@ async fn run_gate(
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// The required checks, waited on while they run.
-async fn required_checks(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+///
+/// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
+/// checks merges on the gate alone; without a gate, none refuses.
+async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let n = a.pr.to_string();
     let args = [
         "pr",
@@ -1321,16 +1459,27 @@ async fn required_checks(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<(
     // the jobs re-run: a poll still showing one of those jobs is the old attempt, not news.
     let mut rerun = Rerun::default();
     for _ in 0..27 {
-        let out = gh(a.gh, &args, &[1, 8]).await.map_err(|e| {
-            anyhow!(
-                "#{}: no [merge] gate and its required checks are unreadable ({e:#}); nothing proves the head",
+        let out = match gh(a.gh, &args, &[1, 8]).await {
+            Ok(out) => out,
+            // A repository with no checks at all: gh exits 1, empty stdout, and says so on stderr.
+            Err(e)
+                if {
+                    let e = format!("{e:#}");
+                    e.contains("no checks reported") || e.contains("no required checks reported")
+                } =>
+            {
+                "[]".to_string()
+            }
+            Err(e) => bail!(
+                "#{}: the required checks are unreadable ({e:#}); nothing proves the head",
                 a.pr
-            )
-        })?;
+            ),
+        };
         let v: Value = serde_json::from_str(&out).context("gh pr checks: bad JSON")?;
         match checks(&v) {
             Ok(None) => return Ok(()),
             Ok(Some(_)) => {}
+            Err(f) if f.is_empty() && gated => return Ok(()),
             Err(f) if f.is_empty() => bail!(
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
                 a.pr
@@ -1559,7 +1708,33 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     }
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
     let head = pr.head;
-    let cfg = base_config(a.gh, a.repo, &pr.base).await?;
+    let mut cfg = base_config(a.gh, a.repo, &pr.base, a.machine).await?;
+    // The worker's repository defines the worker and reviewer profiles `review::want` reads;
+    // one that cannot be read counts as not loaded, so the gate refuses it as misplaced.
+    if let Some(open) = a.hub.and_then(|s| s.open_pr(a.repo, a.pr))
+        && let Some(ready) = &open.ready
+        && let Some(wr) = a.hub.map(|s| worker_repo_of(s, a.repo, ready))
+        && !wr.eq_ignore_ascii_case(a.repo)
+    {
+        match fleet_toml(a.gh, &wr, "").await {
+            Ok(Some(src)) => match review_config_of(&src) {
+                Ok(other) => {
+                    cfg.review.others.insert(wr, other.profiles);
+                }
+                Err(e) => {
+                    cfg.review.unreadable.insert(wr, format!("{e:#}"));
+                }
+            },
+            // No file: the worker's repository has no routing of its own, as before.
+            Ok(None) => {
+                let own = cfg.review.profiles.clone();
+                cfg.review.others.insert(wr, own);
+            }
+            Err(e) => {
+                cfg.review.unreadable.insert(wr, format!("{e:#}"));
+            }
+        }
+    }
     let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
@@ -1574,10 +1749,11 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     if mergeable == "CONFLICTING" {
         bail!("#{n} CONFLICTS with {}", pr.base);
     }
-    match &cfg.merge.gate {
-        Some(g) => run_gate(a, g, &pr.base, &head, say).await?,
-        None => required_checks(a, say).await?,
+    // The gate adds to the head's required checks and does not replace them (#1051).
+    if let Some(g) = &cfg.merge.gate {
+        run_gate(a, g, &pr.base, &head, say).await?;
     }
+    required_checks(a, cfg.merge.gate.is_some(), say).await?;
     // The head's CI proved the head, not its merge with the base as it is now: two PRs green on
     // their own can break each other (#595). So the base must not have moved past the head.
     // The base can still move between this read and `gh pr merge`; the check narrows the window.
@@ -1772,6 +1948,33 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `review_due` as the writer would see it: the worker's repository is connected on the
+    /// worker's host and defines the same profiles as the PR's, unless a test sets it itself.
+    fn due_t(
+        state: &crate::state::State,
+        repo: &str,
+        pr: u64,
+        cfg: &ReviewConfig,
+        now: DateTime<Utc>,
+        merge_host: &str,
+    ) -> Option<ReviewDue> {
+        let mut state = state.clone();
+        let mut cfg = cfg.clone();
+        if let Some(ready) = state.open_pr(repo, pr).and_then(|o| o.ready.clone()) {
+            let wr = worker_repo_of(&state, repo, &ready);
+            if !wr.eq_ignore_ascii_case(repo) && cfg.of(repo, &wr).is_none() {
+                cfg.others.insert(wr.clone(), cfg.profiles.clone());
+            }
+            if let Some((wh, _)) = worker_place(&ready.worker)
+                && let Some(h) = state.hosts.get_mut(wh)
+                && !h.repos.iter().any(|r| r.eq_ignore_ascii_case(&wr))
+            {
+                h.repos.push(wr);
+            }
+        }
+        review_due(&state, repo, pr, &cfg, now, merge_host)
+    }
     use serde_json::json;
 
     pub(super) const H: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1779,6 +1982,7 @@ mod tests {
     /// A fake `gh` answering from files in its own directory, logging every call to `calls`.
     struct Fake {
         dir: tempfile::TempDir,
+        machine: Config,
     }
 
     impl Fake {
@@ -1798,6 +2002,9 @@ case "$*" in
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml?ref="*)
     [ -f $d/config_err ] && {{ cat $d/config_err >&2; exit 1; }}
     [ -f $d/fleet.toml ] && cat $d/fleet.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
+  "api -H Accept: application/vnd.github.raw+json repos/o/super/contents/.agent-fleet/fleet.toml")
+    [ -f $d/super_err ] && {{ cat $d/super_err >&2; exit 1; }}
+    [ -f $d/super.toml ] && cat $d/super.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
   "api --paginate repos/o/r/issues/7/comments"*) cat $d/comment ;;
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
   "api repos/o/r/contents/sub?ref="*) cat $d/sub ;;
@@ -1808,6 +2015,7 @@ case "$*" in
       n=$(($(cat $d/polls 2>/dev/null || echo 0) + 1)); echo $n > $d/polls
       [ $n -ge 2 ] && mv $d/checks2 $d/checks
     fi
+    [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
   "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
@@ -1819,7 +2027,10 @@ esac
             );
             let gh = dir.path().join("gh");
             crate::write_script(&gh, &script);
-            let f = Self { dir };
+            let f = Self {
+                dir,
+                machine: Config::default(),
+            };
             f.put("head", H);
             f.comment(&format!("ok\nVERDICT: READY {H}"), "OWNER");
             f.put("checks", r#"[{"name":"build","bucket":"pass"}]"#);
@@ -1886,6 +2097,7 @@ esac
                 skip_review,
                 hub,
                 hub_now,
+                machine: &self.machine,
                 checkout: &co,
                 tick: Duration::ZERO,
             };
@@ -2046,6 +2258,7 @@ esac
         state.agents.insert(
             worker.into(),
             crate::state::Agent {
+                bg_job: false,
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -2122,7 +2335,7 @@ esac
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "the newer READY's review must gate even though the verdict names the old sha"
@@ -2638,6 +2851,13 @@ esac
                 sp.request.repo = "o/super".into();
             }
         }
+        state
+            .hosts
+            .get_mut("h")
+            .unwrap()
+            .repos
+            .push("o/super".into());
+        f.put("super.toml", "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n");
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(
@@ -2645,6 +2865,48 @@ esac
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #623: the worker repository's fleet.toml decides the review that is due. One that cannot
+    /// be fetched or parsed refuses the merge as misplaced instead of finding no review due; none
+    /// at all leaves the PR repository's profiles, as before.
+    #[tokio::test]
+    async fn a_worker_repository_whose_fleet_toml_is_unreadable_refuses_and_a_missing_one_falls_back()
+     {
+        const PR_CFG: &str = "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n";
+        for (file, name, due) in [
+            ("super.toml", "not [ valid toml", false),
+            ("super_err", "gh: HTTP 500", false),
+            ("", "", true),
+        ] {
+            let (f, mut state) = worker_ready_state(PR_CFG);
+            for sp in state.spawns.values_mut() {
+                if sp.request.name == "dv-7" {
+                    sp.request.repo = "o/super".into();
+                }
+            }
+            state
+                .hosts
+                .get_mut("h")
+                .unwrap()
+                .repos
+                .push("o/super".into());
+            if !file.is_empty() {
+                f.put(file, name);
+            }
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            let e = format!("{:#}", r.unwrap_err());
+            if due {
+                assert!(e.contains("is due from agent:h/s/s-rv7-01234567"), "{e}");
+            } else {
+                assert!(e.contains("cannot be placed"), "{file}: {e}");
+                assert!(
+                    e.contains("o/super's .agent-fleet/fleet.toml cannot be read"),
+                    "{e}"
+                );
+            }
+            assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        }
     }
 
     /// #617: the merge gate judges the same borrowed tree as the reviewer spawn: when the PR's
@@ -2660,7 +2922,7 @@ esac
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "the submodule checkout holds the PR commit, so the host can spawn the reviewer"
@@ -2668,8 +2930,8 @@ esac
         state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/sub".into()]);
         assert!(
             matches!(
-                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
-                Some(ReviewDue::Gone { .. })
+                due_t(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Misplaced { .. })
             ),
             "the checkout opened is the submodule's, so its trust decides here too"
         );
@@ -2691,7 +2953,7 @@ esac
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "a fresh tree can start while its checkout repository is trusted"
@@ -2699,8 +2961,8 @@ esac
         state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/super".into()]);
         assert!(
             matches!(
-                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
-                Some(ReviewDue::Gone { .. })
+                due_t(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Misplaced { .. })
             ),
             "the fresh tree would be of untrusted o/super here, so no reviewer can start"
         );
@@ -2724,7 +2986,7 @@ esac
             "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\nhost = \"h2\"\n",
         )
         .unwrap();
-        match review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h") {
+        match due_t(&state, "o/sub", 7, &cfg, Utc::now(), "h") {
             Some(ReviewDue::Waiting { agent, spawned, .. }) => {
                 assert_eq!(agent, format!("agent:h2/s/s-rv7-{}", &sha[..8]));
                 assert!(!spawned);
@@ -2752,7 +3014,7 @@ esac
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
+                due_t(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "a fresh tree can start while it is trusted"
@@ -2760,8 +3022,8 @@ esac
         state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/super".into()]);
         assert!(
             matches!(
-                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
-                Some(ReviewDue::Gone { .. })
+                due_t(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
+                Some(ReviewDue::Misplaced { .. })
             ),
             "the fresh tree would be of untrusted o/super here, so no reviewer can start"
         );
@@ -2791,7 +3053,7 @@ host = \"h2\"
 ",
         )
         .unwrap();
-        match review_due(&state, "o/r", 7, &cfg, Utc::now(), "h") {
+        match due_t(&state, "o/r", 7, &cfg, Utc::now(), "h") {
             Some(ReviewDue::Waiting { agent, spawned, .. }) => {
                 assert_eq!(agent, "agent:h2/s/s-rv7-01234567");
                 assert!(!spawned);
@@ -2834,11 +3096,54 @@ host = \"h2\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "h2 can open o/super and fetch o/r there"
         );
+    }
+
+    /// #623: the reviewer `merge` names comes from the same `review::route` as the spawn: the PR
+    /// repository's profile when the writer has it connected, else the worker's repository's,
+    /// even when the two define the profile differently.
+    #[test]
+    fn the_predicted_reviewer_profile_follows_the_checkout_review_want_spawns_in() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        let profiles = |prefix: &str| {
+            format!(
+                "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"{prefix}\"\n"
+            )
+        };
+        let mut cfg = review_config_of(&profiles("p-")).unwrap();
+        cfg.others.insert(
+            "o/super".into(),
+            review_config_of(&profiles("w-")).unwrap().profiles,
+        );
+        for (repos, want) in [
+            (vec!["o/super"], "w-rv7-"),
+            (vec!["o/super", "o/r"], "p-rv7-"),
+        ] {
+            state.hosts.insert(
+                "h".into(),
+                serde_json::from_value(json!({
+                    "disk_free": 1, "disk_total": 1, "agents": 0, "repos": repos,
+                    "ts": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+            let Some(ReviewDue::Waiting { agent, .. }) =
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h")
+            else {
+                panic!("a reviewer is due");
+            };
+            assert!(agent.starts_with(&format!("agent:h/s/{want}")), "{agent}");
+        }
     }
 
     /// The PR repository is a choice only when the writer can read its fleet.toml and the
@@ -2878,18 +3183,17 @@ host = \"h2\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "o/super is trusted on h2 even though o/r is not"
         );
     }
 
-    /// GitHub slugs compare case-insensitively, but a host finds its checkout by the spelling
-    /// the writer puts in the request. The gate must predict with that same spelling, or it
-    /// waits forever for a spawn the writer refuses as unconnected on the pin.
+    /// GitHub slugs compare case-insensitively, and the spawn is written in the executing
+    /// host's own spelling (#629), so a pin that spells the repository differently still places.
     #[test]
-    fn a_cross_repository_checkout_keeps_the_writer_s_spelling() {
+    fn a_cross_repository_checkout_takes_the_executing_hosts_spelling() {
         let mut state = worker_ready(H);
         for sp in state.spawns.values_mut() {
             if sp.request.name == "dv-7" {
@@ -2918,12 +3222,13 @@ host = \"h2\"
 ",
         )
         .unwrap();
-        match review_due(&state, "o/r", 7, &cfg, Utc::now(), "h") {
-            Some(ReviewDue::Gone { why, .. }) => {
-                assert!(why.contains("h2 does not connect O/R"), "{why}")
-            }
-            got => panic!("{got:?}"),
-        }
+        assert!(
+            matches!(
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "h2 connects the repository, spelled its own way"
+        );
     }
 
     /// #616: the worker's host writes the reviewer spawn even when the reviewer will run on the
@@ -2961,7 +3266,7 @@ kind = \"devin\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { spawned: true, .. })
             ),
             "the written spawn is the evidence"
@@ -2993,7 +3298,7 @@ kind = \"devin\"
     /// #487: a claude reviewer no host can take never starts, so the gate says so at once
     /// instead of waiting the READY's hour on an agent that will not exist.
     #[tokio::test]
-    async fn a_fresh_ready_whose_claude_reviewer_has_no_host_merges_with_the_missing_note() {
+    async fn a_fresh_ready_whose_claude_reviewer_has_no_host_refuses_as_misplaced_not_waived() {
         let (f, mut state) = worker_ready_state(
             "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
         );
@@ -3005,14 +3310,12 @@ kind = \"devin\"
             .hosts
             .insert("h".into(), serde_json::from_value(host).unwrap());
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
-        assert!(r.is_ok(), "{r:?}");
+        let e = format!("{:#}", r.unwrap_err());
         assert!(
-            said.iter().any(|l| l.contains("review missing")
-                && l.contains("no reviewer host")
-                && l.contains("trust o/r on h")),
-            "{said:?}"
+            e.contains("cannot be placed") && e.contains("no reviewer host"),
+            "{e} {said:?}"
         );
-        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
     }
 
     /// #616: when a cross-repository PR's own repository is connected and knows the reviewer,
@@ -3046,7 +3349,7 @@ prefix = \"s-\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "o/r is trusted on h even though the worker's o/super is not"
@@ -3057,6 +3360,11 @@ prefix = \"s-\"
     fn a_due_review_falls_back_to_the_workers_repo_when_the_pr_repo_lacks_the_reviewer_profile() {
         let mut state = worker_ready(H);
         lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/worker".into());
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/worker".into();
+            }
+        }
         let host = serde_json::json!({
             "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
             "claude_untrusted": ["o/r"], "ts": chrono::Utc::now(),
@@ -3071,9 +3379,18 @@ review = \"sonnet\"
 ",
         )
         .unwrap();
+        let mut cfg = cfg;
+        cfg.others.insert(
+            "o/worker".into(),
+            review_config_of(
+                "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\n",
+            )
+            .unwrap()
+            .profiles,
+        );
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "review::want places the reviewer in the worker's repo here"
@@ -3101,7 +3418,7 @@ review = \"sonnet\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a reviewer host silent past its liveness window cannot still post the review"
@@ -3133,7 +3450,7 @@ review = \"sonnet\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a reviewer host with no liveness evidence at all cannot be waited on forever"
@@ -3162,7 +3479,7 @@ prefix = \"s-\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                due_t(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a dead worker host cannot ever write this reviewer"
@@ -3247,6 +3564,18 @@ prefix = \"s-\"
         f.put("checks", "");
         f.put("checks_rc", "1");
         refused(f, H, "unreadable").await;
+
+        // gh's real answer for a repository with no checks: exit 1, empty stdout, stderr only.
+        for said in [
+            "no checks reported on the 'main' branch",
+            "no required checks reported on the 'main' branch",
+        ] {
+            let f = Fake::new();
+            f.put("checks", "");
+            f.put("checks_rc", "1");
+            f.put("checks_err", said);
+            refused(f, H, "no [merge] gate and no required checks").await;
+        }
     }
 
     #[tokio::test]
@@ -3676,10 +4005,7 @@ prefix = \"s-\"
             said.iter().any(|l| l == &format!("gate {H} o/r#7")),
             "{said:?}"
         );
-        assert!(
-            !f.calls().contains("pr checks"),
-            "a gate replaces the checks"
-        );
+        assert!(f.calls().contains("pr checks"), "a gate adds to the checks");
 
         let f = gated(1);
         let (r, _) = f.run(H, None).await;
@@ -3811,6 +4137,117 @@ prefix = \"s-\"
             .arg("[ -z \"$GIT_DIR\" ] && [ -z \"$GIT_WORK_TREE\" ] && [ -z \"$GIT_INDEX_FILE\" ] && [ -z \"$GIT_COMMON_DIR\" ] && [ -z \"$GIT_CONFIG_COUNT\" ] && [ -z \"$GIT_CONFIG_KEY_7\" ] && [ -z \"$GIT_CONFIG_VALUE_7\" ]");
         scrub_git_env(&mut cmd);
         assert!(cmd.status().await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn the_machines_merge_table_gates_only_a_repository_with_no_fleet_toml() {
+        let sh = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let fx = |exit: u8, repo_file: Option<&str>| {
+            let mut f = Fake::new();
+            let d = f.dir.path().canonicalize().unwrap();
+            match repo_file {
+                Some(t) => f.put("fleet.toml", t),
+                None => std::fs::remove_file(d.join("fleet.toml")).unwrap(),
+            }
+            f.machine = config_of("[merge]\ngate = \"gate.sh\"\n").unwrap();
+            let co = d.join("checkout");
+            std::fs::create_dir(&co).unwrap();
+            crate::write_script(
+                &co.join("gate.sh"),
+                &format!("#!/bin/sh\necho \"gate $1\"\nexit {exit}\n"),
+            );
+            sh(&co, &["init", "-q", "-b", "main"]);
+            sh(&co, &["add", "gate.sh"]);
+            sh(&co, &["commit", "-qm", "gate"]);
+            sh(&co, &["remote", "add", "origin", co.to_str().unwrap()]);
+            f
+        };
+        // No repository file: the machine's gate runs, and a failing one refuses.
+        let (r, said) = fx(3, None).run(H, None).await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("MERGE GATE FAILED"));
+        assert!(said.iter().any(|l| l == &format!("gate {H}")), "{said:?}");
+        // A passing one merges.
+        let (r, _) = fx(0, None).run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        // The gate adds to the required checks: a red one refuses a passing gate...
+        let f = fx(0, None);
+        f.put("checks", r#"[{"name":"build","bucket":"fail"}]"#);
+        f.put("checks_rc", "1");
+        let (r, _) = f.run(H, None).await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("REQUIRED CHECK FAILED"));
+        // ...and a repository with none merges on the gate alone.
+        let f = fx(0, None);
+        f.put("checks", "[]");
+        f.put("checks_rc", "1");
+        let (r, _) = f.run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        // ...also when gh says so the way it really does: exit 1, empty stdout, words on stderr.
+        let f = fx(0, None);
+        f.put("checks", "");
+        f.put("checks_rc", "1");
+        f.put("checks_err", "no checks reported on the 'main' branch");
+        let (r, _) = f.run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        // A repository file without a gate wins: the machine's failing gate never runs.
+        let f = fx(3, Some("[merge]\nup_to_date = false\n"));
+        let (r, said) = f.run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(!said.iter().any(|l| l.starts_with("gate")), "{said:?}");
+    }
+
+    #[test]
+    fn machine_config_reads_only_the_merge_table_and_an_absent_file_is_the_default() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            machine_config(Some(d.path()), "o/r").unwrap(),
+            Config::default()
+        );
+        assert_eq!(machine_config(None, "o/r").unwrap(), Config::default());
+        std::fs::write(
+            d.path().join("fleet.toml"),
+            "brief = \"b.md\"\n[merge]\ngate = \"g.sh\"\nhost = \"box\"\n",
+        )
+        .unwrap();
+        let c = machine_config(Some(d.path()), "o/r").unwrap();
+        assert_eq!(c.gate.as_deref(), Some("g.sh"));
+        assert_eq!(c.host.as_deref(), Some("box"));
+    }
+
+    #[test]
+    fn the_example_fleet_toml_with_its_merge_repos_lines_uncommented_parses() {
+        let ex = include_str!("../docs/fleet.example.toml").replace(
+            "# [merge.repos.\"owner/repo\"]\n# gate",
+            "[merge.repos.\"owner/repo\"]\ngate",
+        );
+        let c = crate::fleet_config::FleetConfig::parse(&ex).unwrap();
+        assert!(c.merge.repos.contains_key("owner/repo"));
+    }
+
+    #[test]
+    fn a_listed_repository_gets_its_own_machine_table_an_unlisted_one_the_machine_wide_keys() {
+        let src = "[merge]\nhost = \"box\"\n[merge.repos.\"Own/Repo\"]\ngate = \"g.sh\"\n";
+        let listed = machine_config_of(src, "own/repo").unwrap();
+        assert_eq!(listed.gate.as_deref(), Some("g.sh"));
+        // The listed table replaces the machine-wide keys; it does not inherit them.
+        assert_eq!(listed.host, None);
+        let other = machine_config_of(src, "own/other").unwrap();
+        assert_eq!((other.gate, other.host.as_deref()), (None, Some("box")));
+        assert!(machine_config_of("[merge.repos.\"o/r\"]\nbogus = 1\n", "o/r").is_err());
+        assert!(machine_config_of("[merge]\nrepos = 3\n", "o/r").is_err());
+        assert!(
+            config_of(src).is_err(),
+            "a repository file refuses [merge.repos]"
+        );
     }
 
     #[tokio::test]

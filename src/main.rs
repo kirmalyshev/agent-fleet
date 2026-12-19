@@ -10,10 +10,13 @@ mod dev;
 mod doctor;
 mod event;
 mod fleet_config;
+mod flow;
 mod handoff;
 mod heavy;
+mod held;
 mod hog;
 mod host;
+mod hostseal;
 mod hub;
 mod idle;
 mod idle_state;
@@ -28,6 +31,7 @@ mod proof;
 mod prs;
 mod queued;
 mod quota;
+mod replay;
 mod retire;
 mod retire_state;
 mod review;
@@ -48,6 +52,7 @@ mod sweep;
 mod tell;
 mod tick;
 mod tmpdir;
+mod top;
 mod transcripts;
 mod tree;
 mod tui;
@@ -118,11 +123,12 @@ async fn main() -> Result<()> {
     {
         cli.instance = name;
     }
-    if let Cmd::Api {
-        cmd: ApiCmd::Schema,
-    } = cli.cmd
-    {
-        println!("{}", serde_json::to_string_pretty(&api_schema())?);
+    if let Cmd::Api { cmd } = &cli.cmd {
+        match cmd {
+            ApiCmd::Schema => println!("{}", serde_json::to_string_pretty(&api_schema())?),
+            ApiCmd::Fold { db, since_ms } => println!("{}", replay::fold(db, *since_ms)?),
+            ApiCmd::Replay { db, days, against } => replay::run_replay(db, *days, against)?,
+        }
         return Ok(());
     }
     if let Cmd::Hook { cmd } = &cli.cmd {
@@ -318,6 +324,8 @@ async fn main() -> Result<()> {
                     false
                 }
             };
+            // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
+            host::init_path().await;
             hub::serve(listen, &db, hub_file.as_deref(), tokens, open_asks).await?;
         }
         Cmd::MintToken { scope, out } => {
@@ -326,6 +334,23 @@ async fn main() -> Result<()> {
                 "wrote a {scope} token to {}; restart the hub to accept it",
                 out.display()
             );
+        }
+        Cmd::HostInstall { user, host_args } => {
+            let (Some(file), Some(hub)) = (&ctx.cli.token_file, &ctx.cli.hub) else {
+                bail!(
+                    "host-install needs --token-file (the host's minted host:<name> token) and \
+                     --hub (the hub's address)"
+                );
+            };
+            hostseal::install(user, file, hub, host_args)?;
+        }
+        Cmd::HostLaunch {
+            user,
+            sealed,
+            exe,
+            args,
+        } => {
+            hostseal::launch(user.as_deref(), sealed, exe, args)?;
         }
         Cmd::Host {
             herdr_socket,
@@ -336,6 +361,7 @@ async fn main() -> Result<()> {
             waiting_min,
             stuck_act,
         } => {
+            hostseal::adopt();
             let config_dir = spawn::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
                 Some(d) => setup::mux_kind(d)?,
@@ -491,6 +517,7 @@ async fn main() -> Result<()> {
             }
             print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
         }
+        Cmd::Top => print!("{}", top::run(&ctx.state().await?, &ctx.host_name())),
         Cmd::SelfUpdate => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.
@@ -561,11 +588,19 @@ async fn main() -> Result<()> {
             since,
             by,
             log,
+            flow,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *log {
+            if *flow {
+                let v = client.flow().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", flow::render(&serde_json::from_value(v)?));
+                }
+            } else if *log {
                 let v = client.stats(since.unwrap_or(24 * 3600)).await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -676,11 +711,29 @@ async fn main() -> Result<()> {
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance)
+                && let Ok(c) = setup::registered(&d)
+            {
+                f.extend(doctor::stale_fleet_toml_findings(&c));
+                for repo in c.keys() {
+                    if let Ok((rc, _)) = spawn::find_for(&ctx.cli.instance, repo) {
+                        f.extend(doctor::review_capacity(&state, repo, &rc, Utc::now()));
+                    }
+                }
+            }
             f.extend(doctor::target_findings(
                 &state,
                 &ctx.host_name(),
                 doctor::TARGET_MAX,
             ));
+            if let Some(tabs) = doctor::browser_tabs(doctor::BROWSER_PORT) {
+                f.extend(doctor::browser_findings(
+                    &tabs,
+                    &scan::Procs::read(),
+                    &ctx.host_name(),
+                    doctor::BROWSER_PORT,
+                ));
+            }
             if let Some(root) = cache::root() {
                 if *apply {
                     f.extend(doctor::cache_apply(&state, &ctx.host_name(), &root).await);
@@ -704,6 +757,11 @@ async fn main() -> Result<()> {
             doctor::self_check(&state, &ctx.host_name(), &mut f);
             if let Some(home) = std::env::var_os("HOME") {
                 f.extend(doctor::devin_hooks(
+                    &state,
+                    &ctx.host_name(),
+                    std::path::Path::new(&home),
+                ));
+                f.extend(doctor::devin_mail_hooks(
                     &state,
                     &ctx.host_name(),
                     std::path::Path::new(&home),
@@ -1007,6 +1065,7 @@ async fn main() -> Result<()> {
             ctx.write(e).await?;
         }
         Cmd::Unblock { .. } => return cli::tasks::unblock(&ctx).await,
+        Cmd::Wait { .. } => return cli::tasks::wait(&ctx).await,
         Cmd::Ask { .. } => return cli::tasks::ask(&ctx, now).await,
         Cmd::Role {
             agent,

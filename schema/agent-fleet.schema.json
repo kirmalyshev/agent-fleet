@@ -246,6 +246,13 @@
             "agent": {
               "type": "string"
             },
+            "bg_job": {
+              "description": "The agent's screen says its own background shell still runs, so a `done` is not a stop\n(#853). Absent from older writers; no writer sets it yet (wire rule, step 1).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "session": {
               "description": "The session (`agent.up` event id) this state belongs to; the fold refuses another\nsession's (#455). Absent from older writers.",
               "type": [
@@ -572,6 +579,14 @@
                 "null"
               ]
             },
+            "wake_at": {
+              "description": "When the hold ends, as an instant (#183). Readers only for now: no writer sets it until\nthe hub and every host read it, so an older binary never meets the field.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "what": {
               "type": "string"
             }
@@ -592,6 +607,25 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "BootStart": {
+          "additionalProperties": false,
+          "description": "A process attempt's identity that a wall-clock step cannot move: the boot it ran in and\nits start in clock ticks since that boot. A Linux `started` is `btime + ticks`, and a\nstep (chrony, VM pause) moves `btime`, so `started` alone can name the same process twice.",
+          "properties": {
+            "boot_id": {
+              "type": "string"
+            },
+            "ticks": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "boot_id",
+            "ticks"
+          ],
           "type": "object"
         },
         "Dep": {
@@ -874,6 +908,14 @@
               },
               "type": "array"
             },
+            "scanned_at": {
+              "description": "When the host's last worktree scan began, sent after that scan's `worktree.state` and\n`worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent\nfrom an older host; no writer sends it yet (wire phase 1).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "stats": {
               "anyOf": [
                 {
@@ -981,6 +1023,26 @@
             "pid",
             "name",
             "reason"
+          ],
+          "type": "object"
+        },
+        "KilledPid": {
+          "additionalProperties": false,
+          "description": "One process of a killed tree: `started` pins it against pid reuse.",
+          "properties": {
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pid",
+            "started"
           ],
           "type": "object"
         },
@@ -1417,6 +1479,10 @@
                 "null"
               ]
             },
+            "foreign": {
+              "description": "Every member runs as another uid or from an OS path: `doctor` gives it one info line, not\na hog finding (#263).",
+              "type": "boolean"
+            },
             "host": {
               "type": "string"
             },
@@ -1583,6 +1649,17 @@
               "minimum": 0,
               "type": "integer"
             },
+            "start": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BootStart"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The start's boot identity (boot id and ticks): a wall-clock step cannot move it.\n`agent-fleet keep` sets it from the same process-table read as `started` (Linux)."
+            },
             "started": {
               "description": "The process's start time: the keep dies with the process it named.",
               "format": "date-time",
@@ -1607,6 +1684,26 @@
             "agent",
             "why",
             "started"
+          ],
+          "type": "object"
+        },
+        "ProcessKilled": {
+          "additionalProperties": false,
+          "description": "The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids\nand every descendant the process table showed just before the signal. A leftover of that\ntree that reparented to init is still the actor's own. `agent-fleet kill` writes it after it signals.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "pids": {
+              "items": {
+                "$ref": "#/$defs/KilledPid"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "host",
+            "pids"
           ],
           "type": "object"
         },
@@ -2782,6 +2879,31 @@
           ],
           "type": "string"
         },
+        "WatchReported": {
+          "additionalProperties": false,
+          "description": "A host's latest read of one thing it watches (a log's last refusal line, a unit's state):\n`ok` false is a finding until a later report of the same `name` says `ok`.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "line": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "host",
+            "name",
+            "ok",
+            "line"
+          ],
+          "type": "object"
+        },
         "Why": {
           "description": "Who initiated the handoff.",
           "oneOf": [
@@ -3350,6 +3472,22 @@
             },
             "type": {
               "const": "pane.refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WatchReported"
+            },
+            "type": {
+              "const": "watch.reported",
               "type": "string"
             }
           },
@@ -3954,6 +4092,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/ProcessKilled"
+            },
+            "type": {
+              "const": "proc.killed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ProcessHog"
             },
             "type": {
@@ -4193,6 +4347,11 @@
       "$defs": {
         "Agent": {
           "properties": {
+            "bg_job": {
+              "default": false,
+              "description": "Its last accepted state move said its own background shell runs (#853); `ps` shows it\nbeside `done`. Every move restates it.",
+              "type": "boolean"
+            },
             "finished": {
               "description": "When its state last became `done`; cleared on the next `working`. An agent that\nfinished its turn and sits idle is parked awaiting work, not stalled.",
               "format": "date-time",
@@ -4442,6 +4601,14 @@
                 "null"
               ]
             },
+            "wake_at": {
+              "description": "When the hold ends (#183): the host tells the agent `WAKE` then; no `HELD` before it.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "what": {
               "type": "string"
             }
@@ -4450,6 +4617,25 @@
             "what",
             "by",
             "since"
+          ],
+          "type": "object"
+        },
+        "BootStart": {
+          "additionalProperties": false,
+          "description": "A process attempt's identity that a wall-clock step cannot move: the boot it ran in and\nits start in clock ticks since that boot. A Linux `started` is `btime + ticks`, and a\nstep (chrony, VM pause) moves `btime`, so `started` alone can name the same process twice.",
+          "properties": {
+            "boot_id": {
+              "type": "string"
+            },
+            "ticks": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "boot_id",
+            "ticks"
           ],
           "type": "object"
         },
@@ -5123,6 +5309,14 @@
               },
               "type": "array"
             },
+            "scanned_at": {
+              "description": "When its last worktree scan began, as its last `host.health` said (#801).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "started": {
               "description": "When the host process started: that report's time less its `uptime_s`.",
               "format": "date-time",
@@ -5193,6 +5387,17 @@
               "format": "date-time",
               "type": "string"
             },
+            "start": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BootStart"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The boot identity of that start, when the declaring host reported one; it wins over\n`started` where both sides have it."
+            },
             "started": {
               "description": "The process's start time: `keep_of` matches on it so a reused pid is not covered.",
               "format": "date-time",
@@ -5215,6 +5420,28 @@
             "agent",
             "by",
             "why",
+            "started",
+            "since"
+          ],
+          "type": "object"
+        },
+        "KilledProc": {
+          "description": "A process an agent's kill took down, pinned by its start (#143).",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "started": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
             "started",
             "since"
           ],
@@ -6173,6 +6400,13 @@
             },
             {
               "properties": {
+                "life": {
+                  "description": "The life the request was asked of: an `expired` one is later replaced by a removal,\nwhich spares only a life other than this.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "outcome": {
                   "$ref": "#/$defs/RetireOutcome"
                 },
@@ -6403,6 +6637,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "foreign": {
+              "description": "Every member runs as another uid or from an OS path: `doctor` gives it one info line, not\na hog finding (#263).",
+              "type": "boolean"
             },
             "host": {
               "type": "string"
@@ -7259,16 +7497,18 @@
           "description": "A `retire.requested` and what became of it.",
           "properties": {
             "by": {
-              "description": "Who asked (the request's actor id).",
               "type": "string"
             },
             "phase": {
-              "$ref": "#/$defs/Phase2",
-              "default": {
-                "phase": "requested",
-                "superseded": false
-              },
-              "description": "Absent from an older hub's state: the whole state must still parse."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Phase2"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "project": {
               "type": "string"
@@ -7276,8 +7516,18 @@
             "request": {
               "$ref": "#/$defs/RetireRequested"
             },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RetireResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "since": {
-              "description": "The request's `ts`.",
               "format": "date-time",
               "type": "string"
             }
@@ -7359,6 +7609,40 @@
           "required": [
             "agent",
             "host"
+          ],
+          "type": "object"
+        },
+        "RetireResult": {
+          "additionalProperties": false,
+          "description": "The `retire.requested` named by `re`, answered by the host that ran it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "ok": {
+              "description": "False when nothing was retired: refused over uncommitted changes, or an error.",
+              "type": "boolean"
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RetireOutcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What became of it. Absent from an older host: `ok` then reads as retired or refused."
+            },
+            "text": {
+              "description": "What `agent-fleet retire` prints on that host.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "ok",
+            "text"
           ],
           "type": "object"
         },
@@ -7616,6 +7900,33 @@
               "type": "object"
             }
           ]
+        },
+        "ReviewTrust": {
+          "description": "A claude reviewer refused up front for an untrusted folder (#585), by the PR it waits on.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "pr": {
+              "description": "The PR under review, as `<owner/repo>#<n>` (its repository may be the parent's).",
+              "type": "string"
+            },
+            "repo": {
+              "description": "The repository Claude Code would ask about.",
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "repo",
+            "pr",
+            "since"
+          ],
+          "type": "object"
         },
         "Ring": {
           "oneOf": [
@@ -9103,6 +9414,34 @@
           ],
           "type": "object"
         },
+        "Watch": {
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "line": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "ts": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "name",
+            "ok",
+            "line",
+            "ts"
+          ],
+          "type": "object"
+        },
         "Why": {
           "description": "Who initiated the handoff.",
           "oneOf": [
@@ -9545,6 +9884,14 @@
           "description": "The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the\ngroup's record clears, so a job that left its group and hides its environment is still\nits agent's; dropped on that agent's `agent.down`.",
           "type": "object"
         },
+        "killed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/KilledProc"
+          },
+          "default": {},
+          "description": "Processes an agent's `kill` signalled, with their descendants (`proc.killed`, #143), keyed\n`<host>:<pid>`: their leftovers are that agent's own. Dropped on its `agent.down`; at most\n`MAX_KILLED`, oldest first out.",
+          "type": "object"
+        },
         "last": {
           "description": "Id of the last event folded in.",
           "type": [
@@ -9715,6 +10062,14 @@
           "description": "Trees a retire owns now (`worktree.retiring`, until `worktree.retire_ended`), by\n`<host>:<path>` (#505).",
           "type": "object"
         },
+        "review_trust": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ReviewTrust"
+          },
+          "default": {},
+          "description": "Reviews refused for an untrusted Claude Code folder, by `<host> <pr slug>#<pr>` (#585).",
+          "type": "object"
+        },
         "roles": {
           "additionalProperties": {
             "$ref": "#/$defs/Role"
@@ -9839,6 +10194,14 @@
           },
           "default": {},
           "description": "Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).",
+          "type": "object"
+        },
+        "watches": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Watch"
+          },
+          "default": {},
+          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.",
           "type": "object"
         },
         "withdrawn": {

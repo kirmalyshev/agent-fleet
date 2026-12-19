@@ -368,6 +368,7 @@ mod tests {
             s.agents.insert(
                 format!("agent:h/s/{name}"),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,

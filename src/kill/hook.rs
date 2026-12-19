@@ -30,15 +30,21 @@ fn heredoc_marker(w: &str) -> Option<Option<String>> {
 fn commands(line: &str) -> Vec<Vec<String>> {
     let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
+    // Set after an unquoted redirect operator: the next word is its target, not an argument.
+    let mut skip = false;
     // Heredoc delimiters queued by `<<` markers; while set, whole lines are body, not commands.
     let mut heredoc: std::collections::VecDeque<String> = Default::default();
     let mut chars = line.chars().peekable();
-    let end_word = |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool| {
-        if !word.is_empty() || *quoted {
-            cmd.push(std::mem::take(word));
-        }
-        *quoted = false;
-    };
+    let end_word =
+        |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool, skip: &mut bool| {
+            if !word.is_empty() || *quoted {
+                let w = std::mem::take(word);
+                if !std::mem::take(skip) {
+                    cmd.push(w);
+                }
+            }
+            *quoted = false;
+        };
     loop {
         if let Some(d) = heredoc.front() {
             // The whole line is heredoc body (or the delimiter that ends it).
@@ -78,12 +84,34 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                 }
             }
             '\\' => word.extend(chars.next()),
-            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted),
+            // An unquoted redirect (`2>&1`, `>f`, `< f`) is the shell's, no argument of the
+            // command. `<<` (heredoc, here-string) and `<(`/`>(` stay as they were.
+            '<' | '>'
+                if !(c == '<' && (chars.peek() == Some(&'<') || word.ends_with('<')))
+                    && chars.peek() != Some(&'(') =>
+            {
+                if word.bytes().all(|b| b.is_ascii_digit()) && !quoted {
+                    word.clear(); // the fd: `2>`
+                } else {
+                    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                }
+                if c == '>' && matches!(chars.peek(), Some('>' | '|')) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next(); // `>&1`, `>&-`: a descriptor, not a file
+                    while chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {}
+                } else {
+                    skip = true;
+                }
+            }
+            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted, &mut skip),
             ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}' => {
                 if c == '(' && word == "$" {
                     word.clear();
                 }
-                end_word(&mut cmd, &mut word, &mut quoted);
+                end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                skip = false;
                 if !cmd.is_empty() {
                     let mut it = cmd
                         .iter()
@@ -105,7 +133,7 @@ fn commands(line: &str) -> Vec<Vec<String>> {
             _ => word.push(c),
         }
     }
-    end_word(&mut cmd, &mut word, &mut quoted);
+    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
     if !cmd.is_empty() {
         cmds.push(cmd);
     }
@@ -182,7 +210,14 @@ fn scan_cmds_full<T>(
         let mut w: &[String] = &words;
         let mut assigns: Vec<String> = Vec::new();
         loop {
-            match w.first().map(|s| base(s)) {
+            // `base` would cut `GIT_DIR=/r/.git` at its last `/`, so test the raw word.
+            match w.first().map(|s| {
+                if is_assignment(s) {
+                    s.as_str()
+                } else {
+                    base(s)
+                }
+            }) {
                 Some(f) if is_assignment(f) => {
                     assigns.push(w[0].clone());
                     w = &w[1..];
@@ -382,7 +417,7 @@ fn literal(d: &str) -> bool {
 /// `git switch`, `gh pr checkout`, `git reset <ref>` or `git rebase` (its recovery flags
 /// pass) — wherever `scan_cmds` finds it. One sent to another machine (`ssh <host> …`) moves
 /// no local checkout. A `cd`/`pushd` to a literal dir retargets what follows it; a move whose
-/// repository is redirected (`GIT_DIR`/`GIT_WORK_TREE` on the command) or whose target is not
+/// repository is redirected (`GIT_DIR` on the command) or whose target is not
 /// knowable (`cd`, `cd -`, a `~` or `$` form, `popd`) passes.
 pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
     let found = std::cell::RefCell::new(Vec::new());
@@ -402,9 +437,7 @@ pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
                 }
                 "cd" | "pushd" | "popd" => *lost.borrow_mut() = true,
                 _ => {
-                    let redirected = assigns
-                        .iter()
-                        .any(|a| a.starts_with("GIT_DIR=") || a.starts_with("GIT_WORK_TREE="));
+                    let redirected = assigns.iter().any(|a| a.starts_with("GIT_DIR="));
                     if let Some(mut mv) = head_move(w)
                         && !*lost.borrow()
                         && !redirected
@@ -421,8 +454,9 @@ pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
 }
 
 /// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone —
-/// including one whose repository the argv redirects (`--git-dir`, a `GIT_DIR`/`GIT_WORK_TREE`
-/// assignment the parser stripped): where it aims is not cheaply knowable, so it passes.
+/// including one whose repository the argv redirects with `--git-dir`: where it aims is not
+/// cheaply knowable, so it passes. (A `GIT_DIR` assignment is checked in `checkout_moves`;
+/// `--work-tree` and `GIT_WORK_TREE` name only where files land, so they stay guarded.)
 /// git's own options sit before the subcommand; `-C` names where it runs.
 fn head_move(w: &[String]) -> Option<CheckoutMove> {
     match base(&w[0]) {
@@ -1040,6 +1074,10 @@ mod tests {
             ),
             ("herdr agent prompt --until idle reviewer go", "reviewer"),
             ("herdr agent send-keys reviewer y", "reviewer"),
+            (
+                "herdr agent send-keys reviewer y 2>&1 | tail -1",
+                "reviewer",
+            ),
             ("herdr pane send-keys w1:p2 enter h i enter", "w1:p2"),
             ("herdr agent send-keys reviewer ctrl+c", "reviewer"),
             ("/opt/homebrew/bin/herdr pane send-text p1 x", "p1"),
@@ -1064,6 +1102,8 @@ mod tests {
             "herdr pane send-text --current hi",
             // repairing a terminal's input: named keys only, no text
             "herdr agent send-keys reviewer enter",
+            "herdr agent send-keys reviewer enter 2>&1 | tail -1",
+            "herdr --session eait agent send-keys reviewer enter > /dev/null 2>/dev/null",
             "herdr pane send-keys w1:p2 Esc",
             "herdr agent send-keys reviewer esc esc up enter",
             "herdr --machine box pane send-text p1 x",
@@ -1180,6 +1220,10 @@ mod tests {
             "sh -c 'git switch x'",
             "cd src && git checkout x",
             "git -C src checkout x",
+            "GIT_WORK_TREE=/r git checkout x",
+            "git --work-tree=/r checkout x",
+            "git --work-tree /r checkout x",
+            "git checkout --conflict merge x",
         ] {
             assert!(
                 call(cmd, &main).is_some(),
@@ -1227,7 +1271,6 @@ mod tests {
             "git -C ~/r checkout x",
             "git -C $R checkout x",
             "GIT_DIR=/r/.git git checkout x",
-            "GIT_WORK_TREE=/r git checkout x",
             "env GIT_DIR=/r/.git git checkout x",
             "cd $R && git checkout x",
             "cd - && git checkout x",

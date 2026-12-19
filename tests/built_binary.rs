@@ -1151,3 +1151,34 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
     .1;
     assert!(state.contains(r#""kind":"NOTE""#), "sent as NOTE: {state}");
 }
+
+/// #608: offline, `dep add` on a task the replica and the spool both lack is refused up front
+/// (the hub would reject it on replay). A task the spool creates counts: see `spool_creates`.
+#[test]
+fn an_offline_dep_add_is_refused_for_a_task_neither_replica_nor_spool_has() {
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    log(&fleet.join("replica.db"), &[]);
+    std::fs::write(fleet.join("token"), "t\n").unwrap();
+    let fleet_cli = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
+            cmd.env_remove(k);
+        }
+        cmd.args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
+            .args(args)
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", &fleet)
+            .output()
+            .unwrap()
+    };
+    let out = fleet_cli(&["dep", "add", "task:p/new", "task:p/other"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no task task:p/new"), "{err}");
+    assert!(err.contains("retry when the hub is back"), "{err}");
+    assert!(!fleet.join("spool.jsonl").exists());
+}

@@ -107,6 +107,16 @@ async fn pane_input(sock: &Mux, pane: &str, line: &str) -> Result<()> {
     .map(|_| ())
 }
 
+/// #799: herdr typed the agent's command and a loaded pane lost the head of the bracketed-paste
+/// end, so the shell got the command with a stray `~` on its end (`claude … --flag~`). True when
+/// a screen line mentions `kind` and ends in `~`; the start is then cleared and made once more.
+pub(super) fn mangled_start(kind: &str, screen: &str) -> bool {
+    screen
+        .lines()
+        .map(str::trim_end)
+        .any(|l| l.ends_with('~') && l.contains(kind))
+}
+
 /// An error a retry cannot fix: the pane or method is gone, or herdr rejected the request shape.
 fn permanent_pane_error(e: &anyhow::Error) -> bool {
     let s = e.to_string();
@@ -731,5 +741,18 @@ mod tests {
             marker,
             "a corrupted comparison cannot confirm the export"
         );
+    }
+
+    /// #799: a typed agent command with a stray `~` is a mangled start; a clean screen is not.
+    #[test]
+    fn a_command_line_ending_in_a_tilde_is_a_mangled_start() {
+        let bad = "➜ claude --model haiku --dangerously-skip-permissions~\nerror: unknown option '--dangerously-skip-permissions~'\n";
+        assert!(mangled_start("claude", bad));
+        assert!(mangled_start(
+            "codex",
+            "➜ codex -c check_for_update_on_startup=false~  \n"
+        ));
+        assert!(!mangled_start("claude", "➜ claude --model haiku\n"));
+        assert!(!mangled_start("claude", "~/work/repo\n"));
     }
 }

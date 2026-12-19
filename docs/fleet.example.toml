@@ -15,6 +15,10 @@
 # min_disk_free_gb = 5           # and when its last statvfs sample leaves less free on the worktree volume
 # min_memory_free_gb = 2         # and when its last heartbeat leaves less memory available
 # max_swap_used_gb = 1           # off by default; set to refuse a host past this much swap in use
+# [review]
+# max_waiting = 3                # queue a new implementer spawn while this many PRs of the repo wait for review.
+#                                # Set it only after every host and the hub run a build that knows [review]:
+#                                # fleet.toml refuses unknown keys, so an older host cannot read the file.
 brief = "brief.md"               # brief template next to this file; @@KEY@@ placeholders: NAME, KIND, PROGRAM,
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`
@@ -120,7 +124,11 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               run review subagents (devin, codex): it borrows the author's tree while that
 #               tree's HEAD is the PR's head commit, and otherwise gets a light detached
 #               worktree at the PR head where the ready hook does not run. A claude author
-#               reviews with its own subagents
+#               reviews with its own subagents. A list, review = ["reviewer", "codex"], names
+#               candidates in order: the first that is not the author's profile and has a
+#               seat under its cap, quota and trust takes it, and the lead gets a BLOCKED
+#               naming each when none can. Use the list only once every host runs a build
+#               that reads it: an older one fails to load the file
 #   review_ready  on a reviewer profile, default false: true runs the repository's ready hook
 #               in the reviewer's light tree, for a review that must build or run the gates
 #   host        pin this profile to one host; strict unless an explicit --host overrides it.
@@ -256,12 +264,23 @@ profile = ["devin", "sonnet", "haiku"]
 # [chores.sweep]                 # a command run in this checkout, without a shell
 # run = ["./scripts/clean"]
 # every_min = 5
+# [chores.watch.refresh]         # doctor shows it while its last log line holds `bad`.
+#                                # Set it only after EVERY host serving this repo runs this build:
+#                                # an older host refuses the whole fleet.toml (unknown field).
+# log = "~/.cache/refresh.log"
+# bad = "refused"                # or: unit = "my-unit.service" (not ok while failed)
 
 # `agent-fleet merge`, in a repository's own .agent-fleet/fleet.toml: read from the PR's base
-# branch, so a PR cannot change its own gate.
+# branch, so a PR cannot change its own gate. The machine fleet.toml's [merge] applies to a
+# repository with no .agent-fleet/fleet.toml on its base branch (a repository file wins).
 # [merge]
 # gate = "scripts/merge-gate.sh"  # run in the base branch's tree (a detached origin/<base> worktree when the checkout is not on it) with the head sha as $1; absent = the required CI checks
 # host = "laptop"                # the fleet host that runs the merge and its gate; absent = where the CLI runs
+# The machine file can name [merge] per repository (a listed repository gets only its own table; an
+# unlisted one gets the machine-wide keys above). Set it on a host only once that host runs a
+# binary that knows it: an older one refuses the table.
+# [merge.repos."owner/repo"]
+# gate = "scripts/merge-gate.sh"
 
 # Compiled-in check presets, all off by default. A host applies one when any repository it
 # serves turns it on.

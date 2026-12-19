@@ -130,6 +130,10 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
+    /// When the last worktree scan that every repository answered began, set once that scan's
+    /// `worktree.state` and `worktree.gone` events are published: `host.health` sends it, so
+    /// a reader finds a tree missing from the fold gone (#801).
+    scanned_at: Mutex<Option<DateTime<Utc>>>,
     /// What is in each herdr pane. `PaneStore` hands out one ordered write permit at a time:
     /// a report is applied whole before the next one moves a pane (#535).
     panes: PaneStore,
@@ -155,12 +159,18 @@ pub(crate) struct Host {
     run: Mutex<crate::run_mode::Run>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
+    /// Whether the first `host.health` write came back (written or spooled), and the health
+    /// loop's current step: what the start-up watchdog checks and names (#1064).
+    health_sent: std::sync::atomic::AtomicBool,
+    health_step: Mutex<&'static str>,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
     pub(crate) rejects: Mutex<crate::spawn::Rejects>,
     /// Requests whose failure notices this process already sent, so an answer retry does not
     /// ring the requester or lead again.
     pub(crate) reject_rings: Mutex<HashSet<String>>,
+    /// Spawns whose adoption answer the hub refused for good: never offered again (#755).
+    pub(crate) adopt_refused: Mutex<HashSet<String>>,
 }
 
 /// Held while the host does work a restart would cut short.
@@ -332,6 +342,7 @@ impl Host {
             replica: Mutex::new(replica),
             view: Mutex::default(),
             retiring_live: Mutex::default(),
+            scanned_at: Mutex::default(),
             panes: PaneStore::default(),
             sessions,
             next_epoch: AtomicU64::new(1),
@@ -348,8 +359,11 @@ impl Host {
             n: Counters::default(),
             run: Mutex::default(),
             rotation_wait_logged: Mutex::default(),
+            health_sent: Default::default(),
+            health_step: Mutex::new("waiting for its first tick"),
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
+            adopt_refused: Mutex::default(),
         }
     }
 
@@ -503,7 +517,7 @@ impl Host {
         Some(pane.clone())
     }
 
-    fn agent_id(&self, name: &str) -> String {
+    pub(crate) fn agent_id(&self, name: &str) -> String {
         format!("agent:{}/{}/{}", self.cfg.host, self.cfg.session, name)
     }
 
@@ -683,7 +697,9 @@ impl Host {
         // job goes `Idle` — never a flag stuck running (the bug the `Job` replaced).
         let mut dust: Job<()> = Job::default();
         loop {
+            *self.health_step.lock().unwrap() = "waiting for its tick";
             tick.tick().await;
+            *self.health_step.lock().unwrap() = "sampling disk and checkouts";
             match rustix::fs::statvfs(&worktree_volume) {
                 Ok(s) => {
                     disk = Some((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize, Utc::now()));
@@ -726,7 +742,9 @@ impl Host {
             let cached = breakdown.lock().unwrap().clone();
             let agents = self.panes.read().agents().count() as u32;
             let behind_since = self.behind_since();
+            let scanned_at = *self.scanned_at.lock().unwrap();
             let checkouts = self.cfg.checkouts_now().ok();
+            *self.health_step.lock().unwrap() = "writing host.health";
             let repos = checkouts.iter().flat_map(|c| c.keys().cloned()).collect();
             // Unread repositories prove nothing either way: the field stays absent (#489).
             let claude_untrusted = checkouts.as_ref().and_then(|checkouts| {
@@ -756,8 +774,11 @@ impl Host {
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(true),
+                scanned_at,
             }))))
             .await;
+            self.health_sent
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -838,7 +859,7 @@ impl Host {
             );
         }
         let gap = t0.elapsed().as_millis() as u64;
-        let (repos, agent_pids, tops) = self
+        let (repos, agent_pids, tops, listed) = self
             .scan_agents(&list, &panes, &procs, &before, gap, prev)
             .await;
         // Hogs are judged by ownership, never command names: every descendant of a herdr pane
@@ -856,8 +877,13 @@ impl Host {
         let state = &view.state;
         let known = &state.worktrees;
         let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
+        let scan_began = Utc::now();
         let (repo_list, all, named, unanswered, herdr) =
             self.scan_worktrees(repos, state, known, mine, clones).await;
+        // A repo that did not answer proves none of its trees gone: the time stands still.
+        if unanswered.is_empty() {
+            *self.scanned_at.lock().unwrap() = Some(scan_began);
+        }
         let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
             Path::new(d).try_exists().ok()
         });
@@ -1017,10 +1043,14 @@ impl Host {
         }
         self.publish_services(serviced, &procs, state).await;
         self.clear_ended(state, &procs, read_at).await;
-        self.judge_hogs(
-            &procs, &before, gap, hog_owned, hogwatch, now, &proved, state,
-        )
-        .await;
+        // #262: a pane herdr could not list is missing from `hog_owned`, so its own build would
+        // look like a hog. Judge nothing this scan: the watch's counts stay where they were.
+        if listed {
+            self.judge_hogs(
+                &procs, &before, gap, hog_owned, hogwatch, now, &proved, state,
+            )
+            .await;
+        }
         for (id, pid) in gone_blockers(state, &self.cfg.host, &procs) {
             let note = Some(format!("pid {pid} is gone"));
             self.publish(
@@ -1048,7 +1078,9 @@ impl Host {
         BTreeSet<String>,
         HashSet<u32>,
         BTreeMap<String, BTreeSet<String>>,
+        bool,
     ) {
+        let mut listed = true;
         let mut repos: BTreeSet<String> = self.cfg.repos.iter().cloned().collect();
         match self.cfg.checkouts_now() {
             Ok(c) => repos.extend(c.values().map(|d| d.to_string_lossy().into_owned())),
@@ -1070,6 +1102,7 @@ impl Host {
                 Err(err) => {
                     bump(&self.n.herdr_errors);
                     eprintln!("agent-fleet host: processes of {pane}: {err:#}");
+                    listed = false;
                     continue;
                 }
             };
@@ -1153,7 +1186,7 @@ impl Host {
             .await;
         }
         prev.retain(|a, _| sampled.contains(a));
-        (repos, agent_pids, tops)
+        (repos, agent_pids, tops, listed)
     }
 
     /// `scan_once`, in order: every served repo's worktrees: the gone and the changed published,
@@ -1572,7 +1605,11 @@ impl Host {
             let started = procs.0.get(&pid).and_then(|p| p.started);
             seen_services.insert(pid);
             // A standing keep refuses a service report of its pid: it would be refused again.
-            if started.is_none() || state.keep(&self.cfg.host, pid).is_some() {
+            if started.is_none()
+                || state
+                    .keep_unexpired(&self.cfg.host, pid, chrono::Utc::now())
+                    .is_some()
+            {
                 continue;
             }
             if state
@@ -1684,8 +1721,25 @@ impl Host {
         // member must carry a proof, then the same identity-checked TERM/KILL path as a
         // worktree sweep stops exactly those processes.
         let hot = crate::hog::hot_groups(procs, before, gap, &hog_owned);
+        // A foreign group is reported (one info line) but never told about or stopped.
+        let foreign: HashSet<u32> = if hot.is_empty() {
+            HashSet::new()
+        } else {
+            let uids = crate::hog::uids();
+            // SAFETY: getuid only reads the process's real user id.
+            let own = unsafe { libc::getuid() };
+            hot.iter()
+                .filter(|h| crate::hog::foreign_group(h, procs, &uids, own))
+                .map(|h| h.pgid)
+                .collect()
+        };
         let qualified = hogwatch.scan(&hot, now);
         let mut active: HashSet<u32> = HashSet::new();
+        let homes: Vec<(String, String)> = state
+            .assigned_worktrees(&self.cfg.host)
+            .into_iter()
+            .filter_map(|(a, t)| Some((a, scan::real(&t?))))
+            .collect();
         for hog in qualified {
             active.insert(hog.pgid);
             let report = ProcessHog {
@@ -1699,8 +1753,34 @@ impl Host {
                 since: Some(hog.since),
                 stopped: None,
                 stopped_at: None,
+                foreign: foreign.contains(&hog.pgid),
             };
+            let skip = report.foreign;
             self.publish(self.presence(Known::ProcessHog(report))).await;
+            if skip {
+                continue;
+            }
+            // A hog that is all strays in one live agent's tree is its owner's to stop: tell
+            // it once, with the line it may run. Nothing here widens what kill may do.
+            if let Some(owner) = crate::hog::live_owner(&hog, procs, proved, &homes)
+                && hogwatch.first_tell(&hog)
+            {
+                let pids: Vec<String> = hog.pids.iter().map(u32::to_string).collect();
+                self.tell_ref(
+                    owner.to_string(),
+                    "INFO",
+                    &format!("pgid:{}", hog.pgid),
+                    format!(
+                        "your worktree has an orphaned process group at {}% CPU for over {} \
+                         min (pids {}); stop it with: agent-fleet kill {}",
+                        hog.cpu_pct,
+                        crate::hog::MIN.num_minutes(),
+                        pids.join(", "),
+                        pids.join(" ")
+                    ),
+                )
+                .await;
+            }
             // A member still named by a `proc.kept` record is never stopped: a keep
             // lapsed only by its owner going down — the owner may return — is no
             // license to kill what it covered.
@@ -1745,6 +1825,7 @@ impl Host {
                         since: Some(hog.since),
                         stopped: Some(how),
                         stopped_at: Some(Utc::now()),
+                        foreign: false,
                     })))
                     .await;
                 }
@@ -1770,6 +1851,7 @@ impl Host {
                     since: None,
                     stopped: None,
                     stopped_at: None,
+                    foreign: false,
                 })))
                 .await;
             }
@@ -1781,6 +1863,7 @@ impl Host {
     /// that could not be written is sent again on the next read.
     async fn lock_loop(self: Arc<Self>) {
         let mut seen: HashMap<String, scan::Lock> = HashMap::new();
+        let mut told: HashSet<(String, u32, chrono::DateTime<chrono::Utc>)> = HashSet::new();
         let mut tick = tokio::time::interval(LOCKS_EVERY);
         loop {
             tick.tick().await;
@@ -1812,8 +1895,61 @@ impl Host {
                     }
                 }
                 if ok {
+                    self.tell_held(name, &now, &mut told).await;
                     seen.insert(name.clone(), now);
                 }
+            }
+        }
+    }
+
+    /// #246: one tell to the root coordinator per admission hold (`crate::held`) older than
+    /// `held::AFTER`, naming who is behind the load. Once per seat while this host runs; a tell
+    /// still pending to the coordinator for the same seat is not repeated after a restart.
+    async fn tell_held(
+        &self,
+        name: &str,
+        lock: &scan::Lock,
+        told: &mut HashSet<(String, u32, chrono::DateTime<chrono::Utc>)>,
+    ) {
+        let now = chrono::Utc::now();
+        let due: Vec<_> = lock
+            .waiting
+            .iter()
+            .map(|s| crate::state::Hold::from(&hold_wire(&self.cfg.host, name, s)))
+            .filter(|h| crate::held::is_held(h) && now - h.since >= crate::held::AFTER)
+            .filter(|h| !told.contains(&(name.to_string(), h.pid, h.since)))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let Ok(view) = self.view() else { return };
+        let Some(root) = crate::orphanpr::root_of(&view.state) else {
+            return;
+        };
+        for h in due {
+            let key = format!(
+                "held:{}:{name}:{}:{}",
+                self.cfg.host,
+                h.pid,
+                h.since.timestamp()
+            );
+            told.insert((name.to_string(), h.pid, h.since));
+            if crate::orphanpr::already_told(&view.state, &root, &key) {
+                continue;
+            }
+            let text = crate::held::text(&view.state, &self.cfg.host, name, &h, now);
+            let group = ulid::Ulid::new().to_string();
+            let by = self.actor().id;
+            for m in crate::broadcast::letters(
+                std::slice::from_ref(&root),
+                "host load",
+                &by,
+                "INFO",
+                &key,
+                &text,
+                &group,
+            ) {
+                self.publish(self.presence(Known::MsgSent(m))).await;
             }
         }
     }
@@ -2133,12 +2269,11 @@ pub(crate) fn agy_log_path(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join("agy").join(format!("{file}.log"))
 }
 
-/// Runs until one of its loops stops. They are meant to run forever, so any stop (a panic, a
-/// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
-/// looks healthy and no longer syncs or delivers.
-pub async fn run(cfg: Config, client: Client) -> Result<()> {
-    // Every hook this host spawns (ready, retire, the merge gate) inherits this PATH, so one place
-    // covers them all (#353). Runs before any task is spawned below.
+/// Sets this process's PATH to the login shell's dirs, then its own, then the system dirs. Every
+/// hook the host spawns (ready, retire, the merge gate) and every `gh` the hub runs inherits it,
+/// so one place covers them all (#353, #634). Call it once at the top of `run`/`serve`, before any
+/// task is spawned.
+pub(crate) async fn init_path() {
     let mut path = std::env::var_os("PATH").unwrap_or_default();
     // The login shell's dirs go first: a system node must not shadow the user's (#142).
     if let Some(shell) = std::env::var_os("SHELL")
@@ -2147,9 +2282,16 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         path = with_missing_dirs(&login, &path);
     }
     let path = path_with_system_dirs(&path);
-    // SAFETY: called once at the top of the host run, before the sync, scan and spawn tasks start,
-    // so no other thread reads or writes the environment concurrently.
+    // SAFETY: called once at the top of the process, before the tasks that read the environment
+    // start, so no other thread reads or writes it concurrently.
     unsafe { std::env::set_var("PATH", path) };
+}
+
+/// Runs until one of its loops stops. They are meant to run forever, so any stop (a panic, a
+/// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
+/// looks healthy and no longer syncs or delivers.
+pub async fn run(cfg: Config, client: Client) -> Result<()> {
+    init_path().await;
     let replica = Store::open(&cfg.replica)?;
     eprintln!(
         "agent-fleet host: host={} session={} {} replica={} ({} events)",
@@ -2170,7 +2312,30 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(crate::spawn::spawn_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
+        why = start_watchdog(START_LIMIT, &host.health_sent, &host.health_step) => bail!("{why}"),
     }
+}
+
+/// How long a started host may go without its first `host.health` before it exits (#1064).
+const START_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Pending while the host is healthy: once `limit` passes with no first `host.health` it returns
+/// what the host waits on, so `run` exits non-zero and the supervisor restarts it. A host that
+/// hung silently after a self-update restart stayed down for 12 minutes.
+async fn start_watchdog(
+    limit: Duration,
+    sent: &std::sync::atomic::AtomicBool,
+    step: &Mutex<&'static str>,
+) -> String {
+    tokio::time::sleep(limit).await;
+    if sent.load(std::sync::atomic::Ordering::Relaxed) {
+        return std::future::pending().await;
+    }
+    format!(
+        "no host.health {} s after start; the health loop is {}",
+        limit.as_secs(),
+        step.lock().unwrap()
+    )
 }
 
 /// The system dirs a host's hooks need (`lsof` lives in `/usr/sbin`), appended to `PATH` once.
@@ -2305,6 +2470,24 @@ pub(crate) mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     use tokio::net::unix::OwnedWriteHalf;
+
+    /// #1064: a host with no first `host.health` after the limit exits naming its step; one
+    /// that reported stays up.
+    #[tokio::test]
+    async fn a_host_that_never_reports_health_exits_naming_its_step() {
+        use std::sync::atomic::AtomicBool;
+        let step = Mutex::new("writing host.health");
+        let sent = AtomicBool::new(false);
+        let why = start_watchdog(Duration::from_millis(50), &sent, &step).await;
+        assert!(why.contains("writing host.health"), "{why}");
+        sent.store(true, std::sync::atomic::Ordering::Relaxed);
+        let quiet = tokio::time::timeout(
+            Duration::from_millis(300),
+            start_watchdog(Duration::from_millis(50), &sent, &step),
+        )
+        .await;
+        assert!(quiet.is_err(), "a reporting host is never stopped");
+    }
 
     /// `Job`: at most one task runs, `take_finished` collects it once, and a panicked task
     /// returns the job to `Idle` with its `Err` — never stuck `Running`.
@@ -2538,6 +2721,8 @@ pub(crate) mod tests {
         pub(super) left: Mutex<bool>,
         /// `agent.get` fails, as when herdr cannot read the pane.
         pub(super) blind: Mutex<bool>,
+        /// `pane.process_info` fails, as when herdr cannot list the pane's processes.
+        pub(super) info_fails: Mutex<bool>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -2698,6 +2883,11 @@ pub(crate) mod tests {
                             wr.write_all(reply(list).as_bytes()).await.unwrap();
                         }
                         "pane.process_info" => {
+                            if *fake.info_fails.lock().unwrap() {
+                                let e = json!({ "id": "fleet", "error": { "code": "x", "message": "no" } });
+                                wr.write_all(format!("{e}\n").as_bytes()).await.unwrap();
+                                return;
+                            }
                             let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
                             let pid = fake.shell_pids.lock().unwrap().get(pane).copied();
                             let delay = *fake.delay.lock().unwrap();
@@ -3391,6 +3581,81 @@ pub(crate) mod tests {
         assert_eq!(usage.session.as_deref(), Some(session.as_str()));
     }
 
+    /// #801: a scan that every repository answered leaves its start time for `host.health`.
+    #[tokio::test]
+    async fn a_scan_records_when_it_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        assert!(host.scanned_at.lock().unwrap().is_none());
+        let before = Utc::now();
+        host.scan_once(
+            &mut HashMap::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Sweeps::load(dir.path()),
+        )
+        .await
+        .unwrap();
+        let at = host.scanned_at.lock().unwrap().expect("a scan time");
+        assert!(at >= before && at <= Utc::now());
+    }
+
+    /// #262: a scan where herdr could not list a pane's processes judges no hog, so a stale
+    /// report is neither advanced nor cleared; the next full scan clears it.
+    #[tokio::test]
+    async fn a_scan_that_could_not_list_a_pane_judges_no_hog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), u64::from(u32::MAX));
+        let hog = |procs| {
+            host.presence(Known::ProcessHog(ProcessHog {
+                host: "h".into(),
+                pgid: 4_000_000,
+                procs,
+                pids: Vec::new(),
+                cpu_pct: Some(300),
+                chain: Vec::new(),
+                started: None,
+                since: None,
+                stopped: None,
+                stopped_at: None,
+                foreign: false,
+            }))
+        };
+        assert!(host.publish(hog(2)).await);
+        let clears = || {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::ProcessHog(h)) if h.procs == 0))
+                .count()
+        };
+        let scan = || async {
+            host.scan_once(
+                &mut HashMap::new(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Sweeps::load(dir.path()),
+            )
+            .await
+            .unwrap()
+        };
+        *fake.info_fails.lock().unwrap() = true;
+        scan().await;
+        assert_eq!(clears(), 0, "a blind scan clears nothing");
+        *fake.info_fails.lock().unwrap() = false;
+        scan().await;
+        assert_eq!(clears(), 1, "a full scan judges the hog gone");
+    }
+
     #[tokio::test]
     async fn a_replacement_during_a_scan_gets_none_of_the_old_sample() {
         let dir = tempfile::tempdir().unwrap();
@@ -3692,6 +3957,7 @@ pub(crate) mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    scanned_at: None,
                 })),
             )
             .into_event();
@@ -3754,6 +4020,7 @@ pub(crate) mod tests {
                     what: format!("b{n}"),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),
@@ -3810,6 +4077,7 @@ pub(crate) mod tests {
                     what: format!("b{n}"),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),
@@ -3910,6 +4178,7 @@ pub(crate) mod tests {
     fn a_blocker_whose_pid_is_gone_or_reused_is_resolved_by_its_host() {
         let t0 = chrono::Utc::now();
         let proc_at = |started| scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,
@@ -3944,6 +4213,7 @@ pub(crate) mod tests {
                     what: "sim lock".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid,
                     started: pid.map(|_| t0),
                     by: by.into(),
@@ -3985,5 +4255,214 @@ pub(crate) mod tests {
             .iter()
             .filter_map(pick)
             .collect()
+    }
+
+    /// A host with an empty fake herdr, and one `ProcessKept` record for `pid` in its replica.
+    async fn host_with_keep(
+        dir: &Path,
+        pid: u32,
+        started: chrono::DateTime<chrono::Utc>,
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Arc<Host> {
+        let (host, _fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        let kept = Known::ProcessKept(ProcessKept {
+            host: "h".into(),
+            pid,
+            agent: "agent:h/s/a".into(),
+            why: "serving the review build".into(),
+            until,
+            started,
+            start: None,
+            cwd: None,
+        });
+        // The agent declares a keep; a host may not.
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/a".into(),
+        };
+        assert!(host.publish(Envelope::new(actor, "s", kept)).await);
+        assert_eq!(host.view().unwrap().state.kepts().count(), 1, "keep folded");
+        host
+    }
+
+    fn test_proc(started: chrono::DateTime<chrono::Utc>, zombie: bool) -> scan::Proc {
+        scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 0,
+            name: "sleep".into(),
+            cwd: None,
+            deleted: false,
+            args: None,
+            started: Some(started),
+            start: None,
+            pgid: None,
+            sid: None,
+            zombie,
+            service: None,
+        }
+    }
+
+    /// The host side of `proc.unkept`: a keep whose process is gone or a zombie is ended; a
+    /// live one, and one written after the table was read, stay.
+    #[tokio::test]
+    async fn clear_ended_unkeeps_a_gone_or_zombie_process_only() {
+        let t0 = chrono::Utc::now() - chrono::Duration::hours(1);
+        let kept = |h: &Arc<Host>| h.view().unwrap().state.kepts().count();
+        let read_at = chrono::Utc::now();
+        let table = |p: Option<scan::Proc>| scan::Procs(p.map(|p| (4242, p)).into_iter().collect());
+        for (procs, left) in [
+            (table(Some(test_proc(t0, false))), 1), // alive
+            // another start on the pid is no end: a stepped clock moves the same process's start
+            (
+                table(Some(test_proc(t0 + chrono::Duration::minutes(5), false))),
+                1,
+            ),
+            (table(Some(test_proc(t0, true))), 0), // zombie
+            (table(None), 0),                      // gone
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_with_keep(dir.path(), 4242, t0, None).await;
+            let view = host.view().unwrap();
+            host.clear_ended(&view.state, &procs, read_at).await;
+            assert_eq!(kept(&host), left);
+        }
+        // a keep started after the table was read is not judged gone from a table without it
+        let dir = tempfile::tempdir().unwrap();
+        let late = read_at + chrono::Duration::seconds(5);
+        let host = host_with_keep(dir.path(), 4242, late, None).await;
+        let view = host.view().unwrap();
+        host.clear_ended(&view.state, &table(None), read_at).await;
+        assert_eq!(kept(&host), 1);
+    }
+
+    /// A hot orphan group is stopped by the host; a member still named by a `proc.kept` record
+    /// vetoes it, and the process lives on.
+    /// The member is a real `sleep` in this test's own process group; nothing else is touched.
+    #[tokio::test]
+    async fn a_hot_orphan_group_is_stopped_unless_a_member_is_still_named_by_a_keep() {
+        for kept in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            // Double-forked, as a leaked process is: a direct child of the test is fleet-owned
+            // and never stoppable.
+            let out = std::process::Command::new("sh")
+                .args(["-c", "nohup sleep 600 >/dev/null 2>&1 & echo $!"])
+                .output()
+                .unwrap();
+            let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let live = scan::Procs::read();
+            let mut mine = live.0.get(&pid).expect("child in the table").clone();
+            let started = mine.started.expect("child start");
+            mine.pgid = Some(pid);
+            mine.cpu_ms = 900;
+            let mut before = mine.clone();
+            before.cpu_ms = 0;
+            let procs = scan::Procs([(pid, mine)].into());
+            let before = scan::Procs([(pid, before)].into());
+            let host = if kept {
+                host_with_keep(dir.path(), pid, started, None).await
+            } else {
+                fake_host(dir.path(), "idle", "claude", ("> ", true))
+                    .await
+                    .0
+            };
+            // Hot for two earlier scans and 20 min: this scan is the one that qualifies.
+            let now = chrono::Utc::now();
+            let mut watch = crate::hog::Watch::default();
+            let hot = crate::hog::hot_groups(&procs, &before, 1000, &HashSet::new());
+            assert_eq!(hot.len(), 1, "the group is hot");
+            for ago in [20, 10] {
+                watch.scan(&hot, now - chrono::Duration::minutes(ago));
+            }
+            let proved = HashMap::from([(pid, "worktree deleted".to_string())]);
+            let view = host.view().unwrap();
+            host.judge_hogs(
+                &procs,
+                &before,
+                1000,
+                HashSet::new(),
+                &mut watch,
+                now,
+                &proved,
+                &view.state,
+            )
+            .await;
+            let hog = host
+                .view()
+                .unwrap()
+                .state
+                .hogs
+                .values()
+                .next()
+                .map(|h| h.stopped().is_some());
+            assert_eq!(hog, Some(!kept), "reported either way, stopped only unkept");
+            let table = scan::Procs::read();
+            let p = table.0.get(&pid);
+            let alive = p.is_some_and(|p| !p.zombie);
+            assert_eq!(alive, kept, "a vetoed member lives, a stopped one does not");
+            if alive {
+                let l = scan::Leftover {
+                    pid,
+                    started: Some(started),
+                    command: "sleep 600".into(),
+                };
+                scan::stop_identified(&[l], scan::GRACE).await.unwrap();
+            }
+        }
+    }
+
+    /// A hot group run from an OS path is published with `foreign` set and never stopped, even
+    /// with an orphan proof on its member. A real `sleep` in its own process group.
+    #[tokio::test]
+    async fn a_foreign_hot_group_is_reported_as_foreign_and_never_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", "nohup sleep 600 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut mine = scan::Procs::read().0.get(&pid).expect("child").clone();
+        let started = mine.started.expect("child start");
+        mine.pgid = Some(pid);
+        mine.cpu_ms = 900;
+        mine.args = Some("/System/Library/CoreServices/daemon".into());
+        let mut before = mine.clone();
+        before.cpu_ms = 0;
+        let procs = scan::Procs([(pid, mine)].into());
+        let before = scan::Procs([(pid, before)].into());
+        let (host, ..) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let now = chrono::Utc::now();
+        let mut watch = crate::hog::Watch::default();
+        let hot = crate::hog::hot_groups(&procs, &before, 1000, &HashSet::new());
+        for ago in [20, 10] {
+            watch.scan(&hot, now - chrono::Duration::minutes(ago));
+        }
+        let proved = HashMap::from([(pid, "worktree deleted".to_string())]);
+        let view = host.view().unwrap();
+        host.judge_hogs(
+            &procs,
+            &before,
+            1000,
+            HashSet::new(),
+            &mut watch,
+            now,
+            &proved,
+            &view.state,
+        )
+        .await;
+        let view = host.view().unwrap();
+        let state = &view.state;
+        let h = state.hogs.values().next().expect("reported");
+        assert!(h.group.foreign && h.stopped().is_none());
+        let alive = scan::Procs::read().0.get(&pid).is_some_and(|p| !p.zombie);
+        assert!(alive, "a foreign group is never stopped");
+        let l = scan::Leftover {
+            pid,
+            started: Some(started),
+            command: "sleep 600".into(),
+        };
+        scan::stop_identified(&[l], scan::GRACE).await.unwrap();
     }
 }

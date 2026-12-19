@@ -282,20 +282,19 @@ pub fn kept_args(
 
 /// Why a spawn refused for the limits is not queued (`Err`), or the queued spawn it repeats
 /// (`Ok(Some(id))`), or `Ok(None)`: queue it. Only a host that is up retries its queue. Work with
-/// no issue is not queued; that it needed a waiting `spawn` to assign its task no longer holds
-/// since the host assigns it (#376), and #423 asks whether to queue it. An entry that `Left`
-/// blocks nothing: its outcome is history. A repeat matches on the target alone, whatever host holds the
-/// entry: two hosts must not each queue and start one issue (#664).
+/// no issue is queued too (#423): the host assigns its task (#376), and the retry re-runs the
+/// `--title`. An entry that `Left` blocks nothing: its outcome is history. A repeat matches on the
+/// target alone, whatever host holds the entry: two hosts must not each queue and start one issue
+/// (#664). Work with no issue has the repo as target, which names no one piece of work: a repeat
+/// there is the same target with the same `args` (the same `--title`).
 pub fn admit(
     s: &State,
     host: &str,
     target: &str,
+    args: &[String],
     has_issue: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<String>, String> {
-    if !has_issue {
-        return Err("work with no issue is not queued".into());
-    }
     let up = |h: &str| {
         s.hosts
             .get(h)
@@ -308,6 +307,7 @@ pub fn admit(
         .iter()
         .find(|(_, q)| {
             q.request.target == target
+                && (has_issue || q.request.args == args)
                 && q.phase.open()
                 && (q.request.host == host || up(&q.request.host))
         })
@@ -683,6 +683,7 @@ mod tests {
         s.agents.insert(
             "agent:box/s/me".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "box".into(),
                 kind: None,
@@ -826,6 +827,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now,
                 started: None,
             },
@@ -839,10 +841,13 @@ mod tests {
             at: now,
         };
         s.queued.insert("q1".into(), failed);
-        assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(None));
+        assert_eq!(admit(&s, "box", "o/r#1", &[], true, now), Ok(None));
         s.queued
             .insert("q2".into(), queued("box", "agent:box/s/l", 1, now));
-        assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(Some("q2".into())));
+        assert_eq!(
+            admit(&s, "box", "o/r#1", &[], true, now),
+            Ok(Some("q2".into()))
+        );
     }
 
     #[test]
@@ -883,7 +888,7 @@ mod tests {
     fn only_an_up_host_queues_and_a_repeat_names_the_spawn_already_queued() {
         let now = Utc::now();
         let mut s = State::default();
-        let e = admit(&s, "box", "o/r#1", true, now).unwrap_err();
+        let e = admit(&s, "box", "o/r#1", &[], true, now).unwrap_err();
         assert!(e.contains("no `agent-fleet host` up on box"), "{e}");
         s.hosts.insert(
             "box".into(),
@@ -898,25 +903,45 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                scanned_at: None,
                 ts: now - Duration::minutes(5),
                 started: None,
             },
         );
-        assert!(admit(&s, "box", "o/r#1", true, now).is_err(), "stale host");
+        assert!(
+            admit(&s, "box", "o/r#1", &[], true, now).is_err(),
+            "stale host"
+        );
         s.hosts.get_mut("box").unwrap().ts = now;
-        assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(None));
-        assert!(admit(&s, "box", "o/r", false, now).is_err(), "no issue");
+        assert_eq!(admit(&s, "box", "o/r#1", &[], true, now), Ok(None));
         s.queued
             .insert("q1".into(), queued("box", "agent:box/s/l", 1, now));
-        assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(Some("q1".into())));
-        assert_eq!(admit(&s, "box", "o/r#2", true, now), Ok(None));
+        // No issue: a repeat is the same repo and the same args, so another title is queued.
+        let a = |t: &str| ["spawn", "o/r", "--title", t].map(String::from).to_vec();
+        s.queued.get_mut("q1").unwrap().request.target = "o/r".into();
+        s.queued.get_mut("q1").unwrap().request.args = a("x");
+        assert_eq!(
+            admit(&s, "box", "o/r", &a("x"), false, now),
+            Ok(Some("q1".into()))
+        );
+        assert_eq!(admit(&s, "box", "o/r", &a("y"), false, now), Ok(None));
+        s.queued.get_mut("q1").unwrap().request.target = "o/r#1".into();
+        s.queued.get_mut("q1").unwrap().request.args = Vec::new();
+        assert_eq!(
+            admit(&s, "box", "o/r#1", &[], true, now),
+            Ok(Some("q1".into()))
+        );
+        assert_eq!(admit(&s, "box", "o/r#2", &[], true, now), Ok(None));
         // Another up host repeating the target is told of the entry, not given a second one.
         let other = s.hosts["box"].clone();
         s.hosts.insert("box2".into(), other);
-        assert_eq!(admit(&s, "box2", "o/r#1", true, now), Ok(Some("q1".into())));
+        assert_eq!(
+            admit(&s, "box2", "o/r#1", &[], true, now),
+            Ok(Some("q1".into()))
+        );
         // Once the holder is down, its entry no longer blocks the other host.
         s.hosts.get_mut("box").unwrap().ts = now - Duration::minutes(5);
-        assert_eq!(admit(&s, "box2", "o/r#1", true, now), Ok(None));
+        assert_eq!(admit(&s, "box2", "o/r#1", &[], true, now), Ok(None));
     }
 
     #[test]

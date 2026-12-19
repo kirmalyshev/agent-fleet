@@ -473,6 +473,12 @@ impl CoordinatorConfig {
         if self.rotate_at_tokens == Some(0) {
             bail!("coordinator.rotate_at_tokens must be positive");
         }
+        // herdr refuses an empty model or one with a line break.
+        if let Some(m) = &self.model
+            && (m.trim().is_empty() || m.chars().any(char::is_control))
+        {
+            bail!("coordinator.model must be a non-empty single line");
+        }
         Ok(())
     }
 }
@@ -1219,6 +1225,14 @@ mod tests {
                 .to_string()
                 .contains("coordinator.rotate_at_tokens")
         );
+        for bad in ["\"\"", "\"  \"", "\"opus\\nx\""] {
+            std::fs::write(
+                dir.path().join("fleet.toml"),
+                format!("[coordinator]\nmodel = {bad}\n"),
+            )
+            .unwrap();
+            assert!(coordinator_model(dir.path()).is_err(), "{bad}");
+        }
     }
 
     /// #761: `[hub] open_asks` is off unless the machine's file turns it on, and the file stays a

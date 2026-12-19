@@ -7,7 +7,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use super::{
-    Ask, Merged, NotOpen, Pr, checkout, head_matches, merged_line, pr_view, run, terminal_done,
+    Ask, Config, Merged, NotOpen, Pr, checkout, head_matches, machine_config, merged_line, pr_view,
+    run, terminal_done,
 };
 use crate::event::Envelope;
 
@@ -101,6 +102,7 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
         skip_review: None,
         hub: None,
         hub_now: None,
+        machine: &Config::default(),
         checkout: &none,
         tick: Duration::from_secs(1),
     };
@@ -217,6 +219,7 @@ pub fn serve(
                 skip_review: None,
                 hub: None,
                 hub_now: None,
+                machine: &Config::default(),
                 checkout: &none,
                 tick: Duration::from_secs(1),
             };
@@ -268,6 +271,10 @@ pub fn serve(
                 .checkouts_now()
                 .ok()
                 .and_then(|mut c| c.remove(&r.repo));
+            let machine_merge = match machine_config(machine.as_deref(), &r.repo) {
+                Ok(c) => c,
+                Err(e) => return answer(&host, &id, false, format!("#{}: {e:#}", r.pr)).await,
+            };
             let co = || checkout(&r.repo, machine.as_deref(), here.clone());
             let said = std::sync::Mutex::new(Vec::<String>::new());
             let hub_now = {
@@ -293,6 +300,7 @@ pub fn serve(
                 skip_review: r.skip_review.as_deref(),
                 hub: Some(&view.state),
                 hub_now: Some(&hub_now),
+                machine: &machine_merge,
                 checkout: &co,
                 tick: Duration::from_secs(1),
             };

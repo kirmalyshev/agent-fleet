@@ -29,7 +29,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::event::{self, ActorKind, Known, Reject};
-use crate::state::State;
+use crate::flow;
+use crate::state::{AskState, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -60,6 +61,8 @@ pub struct Hub {
     board_cache: BTreeMap<String, Bytes>,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
+    /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
+    flow_gate: StatsGate,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
 }
@@ -71,6 +74,8 @@ type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
 
 /// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
 /// answer is never older than one poll.
+/// How long a `/flow` answer is served again (the log fold behind it is not cheap).
+const FLOW_FRESH: Duration = Duration::from_secs(60);
 const STATS_FRESH: Duration = Duration::from_secs(25);
 
 /// The most pictures one ask carries, and the largest picture the hub keeps (#761).
@@ -96,6 +101,40 @@ pub fn image_kind(b: &[u8]) -> Option<&'static str> {
 /// The most bytes all asks' pictures together may take; past it the hub refuses another (#767
 /// prunes them).
 pub const MAX_IMAGES_TOTAL: u64 = 512 << 20;
+
+/// How long a closed ask's pictures stay on disk (#767).
+const IMAGES_KEEP: chrono::Duration = chrono::Duration::days(7);
+
+/// How often the hub looks for closed asks' pictures to remove.
+const IMAGES_PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Removes the pictures of asks closed longer than `IMAGES_KEEP`; returns how many directories.
+fn prune_images(hub: &Shared, now: chrono::DateTime<chrono::Utc>) -> usize {
+    let dirs = hub.lock().unwrap().stale_image_dirs(now);
+    dirs.iter()
+        .filter(|d| match std::fs::remove_dir_all(d) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("agent-fleet hub: remove {}: {e}", d.display());
+                false
+            }
+        })
+        .count()
+}
+
+async fn prune_images_forever(hub: Shared) {
+    loop {
+        let h = hub.clone();
+        // The disk work stays off the async threads and outside the hub lock.
+        if let Ok(n) =
+            tokio::task::spawn_blocking(move || prune_images(&h, chrono::Utc::now())).await
+            && n > 0
+        {
+            eprintln!("agent-fleet hub: removed the pictures of {n} closed asks");
+        }
+        tokio::time::sleep(IMAGES_PRUNE_EVERY).await;
+    }
+}
 
 /// The pictures in one ask's directory, by number: only `<n>.<ext>` names the hub writes.
 fn list_images(dir: &Path) -> Vec<String> {
@@ -209,7 +248,7 @@ fn part_path(dir: &Path, name: &str) -> PathBuf {
 /// Whether `id` is a ULID in its one canonical spelling (upper case), the only form that names a
 /// picture directory.
 fn canonical(id: &str) -> bool {
-    ulid::Ulid::from_string(id).is_ok_and(|u| u.to_string() == id)
+    event::is_canonical_ulid(id)
 }
 
 fn image_type(name: &str) -> &'static str {
@@ -283,6 +322,7 @@ impl Hub {
             board_cache: BTreeMap::new(),
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
         })
     }
@@ -308,6 +348,24 @@ impl Hub {
             .into_iter()
             .filter(|i| i.answer.is_none())
             .filter_map(|i| self.ask_dir(&i.id).map(|dir| (i.id, dir)))
+            .collect()
+    }
+
+    /// Picture directories of asks closed (answered or withdrawn) before `now - IMAGES_KEEP`
+    /// (#767). A closed ask takes no more pictures and the board shows none, so an old one is
+    /// proven unused; a directory of an ask not in the log is left alone.
+    fn stale_image_dirs(&self, now: chrono::DateTime<chrono::Utc>) -> Vec<PathBuf> {
+        let cutoff = now - IMAGES_KEEP;
+        self.state
+            .asks
+            .iter()
+            .filter(|(_, a)| match a {
+                AskState::Open(_) => false,
+                AskState::Answered(a) => a.at < cutoff,
+                AskState::Withdrawn(w) => w.at < cutoff,
+            })
+            .filter_map(|(id, _)| self.ask_dir(id))
+            .filter(|d| d.is_dir())
             .collect()
     }
 
@@ -454,6 +512,11 @@ impl Hub {
         // the fold uses: the sequencer refuses what the table does not list, and a first
         // sighting of a task another open task's issue already covers (#456).
         if let Some(why) = self.state.refuses_task_event(&e.clone().into_event()) {
+            return Err(Reject::Conflict(why));
+        }
+        // #742: a host's ring or rule-made retire ask for an agent that is down, or past the
+        // stretch it was decided for, is refused instead of logged and delivered.
+        if let Some(why) = self.state.refuses_stale_ring(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
         let raw_event = e.clone().into_event();
@@ -1167,6 +1230,13 @@ pub async fn serve(
         db.display(),
         shown.join(", ")
     );
+    // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    if let Err(e) = std::process::Command::new(&gh).arg("--version").output() {
+        eprintln!(
+            "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
+        );
+    }
     if let Some(f) = hub_file {
         std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
@@ -1176,6 +1246,7 @@ pub async fn serve(
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
     let opener = open_asks.then(|| format!("{local}/#tab=inbox"));
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
+    tokio::spawn(prune_images_forever(shared.clone()));
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -1302,6 +1373,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
         .route("/stats", get(get_stats))
+        .route("/flow", get(get_flow))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route(
@@ -1878,6 +1950,41 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     }
 }
 
+/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
+/// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
+async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
+    let gate = hub.lock().unwrap().flow_gate.clone();
+    // One fold at a time: callers that arrive while it runs wait here and take its answer.
+    let last = gate.lock_owned().await;
+    if let Some((at, _, v)) = &*last
+        && at.elapsed() < FLOW_FRESH
+    {
+        return Json((**v).clone()).into_response();
+    }
+    let r = tokio::task::spawn_blocking(move || {
+        let mut last = last;
+        let now = chrono::Utc::now();
+        let (db, state) = {
+            let h = hub.lock().unwrap();
+            (h.db.clone(), h.state.clone())
+        };
+        let min = flow::window_start_id(now);
+        let events = match db {
+            Some(db) => Store::open_readonly(&db)?.since_id(&min)?,
+            None => hub.lock().unwrap().store.since_id(&min)?,
+        };
+        let v = Arc::new(json!(flow::compute(&events, &state, now)));
+        *last = Some((Instant::now(), 0, v.clone()));
+        Ok::<_, anyhow::Error>(v)
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json((*v).clone()).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// The backlog after the cursor, then live events. Subscribing and reading the backlog happen
 /// under the hub lock, so nothing is missed or sent twice between the two.
 async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Response {
@@ -2399,6 +2506,37 @@ mod tests {
         }
     }
 
+    /// #254: an agent's own `wait` is a blocker on no task and no owner; nothing else goes
+    /// without a task.
+    #[test]
+    fn only_an_agents_ownerless_blocker_may_have_no_task() {
+        let blocker = |kind: ActorKind, owner: Option<&str>| {
+            let e = Envelope::new(
+                Actor {
+                    kind,
+                    id: "agent:h/s/a".into(),
+                },
+                "p",
+                Known::BlockerRaised(BlockerRaised {
+                    what: "the review".into(),
+                    owner: owner.map(Into::into),
+                    unblocks_when: None,
+                    pid: None,
+                    started: None,
+                    wake_at: None,
+                }),
+            );
+            serde_json::to_value(e).unwrap()
+        };
+        let mut h = hub();
+        h.submit(&blocker(ActorKind::Agent, None)).unwrap();
+        assert!(
+            h.submit(&blocker(ActorKind::Agent, Some("agent:h/s/b")))
+                .is_err()
+        );
+        assert!(h.submit(&blocker(ActorKind::Host, None)).is_err());
+    }
+
     #[tokio::test]
     async fn a_clients_at_head_claim_is_replaced_by_the_hubs_observation() {
         let dir = tempfile::tempdir().unwrap();
@@ -2459,6 +2597,93 @@ mod tests {
             }),
         );
         serde_json::to_value(e).unwrap()
+    }
+
+    /// #742: a host's IDLE ring or rule-made retire ask decided before `agent.down` folded is
+    /// refused at the hub; a re-upped incarnation that is idle is still rung.
+    #[test]
+    fn a_ring_for_an_agent_that_went_down_since_is_refused_and_a_reup_is_rung() {
+        let mut h = hub();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let at = |m: u32, e: Envelope<Known>| {
+            let mut v = serde_json::to_value(e).unwrap();
+            v["ts"] = json!(format!("2026-11-22T10:{m:02}:00Z"));
+            v
+        };
+        let up = |who: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: who.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+        };
+        let ring = |re: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::MsgSent(MsgSent {
+                    to: lead.into(),
+                    kind: "IDLE".into(),
+                    reference: a.into(),
+                    text: "a idle".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .re(re)
+        };
+        let retire = |re: &str| {
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::RetireRequested(crate::event::RetireRequested {
+                    agent: a.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                    replace_lead: None,
+                }),
+            )
+            .re(re)
+        };
+        h.submit(&at(0, up(lead))).unwrap();
+        h.submit(&at(1, up(a))).unwrap();
+        let first = "2026-11-22T10:01:00+00:00";
+        h.submit(&at(
+            2,
+            Envelope::new(
+                host.clone(),
+                "p",
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            ),
+        ))
+        .unwrap();
+        // decided for the first incarnation, written after its down folded
+        for e in [ring(first), retire(first)] {
+            let got = h.submit(&at(3, e));
+            assert!(matches!(&got, Err(Reject::Conflict(_))), "{got:?}");
+        }
+        h.submit(&at(4, up(a))).unwrap();
+        // still the first incarnation's ring: refused; the new one's: rung
+        let got = h.submit(&at(5, ring(first)));
+        assert!(matches!(&got, Err(Reject::Conflict(_))), "{got:?}");
+        let second = "2026-11-22T10:04:00+00:00";
+        h.submit(&at(5, ring(second))).unwrap();
+        h.submit(&at(6, retire(second))).unwrap();
     }
 
     /// #456: a tell to an agent the log never knew is refused at send time, and a second
@@ -2561,7 +2786,7 @@ mod tests {
             Known::AgentDown(event::AgentDown {
                 agent: agent.into(),
                 reason: None,
-                session: None,
+                session: Some("up1".into()),
             })
         };
         let me = "agent:a/s/me";
@@ -2575,6 +2800,55 @@ mod tests {
         ));
         let ok = post(&mut h, "host:a", ActorKind::Host, down("agent:a/s/x"));
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    /// #574: a scoped token's `agent.down` must name the session it ends; with one it folds.
+    #[test]
+    fn a_scoped_down_must_name_its_session() {
+        let mut h = hub();
+        let a = Scope::Host("a".into());
+        let post = |h: &mut Hub, body: Known| {
+            let actor = event::Actor {
+                kind: ActorKind::Host,
+                id: "host:a".into(),
+            };
+            let raw = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+            h.submit_as(&raw, &a)
+        };
+        let up = Envelope::new(
+            event::Actor {
+                kind: ActorKind::Host,
+                id: "host:a".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:a/s/x".into(),
+                host: "a".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        );
+        let up_id = h
+            .submit_as(&serde_json::to_value(up).unwrap(), &a)
+            .unwrap()
+            .id;
+        let down = |session: Option<String>| {
+            Known::AgentDown(event::AgentDown {
+                agent: "agent:a/s/x".into(),
+                reason: None,
+                session,
+            })
+        };
+        let got = post(&mut h, down(None));
+        assert!(
+            matches!(&got, Err(Reject::Forbidden(m)) if m.contains("names no session")),
+            "{got:?}"
+        );
+        assert!(h.state.agents.contains_key("agent:a/s/x"), "still up");
+        let got = post(&mut h, down(Some(up_id)));
+        assert!(got.is_ok(), "{got:?}");
+        assert!(!h.state.agents.contains_key("agent:a/s/x"), "folded");
     }
 
     #[test]
@@ -2686,14 +2960,25 @@ mod tests {
         let app = router(hub(), "tok".into());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let huge = format!("\"{}\"", "x".repeat(3 * 1024 * 1024));
-        let res = reqwest::Client::new()
-            .post(format!("{base}/events"))
-            .bearer_auth("tok")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(huge)
-            .send()
-            .await
-            .unwrap();
+        // The hub refuses on Content-Length without reading the body, so a client still writing
+        // can see the connection reset before it reads the 413 (#828). That is the hub's
+        // behaviour, not the shape under test: retry until an answer arrives.
+        let http = reqwest::Client::new();
+        let mut sent = None;
+        for _ in 0..20 {
+            let attempt = http
+                .post(format!("{base}/events"))
+                .bearer_auth("tok")
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(huge.clone())
+                .send()
+                .await;
+            if let Ok(res) = attempt {
+                sent = Some(res);
+                break;
+            }
+        }
+        let res = sent.expect("no answer from the hub in 20 tries");
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body: Value = res.json().await.unwrap();
         assert!(
@@ -4023,6 +4308,7 @@ console.log("ok");
         h.state.agents.insert(
             "agent:h/s/up".into(),
             crate::state::Agent {
+                bg_job: false,
                 host: "h".into(),
                 kind: Some("claude".into()),
                 pane: Some("1".into()),
@@ -4049,6 +4335,7 @@ console.log("ok");
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: true,
+                scanned_at: None,
                 ts: now,
                 started: Some(now),
             },
@@ -4105,6 +4392,7 @@ console.log("ok");
                 what: "wait".into(),
                 owner: Some("agent:h/s/up".into()),
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "agent:h/s/up".into(),
@@ -4839,6 +5127,35 @@ console.log("ok");
     /// asker, only as a PNG, JPEG, GIF or WebP, and at most `MAX_ASK_IMAGES` of them. The hub
     /// serves back only the names it stored, so no path reaches outside the ask's directory.
     #[test]
+    fn a_closed_asks_pictures_go_after_a_week() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = hub().with_images(dir.path().join("ask-images"));
+        let own = Scope::Host("h".into());
+        let open = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let answered = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let withdrawn = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        for a in [&open, &answered, &withdrawn] {
+            h.attach_image(a, PNG, &own).unwrap();
+        }
+        h.answer(&answered, "a", false, None).unwrap();
+        withdraw(&mut h, "agent:h/s/lead", &withdrawn).unwrap();
+        // A directory of an ask the log does not know is not proven unused.
+        let stray = dir.path().join("ask-images/01STRAY");
+        std::fs::create_dir_all(&stray).unwrap();
+        let now = chrono::Utc::now();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        assert_eq!(prune_images(&shared, now), 0);
+        assert_eq!(
+            prune_images(&shared, now + IMAGES_KEEP + chrono::Duration::hours(1)),
+            2
+        );
+        let h = shared.lock().unwrap();
+        assert!(h.images_of(&answered).is_empty() && h.images_of(&withdrawn).is_empty());
+        assert_eq!(h.images_of(&open), ["1.png"]);
+        assert!(stray.is_dir());
+    }
+
+    #[test]
     fn a_picture_attaches_to_an_open_ask_from_its_askers_token_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut h = hub().with_images(dir.path().join("ask-images"));
@@ -4921,9 +5238,10 @@ console.log("ok");
         )
         .unwrap();
         twin["id"] = ask.to_lowercase().into();
-        h.submit(&twin).unwrap();
+        // The hub refuses the twin at the door (#766), so it never reaches the log.
+        assert!(matches!(h.submit(&twin), Err(Reject::BadRequest(_))));
         let lower = ask.to_lowercase();
-        assert!(h.state.asks.contains_key(&lower));
+        assert!(!h.state.asks.contains_key(&lower));
         assert!(matches!(
             h.attach_image(&lower, PNG, &own),
             Err(Reject::BadRequest(_))

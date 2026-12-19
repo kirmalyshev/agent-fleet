@@ -27,6 +27,7 @@ use crate::stuck::{handoffs, stuck};
 mod pane;
 mod programs;
 mod routing;
+pub(crate) use routing::HOST_DOWN_AFTER;
 
 pub(crate) use pane::*;
 pub(crate) use programs::*;
@@ -270,6 +271,17 @@ struct Done {
     worktree: String,
 }
 
+/// Where to fetch `slug` from: GitHub over the transport `origin` uses (ssh or https).
+fn fetch_remote(origin: &str, slug: &str) -> String {
+    if origin.starts_with("git@github.com:") {
+        format!("git@github.com:{slug}.git")
+    } else if origin.starts_with("ssh://git@github.com/") {
+        format!("ssh://git@github.com/{slug}.git")
+    } else {
+        format!("https://github.com/{slug}.git")
+    }
+}
+
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = tokio::process::Command::new("git")
         .arg("-C")
@@ -368,6 +380,30 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
         if !dirty.trim().is_empty() {
             return false;
         }
+        // The removal below is `--force`: only positive proof that nothing lives only here (#525).
+        let tree = p.clone();
+        let proof = tokio::task::spawn_blocking(move || {
+            crate::retire::repos_pushed(Path::new(&tree), false)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(why) = proof {
+            eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
+            return false;
+        }
+    }
+    // Locked and judged by `retire::hold` before anything is removed, herdr's tree too, and held
+    // through the prune and the branch delete; a refusal keeps the tree (#120).
+    let mut _held = None;
+    if let Some(p) = &stale {
+        match crate::retire::hold(checkout, p, "origin/main", false, crate::retire::HOST_WAIT).await
+        {
+            Ok(h) => _held = h,
+            Err(why) => {
+                eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
+                return false;
+            }
+        }
     }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
     if let Ok(list) = herdr_call(&host.cfg.mux, "worktree.list", json!({ "cwd": checkout })).await {
@@ -387,7 +423,9 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
             .await;
         }
     }
-    if let Some(p) = &stale {
+    if let Some(p) = &stale
+        && _held.is_some()
+    {
         let _ = git(checkout, &["worktree", "remove", "--force", p]).await;
     }
     let _ = git(checkout, &["worktree", "prune"]).await;
@@ -609,6 +647,29 @@ fn replaced_tree_gone(target: &Spawn) -> Result<()> {
 /// (`handoff --worktree`, #779): an absolute path to a linked worktree of this host's checkout
 /// of the repo, that the fold lets go (`handed_tree_problem`).
 async fn check_handed_tree(state: &State, checkout: &Path, r: &SpawnRequested) -> Result<()> {
+    // An in-place handoff takes this host's checkout, or the tree the replaced agent was in
+    // (a checkout the repo mapping has since left); nothing else (#635). The path compared is
+    // the one `workspace.create` gets. No target (a pruned record): nothing to compare with.
+    if let (true, Some(wt), Some(replaces)) =
+        (r.in_place, r.worktree.as_deref(), r.replaces.as_deref())
+        && let Some((_, target)) = state.replacement_target(replaces)
+    {
+        let real = crate::scan::real;
+        let own = [
+            target.result().and_then(|x| x.worktree.as_deref()),
+            target.request.worktree.as_deref(),
+        ];
+        if real(wt) != real(&checkout.to_string_lossy())
+            && !own.into_iter().flatten().any(|t| real(t) == real(wt))
+        {
+            bail!(
+                "{wt} is neither {}'s checkout {} nor {}'s own tree: an in-place handoff takes one of them",
+                r.repo,
+                checkout.display(),
+                target.request.name
+            );
+        }
+    }
     let (Some(wt), Some(replaces), false) =
         (r.worktree.as_deref(), r.replaces.as_deref(), r.in_place)
     else {
@@ -909,7 +970,12 @@ async fn run_spawn(
             let remote = if slug.eq_ignore_ascii_case(&r.repo) {
                 "origin".to_string()
             } else {
-                format!("https://github.com/{slug}.git")
+                // The same transport the checkout's own origin uses, so a private repository
+                // is fetched with the credentials that already work here (#629).
+                let origin = git(&checkout, &["remote", "get-url", "origin"])
+                    .await
+                    .unwrap_or_default();
+                fetch_remote(origin.trim(), slug)
             };
             git(
                 &checkout,
@@ -1064,6 +1130,16 @@ async fn run_spawn(
     if prof.kind == "codex" {
         prof.args.extend(codex_start_args(&wt));
     }
+    if prof.kind == "agy" {
+        let home = if cfg!(test) {
+            crate::tmpdir::base()
+        } else {
+            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        };
+        let home = home.context("agy trust: no home directory")?;
+        agy_trust_worktree(&home.join(".gemini/antigravity-cli/settings.json"), &wt)
+            .context("trusting the worktree for agy")?;
+    }
     prof.args
         .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
     let note = match (config, crate::tmpdir::dir(&r.agent)) {
@@ -1073,19 +1149,28 @@ async fn run_spawn(
         }
         _ => bail!("browser tools off: no home or scratch dir for {}", r.agent),
     };
-    agent_start(
-        host,
-        &r.name,
-        &prof,
-        made.pane.as_deref().unwrap_or_default(),
-    )
-    .await?;
     let pane = made.pane.as_deref().unwrap_or_default();
     let brief = match note {
         Some(n) => format!("{}\n\n{n}", r.brief),
         None => r.brief.clone(),
     };
-    let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
+    let mut tries = 0;
+    let sent = loop {
+        agent_start(host, &r.name, &prof, pane).await?;
+        let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
+        // #799: a start whose typed command got a stray `~` is cleared and made once more.
+        if !matches!(sent, Ok(Brief::Taken { .. }))
+            && tries == 0
+            && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
+        {
+            tries += 1;
+            pane_ctrl_c_retried(&host.cfg.mux, pane)
+                .await
+                .context("ctrl-c before the agent.start retry")?;
+            continue;
+        }
+        break sent;
+    };
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
     let screen = screen_tail(&host.cfg.mux, pane).await;
@@ -1198,7 +1283,7 @@ async fn undo_cutoff(host: &Host, r: &SpawnRequested, state: &State) -> Option<S
             let _ = git(co, &["worktree", "prune"]).await;
         } else if !reclaim(host, co, &r.branch, state).await {
             left.push(format!(
-                "its branch {} stays: unpushed commits, a dirty tree or an agent inside",
+                "its branch {} stays: unpushed commits, a dirty tree, work only the tree holds or an agent inside",
                 r.branch
             ));
         }
@@ -1351,10 +1436,18 @@ fn handoff_transferable(s: &State, r: &SpawnRequested, task: &str, by: &str) -> 
         .flatten();
     match t.owner() {
         Some(owner) => proof.is_some_and(|(_, target)| owner == target.request.agent),
-        None => {
-            proof.is_some_and(|(_, target)| t.orphaned_during(&target.request.agent, target.since))
-                || spawn_task(r).as_deref() == Some(task)
-        }
+        None => match proof {
+            Some((_, target)) => {
+                let (old, since) = (&target.request.agent, target.since);
+                t.orphaned_during(old, since)
+                    // Same rule as `handoff_moves`: the spawn's own task is not this handoff's
+                    // when it is an earlier incarnation's orphan, inside the skew window or not.
+                    || (spawn_task(r).as_deref() == Some(task)
+                        && !(t.owner_or_last_owner() == Some(old.as_str())
+                            && !t.orphaned_during(old, since)))
+            }
+            None => spawn_task(r).as_deref() == Some(task),
+        },
     }
 }
 
@@ -1400,6 +1493,14 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>)
         return Ok(());
     }
     if !handoff_transferable(&fresh, &sp.request, task, &host.actor().id) {
+        // The spawn's own task, claimed by a third party meanwhile, was never the replaced
+        // agent's: warn, and let the replaced pane close.
+        if spawn_task(&sp.request).as_deref() == Some(task)
+            && fresh.owner_of(task).is_some_and(|o| o != old)
+        {
+            eprintln!("agent-fleet host: {task} was claimed by another agent; not moved");
+            return Ok(());
+        }
         return Err(anyhow!(
             "task.assigned for {task} refused ({first:#}); {task} is no longer {old}'s open work"
         ));
@@ -1551,12 +1652,16 @@ async fn write_reject(
     event: &str,
 ) -> RejectMove {
     let r = &sp.request;
+    // A tree the spawn's undo could not remove stays the fleet's to retire (#196): named only
+    // when the spawn marker proves this attempt made it (never a given or in-place tree) and
+    // no up agent works inside. Phase 1 (#1012) made every reader take it.
+    let left = proven_cutoff_tree(host, r, s).await;
     let mut answer = host
         .presence(Known::SpawnResult(SpawnResult {
             agent: r.agent.clone(),
             ok: false,
             pane: None,
-            worktree: None,
+            worktree: left,
             error: Some(error.to_string()),
         }))
         .re(id);
@@ -1644,6 +1749,9 @@ async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
 /// `REQUEST_MAX_AGE` of the start is answered failed once, and no agent is touched.
 async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events: &[Event]) -> bool {
     let r = &sp.request;
+    if host.adopt_refused.lock().unwrap().contains(id) {
+        return false;
+    }
     let Some(start) = sp.start() else {
         return false;
     };
@@ -1672,7 +1780,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     };
     let e = host
         .presence(Known::SpawnResult(SpawnResult {
-            agent: r.agent.clone(),
+            agent: host.agent_id(crate::agent_id::short(&r.agent)),
             ok: true,
             pane: Some(pane),
             worktree: Some(worktree),
@@ -1682,6 +1790,10 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     // Never spooled: a success the hub has not taken must not move tasks or close an agent.
     if let Err(err) = host.client.write_unspooled(&e).await {
         eprintln!("agent-fleet host: spawn {id}: adoption not written: {err:#}");
+        // A definitive refusal never changes on a retry: stop offering this spawn (#755).
+        if err.downcast_ref::<crate::client::Refused>().is_some() {
+            host.adopt_refused.lock().unwrap().insert(id.to_string());
+        }
         return false;
     }
     if let Err(err) = host.replica.lock().unwrap().append(&e.into_event()) {
@@ -1778,7 +1890,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
         Ok(done) => {
             let result = || {
                 host.presence(Known::SpawnResult(SpawnResult {
-                    agent: r.agent.clone(),
+                    agent: host.agent_id(crate::agent_id::short(&r.agent)),
                     ok: true,
                     pane: Some(done.pane.clone()),
                     worktree: Some(done.worktree.clone()),
@@ -1919,6 +2031,7 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     // it stays, and the lead hears why.
     if let Some(replaces) = r.replaces.as_deref() {
         let view = host.view().ok();
+        let mut late = Vec::new();
         let mut left_open = false;
         let old_agent = view
             .as_ref()
@@ -1972,6 +2085,9 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                         }
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
+                    if !left_open {
+                        late = move_after_down(host, sp).await;
+                    }
                 }
                 None => eprintln!(
                     "agent-fleet host: handoff of {}: replaced spawn {replaces} is unknown; the old agent stays up",
@@ -2015,6 +2131,13 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     " Closing the old agent's pane failed: `agent-fleet retire {old_agent} --pane-only` closes it without its worktree."
                 ));
             }
+            if !late.is_empty() {
+                m.text.push_str(&format!(
+                    " These tasks were released when {old_agent} went down and did not move to {}: {}.",
+                    r.agent,
+                    late.join(", ")
+                ));
+            }
             if !unmoved.is_empty() {
                 let cmds: Vec<String> = unmoved
                     .iter()
@@ -2029,6 +2152,48 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
+}
+
+/// #710: work the replaced agent acquired after the close-time read is released as its orphan
+/// when its `agent.down` folds. Wait (bounded) until the hub shows that fold, then move what it
+/// released. Returns the tasks that could not be proven moved: the down never folded in time,
+/// or an assignment was refused.
+async fn move_after_down(host: &Host, sp: &Spawn) -> Vec<String> {
+    let r = &sp.request;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let Ok(fresh) = host.client.state().await else {
+            continue;
+        };
+        let Some((_, old)) = fresh.current_handoff_target_of_request(r) else {
+            return Vec::new();
+        };
+        if !matches!(
+            old.handoff,
+            crate::handoff::Handoff::Replaced {
+                old_closed: true,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let scan = handoff_moves(&fresh, r);
+        let mut failed = Vec::new();
+        for (task, attempt) in handoff_attempts(&fresh, &scan.tasks) {
+            if assign_task(host, sp, &task, attempt.as_deref())
+                .await
+                .is_err()
+            {
+                failed.push(task);
+            }
+        }
+        return failed;
+    }
+    eprintln!(
+        "agent-fleet host: handoff of {}: the old agent's down did not fold; late tasks unchecked",
+        r.agent
+    );
+    Vec::new()
 }
 
 /// The `agent-fleet role` command that points `sub` at `lead`, keeping its level and domain:
@@ -2476,6 +2641,35 @@ impl Rejects {
     }
 }
 
+/// How long a host stays silent before another host answers its unstarted requests failed
+/// (#109). Well past `HOST_DOWN_AFTER`: a host under heavy load reports late, and an answer
+/// for one that is only slow would leave its late ok to correct a failure the requester
+/// already acted on.
+const STAND_IN_AFTER: chrono::Duration = chrono::Duration::minutes(10);
+
+/// The unanswered, unstarted requests for another host that has sent no `host.health` since
+/// before the request and for `STAND_IN_AFTER`, with the error to answer them: the fold takes
+/// that failed answer from this host (`State::answered_for_silent_host`).
+fn silent_host_requests(state: &State, me: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
+    state
+        .spawns
+        .iter()
+        .filter(|(_, sp)| sp.result().is_none() && sp.start().is_none())
+        .filter(|(_, sp)| sp.request.host != me)
+        .filter_map(|(id, sp)| {
+            let h = state.hosts.get(&sp.request.host)?;
+            (h.ts < sp.since && now - h.ts > STAND_IN_AFTER).then(|| {
+                let err = format!(
+                    "host {} is down (last seen {} ago): nothing answered the request",
+                    sp.request.host,
+                    crate::ui::ago(now, h.ts)
+                );
+                (id.clone(), err)
+            })
+        })
+        .collect()
+}
+
 /// Whether this request is the replacement its target incarnation's handoff table accepted.
 /// A second initiator's request that still reached a replica is inert: it is never run (#640).
 fn accepted_replacement(state: &State, id: &str, sp: &Spawn) -> bool {
@@ -2562,6 +2756,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut warned: HashSet<String> = HashSet::new();
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
+    let mut devin_logs = crate::stuck::DevinLogs::default();
     let mut retire_served = crate::retire::Served::load(&host.cfg.data_dir);
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
@@ -2639,6 +2834,12 @@ pub async fn spawn_loop(host: Arc<Host>) {
                 reject(&host, &id, sp, &error, state).await;
             }
         }
+        for (id, error) in silent_host_requests(state, &host.cfg.host, Utc::now()) {
+            let known = host.rejects.lock().unwrap().contains(&id);
+            if let (false, Some(sp)) = (known, state.spawns.get(&id)) {
+                reject(&host, &id, sp, &error, state).await;
+            }
+        }
         for id in todo {
             if let Some(sp) = state.spawns.get(&id) {
                 start_and_run(&host, &id, sp, state, &run, &mut seen).await;
@@ -2650,6 +2851,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         host.renamed(state, &mut rename_failed).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
+        crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
         host.program_screens(state).await;
         handoffs(&host, state, events, &mut warned).await;
         stuck(&host, state, events, &mut stuck_seen).await;
@@ -2664,6 +2866,66 @@ pub async fn spawn_loop(host: Arc<Host>) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_cross_repository_fetch_uses_the_transport_of_origin() {
+        use super::fetch_remote;
+        assert_eq!(
+            fetch_remote("git@github.com:o/a.git", "o/b"),
+            "git@github.com:o/b.git"
+        );
+        assert_eq!(
+            fetch_remote("ssh://git@github.com/o/a", "o/b"),
+            "ssh://git@github.com/o/b.git"
+        );
+        assert_eq!(
+            fetch_remote("https://github.com/o/a", "o/b"),
+            "https://github.com/o/b.git"
+        );
+        assert_eq!(fetch_remote("", "o/b"), "https://github.com/o/b.git");
+    }
+
+    #[test]
+    fn another_hosts_unstarted_request_is_answered_only_once_its_host_is_long_silent() {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let req =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(request))).into_event();
+        let id = req.id.clone();
+        let mut s = State::fold(std::slice::from_ref(&req));
+        let now = Utc::now();
+        let silent = |s: &mut State, age: i64| {
+            let mut h = machine_host(0.0);
+            h.ts = now - chrono::Duration::minutes(age) - chrono::Duration::hours(1);
+            s.hosts.insert("h".into(), h);
+        };
+        // The request is in the log under host "h"; `me` is another host.
+        assert!(
+            silent_host_requests(&s, "me", now).is_empty(),
+            "host never heard of"
+        );
+        s.hosts.insert("h".into(), {
+            let mut h = machine_host(0.0);
+            h.ts = now - chrono::Duration::minutes(5);
+            h
+        });
+        assert!(
+            silent_host_requests(&s, "me", now).is_empty(),
+            "slow is not down"
+        );
+        silent(&mut s, 0);
+        let got = silent_host_requests(&s, "me", now);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, id);
+        assert!(got[0].1.contains("host h is down"), "{}", got[0].1);
+        assert!(
+            silent_host_requests(&s, "h", now).is_empty(),
+            "never for itself"
+        );
+    }
+
     #[test]
     fn a_task_names_its_repo_by_project_or_url_never_by_prefix() {
         // #785: `repo rm`'s sweep — the project match is the repository's name exactly, the
@@ -2881,7 +3143,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn machine_host(load5: f64) -> crate::state::Host {
+    pub(crate) fn machine_host(load5: f64) -> crate::state::Host {
         crate::state::Host {
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -2902,6 +3164,7 @@ pub(crate) mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            scanned_at: None,
             ts: Utc::now(),
             started: None,
         }
@@ -3305,6 +3568,55 @@ profile = "devin"
         );
     }
 
+    /// #746: a handoff's old issue id is also the spawn's own task id. An orphan an earlier
+    /// same-id incarnation released is not this handoff's to take, however close to it.
+    pub(crate) fn earlier_orphan_state(secs_before_since: i64) -> (State, SpawnRequested, String) {
+        let old_agent = "agent:h/s/dv-7";
+        let t0 = Utc::now();
+        let second_at = t0 + chrono::Duration::hours(1);
+        let mut r = req(None);
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        r.replaces = Some(old_agent.into());
+        let task = spawn_task(&r).unwrap();
+        let mut second = spawned_old(old_agent);
+        second[0].ts = second_at;
+        second[1].ts = second_at + chrono::Duration::seconds(1);
+        let mut asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        asked.ts = second_at + chrono::Duration::seconds(2);
+        let mut answered = replacement_answered(&asked, &r);
+        answered.ts = second_at + chrono::Duration::seconds(3);
+        let mut s = State::default();
+        for e in second.iter().chain([&asked, &answered]) {
+            s.apply(e);
+        }
+        let since = s.current_handoff_target_of_request(&r).unwrap().1.since;
+        let assigned = task_assign(old_agent, &task).into_event();
+        let mut release = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: old_agent.into(),
+            },
+            "p",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .task(&task)
+        .re(&assigned.id)
+        .into_event();
+        release.ts = since - chrono::Duration::seconds(secs_before_since);
+        s.apply(&assigned);
+        s.apply(&release);
+        (s, r, task)
+    }
+
+    #[test]
+    fn the_spawns_own_task_is_not_transferred_when_an_earlier_incarnation_orphaned_it() {
+        let (s, r, task) = earlier_orphan_state(3600);
+        assert!(!handoff_transferable(&s, &r, &task, "host:h"));
+        assert!(handoff_moves(&s, &r).tasks.is_empty());
+    }
+
     /// #722: a `--title` agent has no issue to read a title from; its handoff's brief takes the
     /// title of its own task, and a replacement's next handoff that of the task it took over.
     #[tokio::test]
@@ -3529,6 +3841,36 @@ profile = "devin"
         // and h2's agent holding the same string does not hold h1's tree
         assert!(s.retire_target("agent:h1/s/m", "h1").is_some());
     }
+    /// #196: a failed spawn whose undo left its tree answers with that tree; retire reaches it.
+    /// A failed answer with no tree (every writer today) names nothing.
+    #[test]
+    fn retire_target_reaches_the_tree_a_failed_spawn_left() {
+        let mut left = answered(req(None), "agent:h/s/a", "/w/a", 0);
+        left.set_result_for_test(Some(SpawnResult {
+            agent: "agent:h/s/a".into(),
+            ok: false,
+            pane: None,
+            worktree: Some("/w/a".into()),
+            error: Some("agent.wait: agent_not_running".into()),
+        }));
+        let s = state_with(vec![left]);
+        assert_eq!(
+            s.retire_target("agent:h/s/a", "h"),
+            Some(("o/r".into(), "/w/a".into(), Some(7)))
+        );
+        let mut bare = answered(req(None), "agent:h/s/b", "/w/b", 0);
+        bare.set_result_for_test(Some(SpawnResult {
+            agent: "agent:h/s/b".into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("x".into()),
+        }));
+        assert_eq!(
+            state_with(vec![bare]).retire_target("agent:h/s/b", "h"),
+            None
+        );
+    }
     #[test]
     fn retire_target_skips_a_tree_the_fleet_did_not_make() {
         // spawned into an existing directory (a main checkout, say): nobody here made it
@@ -3570,6 +3912,7 @@ profile = "devin"
             "answered, its pane not up yet: starting in the tree"
         );
         let up = crate::state::Agent {
+            bg_job: false,
             host: "h".into(),
             kind: Some("claude".into()),
             pane: None,
@@ -3817,6 +4160,7 @@ profile = "devin"
         s.agents.insert(
             id.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -4403,6 +4747,7 @@ profile = "devin"
     }
     pub(crate) fn live_agent() -> crate::state::Agent {
         crate::state::Agent {
+            bg_job: false,
             life: String::new(),
             host: "h".into(),
             kind: None,
@@ -5602,6 +5947,7 @@ profile = "devin"
                 what: "waits on purpose".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "agent:h/s/x".into(),
@@ -6773,6 +7119,65 @@ profile = "devin"
         );
     }
 
+    /// #710: a task the replaced agent held at its shutdown is released by its `agent.down`,
+    /// after every pre-close read; the post-close pass moves it to the replacement.
+    #[tokio::test]
+    async fn a_task_released_by_the_replaced_agents_down_moves_to_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_hubbed(dir.path(), &[]).await;
+        let old = "agent:h/s/dv-7";
+        let task = "task:r/7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        let asked = replacement_asked(&r, &ulid::Ulid::new().to_string());
+        let answered = replacement_answered(&asked, &r);
+        let up = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: old.into(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                state: AgentState::Working,
+                pane: Some("w9:p1".into()),
+            }),
+        )
+        .into_event();
+        let down = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: old.into(),
+                reason: None,
+                session: None,
+            }),
+        )
+        .into_event();
+        let t0 = Utc::now() - chrono::Duration::seconds(30);
+        let mut old_spawn = spawned_old(old);
+        old_spawn[0].ts = t0;
+        old_spawn[1].ts = t0 + chrono::Duration::seconds(1);
+        for e in old_spawn.into_iter().chain([
+            up,
+            task_assign(old, task).into_event(),
+            asked,
+            answered,
+            down,
+        ]) {
+            write_replayed(&host, &e).await;
+        }
+        let before = host.client.state().await.unwrap();
+        assert_eq!(before.tasks[task].owner(), None, "the down released it");
+
+        let failed = move_after_down(&host, &spawn_of(r.clone())).await;
+
+        assert!(failed.is_empty(), "{failed:?}");
+        let after = host.client.state().await.unwrap();
+        assert_eq!(after.tasks[task].owner(), Some(r.agent.as_str()));
+    }
+
     #[tokio::test]
     async fn a_clock_skewed_orphan_is_unknown_and_keeps_the_replaced_agent_up() {
         let dir = tempfile::tempdir().unwrap();
@@ -7515,6 +7920,37 @@ profile = "devin"
             "the inherited checkout, not the host checkout {co:?}: {got:?}"
         );
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn an_in_place_handoff_of_an_unrelated_tree_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        let mut r = req(Some(other.to_str().unwrap().into()));
+        r.in_place = true;
+        r.replaces = Some("agent:h/s/dv-7".into());
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        let mut st = State::default();
+        for e in spawned_old("agent:h/s/dv-7") {
+            st.apply(&e);
+        }
+        let asked = replacement_asked(&r, "req1");
+        host.replica.lock().unwrap().append(&asked).unwrap();
+        execute(&host, "req1", &spawn_of(r), &st, busy(&host)).await;
+        let res = result(&host).unwrap();
+        assert!(!res.ok, "{res:?}");
+        assert!(
+            stub.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(m, _)| m != "workspace.create"),
+            "no workspace opened on an unrelated tree"
+        );
     }
 
     #[tokio::test]
@@ -8286,6 +8722,29 @@ profile = "devin"
         assert!(wt.exists() && !branch_gone(&co, "dv-7"), "everything stays");
     }
 
+    /// #196: a failed answer names the tree the spawn made and could not remove; one that
+    /// asked for a given tree names nothing.
+    #[tokio::test]
+    async fn a_failed_answer_names_the_tree_the_spawn_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, wt) = cutoff_tree(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let sp = spawn_of(req(None));
+        reject(&host, "req1", &sp, "boom", &State::default()).await;
+        let r = result(&host).unwrap();
+        assert!(!r.ok && r.pane.is_none(), "{r:?}");
+        assert_eq!(
+            r.worktree,
+            Some(crate::scan::real(&wt.to_string_lossy())),
+            "{r:?}"
+        );
+        let given = req(Some(wt.to_string_lossy().into_owned()));
+        assert_eq!(
+            proven_cutoff_tree(&host, &given, &State::default()).await,
+            None
+        );
+    }
+
     /// #729: the dirty tree of a cut-off attempt stays: the uncommitted-work guard is not
     /// optional just because the agent never ran.
     #[tokio::test]
@@ -8539,6 +8998,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
                 agent,
                 state: AgentState::Working,
                 session: None,
@@ -8600,6 +9060,46 @@ profile = "devin"
         assert_eq!(
             result.worktree.as_deref(),
             Some(crate::scan::real(wt.to_str().unwrap()).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_adoption_answer_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = checkout(dir.path()).join("wt-adopted");
+        std::fs::create_dir(&wt).unwrap();
+        let got = json!({ "result": { "agent": {
+            "agent": "devin", "name": "dv-7", "pane_id": "w:9", "workspace_id": "ws9"
+        } } });
+        let (_, stub) = run(dir.path(), &[("agent.get", vec![got.clone(), got])]).await;
+        // A hub that refuses every write with its own verdict.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|| async {
+            (
+                reqwest::StatusCode::CONFLICT,
+                axum::Json(json!({ "error": "refused for good" })),
+            )
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), dir.path().join("herdr.sock"), false),
+            Client::new(&base, "t".into(), dir.path().join("spool-refusing.jsonl")),
+            Store::open(&dir.path().join("replica-refusing.db")).unwrap(),
+        ));
+        let mut r = req(None);
+        r.worktree = Some(wt.to_string_lossy().into_owned());
+        let (sp, events) = started_and_worked(r.clone(), 1);
+        let mut state = State::default();
+        state.agents.insert(r.agent.clone(), live_agent());
+        assert!(!adopt_started(&host, "req1", &sp, &state, &events).await);
+        let asked = stub.calls().len();
+        assert!(host.adopt_refused.lock().unwrap().contains("req1"));
+        assert!(!adopt_started(&host, "req1", &sp, &state, &events).await);
+        assert_eq!(
+            stub.calls().len(),
+            asked,
+            "a refused answer is not posted again"
         );
     }
 
@@ -8987,6 +9487,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/dv-7".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
@@ -9646,6 +10147,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
@@ -10345,6 +10847,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/dv-7".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
@@ -10390,6 +10893,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/live".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -11439,6 +11943,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/stray".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

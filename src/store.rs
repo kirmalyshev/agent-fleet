@@ -265,6 +265,16 @@ impl Store {
         rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
     }
 
+    /// The events whose id is `min_id` or later, in log order: a ULID is its millisecond time
+    /// first, so a window of the log is one index range, not the whole table.
+    pub fn since_id(&self, min_id: &str) -> Result<Vec<Event>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT json FROM events WHERE id >= ?1 ORDER BY seq")?;
+        let rows = stmt.query_map([min_id], |r| r.get::<_, String>(0))?;
+        rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
+    }
+
     pub fn all(&self) -> Result<Vec<Event>> {
         self.after(None, usize::MAX >> 1)
     }

@@ -2,6 +2,7 @@
 //! and service claims over `crate::proof`'s state machine.
 
 use super::*;
+use crate::proof::BootStart;
 
 /// How long an `until`-less keep holds past its owner's `agent.down`: a little over two
 /// host scans (`SCAN_EVERY`), so a restart or reboot gap cannot orphan what it covers.
@@ -47,6 +48,13 @@ impl State {
         self.proof(host, pid).and_then(ProcProof::kept)
     }
 
+    /// The keep record of `<host>:<pid>` unless its own deadline passed: an expired record
+    /// must not suppress the fresh positive report whose fold ends it (#784).
+    pub fn keep_unexpired(&self, host: &str, pid: u32, now: DateTime<Utc>) -> Option<&Kept> {
+        self.keep(host, pid)
+            .filter(|k| !k.until.is_some_and(|u| u <= now))
+    }
+
     /// The service record of `<host>:<pid>`, when that is the proof state.
     pub fn service(&self, host: &str, pid: u32) -> Option<&Service> {
         self.proof(host, pid).and_then(ProcProof::service)
@@ -87,6 +95,25 @@ impl State {
     }
 
     /// Test fixtures may place a keep directly; production writes use `write_proof`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_tombstone(
+        &mut self,
+        host: &str,
+        pid: u32,
+        last_started: Option<DateTime<Utc>>,
+        at: DateTime<Utc>,
+    ) {
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host: host.into(),
+                pid,
+                at,
+                state: crate::proof::ProofState::Unproved { last_started },
+            },
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_test_keep(&mut self, keep: Kept) {
         let host = keep.host.clone();
@@ -226,11 +253,12 @@ impl State {
         host: &str,
         pid: u32,
         started: Option<DateTime<Utc>>,
+        start: Option<&BootStart>,
         now: DateTime<Utc>,
     ) -> Option<&Kept> {
         self.proof(host, pid)
             .and_then(ProcProof::kept)
-            .filter(|k| Some(k.started) == started && self.keep_live(k, now))
+            .filter(|k| k.names(started, start) && self.keep_live(k, now))
     }
 
     /// Whether a keep still holds at `now`: a keep with an `until` holds to its deadline —
@@ -257,20 +285,21 @@ impl State {
         host: &str,
         pid: u32,
         started: Option<DateTime<Utc>>,
+        start: Option<&BootStart>,
         under: impl Fn(&Kept) -> bool,
         live: impl Fn(&Kept) -> bool,
     ) -> Vec<&Kept> {
         let mut out: Vec<&Kept> = self
             .proof(host, pid)
             .and_then(ProcProof::kept)
-            .filter(|k| Some(k.started) == started && live(k))
+            .filter(|k| k.names(started, start) && live(k))
             .into_iter()
             .collect();
         let Some(started) = started else {
             return out;
         };
         out.extend(self.kepts().filter(|k| {
-            k.host == host && k.pid != pid && live(k) && under(k) && started >= k.started
+            k.host == host && k.pid != pid && live(k) && under(k) && k.began_before(started, start)
         }));
         out
     }
@@ -280,10 +309,11 @@ impl State {
         host: &str,
         pid: u32,
         started: Option<DateTime<Utc>>,
+        start: Option<&BootStart>,
         under: impl Fn(&Kept) -> bool,
         live: impl Fn(&Kept) -> bool,
     ) -> Option<&Kept> {
-        self.covering_keeps_if(host, pid, started, under, live)
+        self.covering_keeps_if(host, pid, started, start, under, live)
             .into_iter()
             .next()
     }
@@ -294,10 +324,11 @@ impl State {
         host: &str,
         pid: u32,
         started: Option<DateTime<Utc>>,
+        start: Option<&BootStart>,
         under: impl Fn(&Kept) -> bool,
         now: DateTime<Utc>,
     ) -> Vec<&Kept> {
-        self.covering_keeps_if(host, pid, started, under, |k| {
+        self.covering_keeps_if(host, pid, started, start, under, |k| {
             k.until.is_none() || self.keep_live(k, now)
         })
     }
@@ -313,10 +344,11 @@ impl State {
         host: &str,
         pid: u32,
         started: Option<DateTime<Utc>>,
+        start: Option<&BootStart>,
         under: impl Fn(&Kept) -> bool,
         now: DateTime<Utc>,
     ) -> Option<&Kept> {
-        self.covering_keep_if(host, pid, started, under, |k| self.keep_live(k, now))
+        self.covering_keep_if(host, pid, started, start, under, |k| self.keep_live(k, now))
     }
 
     /// The service unit that owns `<host>:<pid>` when the record still names the live
@@ -411,6 +443,7 @@ impl State {
                             why: d.why.clone(),
                             until: d.until,
                             started: d.started,
+                            start: d.start.clone(),
                             cwd: d.cwd.clone(),
                             since: ts,
                         },
@@ -440,6 +473,7 @@ mod tests {
                 },
                 "p",
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid,
                     agent: agent.into(),
@@ -484,6 +518,7 @@ mod tests {
                 },
                 "p",
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid,
                     agent: agent.into(),
@@ -542,6 +577,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "x".into(),
                     kind: None,
@@ -595,6 +631,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid: 46,
                     agent: "agent:h/s/a".into(),
@@ -640,19 +677,22 @@ mod tests {
         .into_event();
         let re = req.id.clone();
         s.apply(&req);
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::RetireResult(RetireResult {
-                    agent: "agent:h/s/a".into(),
-                    ok: true,
-                    outcome: None,
-                    text: "done".into(),
-                }),
-            )
-            .re(re)
-            .into_event(),
-        );
+        // another session's `expired` first; the retire that ran replaces it (#572)
+        for (outcome, ok) in [(Some(RetireOutcome::Expired), false), (None, true)] {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::RetireResult(RetireResult {
+                        agent: "agent:h/s/a".into(),
+                        ok,
+                        outcome,
+                        text: "done".into(),
+                    }),
+                )
+                .re(re.clone())
+                .into_event(),
+            );
+        }
         let mut left: Vec<String> = s.kepts().map(|k| format!("{}:{}", k.host, k.pid)).collect();
         left.sort();
         assert_eq!(
@@ -704,6 +744,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/impl".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -717,8 +758,14 @@ mod tests {
             },
         );
         assert!(
-            s.keep_of("h", 49, Some(t0 - chrono::Duration::minutes(5)), Utc::now())
-                .is_some(),
+            s.keep_of(
+                "h",
+                49,
+                Some(t0 - chrono::Duration::minutes(5)),
+                None,
+                Utc::now()
+            )
+            .is_some(),
             "the watch skips it"
         );
         // and it ends with the named owner's retire
@@ -755,6 +802,76 @@ mod tests {
         assert!(s.keep("h", 48).is_some());
     }
 
+    fn boot(id: &str, ticks: u64) -> BootStart {
+        BootStart {
+            boot_id: id.into(),
+            ticks,
+        }
+    }
+
+    /// A stepped wall clock moves a Linux `started`; the boot identity does not (#603).
+    #[test]
+    fn a_boot_identity_outlives_a_stepped_clock_and_never_matches_another_attempt() {
+        let t0 = Utc::now();
+        let now = t0 + chrono::Duration::minutes(10);
+        let step = chrono::Duration::seconds(90);
+        let mut s = State::default();
+        s.insert_test_keep(Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "w".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started: t0,
+            start: Some(boot("b1", 1000)),
+            cwd: None,
+            since: t0,
+        });
+        let kept = boot("b1", 1000);
+        // Same ticks and boot, wall clock stepped: still the kept process.
+        assert!(
+            s.keep_of("h", 60, Some(t0 + step), Some(&kept), now)
+                .is_some()
+        );
+        // Same wall-clock start, another attempt (reused pid): not covered.
+        assert!(
+            s.keep_of("h", 60, Some(t0), Some(&boot("b1", 2000)), now)
+                .is_none()
+        );
+        assert!(
+            s.keep_of("h", 60, Some(t0), Some(&boot("b2", 1000)), now)
+                .is_none()
+        );
+        // One side without the identity falls back to the wall-clock start.
+        assert!(s.keep_of("h", 60, Some(t0), None, now).is_some());
+        assert!(s.keep_of("h", 60, Some(t0 + step), None, now).is_none());
+        // A descendant started later in the same boot stays covered after a step; one
+        // that started before the kept process is not.
+        let under = |_: &Kept| true;
+        let cover = |at, b: &BootStart| {
+            s.covering_keep("h", 61, Some(at), Some(b), under, now)
+                .is_some()
+        };
+        assert!(cover(t0 - step, &boot("b1", 1500)));
+        assert!(!cover(t0 + step, &boot("b1", 500)));
+    }
+
+    #[test]
+    fn a_kept_record_from_before_the_boot_identity_still_loads() {
+        let old = r#"{"host":"h","pid":1,"agent":"a","by":"a","why":"w","started":"2026-01-01T00:00:00Z","since":"2026-01-01T00:00:00Z"}"#;
+        let k: Kept = serde_json::from_str(old).unwrap();
+        assert!(k.start.is_none());
+        assert!(!serde_json::to_string(&k).unwrap().contains("start\""));
+        let ev = r#"{"host":"h","pid":1,"agent":"a","why":"w","started":"2026-01-01T00:00:00Z"}"#;
+        assert!(
+            serde_json::from_str::<crate::event::ProcessKept>(ev)
+                .unwrap()
+                .start
+                .is_none()
+        );
+    }
+
     #[test]
     fn keep_of_covers_only_the_same_process_until_its_end() {
         let t0 = Utc::now();
@@ -762,6 +879,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -775,6 +893,7 @@ mod tests {
             },
         );
         s.insert_test_keep(Kept {
+            start: None,
             host: "h".into(),
             pid: 42,
             agent: "agent:h/s/a".into(),
@@ -786,21 +905,24 @@ mod tests {
             since: t0,
         });
         let now = t0 + chrono::Duration::minutes(10);
-        assert!(s.keep_of("h", 42, Some(t0), now).is_some());
+        assert!(s.keep_of("h", 42, Some(t0), None, now).is_some());
         assert!(
-            s.keep_of("h", 42, Some(t0 + chrono::Duration::minutes(1)), now)
+            s.keep_of("h", 42, Some(t0 + chrono::Duration::minutes(1)), None, now)
                 .is_none(),
             "a reused pid is another process"
         );
         assert!(
-            s.keep_of("h", 42, None, now).is_none(),
+            s.keep_of("h", 42, None, None, now).is_none(),
             "an unreadable start cannot prove the same process"
         );
-        assert!(s.keep_of("h", 99, Some(t0), now).is_none());
+        assert!(s.keep_of("h", 99, Some(t0), None, now).is_none());
         s.test_keep_mut("h", 42).unwrap().until = Some(now - chrono::Duration::minutes(1));
-        assert!(s.keep_of("h", 42, Some(t0), now).is_none(), "past until");
         assert!(
-            s.keep_of("h", 42, Some(t0), now - chrono::Duration::minutes(2))
+            s.keep_of("h", 42, Some(t0), None, now).is_none(),
+            "past until"
+        );
+        assert!(
+            s.keep_of("h", 42, Some(t0), None, now - chrono::Duration::minutes(2))
                 .is_some()
         );
         // with no `until` set the keep lapses while its owner is down, and holds again
@@ -808,7 +930,7 @@ mod tests {
         s.test_keep_mut("h", 42).unwrap().until = None;
         s.agents.remove("agent:h/s/a");
         assert!(
-            s.keep_of("h", 42, Some(t0), now).is_none(),
+            s.keep_of("h", 42, Some(t0), None, now).is_none(),
             "a down owner without an `until` lapses the keep"
         );
     }
@@ -821,6 +943,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -834,6 +957,7 @@ mod tests {
             },
         );
         s.insert_test_keep(Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -846,15 +970,26 @@ mod tests {
         });
         let desc = |k: &Kept| k.pid == 60;
         // the kept pid itself
-        assert!(s.covering_keep("h", 60, Some(t0), |_| false, now).is_some());
+        assert!(
+            s.covering_keep("h", 60, Some(t0), None, |_| false, now)
+                .is_some()
+        );
         // a descendant under the kept pid, started after it — a child born in the same
         // second counts too (start times are one-second)
         assert!(
-            s.covering_keep("h", 61, Some(t0 + chrono::Duration::minutes(1)), desc, now)
-                .is_some()
+            s.covering_keep(
+                "h",
+                61,
+                Some(t0 + chrono::Duration::minutes(1)),
+                None,
+                desc,
+                now
+            )
+            .is_some()
         );
         assert!(
-            s.covering_keep("h", 61, Some(t0), desc, now).is_some(),
+            s.covering_keep("h", 61, Some(t0), None, desc, now)
+                .is_some(),
             "a same-second child is covered"
         );
         // a reparented stray started after — the table says it is not under the kept pid,
@@ -864,6 +999,7 @@ mod tests {
                 "h",
                 70,
                 Some(t0 + chrono::Duration::minutes(1)),
+                None,
                 |_| false,
                 now
             )
@@ -871,11 +1007,18 @@ mod tests {
         );
         // a descendant started before the kept process is not covered
         assert!(
-            s.covering_keep("h", 61, Some(t0 - chrono::Duration::minutes(1)), desc, now)
-                .is_none()
+            s.covering_keep(
+                "h",
+                61,
+                Some(t0 - chrono::Duration::minutes(1)),
+                None,
+                desc,
+                now
+            )
+            .is_none()
         );
         // without a start, descent cannot be read off the record
-        assert!(s.covering_keep("h", 61, None, desc, now).is_none());
+        assert!(s.covering_keep("h", 61, None, None, desc, now).is_none());
         // an owner down inside the grace still covers — a restart or a reboot gap is no
         // proof
         let mut down = agent_ev(Known::AgentDown(AgentDown {
@@ -887,7 +1030,8 @@ mod tests {
         down.ts = now - KEEP_DOWN_GRACE / 2;
         s.apply(&down);
         assert!(
-            s.covering_keep("h", 60, Some(t0), |_| false, now).is_some(),
+            s.covering_keep("h", 60, Some(t0), None, |_| false, now)
+                .is_some(),
             "a down inside the grace keeps the cover"
         );
         // back up inside the window and it holds again — down+up inside grace is no proof
@@ -901,16 +1045,22 @@ mod tests {
         .into_event();
         up.ts = now - KEEP_DOWN_GRACE / 4;
         s.apply(&up);
-        assert!(s.covering_keep("h", 60, Some(t0), |_| false, now).is_some());
+        assert!(
+            s.covering_keep("h", 60, Some(t0), None, |_| false, now)
+                .is_some()
+        );
         // a keep lapsed with its owner down past the grace covers nothing
         s.agents.remove("agent:h/s/a");
         s.agents.insert_away(
             "agent:h/s/a".into(),
             now - KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
         );
-        assert!(s.covering_keep("h", 60, Some(t0), desc, now).is_none());
         assert!(
-            !s.covering_keeps_for_automation("h", 60, Some(t0), desc, now)
+            s.covering_keep("h", 60, Some(t0), None, desc, now)
+                .is_none()
+        );
+        assert!(
+            !s.covering_keeps_for_automation("h", 60, Some(t0), None, desc, now)
                 .is_empty(),
             "an automatic stop does not use the owner being down as license"
         );
@@ -919,6 +1069,7 @@ mod tests {
                 "h",
                 61,
                 Some(t0 + chrono::Duration::minutes(1)),
+                None,
                 desc,
                 now
             )
@@ -927,7 +1078,7 @@ mod tests {
         );
         s.test_keep_mut("h", 60).unwrap().until = Some(now - chrono::Duration::minutes(1));
         assert!(
-            s.covering_keeps_for_automation("h", 60, Some(t0), desc, now)
+            s.covering_keeps_for_automation("h", 60, Some(t0), None, desc, now)
                 .is_empty(),
             "an expired deadline is no stop veto"
         );
@@ -1018,6 +1169,7 @@ mod tests {
             let mut e = ev(
                 ActorKind::Agent,
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid: 42,
                     agent: "agent:h/s/a".into(),
@@ -1109,6 +1261,7 @@ mod tests {
         let mut keep = ev(
             ActorKind::Agent,
             Known::ProcessKept(ProcessKept {
+                start: None,
                 host: "h".into(),
                 pid: 42,
                 agent: "agent:h/s/a".into(),
@@ -1149,6 +1302,7 @@ mod tests {
         let mut keep = ev(
             ActorKind::Agent,
             Known::ProcessKept(ProcessKept {
+                start: None,
                 host: "h".into(),
                 pid: 42,
                 agent: "agent:h/s/a".into(),
@@ -1190,6 +1344,7 @@ mod tests {
             let mut e = ev(
                 ActorKind::Agent,
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid: 42,
                     agent: "agent:h/s/a".into(),
@@ -1252,6 +1407,7 @@ mod tests {
         let started = at(0);
         let mut s = State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 42,
             agent: "agent:h/s/a".into(),
@@ -1293,6 +1449,7 @@ mod tests {
         let started = at(0);
         let mut s = State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 42,
             agent: "agent:h/s/a".into(),
@@ -1336,6 +1493,7 @@ mod tests {
         let mut keep = ev(
             ActorKind::Agent,
             Known::ProcessKept(ProcessKept {
+                start: None,
                 host: "h".into(),
                 pid: 42,
                 agent: "agent:h/s/a".into(),

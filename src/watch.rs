@@ -685,10 +685,42 @@ impl<'a> Tick<'a> {
             Some(format!("used {used} ms of CPU in {} ms", self.ms))
         } else if let Some(t) = self.wrote(pid).filter(|t| *t > self.then) {
             Some(format!("wrote output at {}", t.format("%H:%M:%S")))
+        } else if let Some(q) = self.build_lock_holder(pid) {
+            Some(format!("waits on the build lock of busy process {q}"))
         } else {
             let c = self.kids(pid).iter().find(|&&c| self.fresh(c))?;
             Some(format!("started child {c}"))
         }
+    }
+
+    /// A `cargo` with no child waits on a target directory's build lock (#589). Cargo takes
+    /// that lock before it spawns `rustc`, so another cargo or compiler in the same worktree
+    /// that used CPU this interval may hold it: a resource wait, not a hang. Target dirs are
+    /// per tree (#590), so a compiler elsewhere holds nothing it waits on, and a waiter with
+    /// no known cwd has no proof. When the holder stops, the waiter is judged as any other.
+    // ponytail: the holder is any busy cargo/rustc in the tree, not the one whose lock file is
+    // held; read the lock file's holder if a wait on another build in one tree is seen spared.
+    fn build_lock_holder(&self, pid: u32) -> Option<u32> {
+        let waiter = &self.now.0[&pid];
+        if waiter.name != "cargo" || !self.kids(pid).is_empty() {
+            return None;
+        }
+        let root = waiter.cwd.as_deref()?;
+        let within =
+            |a: &str, b: &str| a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+        self.now.0.iter().find_map(|(&q, p)| {
+            let compiler = ["cargo", "rustc", "clippy-driver"].contains(&p.name.as_str());
+            let same_tree = p
+                .cwd
+                .as_deref()
+                .is_some_and(|c| within(c, root) || within(root, c));
+            (q != pid
+                && compiler
+                && !p.zombie
+                && same_tree
+                && self.used(q).saturating_mul(100) > self.ms)
+                .then_some(q)
+        })
     }
 
     /// Mark `pid`'s subtree walked without classifying it.
@@ -749,6 +781,8 @@ impl<'a> Tick<'a> {
             "journalctl" => words().any(|w| flag(w, "--follow", &['f'])),
             "less" => words().any(|w| w == "+F" || w == "--follow-name"),
             "DTServiceHub" | "launchd_sim" | "SimulatorTrampoline" => true,
+            // The Swift macro helper idles between compiler requests while its build runs (#213).
+            "swift-plugin-server" => true,
             // Claude Code's git file-system watcher waits on file events, and the stopper
             // subshell of its `sh -c … "$@"` wrapper (a fork, same argv) on its stdin (#463).
             "git" | "sh" => words()
@@ -1003,7 +1037,7 @@ pub fn verdict_of(
     {
         return ("hung", h.evidence.clone());
     }
-    if let Some(k) = s.keep_of(host, pid, started, now) {
+    if let Some(k) = s.keep_of(host, pid, started, None, now) {
         return ("kept", Some(format!("{} — {}", k.why, k.agent)));
     }
     if let Some(unit) = s.service_of(host, pid, started) {
@@ -1728,10 +1762,14 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             &me,
             o.pid,
             p.and_then(|p| p.started).or(Some(o.started)),
+            p.and_then(|p| p.start.as_ref()),
             // the kept pid must still run the process the keep named — a reused keep
             // pid covers nothing — and `o.pid` descend from it
             |k| {
-                procs.0.get(&k.pid).and_then(|p| p.started) == Some(k.started)
+                procs
+                    .0
+                    .get(&k.pid)
+                    .is_some_and(|p| k.names(p.started, p.start.as_ref()))
                     && procs.under_any(o.pid, &HashSet::from([k.pid]))
             },
             kept_at,
@@ -2251,6 +2289,7 @@ mod tests {
                     (
                         pid,
                         Proc {
+                            start: None,
                             ppid,
                             cpu_ms,
                             rss_kb: 1,
@@ -2345,6 +2384,37 @@ mod tests {
     }
 
     #[test]
+    fn a_cargo_waiting_on_a_busy_cargo_build_is_not_hung_but_a_lone_one_is() {
+        // #589: `cargo test` blocked on the target's build lock has no child and 0% CPU while
+        // another tree's rustc compiles. Beside a busy compiler in its tree it works; else it hangs.
+        let run = |rustc_cwd: &str, rustc_cpu: &dyn Fn(i64) -> u64| {
+            let mut w = Watch::default();
+            let mut last = vec![];
+            for m in [0, 2, 4, 6] {
+                let mut t = tree(&[(30, SHELL, "cargo", "cargo test", 0, 20)]);
+                t.0.extend(table(&[(60, 1, "rustc", "rustc --crate-name x", rustc_cpu(m), 20)]).0);
+                t.0.get_mut(&30).unwrap().cwd = Some("/w/a".into());
+                t.0.get_mut(&60).unwrap().cwd = Some(rustc_cwd.into());
+                last = w.step(t, at(m), &seen());
+            }
+            last
+        };
+        let busy = |m: i64| m as u64 * 60_000;
+        let v = run("/w/a/sub", &busy);
+        assert_eq!(verdict(&v, 30), Some(&Verdict::Working), "{v:#?}");
+        let v = run("/w/b", &busy);
+        assert!(
+            matches!(verdict(&v, 30), Some(Verdict::Hung(_))),
+            "another tree: {v:#?}"
+        );
+        let v = run("/w/a", &|_| 0);
+        assert!(
+            matches!(verdict(&v, 30), Some(Verdict::Hung(_))),
+            "idle holder: {v:#?}"
+        );
+    }
+
+    #[test]
     fn a_lone_bootstatus_under_a_lock_holder_is_hung_after_two_ticks() {
         let mut w = Watch::default();
         assert!(
@@ -2405,6 +2475,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -3925,6 +3996,35 @@ mod tests {
         assert_eq!(hung(&[(40, "git", "git fsmonitor--daemon status")]), [40]);
     }
 
+    /// #213: `swift-plugin-server` idles between requests under a busy compiler; it is not hung.
+    #[test]
+    fn a_swift_plugin_server_beside_a_compiling_xcodebuild_is_never_hung() {
+        let mut w = Watch::default();
+        let mut v = vec![];
+        for m in [0, 2, 4, 6] {
+            let mut t = tree(&[
+                (40, SHELL, "xcodebuild", "xcodebuild build", 0, 20),
+                (41, 40, "swift-plugin-server", "swift-plugin-server", 0, 20),
+            ]);
+            t.0.extend(
+                table(&[(
+                    42,
+                    40,
+                    "swift-frontend",
+                    "swift-frontend -c",
+                    m as u64 * 60_000,
+                    20,
+                )])
+                .0,
+            );
+            v = w.step(t, at(m), &seen());
+        }
+        assert!(
+            v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
+            "{v:#?}"
+        );
+    }
+
     /// #463: a `proc.hung` an older binary logged for a process idle by design clears.
     #[test]
     fn a_report_on_a_process_idle_by_design_clears() {
@@ -4435,6 +4535,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -4744,6 +4845,7 @@ mod tests {
         s.agents.insert(
             lead.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -4915,6 +5017,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -4928,6 +5031,7 @@ mod tests {
             },
         );
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 55,
             agent: "agent:h/s/a".into(),
