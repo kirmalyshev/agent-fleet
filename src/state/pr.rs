@@ -317,7 +317,11 @@ impl State {
     /// spawn replayed later (its READY folded late) gets them again through the same table.
     fn reviewer_fold_evidence(&self, sp: &Spawn) -> Vec<crate::pr_lifecycle::PrEvent> {
         use crate::pr_lifecycle::PrEvent;
-        let agent = &sp.request.agent;
+        // The lifecycle names the agent the answer names (#883), so its evidence keys on it.
+        let agent = sp
+            .result()
+            .filter(|r| r.ok && crate::event::is_agent_id(&r.agent))
+            .map_or(&sp.request.agent, |r| &r.agent);
         let mut out = Vec::new();
         if let Some(at) = self.agents.away_since(agent) {
             out.push(PrEvent::ReviewerDown {
