@@ -59,13 +59,17 @@ pub struct QueueCfg {
     /// `owner/repo#12`. The longest matching prefix wins; the rest of the word must be digits.
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
-    /// The profile every entry spawns with; its `cap` is the number of seats.
-    pub profile: String,
+    /// Optional admission limit: while this profile's `cap` is used up for the repository, the
+    /// queue spawns nothing. It never picks the spawn's profile: the rules do, as for
+    /// `spawn <ref>`, and `spawn` itself refuses a rule-selected profile at its own cap.
+    #[serde(default)]
+    pub profile: Option<String>,
     /// Only the host with this name drains the queue; absent, every host that has the file.
     #[serde(default)]
     pub on: Option<String>,
-    /// Where a queued agent is spawned (`spawn --host`); absent, on the host that drains the queue.
+    /// Ignored since #486: the rules choose the host. Still read so an old fleet.toml loads.
     #[serde(default)]
+    #[allow(dead_code)]
     pub spawn_host: Option<String>,
     /// The agent the spawns are written as (`spawn --as`), and so the new agent's lead:
     /// `agent:<host>/<session>/<name>`. The host has no agent identity of its own.
@@ -98,13 +102,12 @@ impl Config {
         {
             return Err("[chores.sweep] needs a `run` command and every_min >= 1".into());
         }
-        if let Some(q) = &self.queue {
-            match profiles.get(&q.profile) {
-                None => return Err(format!("[chores.queue] profile {:?} is unknown", q.profile)),
+        if let Some(pr) = self.queue.as_ref().and_then(|q| q.profile.as_ref()) {
+            match profiles.get(pr) {
+                None => return Err(format!("[chores.queue] profile {pr:?} is unknown")),
                 Some(p) if p.cap.is_none() => {
                     return Err(format!(
-                        "[chores.queue] profile {:?} has no `cap`: the queue needs a seat count",
-                        q.profile
+                        "[chores.queue] profile {pr:?} has no `cap`: a queue limit needs a seat count"
                     ));
                 }
                 _ => {}
@@ -837,24 +840,14 @@ async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
 /// The arguments of the `agent-fleet spawn` that takes one queue entry.
 fn spawn_args(e: &Entry, cfg: &QueueCfg) -> Vec<String> {
     // The queue has its own retry and cooldown: a refusal for the limits stays its own.
-    let mut a: Vec<String> = [
-        "spawn",
-        &e.target,
-        "--no-wait",
-        "--no-queue",
-        "--profile",
-        &cfg.profile,
-    ]
-    .map(String::from)
-    .into();
+    let mut a: Vec<String> = ["spawn", &e.target, "--no-wait", "--no-queue"]
+        .map(String::from)
+        .into();
     if let Some(sc) = &e.scope {
         a.extend(["--scope".into(), sc.clone()]);
     }
     if let Some(n) = &e.name {
         a.extend(["--name".into(), n.clone(), "--branch".into(), n.clone()]);
-    }
-    if let Some(h) = &cfg.spawn_host {
-        a.extend(["--host".into(), h.clone()]);
     }
     if let Some(w) = &cfg.write_as {
         a.extend(["--as".into(), w.clone()]);
@@ -1346,15 +1339,19 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             .as_ref()
             .filter(|q| on_here(&q.on, host, "queue", &repo, seen))
         {
-            let cap = fc.profiles.get(&q.profile).and_then(|p| p.cap).unwrap_or(0) as usize;
-            // Seats are the profile's cap for THIS repo, as `spawn` counts them: live agents
-            // plus requests not yet answered.
-            let used = holders(s, now)
-                .iter()
-                .filter(|sp| sp.request.repo == repo && sp.request.profile == q.profile)
-                .count();
+            // Seats of the optional limit profile for THIS repo, as `spawn` counts them: live
+            // agents plus requests not yet answered. Without one, `spawn` checks the cap of
+            // the profile its rules pick.
+            let free = q.profile.as_ref().map_or(1, |lp| {
+                let cap = fc.profiles.get(lp).and_then(|p| p.cap).unwrap_or(0) as usize;
+                let used = holders(s, now)
+                    .iter()
+                    .filter(|sp| sp.request.repo == repo && &sp.request.profile == lp)
+                    .count();
+                cap.saturating_sub(used)
+            });
             // One spawn per pass: a hung `spawn` must not hold the host's loop for long.
-            let seats = cap.saturating_sub(used).min(1);
+            let seats = free.min(1);
             match std::env::current_exe() {
                 Ok(exe) => {
                     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
@@ -1505,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_args_carry_scope_short_name_and_host() {
+    fn spawn_args_carry_scope_and_name_but_leave_profile_and_host_to_the_rules() {
         let cfg: QueueCfg = toml::from_str(
             "file = \"q\"\nprofile = \"d\"\nspawn_host = \"b\"\nas = \"agent:h/s/lead\"",
         )
@@ -1517,26 +1514,24 @@ mod tests {
             "o/r#5",
             "--no-wait",
             "--no-queue",
-            "--profile",
-            "d",
             "--scope",
             "docs only",
             "--name",
             "dv-5",
             "--branch",
             "dv-5",
-            "--host",
-            "b",
             "--as",
             "agent:h/s/lead",
         ]
         .map(String::from)
         .into();
         assert_eq!(spawn_args(&e[0], &cfg), want);
+        assert!(!want.iter().any(|w| w == "--profile" || w == "--host"));
         let plain = spawn_args(&e[1], &cfg);
         assert!(!plain.contains(&"--name".to_string()));
         // without `as` no --as is passed (the environment may name the agent)
-        let bare: QueueCfg = toml::from_str("file = \"q\"\nprofile = \"d\"").unwrap();
+        let bare: QueueCfg = toml::from_str("file = \"q\"").unwrap();
+        assert!(bare.profile.is_none());
         assert!(!spawn_args(&e[1], &bare).contains(&"--as".to_string()));
     }
 
