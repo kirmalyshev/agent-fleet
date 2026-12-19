@@ -947,6 +947,23 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                 });
         }
     }
+    // #212: the root idle with work open has nobody above it but the principal. Its `since` is
+    // when it stopped working, so `escalate_min` counts the idle stretch; it clears on work.
+    if let Some(root) = s.coordinator()
+        && let Some(a) = s.agents.get(root)
+        && a.state != crate::event::AgentState::Working
+        && s.tasks.values().any(|t| !t.state().is_terminal())
+    {
+        out.entry(format!("root-idle@{}", a.host))
+            .or_default()
+            .held
+            .push(Held {
+                agent: root,
+                since: a.since,
+                repo: None,
+                prs: Vec::new(),
+            });
+    }
     for (key, card) in &mut out {
         let (kind, host) = key.rsplit_once('@').unwrap_or((key, ""));
         let mut repos: Vec<&str> = card.held.iter().filter_map(|h| h.repo).collect();
@@ -992,6 +1009,12 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                     "split {program} or respawn its implementer; answer here, the host raises another ask on the next round"
                 ),
             ),
+            "root-idle" => (
+                "the coordinator is idle with tasks open".to_string(),
+                format!(
+                    "on {host}, tell the coordinator to continue, or close the tasks that are done"
+                ),
+            ),
             "login" => (
                 format!("{program} is logged out"),
                 format!("on {host}, run `{program}` and sign in again"),
@@ -1034,6 +1057,9 @@ fn question(key: &str, card: &Card, now: DateTime<Utc>) -> String {
         .iter()
         .map(|h| (now - h.since).num_minutes().max(0) as f64 / 60.0)
         .sum();
+    if key.starts_with("root-idle@") {
+        return format!("{} on {host}, {hours:.1} h", card.what);
+    }
     let n = card.held.len();
     let agents: Vec<&str> = card
         .held
@@ -2741,6 +2767,36 @@ mod tests {
             matches!(&escalations(&s2, "h", at(90), &cfg)[..], [Step::Withdraw { ask, .. }] if ask == "esc"),
             "the ask goes with the PR"
         );
+    }
+
+    #[test]
+    fn a_root_idle_with_open_tasks_raises_one_ask_after_escalate_min() {
+        let mut log = fixture();
+        log.push(event(
+            "root-idle",
+            0,
+            "s",
+            Known::AgentState(AgentStateChanged {
+                agent: ROOT.into(),
+                state: AgentState::Idle,
+                session: None,
+                bg_job: None,
+            }),
+        ));
+        let s = fold(&log);
+        let cfg = Config::default();
+        assert!(escalations(&s, "h", at(10), &cfg).is_empty(), "idle 10 min");
+        let got = escalations(&s, "h", at(16), &cfg);
+        let [
+            Step::Raise {
+                cause, question, ..
+            },
+        ] = &got[..]
+        else {
+            panic!("{got:?}")
+        };
+        assert_eq!(cause, "root-idle@h");
+        assert!(question.contains("coordinator is idle"), "{question}");
     }
 
     #[test]
