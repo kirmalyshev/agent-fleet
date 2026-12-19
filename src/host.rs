@@ -841,7 +841,7 @@ impl Host {
             );
         }
         let gap = t0.elapsed().as_millis() as u64;
-        let (repos, agent_pids, tops) = self
+        let (repos, agent_pids, tops, listed) = self
             .scan_agents(&list, &panes, &procs, &before, gap, prev)
             .await;
         // Hogs are judged by ownership, never command names: every descendant of a herdr pane
@@ -1020,10 +1020,14 @@ impl Host {
         }
         self.publish_services(serviced, &procs, state).await;
         self.clear_ended(state, &procs, read_at).await;
-        self.judge_hogs(
-            &procs, &before, gap, hog_owned, hogwatch, now, &proved, state,
-        )
-        .await;
+        // #262: a pane herdr could not list is missing from `hog_owned`, so its own build would
+        // look like a hog. Judge nothing this scan: the watch's counts stay where they were.
+        if listed {
+            self.judge_hogs(
+                &procs, &before, gap, hog_owned, hogwatch, now, &proved, state,
+            )
+            .await;
+        }
         for (id, pid) in gone_blockers(state, &self.cfg.host, &procs) {
             let note = Some(format!("pid {pid} is gone"));
             self.publish(
@@ -1051,7 +1055,9 @@ impl Host {
         BTreeSet<String>,
         HashSet<u32>,
         BTreeMap<String, BTreeSet<String>>,
+        bool,
     ) {
+        let mut listed = true;
         let mut repos: BTreeSet<String> = self.cfg.repos.iter().cloned().collect();
         match self.cfg.checkouts_now() {
             Ok(c) => repos.extend(c.values().map(|d| d.to_string_lossy().into_owned())),
@@ -1073,6 +1079,7 @@ impl Host {
                 Err(err) => {
                     bump(&self.n.herdr_errors);
                     eprintln!("agent-fleet host: processes of {pane}: {err:#}");
+                    listed = false;
                     continue;
                 }
             };
@@ -1156,7 +1163,7 @@ impl Host {
             .await;
         }
         prev.retain(|a, _| sampled.contains(a));
-        (repos, agent_pids, tops)
+        (repos, agent_pids, tops, listed)
     }
 
     /// `scan_once`, in order: every served repo's worktrees: the gone and the changed published,
@@ -2545,6 +2552,8 @@ pub(crate) mod tests {
         pub(super) left: Mutex<bool>,
         /// `agent.get` fails, as when herdr cannot read the pane.
         pub(super) blind: Mutex<bool>,
+        /// `pane.process_info` fails, as when herdr cannot list the pane's processes.
+        pub(super) info_fails: Mutex<bool>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -2705,6 +2714,11 @@ pub(crate) mod tests {
                             wr.write_all(reply(list).as_bytes()).await.unwrap();
                         }
                         "pane.process_info" => {
+                            if *fake.info_fails.lock().unwrap() {
+                                let e = json!({ "id": "fleet", "error": { "code": "x", "message": "no" } });
+                                wr.write_all(format!("{e}\n").as_bytes()).await.unwrap();
+                                return;
+                            }
                             let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
                             let pid = fake.shell_pids.lock().unwrap().get(pane).copied();
                             let delay = *fake.delay.lock().unwrap();
@@ -3396,6 +3410,61 @@ pub(crate) mod tests {
             })
             .expect("a usage sample");
         assert_eq!(usage.session.as_deref(), Some(session.as_str()));
+    }
+
+    /// #262: a scan where herdr could not list a pane's processes judges no hog, so a stale
+    /// report is neither advanced nor cleared; the next full scan clears it.
+    #[tokio::test]
+    async fn a_scan_that_could_not_list_a_pane_judges_no_hog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), u64::from(u32::MAX));
+        let hog = |procs| {
+            host.presence(Known::ProcessHog(ProcessHog {
+                host: "h".into(),
+                pgid: 4_000_000,
+                procs,
+                pids: Vec::new(),
+                cpu_pct: Some(300),
+                chain: Vec::new(),
+                started: None,
+                since: None,
+                stopped: None,
+                stopped_at: None,
+            }))
+        };
+        assert!(host.publish(hog(2)).await);
+        let clears = || {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::ProcessHog(h)) if h.procs == 0))
+                .count()
+        };
+        let scan = || async {
+            host.scan_once(
+                &mut HashMap::new(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Sweeps::load(dir.path()),
+            )
+            .await
+            .unwrap()
+        };
+        *fake.info_fails.lock().unwrap() = true;
+        scan().await;
+        assert_eq!(clears(), 0, "a blind scan clears nothing");
+        *fake.info_fails.lock().unwrap() = false;
+        scan().await;
+        assert_eq!(clears(), 1, "a full scan judges the hog gone");
     }
 
     #[tokio::test]
