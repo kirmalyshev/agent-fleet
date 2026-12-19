@@ -2054,6 +2054,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/old-1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2116,6 +2117,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/known".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2325,6 +2327,7 @@ mod tests {
 
     fn agent(state: AgentState, since: DateTime<Utc>, cwd: &str, cpu: u32, rss_kb: u64) -> Agent {
         Agent {
+            bg_job: false,
             life: String::new(),
             host: "h".into(),
             kind: None,
@@ -3241,6 +3244,7 @@ mod tests {
         s.agents.insert(
             a.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -4746,6 +4750,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5351,6 +5356,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,

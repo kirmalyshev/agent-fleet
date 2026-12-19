@@ -48,9 +48,6 @@ pub struct State {
     #[serde(flatten)]
     #[schemars(with = "crate::presence::Wire")]
     pub agents: Agents,
-    /// Agents whose last `agent.state` said a background shell runs (#853). Shown beside `done`.
-    #[serde(default)]
-    pub bg_jobs: BTreeSet<String>,
     /// The cwd an agent's own host first reported for its pane (`agent.usage`), by agent id; fixed
     /// until `agent.down`, so a later `cd` does not move it. The root of an agent nobody spawned.
     #[serde(default)]
@@ -595,6 +592,10 @@ pub struct Agent {
     /// program (a host restart) keeps it, unlike `session`.
     #[serde(default)]
     pub life: String,
+    /// Its last accepted state move said its own background shell runs (#853); `ps` shows it
+    /// beside `done`. Every move restates it.
+    #[serde(default)]
+    pub bg_job: bool,
 }
 
 impl Agent {
@@ -1335,6 +1336,7 @@ impl State {
         agent: &str,
         session: Option<&str>,
         state: AgentState,
+        bg_job: Option<bool>,
         ts: DateTime<Utc>,
     ) {
         let was = self.agents.get(agent).map(|a| a.state);
@@ -1345,6 +1347,7 @@ impl State {
         let run = Move::Run {
             session,
             state,
+            bg_job: bg_job == Some(true),
             at: ts,
         };
         if !self.agents.apply(agent, run) {
@@ -1791,20 +1794,11 @@ impl State {
             Known::WorktreeRetiring(_) | Known::WorktreeRetireEnded(_) => {}
             // Only the session it names, when it names one (#455).
             Known::AgentState(d) => {
-                self.agent_state(&d.agent, d.session.as_deref(), d.state, ts);
-                // Every state event restates it; an older session's refused one does not.
-                let current = self.agents.get(&d.agent).is_some_and(|a| {
-                    a.state == d.state && d.session.as_deref().is_none_or(|s| s == a.session)
-                });
-                if current && d.bg_job == Some(true) {
-                    self.bg_jobs.insert(d.agent.clone());
-                } else if current {
-                    self.bg_jobs.remove(&d.agent);
-                }
+                self.agent_state(&d.agent, d.session.as_deref(), d.state, d.bg_job, ts);
             }
             // A heartbeat of the current session only: an older session's is refused (#455).
             Known::AgentSeen(d) => {
-                self.agent_state(&d.agent, Some(&d.session), d.state, ts);
+                self.agent_state(&d.agent, Some(&d.session), d.state, None, ts);
             }
             Known::AgentRenamed(_) | Known::AgentRole(_) => self.fold_org(e, k),
             Known::AgentCleared(d) => {
@@ -1832,7 +1826,6 @@ impl State {
                 if let Some(pane) = closed_pane {
                     self.close_handed_off(&d.agent, &pane);
                 }
-                self.bg_jobs.remove(&d.agent);
                 self.waiting.remove(&d.agent);
                 self.idle.remove(&d.agent);
                 self.reports.remove(&d.agent);
@@ -3485,15 +3478,30 @@ mod tests {
         assert!(!row(&s).contains("bg job"));
         s.apply(&host(AgentState::Done, Some(true)));
         s.apply(&host(AgentState::Working, None));
-        assert!(s.bg_jobs.is_empty());
+        assert!(!s.agents["agent:h/s/a"].bg_job);
+        // An `agent.seen` moves the state too, and restates it.
+        s.apply(&host(AgentState::Done, Some(true)));
+        let session = s.agents["agent:h/s/a"].session.clone();
+        for state in [AgentState::Working, AgentState::Done] {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentSeen(AgentSeen {
+                        agent: "agent:h/s/a".into(),
+                        session: session.clone(),
+                        state,
+                    }),
+                )
+                .into_event(),
+            );
+        }
+        assert!(!row(&s).contains("bg job"), "{}", row(&s));
+        // An older snapshot, without the field, loads.
         let mut old = serde_json::to_value(&s).unwrap();
-        old.as_object_mut().unwrap().remove("bg_jobs");
-        assert!(
-            serde_json::from_value::<State>(old)
-                .unwrap()
-                .bg_jobs
-                .is_empty()
-        );
+        for a in old["agents"].as_object_mut().unwrap().values_mut() {
+            a.as_object_mut().unwrap().remove("bg_job");
+        }
+        serde_json::from_value::<State>(old).unwrap();
     }
 
     #[test]

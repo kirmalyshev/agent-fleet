@@ -683,6 +683,7 @@ mod tests {
         s.agents.insert(
             "agent:box/s/me".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "box".into(),
                 kind: None,

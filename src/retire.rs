@@ -5171,6 +5171,7 @@ profile = "p"
         s.agents.insert(
             "agent:h/s/dv-1-x".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5619,6 +5620,7 @@ profile = "p"
         s.agents.insert(
             id.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

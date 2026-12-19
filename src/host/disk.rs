@@ -1838,6 +1838,7 @@ mod tests {
             state.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,

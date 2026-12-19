@@ -227,7 +227,7 @@ pub fn ps_in(
         let _ = writeln!(
             out,
             "{id:<44} {:<13} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
-            if a.state == crate::event::AgentState::Done && s.bg_jobs.contains(id) {
+            if a.state == crate::event::AgentState::Done && a.bg_job {
                 "done (bg job)".to_string()
             } else {
                 state_name(a.state)
@@ -870,6 +870,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: Some("claude".into()),
@@ -990,6 +991,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/impl-1".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1120,6 +1122,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1175,6 +1178,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -1343,6 +1347,7 @@ mod tests {
         s.agents.insert(
             id.into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

@@ -3792,6 +3792,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let agent = |host: &str| crate::state::Agent {
+            bg_job: false,
             life: String::new(),
             host: host.into(),
             kind: Some("devin".into()),

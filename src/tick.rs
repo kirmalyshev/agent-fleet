@@ -1283,6 +1283,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/root".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),

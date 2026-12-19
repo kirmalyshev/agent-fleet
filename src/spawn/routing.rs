@@ -1140,6 +1140,7 @@ profile = "work"
             s.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: Some("devin".into()),
@@ -1334,6 +1335,7 @@ profile = ["devin", "codex", "agy"]
             s.agents.insert(
                 id.clone(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,

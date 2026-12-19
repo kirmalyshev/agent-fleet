@@ -2137,6 +2137,7 @@ mod tests {
         s.agents.insert(
             new.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

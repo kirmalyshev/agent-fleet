@@ -2823,6 +2823,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/x-1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2876,6 +2877,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/x-1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2933,6 +2935,7 @@ mod tests {
             s.agents.insert(
                 a.into(),
                 crate::state::Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -4331,6 +4334,7 @@ mod tests {
         up.agents.insert(
             a.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -5419,6 +5423,7 @@ mod tests {
         s.agents.insert(
             a.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

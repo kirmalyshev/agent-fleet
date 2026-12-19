@@ -4347,6 +4347,11 @@
       "$defs": {
         "Agent": {
           "properties": {
+            "bg_job": {
+              "default": false,
+              "description": "Its last accepted state move said its own background shell runs (#853); `ps` shows it\nbeside `done`. Every move restates it.",
+              "type": "boolean"
+            },
             "finished": {
               "description": "When its state last became `done`; cleared on the next `working`. An agent that\nfinished its turn and sits idle is parked awaiting work, not stalled.",
               "format": "date-time",
@@ -9670,15 +9675,6 @@
           },
           "description": "Open asks by the id of their `ask.raised`.",
           "type": "object"
-        },
-        "bg_jobs": {
-          "default": [],
-          "description": "Agents whose last `agent.state` said a background shell runs (#853). Shown beside `done`.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "uniqueItems": true
         },
         "blockers": {
           "additionalProperties": {

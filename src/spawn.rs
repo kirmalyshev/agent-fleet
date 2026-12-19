@@ -3912,6 +3912,7 @@ profile = "devin"
             "answered, its pane not up yet: starting in the tree"
         );
         let up = crate::state::Agent {
+            bg_job: false,
             host: "h".into(),
             kind: Some("claude".into()),
             pane: None,
@@ -4159,6 +4160,7 @@ profile = "devin"
         s.agents.insert(
             id.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -4745,6 +4747,7 @@ profile = "devin"
     }
     pub(crate) fn live_agent() -> crate::state::Agent {
         crate::state::Agent {
+            bg_job: false,
             life: String::new(),
             host: "h".into(),
             kind: None,
@@ -9484,6 +9487,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/dv-7".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
@@ -10143,6 +10147,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
@@ -10842,6 +10847,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/dv-7".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
@@ -10887,6 +10893,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/live".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -11936,6 +11943,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/stray".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
