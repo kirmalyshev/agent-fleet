@@ -491,7 +491,16 @@ host's own agents. The host agent runs as the Unix user its agents run as, and t
 every token file the host reads. So an agent can post as its own host, for example a `proc.hung`.
 That report alone kills nothing: `agent-fleet kill` checks every hung report against the live
 process itself (see Killing processes), so a forged report cannot kill a process that is not
-idle by the watch's rules.
+idle by the watch's rules. A forged `proc.orphaned` has no such re-check: `kill` accepts the proof
+from the log (when the start time matches), so a forged one is kill permission for any process the
+judge's other guards allow.
+
+On Linux the token can be kept from the agents (#547): `agent-fleet host-install` (as root, once per
+host) puts the token in a root-owned file and runs the host from a system unit whose launcher seals it
+in a possessor-only session keyring; the host takes it once at start and turns non-dumpable. Then an
+agent cannot read the host token or the host's memory. A host that is not installed this way, and
+every macOS host, still reads a token file its agents can read. The hub's own `token` and `hub-tokens`
+are a separate matter (item 3 below).
 
 The host cannot yet run as a separate user. Each of these host features needs the agents' uid,
 and each runs in the host agent, not in the agents' CLI:

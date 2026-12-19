@@ -326,6 +326,20 @@ systemctl --user enable --now agent-fleet-hub agent-fleet-host
 loginctl enable-linger "$USER"         # keep them running when you are logged out
 ```
 
+**Sealed host token (Linux, #547).** The host runs as the agents' user, so a token file it can read,
+its agents can read, and an agent could post as the host. To close that, run the host as a *system*
+unit started by root: `sudo agent-fleet host-install --user "$USER" -- --herdr-socket <socket>
+--session <session>` (arguments after `--` are `agent-fleet host`'s; `--token-file` picks the host's
+token, else this instance's). It copies the token to a root-owned 0600 file and writes
+`/etc/systemd/system/agent-fleet-host.service`. The unit's launcher (`host-launch`) puts the token in
+a new session keyring as a possessor-only key, drops to your user and starts the host. The host takes
+the key once, revokes it and turns non-dumpable, so a same-uid process can neither read the key nor the
+host's memory. Then stop and disable the user unit, delete the token file the host read, and
+`systemctl daemon-reload && systemctl enable --now agent-fleet-host`. Install it only after every
+host runs a binary that has `host-install`: an older host binary would not find the token.
+macOS has no equivalent: the host reads its 0600 file and the risk stays (see PROTOCOL.md, Who can post
+as a host).
+
 **macOS, launchd.** `KeepAlive` with `SuccessfulExit = false` restarts on a non-zero exit, 75
 included. launchd does not expand `~` and its `PATH` is short, so give full paths and the `PATH`
 that holds `cargo`, `git` and `gh`. Save as `~/Library/LaunchAgents/agent-fleet.host.plist`
@@ -894,6 +908,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `hub` | Run the hub: the log, the fold and the sequencer, over HTTP + SSE |
 | `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table. Run it where the hub runs |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
+| `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing |
 | `top` | What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last |

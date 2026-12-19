@@ -135,7 +135,10 @@ impl Ctx {
             .unwrap_or_else(|| self.paths.token());
         Ok(Client::new(
             &self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url()),
-            client::read_token(&token_file)?,
+            match crate::hostseal::held() {
+                Some(t) => t.to_string(),
+                None => client::read_token(&token_file)?,
+            },
             self.paths.spool(),
         ))
     }
