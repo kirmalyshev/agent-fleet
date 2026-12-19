@@ -141,6 +141,22 @@ pub struct ReviewLimits {
     /// a review (flow state `Ready` or `InReview`). Absent: no limit.
     #[serde(default)]
     pub max_waiting: Option<usize>,
+    /// `keep` (default) or `ready` (#566): whether a finished implementer that cannot run review
+    /// subagents is released at READY. Read only so far; nothing acts on it yet.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub release: Release,
+}
+
+/// `[review] release`: what happens to the implementer's seat at READY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Release {
+    /// The implementer keeps its seat while the review runs (today's behaviour).
+    #[default]
+    Keep,
+    /// The implementer's pane closes at READY; the tree stays, worked by the reviewer.
+    Ready,
 }
 
 /// `retire` in fleet.toml: `retire = "scripts/x.sh"` sets only the hook; a `[retire]` table
@@ -1263,5 +1279,16 @@ profile = "devin"
 
     pub(crate) fn cfg(src: &str) -> Result<FleetConfig> {
         FleetConfig::parse(src)
+    }
+
+    #[test]
+    fn review_release_reads_keep_and_ready_and_refuses_the_rest() {
+        let base = format!("{CFG}\n[review]\n");
+        assert_eq!(cfg(CFG).unwrap().review.release, Release::Keep);
+        let ready = cfg(&format!("{base}release = \"ready\"\n")).unwrap();
+        assert_eq!(ready.review.release, Release::Ready);
+        let keep = cfg(&format!("{base}release = \"keep\"\n")).unwrap();
+        assert_eq!(keep.review.release, Release::Keep);
+        assert!(cfg(&format!("{base}release = \"always\"\n")).is_err());
     }
 }

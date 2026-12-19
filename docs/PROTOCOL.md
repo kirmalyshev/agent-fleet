@@ -2171,6 +2171,7 @@ count. Reviewer spawns (the host's, at READY) and leads are not held. `doctor` r
 no `review` candidate, or whose candidates all lack a seat, quota or trust on every live host that
 connects it, with the reason per candidate; a claude implementer profile needs no reviewer (it runs review subagents) and is not counted.
 fleet.toml refuses unknown keys, so an older binary cannot read a file with `[review]`: set it only after the hub and every host run a build that knows it.
+`[review] release = "keep"|"ready"` (#566; default `keep`) is read and checked, and nothing acts on it yet: the later PRs release a finished implementer at READY (`ready`) and spawn a fix agent into its tree for findings. Set it only after the hub and every host run a build that knows it.
 
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
 `[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch (an up agent's, or the last
