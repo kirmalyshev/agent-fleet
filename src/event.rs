@@ -1406,6 +1406,10 @@ pub struct ProcessKept {
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: the keep dies with the process it named.
     pub started: DateTime<Utc>,
+    /// The start's boot identity (boot id and ticks): a wall-clock step cannot move it.
+    /// Readers use it; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<crate::proof::BootStart>,
     /// Where the process ran when declared. Descendant cover walks parentage instead:
     /// a descendant of the kept process is covered whatever its cwd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2845,6 +2849,7 @@ mod tests {
                 actor,
                 "p",
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid: 42,
                     agent: "agent:h/s/a".into(),

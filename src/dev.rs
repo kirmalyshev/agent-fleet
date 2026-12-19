@@ -1959,6 +1959,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
     fn only_the_group_the_service_started_is_ours() {
         let t = |s: i64| DateTime::from_timestamp(1_000_000 + s, 0);
         let p = |pgid: u32, started: i64| Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 0,

@@ -1035,7 +1035,7 @@ pub fn verdict_of(
     {
         return ("hung", h.evidence.clone());
     }
-    if let Some(k) = s.keep_of(host, pid, started, now) {
+    if let Some(k) = s.keep_of(host, pid, started, None, now) {
         return ("kept", Some(format!("{} — {}", k.why, k.agent)));
     }
     if let Some(unit) = s.service_of(host, pid, started) {
@@ -1760,10 +1760,14 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             &me,
             o.pid,
             p.and_then(|p| p.started).or(Some(o.started)),
+            p.and_then(|p| p.start.as_ref()),
             // the kept pid must still run the process the keep named — a reused keep
             // pid covers nothing — and `o.pid` descend from it
             |k| {
-                procs.0.get(&k.pid).and_then(|p| p.started) == Some(k.started)
+                procs
+                    .0
+                    .get(&k.pid)
+                    .is_some_and(|p| k.names(p.started, p.start.as_ref()))
                     && procs.under_any(o.pid, &HashSet::from([k.pid]))
             },
             kept_at,
@@ -2283,6 +2287,7 @@ mod tests {
                     (
                         pid,
                         Proc {
+                            start: None,
                             ppid,
                             cpu_ms,
                             rss_kb: 1,
@@ -4991,6 +4996,7 @@ mod tests {
             },
         );
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 55,
             agent: "agent:h/s/a".into(),

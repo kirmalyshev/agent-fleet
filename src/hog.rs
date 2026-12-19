@@ -222,6 +222,7 @@ mod tests {
         (
             pid,
             Proc {
+                start: None,
                 ppid,
                 cpu_ms,
                 rss_kb: 0,

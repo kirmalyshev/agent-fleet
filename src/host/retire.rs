@@ -2208,6 +2208,7 @@ mod tests {
     fn a_linked_tree_outside_herdr_worktrees_is_never_unheld_kill_ground() {
         let now = Utc::now();
         let stray = scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 10,
@@ -2390,6 +2391,7 @@ mod tests {
         // #317: `<agent>-check`, made by the agent itself, not by spawn.
         let now = Utc::now();
         let stray = scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 10,
@@ -2529,6 +2531,7 @@ mod tests {
     fn an_unheld_worktree_stray_is_proved_until_a_live_agent_holds_it() {
         let now = Utc::now();
         let stray = scan::Proc {
+            start: None,
             ppid: 1,
             cpu_ms: 0,
             rss_kb: 10,

@@ -1078,6 +1078,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 55,
             agent: "agent:h/s/a".into(),

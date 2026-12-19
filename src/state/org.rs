@@ -923,6 +923,7 @@ mod tests {
             &from(
                 old,
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid: 42,
                     agent: old.into(),
