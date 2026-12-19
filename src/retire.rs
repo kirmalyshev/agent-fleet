@@ -2828,6 +2828,12 @@ pub(crate) fn gh_prs(slug: &str) -> Vec<crate::worktree::Pr> {
 pub(crate) struct Attributed {
     pub(crate) holders: Vec<String>,
     pub(crate) record: Option<crate::state::Worktree>,
+    /// #242: doctor's "remove it" proof — a herdr tree, not the main checkout, not borrowed,
+    /// nothing unsaved, every commit in the default branch. It loses nothing, but it names
+    /// no fleet maker, so only the explicit `retire --worktree` reads it; the host's
+    /// automatic sweep reads `record` alone (a person's or another instance's clean tree
+    /// looks the same).
+    pub(crate) clean_in_main: bool,
 }
 
 pub(crate) fn attributed(
@@ -2866,6 +2872,16 @@ pub(crate) fn attributed(
                     .as_deref()
                     .is_some_and(|w| crate::scan::real(w) == wt)
         });
+    let clean_in_main = !given
+        && s.worktrees.values().any(|w| {
+            w.state.host == host
+                && crate::scan::real(&w.state.path) == wt
+                && w.state.herdr
+                && crate::scan::real(&w.state.repo) != wt
+                && w.state.in_main
+                && w.state.unpushed == 0
+                && w.state.dirty == 0
+        });
     let record = s
         .worktrees
         .values()
@@ -2898,7 +2914,11 @@ pub(crate) fn attributed(
                 })
         })
         .cloned();
-    Attributed { holders, record }
+    Attributed {
+        holders,
+        record,
+        clean_in_main,
+    }
 }
 
 async fn try_path(
@@ -3093,6 +3113,7 @@ async fn try_path(
     if !spawned
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
         && att.record.is_none()
+        && !att.clean_in_main
     {
         left!(
             Some(&repo),
@@ -6008,6 +6029,46 @@ profile = "p"
             !att(&s),
             "the record gone, `given` still holds the tree borrowed"
         );
+    }
+
+    /// #242: a herdr tree that predates the marker, with nothing unsaved and every commit in
+    /// the default branch, is doctor's "remove it": `clean_in_main` — read only by the
+    /// explicit `retire --worktree`, never `record`, which the host's sweep trusts.
+    #[test]
+    fn a_clean_herdr_tree_all_in_main_is_clean_in_main_not_attributed() {
+        let f = fx();
+        let wt = crate::scan::real(f.wt());
+        let now = chrono::Utc::now();
+        let rec = |in_main: bool, unpushed: u32, dirty: u32, herdr: bool| crate::state::Worktree {
+            state: crate::event::WorktreeState {
+                host: "h".into(),
+                path: wt.clone(),
+                repo: f.co.to_string_lossy().into_owned(),
+                branch: Some("old".into()),
+                head: "a".repeat(40),
+                unpushed,
+                dirty,
+                dirty_submodules: 0,
+                files: Vec::new(),
+                last_commit: now,
+                in_main,
+                herdr,
+            },
+            since: now,
+            orphaned: None,
+        };
+        let att = |w| {
+            let mut s = crate::state::State::default();
+            s.worktrees.insert(format!("h:{wt}"), w);
+            let a = attributed(&s, "h", &wt, &|_| vec![]);
+            assert!(a.record.is_none(), "never a maker proof");
+            a.clean_in_main
+        };
+        assert!(att(rec(true, 0, 0, true)));
+        assert!(!att(rec(false, 0, 0, true)), "commits not in main");
+        assert!(!att(rec(true, 1, 0, true)), "unpushed");
+        assert!(!att(rec(true, 0, 1, true)), "dirty");
+        assert!(!att(rec(true, 0, 0, false)), "not under herdr's dir");
     }
 
     /// #903 review: a pane counts as a holder only when its recorded cwd sits inside the
