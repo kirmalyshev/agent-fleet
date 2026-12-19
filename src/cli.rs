@@ -104,6 +104,31 @@ pub(crate) enum Cmd {
         #[arg(long)]
         stuck_act: bool,
     },
+    /// Linux, run as root once per host: keep the host's token where its agents cannot read
+    /// it (#547). Needs `--token-file` (the host's own minted `host:<name>` token) and `--hub`
+    /// (the hub's address, pinned in the unit). Copies the token to a root-owned 0600 file and
+    /// this binary to a root-owned path, writes a system unit that runs the host as `--user`;
+    /// starts nothing. The arguments after `--` are `agent-fleet host`'s.
+    HostInstall {
+        #[arg(long)]
+        user: String,
+        #[arg(last = true)]
+        host_args: Vec<String>,
+    },
+    /// What the unit `host-install` writes runs as root: seals the root-owned token in a new
+    /// session keyring, drops to `--user`, and execs `agent-fleet <args>`.
+    #[command(hide = true)]
+    HostLaunch {
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, default_value = crate::hostseal::SEALED)]
+        sealed: PathBuf,
+        /// The user's `agent-fleet`, exec'd after the privilege drop.
+        #[arg(long)]
+        exe: PathBuf,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Protocol metadata.
     Api {
         #[command(subcommand)]

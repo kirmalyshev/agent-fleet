@@ -16,6 +16,7 @@ mod heavy;
 mod held;
 mod hog;
 mod host;
+mod hostseal;
 mod hub;
 mod idle;
 mod idle_state;
@@ -332,6 +333,23 @@ async fn main() -> Result<()> {
                 out.display()
             );
         }
+        Cmd::HostInstall { user, host_args } => {
+            let (Some(file), Some(hub)) = (&ctx.cli.token_file, &ctx.cli.hub) else {
+                bail!(
+                    "host-install needs --token-file (the host's minted host:<name> token) and \
+                     --hub (the hub's address)"
+                );
+            };
+            hostseal::install(user, file, hub, host_args)?;
+        }
+        Cmd::HostLaunch {
+            user,
+            sealed,
+            exe,
+            args,
+        } => {
+            hostseal::launch(user.as_deref(), sealed, exe, args)?;
+        }
         Cmd::Host {
             herdr_socket,
             session,
@@ -341,6 +359,7 @@ async fn main() -> Result<()> {
             waiting_min,
             stuck_act,
         } => {
+            hostseal::adopt();
             let config_dir = spawn::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
                 Some(d) => setup::mux_kind(d)?,
