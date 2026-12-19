@@ -572,6 +572,14 @@
                 "null"
               ]
             },
+            "wake_at": {
+              "description": "When the hold ends, as an instant (#183). Readers only for now: no writer sets it until\nthe hub and every host read it, so an older binary never meets the field.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "what": {
               "type": "string"
             }

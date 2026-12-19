@@ -1157,6 +1157,10 @@ pub struct BlockerRaised {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblocks_when: Option<String>,
+    /// When the hold ends, as an instant (#183). Readers only for now: no writer sets it until
+    /// the hub and every host read it, so an older binary never meets the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at: Option<DateTime<Utc>>,
     /// A process on the raiser's host the block waits on (a lock holder). That host resolves
     /// the blocker once the pid is gone or no longer started at `started`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2646,6 +2650,20 @@ mod tests {
             serde_json::to_value(&legacy).unwrap(),
             serde_json::json!({"host": "h", "outcome": {"status": "failed", "error": ""}})
         );
+    }
+
+    #[test]
+    fn a_blocker_reads_the_old_shape_and_wake_at_stays_absent_when_unset() {
+        let old: BlockerRaised =
+            serde_json::from_value(serde_json::json!({"what": "w", "unblocks_when": "19:00"}))
+                .unwrap();
+        assert!(old.wake_at.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("wake_at"));
+        let new: BlockerRaised = serde_json::from_value(
+            serde_json::json!({"what": "w", "wake_at": "2025-01-01T19:00:00Z"}),
+        )
+        .unwrap();
+        assert!(new.wake_at.is_some());
     }
 
     #[test]
