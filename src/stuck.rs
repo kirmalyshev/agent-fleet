@@ -1999,8 +1999,12 @@ async fn run(
             // same-short-name agents on two hosts never suppress each other and `handoffs()`'s
             // full-id `QUOTA` tell is recognized here too.
             let host_actor_id = host.actor().id;
+            // A rate-limit notice names its reset, and `a.since` moves with every state flap of a
+            // retrying agent: the same notice (same text) is the dedupe, whenever it was sent (#1069).
+            let same_notice = |m: &MsgSent| *kind == "RATE_LIMIT" && m.text == *text;
             if events.iter().any(|e| {
-                e.ts > a.since
+                (e.ts > a.since
+                    || matches!(&e.body, Body::Known(Known::MsgSent(m)) if same_notice(m)))
                     && matches!(&e.body,
                         Body::Known(Known::MsgSent(m))
                             if m.kind == *kind
@@ -6081,6 +6085,51 @@ profile = "work"
                 .count(),
             1,
             "the continue is deduped in the log, not only in memory: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_notice_is_sent_once_per_reset_even_after_the_agent_flaps() {
+        // The agent's `since` moves with each state flap; the same notice must not ring again (#1069).
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let cause = cause(StuckCause::RateLimit, None);
+        let act = |text: &str| Act::Tell {
+            to: "agent:h/s/lead".into(),
+            kind: "RATE_LIMIT".into(),
+            text: text.into(),
+        };
+        let a = s.agents["agent:h/s/a"].clone();
+        assert!(
+            super::run(
+                &host,
+                &s,
+                &[],
+                "agent:h/s/a",
+                &a,
+                &cause,
+                &act("limited until 13:01")
+            )
+            .await
+        );
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() + chrono::Duration::minutes(1);
+        let a = s.agents["agent:h/s/a"].clone();
+        for t in ["limited until 13:01", "limited until 14:30"] {
+            assert!(super::run(&host, &s, &events, "agent:h/s/a", &a, &cause, &act(t)).await);
+        }
+        let got = msgs(&host);
+        let texts: Vec<_> = got
+            .iter()
+            .filter(|m| m.kind == "RATE_LIMIT")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            ["limited until 13:01", "limited until 14:30"],
+            "{got:?}"
         );
     }
 
