@@ -39,8 +39,6 @@ fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> spawn::Tree {
     }
 }
 
-/// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
-/// task is not unowned work: assigning it would be an unintended reclaim.
 /// Whether `state` shows `agent` as the owner of `task`.
 fn holds(state: Option<&State>, task: &str, agent: &str) -> bool {
     state
@@ -48,6 +46,8 @@ fn holds(state: Option<&State>, task: &str, agent: &str) -> bool {
         .is_some_and(|t| t.owner() == Some(agent))
 }
 
+/// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
+/// task is not unowned work: assigning it would be an unintended reclaim.
 fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
     state.is_some_and(|s| {
         s.tasks
