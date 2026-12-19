@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{FleetConfig, REQUEST_MAX_AGE, quota_kind};
@@ -257,6 +257,41 @@ pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec
     out
 }
 
+/// `quota_block_reason`, except that an `Unknown` quota (#1077) lets one probe spawn through:
+/// the first of that kind on the host after the reset. Its use refreshes the reading; the rest
+/// wait for it. Without a probe nothing would use the account and the hold would never end.
+/// A probe that failed to start does not count.
+fn quota_gate(
+    cfg: &FleetConfig,
+    state: &State,
+    host: &str,
+    kind: &str,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let reason = quota_block_reason(state, host, kind, now)?;
+    let q = state.quotas.get(&format!("{host}:{kind}"))?;
+    if q.state_at(now) != crate::state::QuotaState::Unknown {
+        return Some(reason);
+    }
+    let reset = q
+        .windows
+        .iter()
+        .filter(|w| w.used_pct >= 100.0)
+        .filter_map(|w| w.resets_at)
+        .filter(|r| *r <= now)
+        .max()?;
+    let probing = state.spawns.values().any(|sp| {
+        sp.request.host == host
+            && sp.since > reset
+            && sp.result().is_none_or(|r| r.ok)
+            && cfg
+                .profiles
+                .get(&sp.request.profile)
+                .is_some_and(|p| quota_kind(p) == kind)
+    });
+    probing.then(|| format!("{reason}; one probe spawn is running"))
+}
+
 /// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
 /// one reroutes to a fresh-reporting allowed host under the limits where this profile's quota
 /// account is not out. Missing measurements never condemn the preferred host (the fleet may be
@@ -329,7 +364,7 @@ fn choose_host(
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
             continue;
         }
-        if let Some(reason) = quota_block_reason(state, &host, kind, Utc::now()) {
+        if let Some(reason) = quota_gate(cfg, state, &host, kind, Utc::now()) {
             why.push(format!("{host} skipped: {reason}"));
             continue;
         }
@@ -476,7 +511,8 @@ pub fn decide(
     let load = |profile: &str| profile_load(state, profile, &issue.repo);
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
-        quota_block_reason(
+        quota_gate(
+            cfg,
             state,
             &host,
             &quota_kind(&cfg.profiles[profile]),
@@ -999,6 +1035,65 @@ host = ["rule-a", "rule-b"]
         s.quotas
             .insert("h:codex".into(), quota(now - chrono::Duration::hours(1)));
         assert_eq!(quota_block_reason(&s, "h", "codex", now), None);
+    }
+
+    /// #1077: holding for good would stop a single-profile rule, since only use refreshes a
+    /// reading. The first spawn after the reset is the probe; the second waits.
+    #[test]
+    fn one_probe_spawn_passes_an_unknown_quota_and_the_next_is_held() {
+        let c = cfg("session = \"s\"\nbrief = \"b.md\"\n[profiles.codex]\nkind = \"codex\"\nprefix = \"x-\"\n[[rules]]\nprofile = \"codex\"\n").unwrap();
+        let now = Utc::now();
+        let reset = now - chrono::Duration::hours(2);
+        let mut s = State::default();
+        s.quotas.insert(
+            "h:codex".into(),
+            crate::state::Quota {
+                windows: vec![crate::event::QuotaWindow {
+                    name: "week".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(reset),
+                }],
+                plan: None,
+                exhausted: false,
+                read_at: now - chrono::Duration::days(4),
+                ts: now,
+                exhausted_since: None,
+            },
+        );
+        assert_eq!(quota_gate(&c, &s, "h", "codex", now), None, "the probe");
+        let req = SpawnRequested {
+            expect: None,
+            name: "p".into(),
+            agent: "agent:h/s/p".into(),
+            host: "h".into(),
+            session: "s".into(),
+            repo: "o/r".into(),
+            issue: None,
+            branch: "b".into(),
+            profile: "codex".into(),
+            brief: String::new(),
+            level: None,
+            lead: None,
+            worktree: None,
+            replaces: None,
+            handoff: None,
+            in_place: false,
+            why: String::new(),
+        };
+        let at = |t| crate::state::Spawn::requested(req.clone(), "a".into(), "o/r".into(), t);
+        s.spawns
+            .insert("old".into(), at(reset - chrono::Duration::hours(1)));
+        assert_eq!(
+            quota_gate(&c, &s, "h", "codex", now),
+            None,
+            "before the reset"
+        );
+        s.spawns
+            .insert("probe".into(), at(now - chrono::Duration::minutes(1)));
+        let why = quota_gate(&c, &s, "h", "codex", now).expect("held");
+        assert!(why.contains("one probe spawn is running"), "{why}");
+        s.quotas.get_mut("h:codex").unwrap().read_at = now;
+        assert_eq!(quota_gate(&c, &s, "h", "codex", now), None, "fresh reading");
     }
 
     #[test]
