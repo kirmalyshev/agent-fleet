@@ -4063,6 +4063,28 @@ mod tests {
         let live = BTreeSet::from(["agent:h/s/lv".to_string()]);
         let mut rep = crate::sweep::Report::default();
         host.reap_extras(&mut rep, &attr, &live, dv).await;
+        // A same-uid process /proc hides keeps a tree only when it started at or after the
+        // tree's birth (#438); a drifted boot clock can make an old daemon read as new
+        // (#748). The removals then cannot be asserted: the keep is, with its proof.
+        if rep
+            .kept
+            .iter()
+            .any(|(p, _, w)| p.contains("extra-wt") && w.contains("unreadable"))
+        {
+            let ambient = scan::open_in(&wt)
+                .await
+                .map(|p| p.unseen)
+                .unwrap_or_default();
+            let born = crate::sweep::made_at(&wt.to_string_lossy())
+                .map(chrono::DateTime::<chrono::Utc>::from)
+                .unwrap();
+            assert!(wt.exists(), "{rep:?}");
+            assert!(
+                crate::sweep::unseen_after(&scan::Procs::read(), &ambient, born) > 0,
+                "kept as unreadable with none: {rep:?}"
+            );
+            return;
+        }
         assert!(!wt.exists(), "marked for it: {rep:?}");
         assert!(
             !wt2.exists(),
