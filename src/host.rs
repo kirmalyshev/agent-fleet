@@ -4178,4 +4178,159 @@ pub(crate) mod tests {
             .filter_map(pick)
             .collect()
     }
+
+    /// A host with an empty fake herdr, and one `ProcessKept` record for `pid` in its replica.
+    async fn host_with_keep(
+        dir: &Path,
+        pid: u32,
+        started: chrono::DateTime<chrono::Utc>,
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Arc<Host> {
+        let (host, _fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        let kept = Known::ProcessKept(ProcessKept {
+            host: "h".into(),
+            pid,
+            agent: "agent:h/s/a".into(),
+            why: "serving the review build".into(),
+            until,
+            started,
+            start: None,
+            cwd: None,
+        });
+        // The agent declares a keep; a host may not.
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/a".into(),
+        };
+        assert!(host.publish(Envelope::new(actor, "s", kept)).await);
+        assert_eq!(host.view().unwrap().state.kepts().count(), 1, "keep folded");
+        host
+    }
+
+    fn test_proc(started: chrono::DateTime<chrono::Utc>, zombie: bool) -> scan::Proc {
+        scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 0,
+            name: "sleep".into(),
+            cwd: None,
+            deleted: false,
+            args: None,
+            started: Some(started),
+            start: None,
+            pgid: None,
+            sid: None,
+            zombie,
+            service: None,
+        }
+    }
+
+    /// The host side of `proc.unkept`: a keep whose process is gone or a zombie is ended; a
+    /// live one, and one written after the table was read, stay.
+    #[tokio::test]
+    async fn clear_ended_unkeeps_a_gone_or_zombie_process_only() {
+        let t0 = chrono::Utc::now() - chrono::Duration::hours(1);
+        let kept = |h: &Arc<Host>| h.view().unwrap().state.kepts().count();
+        let read_at = chrono::Utc::now();
+        let table = |p: Option<scan::Proc>| scan::Procs(p.map(|p| (4242, p)).into_iter().collect());
+        for (procs, left) in [
+            (table(Some(test_proc(t0, false))), 1), // alive
+            // another start on the pid is no end: a stepped clock moves the same process's start
+            (
+                table(Some(test_proc(t0 + chrono::Duration::minutes(5), false))),
+                1,
+            ),
+            (table(Some(test_proc(t0, true))), 0), // zombie
+            (table(None), 0),                      // gone
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_with_keep(dir.path(), 4242, t0, None).await;
+            let view = host.view().unwrap();
+            host.clear_ended(&view.state, &procs, read_at).await;
+            assert_eq!(kept(&host), left);
+        }
+        // a keep started after the table was read is not judged gone from a table without it
+        let dir = tempfile::tempdir().unwrap();
+        let late = read_at + chrono::Duration::seconds(5);
+        let host = host_with_keep(dir.path(), 4242, late, None).await;
+        let view = host.view().unwrap();
+        host.clear_ended(&view.state, &table(None), read_at).await;
+        assert_eq!(kept(&host), 1);
+    }
+
+    /// A hot orphan group is stopped by the host; a member still named by a `proc.kept` record
+    /// vetoes it, and the process lives on.
+    /// The member is a real `sleep` in this test's own process group; nothing else is touched.
+    #[tokio::test]
+    async fn a_hot_orphan_group_is_stopped_unless_a_member_is_still_named_by_a_keep() {
+        for kept in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            // Double-forked, as a leaked process is: a direct child of the test is fleet-owned
+            // and never stoppable.
+            let out = std::process::Command::new("sh")
+                .args(["-c", "nohup sleep 600 >/dev/null 2>&1 & echo $!"])
+                .output()
+                .unwrap();
+            let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let live = scan::Procs::read();
+            let mut mine = live.0.get(&pid).expect("child in the table").clone();
+            let started = mine.started.expect("child start");
+            mine.pgid = Some(pid);
+            mine.cpu_ms = 900;
+            let mut before = mine.clone();
+            before.cpu_ms = 0;
+            let procs = scan::Procs([(pid, mine)].into());
+            let before = scan::Procs([(pid, before)].into());
+            let host = if kept {
+                host_with_keep(dir.path(), pid, started, None).await
+            } else {
+                fake_host(dir.path(), "idle", "claude", ("> ", true))
+                    .await
+                    .0
+            };
+            // Hot for two earlier scans and 20 min: this scan is the one that qualifies.
+            let now = chrono::Utc::now();
+            let mut watch = crate::hog::Watch::default();
+            let hot = crate::hog::hot_groups(&procs, &before, 1000, &HashSet::new());
+            assert_eq!(hot.len(), 1, "the group is hot");
+            for ago in [20, 10] {
+                watch.scan(&hot, now - chrono::Duration::minutes(ago));
+            }
+            let proved = HashMap::from([(pid, "worktree deleted".to_string())]);
+            let view = host.view().unwrap();
+            host.judge_hogs(
+                &procs,
+                &before,
+                1000,
+                HashSet::new(),
+                &mut watch,
+                now,
+                &proved,
+                &view.state,
+            )
+            .await;
+            let hog = host
+                .view()
+                .unwrap()
+                .state
+                .hogs
+                .values()
+                .next()
+                .map(|h| h.stopped().is_some());
+            assert_eq!(hog, Some(!kept), "reported either way, stopped only unkept");
+            let table = scan::Procs::read();
+            let p = table.0.get(&pid);
+            let alive = p.is_some_and(|p| !p.zombie);
+            assert_eq!(alive, kept, "a vetoed member lives, a stopped one does not");
+            if alive {
+                let l = scan::Leftover {
+                    pid,
+                    started: Some(started),
+                    command: "sleep 600".into(),
+                };
+                scan::stop_identified(&[l], scan::GRACE).await.unwrap();
+            }
+        }
+    }
 }
