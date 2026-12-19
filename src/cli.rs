@@ -597,6 +597,10 @@ pub(crate) enum Cmd {
         /// Fleet vitals instead of the scorecard.
         #[arg(long)]
         log: bool,
+        /// Per project instead: READY to merged lead time (7 days), PRs waiting for review now,
+        /// idle seat-hours today.
+        #[arg(long, conflicts_with_all = ["log", "wakes"])]
+        flow: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.

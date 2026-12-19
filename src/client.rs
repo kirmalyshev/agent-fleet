@@ -844,6 +844,11 @@ impl Client {
             .await?)
     }
 
+    /// `GET /flow`: per project, lead time, PRs waiting for review and idle seat time.
+    pub async fn flow(&self) -> Result<Value> {
+        Ok(self.get("/flow").await?.json().await?)
+    }
+
     pub async fn events_after(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let path = match after {
             Some(id) => format!("/events?after={id}"),

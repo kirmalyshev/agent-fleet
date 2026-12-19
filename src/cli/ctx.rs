@@ -9,6 +9,10 @@ impl tui::Fleet for Ctx {
         self.snapshot_state().await
     }
 
+    async fn flow(&self) -> Result<std::collections::BTreeMap<String, flow::ProjectFlow>> {
+        Ok(serde_json::from_value(self.client()?.flow().await?)?)
+    }
+
     async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String> {
         self.ownership_write(task, body, attempt).await
     }

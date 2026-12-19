@@ -10,6 +10,7 @@ mod dev;
 mod doctor;
 mod event;
 mod fleet_config;
+mod flow;
 mod handoff;
 mod heavy;
 mod held;
@@ -564,11 +565,19 @@ async fn main() -> Result<()> {
             since,
             by,
             log,
+            flow,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *log {
+            if *flow {
+                let v = client.flow().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", flow::render(&serde_json::from_value(v)?));
+                }
+            } else if *log {
                 let v = client.stats(since.unwrap_or(24 * 3600)).await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);

@@ -29,6 +29,7 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::event::{self, ActorKind, Known, Reject};
+use crate::flow;
 use crate::state::{AskState, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
@@ -1360,6 +1361,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
         .route("/stats", get(get_stats))
+        .route("/flow", get(get_flow))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route(
@@ -1933,6 +1935,28 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
                 window,
             )))
         }
+    }
+}
+
+/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
+/// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
+async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
+    let r = tokio::task::spawn_blocking(move || {
+        let (db, state) = {
+            let h = hub.lock().unwrap();
+            (h.db.clone(), h.state.clone())
+        };
+        let events = match db {
+            Some(db) => Store::open_readonly(&db)?.all()?,
+            None => hub.lock().unwrap().store.all()?,
+        };
+        Ok::<_, anyhow::Error>(flow::compute(&events, &state, chrono::Utc::now()))
+    })
+    .await;
+    match r {
+        Ok(Ok(f)) => Json(f).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 
