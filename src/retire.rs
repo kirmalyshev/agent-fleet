@@ -330,6 +330,8 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
                 && p.join("objects").is_dir()
                 && p.join("refs").is_dir()
             {
+                // Walked into too: a dir git does not take as a repo may hold real checkouts.
+                walk.push(p.clone());
                 let g = std::fs::canonicalize(&p).unwrap_or(p);
                 gitdirs.insert(g, None);
             } else if e.file_name().eq_ignore_ascii_case(".git") {
@@ -369,6 +371,19 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             .map(|o| o.lines().map(str::to_string).collect::<Vec<_>>())
             .ok_or("unproven: git could not read the tree's own HEAD reflog or refs")
     };
+    // `git reflog show` exits 0 on a log it cannot read: read it here, only a missing one is empty.
+    let log = lines(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "logs/HEAD",
+    ])?;
+    let log = Path::new(log.first().map_or("", String::as_str));
+    if let Err(e) = std::fs::read(log)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(unproven(log, e));
+    }
     let mut input = String::new();
     let mut any = false;
     for sha in lines(&["reflog", "show", "--format=%H", "HEAD"])?
@@ -7173,6 +7188,39 @@ profile = "p"
             &["commit", "-q", "--amend", "--allow-empty", "-m", "two"],
         );
         assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+    }
+
+    #[test]
+    fn repos_pushed_walks_into_a_bare_shaped_dir_and_refuses_an_unreadable_head_log() {
+        let f = fx();
+        // `HEAD`, `objects/`, `refs/` that is no repo, holding a dirty clone.
+        let d = f.wt.join("ign/fake");
+        std::fs::create_dir_all(d.join("objects")).unwrap();
+        std::fs::create_dir_all(d.join("refs")).unwrap();
+        std::fs::write(d.join("HEAD"), "ref: refs/heads/x\n").unwrap();
+        let n = d.join("clone");
+        std::fs::create_dir_all(&n).unwrap();
+        sh(&n, &["init", "-q"]);
+        std::fs::write(n.join("edit.txt"), "x").unwrap();
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("uncommitted or untracked"), "{e}");
+        std::fs::remove_dir_all(f.wt.join("ign")).unwrap();
+        // A HEAD log that is not a readable file is unproven, not empty.
+        let log = git(
+            &f.wt,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "logs/HEAD",
+            ],
+        )
+        .unwrap();
+        let log = std::path::PathBuf::from(log.trim());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let e = repos_pushed(&f.wt, false).unwrap_err();
+        assert!(e.contains("unproven"), "{e}");
     }
 
     #[tokio::test]
