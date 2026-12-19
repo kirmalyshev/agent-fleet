@@ -1712,6 +1712,11 @@ impl Host {
         let hot = crate::hog::hot_groups(procs, before, gap, &hog_owned);
         let qualified = hogwatch.scan(&hot, now);
         let mut active: HashSet<u32> = HashSet::new();
+        let homes: Vec<(String, String)> = state
+            .assigned_worktrees(&self.cfg.host)
+            .into_iter()
+            .filter_map(|(a, t)| Some((a, scan::real(&t?))))
+            .collect();
         for hog in qualified {
             active.insert(hog.pgid);
             let report = ProcessHog {
@@ -1727,6 +1732,27 @@ impl Host {
                 stopped_at: None,
             };
             self.publish(self.presence(Known::ProcessHog(report))).await;
+            // A hog that is all strays in one live agent's tree is its owner's to stop: tell
+            // it once, with the line it may run. Nothing here widens what kill may do.
+            if let Some(owner) = crate::hog::live_owner(&hog, procs, proved, &homes)
+                && hogwatch.first_tell(&hog)
+            {
+                let pids: Vec<String> = hog.pids.iter().map(u32::to_string).collect();
+                self.tell_ref(
+                    owner.to_string(),
+                    "INFO",
+                    &format!("pgid:{}", hog.pgid),
+                    format!(
+                        "your worktree has an orphaned process group at {}% CPU for over {} \
+                         min (pids {}); stop it with: agent-fleet kill {}",
+                        hog.cpu_pct,
+                        crate::hog::MIN.num_minutes(),
+                        pids.join(", "),
+                        pids.join(" ")
+                    ),
+                )
+                .await;
+            }
             // A member still named by a `proc.kept` record is never stopped: a keep
             // lapsed only by its owner going down — the owner may return — is no
             // license to kill what it covered.
