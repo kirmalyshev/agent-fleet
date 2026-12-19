@@ -535,6 +535,66 @@ pub(crate) fn reviewer_place(
     Ok(Placement { host, fresh })
 }
 
+/// A fresh reviewer's host under the machine-pressure limits an implementer's spawn is held to
+/// (#747): the placed host while it is under them (a pin that is over them refuses); else the author's
+/// host, then the least-loaded host that reports fresh stats and connects `repo`. A borrowed
+/// tree stays where it is, and so does a host with no stats (as in `choose_host`). `Err` when
+/// none is under the limits: the next tick asks again.
+fn relieve(
+    s: &State,
+    cfg: &FleetConfig,
+    place: Placement,
+    (kind, quota): (&str, &str),
+    (worker_host, repo, pinned): (&str, &str, bool),
+) -> Result<Placement, String> {
+    let over = crate::spawn::host_pressure(cfg, s, &place.host);
+    if !place.fresh || over.is_empty() {
+        return Ok(place);
+    }
+    // A pin is strict, as in `choose_host`: overload refuses, never reroutes.
+    if pinned {
+        return Err(format!(
+            "host {} (the review profile's pin) is over its spawn limits: {}",
+            place.host,
+            over.join("; ")
+        ));
+    }
+    let now = Utc::now();
+    let mut others: Vec<&String> = s
+        .hosts
+        .iter()
+        .filter(|(h, r)| {
+            **h != place.host
+                && now - r.ts <= crate::spawn::HOST_DOWN_AFTER
+                && r.machine.is_some()
+                && r.repos.iter().any(|x| x.eq_ignore_ascii_case(repo))
+        })
+        .map(|(h, _)| h)
+        .collect();
+    others.sort_by_key(|h| {
+        (
+            **h != worker_host,
+            (s.hosts[*h].load5_per_core().unwrap_or(f64::MAX) * 1000.0) as i64,
+        )
+    });
+    for h in others {
+        if crate::spawn::host_pressure(cfg, s, h).is_empty()
+            && crate::spawn::quota_block_reason(s, h, quota, now).is_none()
+            && !untrusted(s, kind, h, repo)
+        {
+            return Ok(Placement {
+                host: h.clone(),
+                fresh: true,
+            });
+        }
+    }
+    Err(format!(
+        "host {} is over its spawn limits ({}) and no other host that connects {repo} is under them",
+        place.host,
+        over.join("; ")
+    ))
+}
+
 /// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
 pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
     kind == "claude"
@@ -993,6 +1053,16 @@ fn want(
         }
         sk
     })?;
+    let quota = crate::spawn::quota_kind(&repo.cfg.profiles[rv]);
+    let pinned = prof.host.is_some();
+    let place = relieve(
+        s,
+        &repo.cfg,
+        place,
+        (&prof.kind, &quota),
+        (&w.host, opened_repo, pinned),
+    )
+    .map_err(skip)?;
     let (tree, branch) = if place.fresh {
         (None, name.clone())
     } else {
@@ -2064,7 +2134,7 @@ mod tests {
     /// `host` reports serving `repos`, Claude Code asking to trust `untrusted` of them.
     fn health(s: &mut State, host: &str, repos: &[&str], untrusted: &[&str]) {
         let d = serde_json::from_value(serde_json::json!({
-            "host": host, "disk_free": 1, "disk_total": 1, "agents": 0,
+            "host": host, "disk_free": 0, "disk_total": 0, "agents": 0,
             "repos": repos, "claude_untrusted": untrusted,
         }))
         .unwrap();
@@ -2248,6 +2318,64 @@ mod tests {
             .remove(0)
             .unwrap_err();
         assert!(e.why.contains("h2 has not reported"), "{e:?}");
+    }
+
+    /// #747: a fresh reviewer is held to the same machine-pressure limits as an implementer: an
+    /// overloaded host fails over to a host under them, and with none the lead hears why.
+    #[test]
+    fn a_fresh_reviewer_on_an_overloaded_host_fails_over() {
+        let load = |s: &mut State, h: &str, l: f64| {
+            health(s, h, &["o/r"], &[]);
+            s.hosts.get_mut(h).unwrap().machine = crate::spawn::tests::machine_host(l).machine;
+        };
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        load(&mut s, "h", 100.0);
+        load(&mut s, "h2", 0.1);
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.host, "h2");
+        load(&mut s, "h2", 100.0);
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
+        assert!(e.why.contains("over its spawn limits"), "{e:?}");
+        load(&mut s, "h", 0.1);
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.host, "h");
+    }
+
+    /// #747: a pinned reviewer never leaves its pin: over the limits it is skipped.
+    #[test]
+    fn a_pinned_reviewer_on_an_overloaded_host_is_skipped_not_rerouted() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        for (h, l) in [("h", 0.1), ("h2", 100.0)] {
+            health(&mut s, h, &["o/r"], &[]);
+            let m = crate::spawn::tests::machine_host(l);
+            let x = s.hosts.get_mut(h).unwrap();
+            (x.machine, x.disk_free, x.disk_total) = (m.machine, m.disk_free, m.disk_total);
+        }
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("pin) is over its spawn limits"), "{e:?}");
+    }
+
+    /// #747: a pin that names the author's own host is still a pin: no failover off it.
+    #[test]
+    fn a_reviewer_pinned_to_the_author_s_host_is_skipped_when_it_is_overloaded() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        for (h, l) in [("h", 100.0), ("h2", 0.1)] {
+            health(&mut s, h, &["o/r"], &[]);
+            let m = crate::spawn::tests::machine_host(l);
+            let x = s.hosts.get_mut(h).unwrap();
+            (x.machine, x.disk_free, x.disk_total) = (m.machine, m.disk_free, m.disk_total);
+        }
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("pin) is over its spawn limits"), "{e:?}");
     }
 
     /// A READY naming another repository's PR (a submodule's, say) cannot borrow the author's
