@@ -166,10 +166,17 @@ impl Procs {
         for (&pid, p) in &self.0 {
             children.entry(p.ppid).or_default().push(pid);
         }
-        let (mut out, mut todo) = (Vec::new(), vec![root]);
+        // A racy table or pid reuse can make the parent graph cyclic: visit each pid once.
+        let (mut out, mut todo, mut seen) = (Vec::new(), vec![root], HashSet::from([root]));
         while let Some(pid) = todo.pop() {
             out.push(pid);
-            todo.extend(children.get(&pid).into_iter().flatten());
+            todo.extend(
+                children
+                    .get(&pid)
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| seen.insert(**c)),
+            );
         }
         out
     }
@@ -2151,6 +2158,19 @@ pub(crate) mod tests {
         assert_eq!(p(100).name, "zsh", "a login shell drops its dash");
         assert!(p(1).cwd.is_none() && !p(1).deleted);
         assert!(t.under(99, "herdr"), "the ancestor walk works off it");
+    }
+
+    #[test]
+    fn a_parent_cycle_ends_the_tree_walk() {
+        let p = procs(&[
+            (1, 3, 1, "a"),
+            (2, 1, 1, "b"),
+            (3, 2, 1, "c"),
+            (4, 3, 1, "d"),
+        ]);
+        let mut t = p.tree(1);
+        t.sort();
+        assert_eq!(t, vec![1, 2, 3, 4]);
     }
 
     #[cfg(target_os = "linux")]
