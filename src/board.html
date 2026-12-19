@@ -239,7 +239,7 @@ const TABS = ["inbox", "kanban", "tree", "agents", "worktrees", "tasks", "resour
 const LABEL = { inbox: "Inbox", kanban: "Kanban", tree: "Tree", agents: "Agents", worktrees: "Worktrees", tasks: "Tasks", resources: "Resources", findings: "Findings", flow: "Flow", doorbells: "Doorbells", hosts: "Hosts" };
 const TERMINAL = ["completed", "failed", "canceled"];
 const openState = {};
-let token = null, data = null, stats = null, flow = null, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false;
+let token = null, data = null, stats = null, flow = null, flowAt = 0, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false;
 let etags = {};
 let dataPath = null;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
@@ -358,7 +358,11 @@ async function refresh() {
         .then(v => { stats = v; render(); })
         .catch(() => { statsAt = 0; })
         .finally(() => { statsBusy = false; });
-      get("/flow").then(v => { flow = v; render(); }).catch(() => {});
+    }
+    // The flow folds the log on the hub: asked only while its tab is shown, at most every 5 min.
+    if (tab === "flow" && Date.now() - flowAt > 300000) {
+      flowAt = Date.now();
+      get("/flow").then(v => { flow = v; render(); }).catch(() => { flowAt = 0; });
     }
     err = null; loadedAt = Date.now();
   } catch (e) { err = e.message || "The hub is unreachable."; }

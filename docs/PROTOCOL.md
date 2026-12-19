@@ -1075,7 +1075,7 @@ PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later R
 sha, over merges of the last 7 days); the PRs waiting for a review now, oldest first, each
 `Ready` (no reviewer; the reason when the lifecycle is `Gone`) or `InReview`; and the seconds
 agents spawned for the project spent `done` or `idle` while up, since UTC midnight. The tui
-reads `/flow` every 30 s. No split by release mode yet: no such mode exists in the config.
+reads `/flow` only while its Flow tab is shown, at most every 5 minutes, and so does the board. The hub reads only the last 7 days of the log (an id range) and serves one fold for 60 s to every caller, so a PR whose first READY, or an agent whose spawn, is older than 7 days has no lead time or project. No split by release mode yet: no such mode exists in the config.
 
 `agent-fleet stats [--since 14d] [--by profile|kind] [--json]` is the scorecard: one row per
 routing profile (or agent program, from `agent.up`), read off the log by `src/scorecard.rs`. Spawns

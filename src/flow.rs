@@ -16,6 +16,13 @@ use crate::stats::Dist;
 /// The window READY→merged lead time is measured over.
 pub const LEAD_WINDOW_DAYS: i64 = 7;
 
+/// The smallest event id the fold reads: the first ULID of the lead-time window, so the hub
+/// reads that range of the log, not all of it.
+pub fn window_start_id(now: DateTime<Utc>) -> String {
+    let from = now - Duration::days(LEAD_WINDOW_DAYS);
+    ulid::Ulid::from_parts(from.timestamp_millis().max(0) as u64, 0).to_string()
+}
+
 /// A READY PR with no review posted yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Waiting {
@@ -68,7 +75,9 @@ pub fn waiting(state: &State, now: DateTime<Utc>) -> BTreeMap<String, Vec<Waitin
     out
 }
 
-/// Flow per project: lead time and idle seat time from `events`, waiting PRs from `state`.
+/// Flow per project: lead time and idle seat time from `events`, waiting PRs from `state`. Only
+/// events of the last 7 days count, so a PR whose first READY or an agent whose spawn is older
+/// has no lead time or project: the same result from the whole log and from its window.
 pub fn compute(
     events: &[Event],
     state: &State,
@@ -84,7 +93,7 @@ pub fn compute(
     // agent -> (since, state) while it holds a seat
     let mut seat: HashMap<&str, (DateTime<Utc>, AgentState)> = HashMap::new();
     let mut idle_s: BTreeMap<String, i64> = BTreeMap::new();
-    for e in events {
+    for e in events.iter().filter(|e| e.ts >= from) {
         let Body::Known(k) = &e.body else { continue };
         match k {
             Known::SpawnRequested(s) => {
@@ -103,7 +112,7 @@ pub fn compute(
                     entry.1.push(sha);
                 }
             }
-            Known::MergeDone(d) if e.ts >= from => {
+            Known::MergeDone(d) => {
                 if let Some((at, shas)) = ready.remove(&(d.repo.clone(), d.pr)) {
                     leads
                         .entry(d.repo.clone())
@@ -321,6 +330,35 @@ mod tests {
         let log = vec![ready("1", 0, 5, SHA1), merged("2", 10, 5, SHA1)];
         let f = compute(&log, &State::default(), at(8 * 24 * 60));
         assert!(f.is_empty());
+    }
+
+    /// The hub reads only the window's id range; it must give what the whole log gives.
+    #[test]
+    fn the_windowed_read_equals_the_full_fold() {
+        let now = at(10 * 24 * 60);
+        let mut log = vec![
+            // Before the window: READY, a merge and an agent's spawn.
+            ready("a", 0, 1, SHA1),
+            merged("b", 30, 1, SHA1),
+            ready("c", 2 * 24 * 60, 2, SHA1),
+            // A merge in the window whose READY is before it, and a full one.
+            merged("d", 4 * 24 * 60, 2, SHA1),
+            ready("e", 5 * 24 * 60, 3, SHA1),
+            ready("f", 5 * 24 * 60 + 20, 3, SHA2),
+            merged("g", 5 * 24 * 60 + 50, 3, SHA2),
+        ];
+        let store = crate::store::Store::memory().unwrap();
+        for e in &mut log {
+            // Ids are ULIDs of the event's own time, as the writers make them.
+            e.id = ulid::Ulid::from_parts(e.ts.timestamp_millis() as u64, 7).to_string();
+            store.append(e).unwrap();
+        }
+        let windowed = store.since_id(&window_start_id(now)).unwrap();
+        assert_eq!(windowed.len(), 4, "only the window is read");
+        let full = compute(&log, &State::default(), now);
+        assert_eq!(compute(&windowed, &State::default(), now), full);
+        assert_eq!(full["o/r"].lead_min.n, 1);
+        assert_eq!(full["o/r"].fix_rounds, 1);
     }
 
     #[test]

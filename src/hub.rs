@@ -61,6 +61,8 @@ pub struct Hub {
     board_cache: BTreeMap<String, Bytes>,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
+    /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
+    flow_gate: StatsGate,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
 }
@@ -72,6 +74,8 @@ type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
 
 /// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
 /// answer is never older than one poll.
+/// How long a `/flow` answer is served again (the log fold behind it is not cheap).
+const FLOW_FRESH: Duration = Duration::from_secs(60);
 const STATS_FRESH: Duration = Duration::from_secs(25);
 
 /// The most pictures one ask carries, and the largest picture the hub keeps (#761).
@@ -318,6 +322,7 @@ impl Hub {
             board_cache: BTreeMap::new(),
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
         })
     }
@@ -1941,20 +1946,33 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
 async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
+    let gate = hub.lock().unwrap().flow_gate.clone();
+    // One fold at a time: callers that arrive while it runs wait here and take its answer.
+    let last = gate.lock_owned().await;
+    if let Some((at, _, v)) = &*last
+        && at.elapsed() < FLOW_FRESH
+    {
+        return Json((**v).clone()).into_response();
+    }
     let r = tokio::task::spawn_blocking(move || {
+        let mut last = last;
+        let now = chrono::Utc::now();
         let (db, state) = {
             let h = hub.lock().unwrap();
             (h.db.clone(), h.state.clone())
         };
+        let min = flow::window_start_id(now);
         let events = match db {
-            Some(db) => Store::open_readonly(&db)?.all()?,
-            None => hub.lock().unwrap().store.all()?,
+            Some(db) => Store::open_readonly(&db)?.since_id(&min)?,
+            None => hub.lock().unwrap().store.since_id(&min)?,
         };
-        Ok::<_, anyhow::Error>(flow::compute(&events, &state, chrono::Utc::now()))
+        let v = Arc::new(json!(flow::compute(&events, &state, now)));
+        *last = Some((Instant::now(), 0, v.clone()));
+        Ok::<_, anyhow::Error>(v)
     })
     .await;
     match r {
-        Ok(Ok(f)) => Json(f).into_response(),
+        Ok(Ok(v)) => Json((*v).clone()).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }

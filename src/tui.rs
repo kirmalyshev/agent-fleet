@@ -46,7 +46,8 @@ pub trait Fleet {
 }
 
 const REFRESH: Duration = Duration::from_secs(2);
-const FLOW_REFRESH: Duration = Duration::from_secs(30);
+/// The flow folds the log on the hub: read only while the Flow tab is shown.
+const FLOW_REFRESH: Duration = Duration::from_secs(300);
 const ZEBRA: Color = Color::Indexed(236);
 const DIM: Color = Color::Indexed(244);
 
@@ -198,7 +199,7 @@ struct App {
     on: usize,
     /// Every instance, in the order of the fleets; more than one only under `tui --all`.
     instances: Vec<Summary>,
-    /// The instance on screen's per-project flow (#568), re-read every `FLOW_REFRESH`: it folds
+    /// The instance on screen's per-project flow (#568), read when the Flow tab is shown, at most every `FLOW_REFRESH`: it folds
     /// the log, so it is not read with the state.
     flow: BTreeMap<String, ProjectFlow>,
 }
@@ -386,6 +387,7 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
     let mut flow_at: Option<(usize, Instant)> = None;
     loop {
         if flowing.is_none()
+            && app.tab == Tab::Flow
             && flow_at.is_none_or(|(i, t)| i != app.on || t.elapsed() >= FLOW_REFRESH)
         {
             flow_at = Some((app.on, Instant::now()));
