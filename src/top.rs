@@ -119,6 +119,21 @@ pub fn render(b: &BTreeMap<Option<String>, BTreeMap<Kind, (u32, u64)>>) -> Strin
     s
 }
 
+/// The host's own totals, shown above the owners (#245).
+fn host_line(m: &crate::event::MachineStats) -> String {
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    format!(
+        "host: load {:.2} {:.2} {:.2}, memory {:.1}/{:.1} GB, swap {:.1}/{:.1} GB\n",
+        m.load1,
+        m.load5,
+        m.load15,
+        gb(m.memory_used),
+        gb(m.memory_total),
+        gb(m.swap_used),
+        gb(m.swap_total)
+    )
+}
+
 /// The whole command, for this host.
 pub fn run(s: &State, host: &str) -> String {
     let procs = Procs::read();
@@ -129,7 +144,8 @@ pub fn run(s: &State, host: &str) -> String {
         .filter_map(|a| a.worktree.map(|w| (crate::scan::real(&w), a.agent)))
         .collect();
     let attrib = Attrib::of(s, host, &procs, trees, crate::scan::env_mark);
-    render(&breakdown(&procs, |pid| attrib.owner(&procs, pid)))
+    host_line(&crate::stats::machine_usage())
+        + &render(&breakdown(&procs, |pid| attrib.owner(&procs, pid)))
 }
 
 #[cfg(test)]
@@ -186,5 +202,21 @@ mod tests {
         );
         assert_eq!(b[&None][&Kind::Other], (1, 512));
         assert!(render(&b).contains("unowned"));
+    }
+
+    #[test]
+    fn host_totals_line() {
+        let m = crate::event::MachineStats {
+            load1: 1.5,
+            memory_used: 2 << 30,
+            memory_total: 8 << 30,
+            swap_used: 1 << 30,
+            swap_total: 4 << 30,
+            ..Default::default()
+        };
+        assert_eq!(
+            host_line(&m),
+            "host: load 1.50 0.00 0.00, memory 2.0/8.0 GB, swap 1.0/4.0 GB\n"
+        );
     }
 }
