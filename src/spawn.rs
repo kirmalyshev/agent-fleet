@@ -271,6 +271,17 @@ struct Done {
     worktree: String,
 }
 
+/// Where to fetch `slug` from: GitHub over the transport `origin` uses (ssh or https).
+fn fetch_remote(origin: &str, slug: &str) -> String {
+    if origin.starts_with("git@github.com:") {
+        format!("git@github.com:{slug}.git")
+    } else if origin.starts_with("ssh://git@github.com/") {
+        format!("ssh://git@github.com/{slug}.git")
+    } else {
+        format!("https://github.com/{slug}.git")
+    }
+}
+
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = tokio::process::Command::new("git")
         .arg("-C")
@@ -936,7 +947,12 @@ async fn run_spawn(
             let remote = if slug.eq_ignore_ascii_case(&r.repo) {
                 "origin".to_string()
             } else {
-                format!("https://github.com/{slug}.git")
+                // The same transport the checkout's own origin uses, so a private repository
+                // is fetched with the credentials that already work here (#629).
+                let origin = git(&checkout, &["remote", "get-url", "origin"])
+                    .await
+                    .unwrap_or_default();
+                fetch_remote(origin.trim(), slug)
             };
             git(
                 &checkout,
@@ -2763,6 +2779,24 @@ pub async fn spawn_loop(host: Arc<Host>) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_cross_repository_fetch_uses_the_transport_of_origin() {
+        use super::fetch_remote;
+        assert_eq!(
+            fetch_remote("git@github.com:o/a.git", "o/b"),
+            "git@github.com:o/b.git"
+        );
+        assert_eq!(
+            fetch_remote("ssh://git@github.com/o/a", "o/b"),
+            "ssh://git@github.com/o/b.git"
+        );
+        assert_eq!(
+            fetch_remote("https://github.com/o/a", "o/b"),
+            "https://github.com/o/b.git"
+        );
+        assert_eq!(fetch_remote("", "o/b"), "https://github.com/o/b.git");
+    }
+
     #[test]
     fn another_hosts_unstarted_request_is_answered_only_once_its_host_is_long_silent() {
         let request: SpawnRequested = serde_json::from_value(serde_json::json!({
