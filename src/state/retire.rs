@@ -133,19 +133,24 @@ impl State {
     /// `tree.claim` counts only from the agent it names; the latest claim of a path wins, and
     /// claims older than `TREE_CLAIM_KEPT` age out as one arrives. `fold_one` calls it for this
     /// variant only.
+    // A `match`, as every fold has: the dispatch test reads its arms.
+    #[allow(clippy::single_match)]
     pub(super) fn fold_retire(&mut self, e: &Event, k: &Known) {
-        if let Known::TreeClaim(c) = k {
-            if e.actor.kind == crate::event::ActorKind::Agent && e.actor.id == c.agent {
-                self.tree_claims.insert(
-                    format!("{}:{}", c.host, c.tree),
-                    TreeClaimed {
-                        agent: c.agent.clone(),
-                        since: e.ts,
-                    },
-                );
+        match k {
+            Known::TreeClaim(c) => {
+                if e.actor.kind == crate::event::ActorKind::Agent && e.actor.id == c.agent {
+                    self.tree_claims.insert(
+                        format!("{}:{}", c.host, c.tree),
+                        TreeClaimed {
+                            agent: c.agent.clone(),
+                            since: e.ts,
+                        },
+                    );
+                }
+                self.tree_claims
+                    .retain(|_, t| e.ts - t.since <= TREE_CLAIM_KEPT);
             }
-            self.tree_claims
-                .retain(|_, t| e.ts - t.since <= TREE_CLAIM_KEPT);
+            _ => {}
         }
     }
 
