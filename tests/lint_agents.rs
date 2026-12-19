@@ -61,7 +61,7 @@ fn event(fields: &str) -> String {
 }
 
 #[test]
-fn a_new_event_field_must_be_a_defaulted_option() {
+fn a_new_event_field_must_default_and_skip_when_unset() {
     let before = event("");
     let ev = |f: &str| lint(&[("src/event.rs", &before)], &[("src/event.rs", &event(f))]);
     let (ok, said) = ev("    pub host: String,\n");
@@ -70,6 +70,15 @@ fn a_new_event_field_must_be_a_defaulted_option() {
         "    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n    pub host: Option<String>,\n",
     );
     assert!(ok, "{said}");
+    let (ok, said) = ev(
+        "    #[serde(default, skip_serializing_if = \"std::ops::Not::not\")]\n    pub flag: bool,\n",
+    );
+    assert!(ok, "any type is wire-safe with both: {said}");
+    let (ok, _) = ev("    #[serde(default)]\n    pub flag: bool,\n");
+    assert!(
+        !ok,
+        "default alone still writes the field for an old reader"
+    );
     let (ok, said) = ev("    // lint-allow(wire): a rollout PR\n    pub host: String,\n");
     assert!(ok, "{said}");
     let (ok, _) = ev("    // lint-allow(wire):\n    pub host: String,\n");

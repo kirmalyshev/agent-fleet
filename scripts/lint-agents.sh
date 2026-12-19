@@ -6,8 +6,8 @@
 #
 # Rules (each silenced by a `// lint-allow(<rule>): <reason>` comment on the line or directly
 # above it; a marker without a reason does not count):
-#   wire   a new field of an event struct without `#[serde(default, skip_serializing_if =
-#          "Option::is_none")]` and an Option type; of another Deserialize struct without a
+#   wire   a new field of an event struct without both `default` and `skip_serializing_if`
+#          in its serde attribute (an Option, or a bool skipped with `Not::not`, ...); of another Deserialize struct without a
 #          serde default; of a `deny_unknown_fields` config struct with no mention of the
 #          key in the docs/PROTOCOL.md lines the diff adds (the rollout note).
 #   event  a new `Known` variant whose type name has no row in docs/PROTOCOL.md.
@@ -63,8 +63,8 @@ for a in "$tmp"/added/*.rs; do
         if (instruct && !sadded && line_ ~ /^[ \t]+pub(\([a-z]+\))? [a-z_0-9]+: / && sattrs ~ /Deserialize/ && !allowed("wire")) {
           name = line_; sub(/^[ \t]+pub(\([a-z]+\))? /, "", name); ty = name; sub(/:.*/, "", name); sub(/^[a-z_0-9]+: /, "", ty)
           if (event) {
-            if (attrs !~ /default/ || attrs !~ /skip_serializing_if = "Option::is_none"/ || ty !~ /^Option</)
-              bad("wire: new event field `" name "` must be Option with #[serde(default, skip_serializing_if = \"Option::is_none\")] (two PRs: readers first)")
+            if (attrs !~ /default/ || attrs !~ /skip_serializing_if/)
+              bad("wire: new event field `" name "` needs #[serde(default, skip_serializing_if = ...)] (two PRs: readers first)")
           } else if (sattrs ~ /deny_unknown_fields/) {
             if (index(pa, name) == 0)
               bad("wire: new key `" name "` of a deny_unknown_fields struct has no rollout note in docs/PROTOCOL.md")
