@@ -874,6 +874,9 @@ pub struct Detached {
     pub started: DateTime<Utc>,
     /// First recorded.
     pub since: DateTime<Utc>,
+    /// The host's scan checked the leader (#483). Set only by the host's `confirmed` event.
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 /// The session a detached job started in (#470).
@@ -2264,6 +2267,11 @@ impl State {
                             }
                             // Otherwise another agent's session is never this one's.
                         }
+                        // A repeat of the same job keeps the host's check.
+                        let confirmed = self
+                            .detached
+                            .get(&key)
+                            .is_some_and(|x| x.confirmed && x.started == started);
                         self.detached.insert(
                             key,
                             Detached {
@@ -2273,8 +2281,24 @@ impl State {
                                 cmd: d.cmd.clone(),
                                 started,
                                 since: ts,
+                                confirmed,
                             },
                         );
+                    }
+                    // The host's check of a record (#483): only its host, only the record's own
+                    // agent and start.
+                    Some(started)
+                        if d.confirmed
+                            && e.actor.kind == crate::event::ActorKind::Host
+                            && e.actor.id == format!("host:{}", d.host) =>
+                    {
+                        if let Some(x) = self
+                            .detached
+                            .get_mut(&key)
+                            .filter(|x| x.agent == d.agent && x.started == started && ts >= x.since)
+                        {
+                            x.confirmed = true;
+                        }
                     }
                     None if e.actor.kind == crate::event::ActorKind::Host
                         && e.actor.id == format!("host:{}", d.host) =>
@@ -3862,6 +3886,7 @@ mod tests {
                     cmd: None,
                     started,
                     sid,
+                    confirmed: false,
                 }),
             )
             .into_event()
@@ -3953,6 +3978,49 @@ mod tests {
         );
     }
 
+    /// #483: only the record's own host confirms it, for its agent and start; a repeat of the
+    /// same job keeps the check, a new start loses it.
+    #[test]
+    fn only_the_host_confirms_a_detached_record() {
+        use crate::event::ProcessDetached;
+        let a = "agent:h/s/a";
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        let rec = |kind, started, confirmed| {
+            ev(
+                kind,
+                Known::ProcessDetached(ProcessDetached {
+                    host: "h".into(),
+                    pid: 10,
+                    agent: a.into(),
+                    cmd: None,
+                    started: Some(started),
+                    sid: None,
+                    confirmed,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&rec(ActorKind::Agent, t0, false));
+        // The writer cannot confirm itself.
+        s.apply(&rec(ActorKind::Agent, t0, true));
+        assert!(!s.detached["h:10"].confirmed);
+        // A host's confirm for another start is refused.
+        s.apply(&rec(
+            ActorKind::Host,
+            t0 + chrono::Duration::seconds(5),
+            true,
+        ));
+        assert!(!s.detached["h:10"].confirmed);
+        s.apply(&rec(ActorKind::Host, t0, true));
+        assert!(s.detached["h:10"].confirmed);
+        s.apply(&rec(ActorKind::Agent, t0, false));
+        assert!(s.detached["h:10"].confirmed);
+        let t1 = t0 + chrono::Duration::minutes(5);
+        s.apply(&rec(ActorKind::Agent, t1, false));
+        assert!(!s.detached["h:10"].confirmed);
+    }
+
     /// A `proc.detached` event older than the record it would touch is refused: a spool's
     /// late replay must not clear a reused pid's record, nor an old set resurrect one.
     #[test]
@@ -3970,6 +4038,7 @@ mod tests {
                     cmd: Some("sleep 60".into()),
                     started: Some(started),
                     sid: None,
+                    confirmed: false,
                 }),
             );
             e.actor.id = a.into();
@@ -3987,6 +4056,7 @@ mod tests {
                     cmd: None,
                     started: None,
                     sid: None,
+                    confirmed: false,
                 }),
             )
             .into_event();

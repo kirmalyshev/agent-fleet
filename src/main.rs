@@ -970,6 +970,7 @@ async fn main() -> Result<()> {
                 started: Some(started),
                 // Its own session, which outlives the leader (#470); only when it is one.
                 sid: leader.and_then(|p| p.sid).filter(|&s| s == pid),
+                confirmed: false,
             });
             if let Err(e) = ctx
                 .write(Envelope::new(actor, &ctx.cli.project, body))

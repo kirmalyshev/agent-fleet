@@ -1435,6 +1435,11 @@ pub struct ProcessDetached {
     /// unreadable (#470).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<u32>,
+    /// Written by the host alone, with `started`: its scan found the leader alive at that start
+    /// and, where its environment reads, carrying the job mark of `agent` (#483). Readers only
+    /// until every host runs this; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed: bool,
 }
 
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at

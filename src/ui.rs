@@ -1148,6 +1148,7 @@ mod tests {
                 cmd: Some("cargo bench --release".into()),
                 started: now - chrono::Duration::hours(3),
                 since: now - chrono::Duration::hours(3),
+                confirmed: false,
             },
         );
         let out = ps(&s, now, &Default::default());

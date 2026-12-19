@@ -2466,6 +2466,7 @@ mod tests {
                     cmd: None,
                     started: procs.0[&pid].started.unwrap(),
                     since: at(0),
+                    confirmed: false,
                 },
             );
         }
