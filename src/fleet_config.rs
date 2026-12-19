@@ -250,7 +250,7 @@ pub struct Profile {
     /// Live agents of this profile for this repo; absent = no cap.
     #[serde(default)]
     pub cap: Option<u32>,
-    /// Used when this profile is at cap or out of quota, and for a handoff.
+    /// Used when this profile is out of quota, and for a handoff. At cap a spawn waits for a seat; it never walks the fallback (#297).
     #[serde(default)]
     pub fallback: Option<String>,
     /// Used when this profile's kind is out of quota and the reset is too far out to wait;
