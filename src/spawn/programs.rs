@@ -67,7 +67,7 @@ pub(super) fn agy_log_arg(host: &Host, name: &str, prof: &mut Profile) -> Result
     Ok(())
 }
 
-/// Kirill (#466): every coordinator session is named `coordinator`, a spawned root's too. A
+/// (#466) Every coordinator session is named `coordinator`, a spawned root's too. A
 /// claude spawn at `root-coordinator` gets claude's `--name coordinator`, unless its profile
 /// already names the session.
 pub(super) fn coordinator_name_args(
