@@ -440,7 +440,9 @@ agent-fleet coordinator omp                 # Oh My Pi, in this terminal
 agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 ```
 
-Its first message has it run `agent-fleet role me root-coordinator`. With no connected repository
+Its first message has it run `agent-fleet role me root-coordinator`. A host's scoped token may not
+declare a root: the hub refuses it with a 403, so run that command once with the shared token (or
+spawn with `--level root-coordinator` from the root). With no connected repository
 it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
 `--append-system-prompt` and uses its own model settings. The prompt is visible in the process
 arguments, so keep secrets out of it. Only Claude supports `--pane` and `coordinator rotate`.

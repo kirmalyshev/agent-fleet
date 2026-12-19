@@ -444,6 +444,12 @@ impl Hub {
                 e.actor.id
             )));
         }
+        if let Some(why) = self
+            .state
+            .refuses_provenance(&e.clone().into_event(), scope.host())
+        {
+            return Err(Reject::Forbidden(why));
+        }
         // Assignment, release and every task-state write move through the same ownership table
         // the fold uses: the sequencer refuses what the table does not list, and a first
         // sighting of a task another open task's issue already covers (#456).
@@ -637,6 +643,14 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// The one host a scoped token speaks for: `None` for the shared (operator) token.
+    pub(crate) fn host(&self) -> Option<&str> {
+        match self {
+            Scope::Shared(_) => None,
+            Scope::Host(h) | Scope::Agents(h) => Some(h),
+        }
+    }
+
     fn may_post(&self, a: &event::Actor) -> bool {
         let host = a.id.strip_prefix("host:");
         let agent_host =
@@ -2520,6 +2534,47 @@ mod tests {
         let second = h.submit(&serde_json::to_value(read()).unwrap()).unwrap();
         assert!(second.duplicate, "{second:?}");
         assert_eq!(h.store.len().unwrap(), n, "the second read is not logged");
+    }
+
+    /// #574: a scoped token cannot manufacture the lifecycle or role facts that grant writes.
+    #[test]
+    fn a_scoped_token_cannot_assert_root_or_end_a_foreign_agent() {
+        let mut h = hub();
+        let a = Scope::Host("a".into());
+        let post = |h: &mut Hub, actor: &str, kind, body: Known| {
+            let actor = event::Actor {
+                kind,
+                id: actor.into(),
+            };
+            let raw = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+            h.submit_as(&raw, &a)
+        };
+        let root = |agent: &str| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(event::Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            })
+        };
+        let down = |agent: &str| {
+            Known::AgentDown(event::AgentDown {
+                agent: agent.into(),
+                reason: None,
+                session: None,
+            })
+        };
+        let me = "agent:a/s/me";
+        assert!(matches!(
+            post(&mut h, me, ActorKind::Agent, root(me)),
+            Err(Reject::Forbidden(_))
+        ));
+        assert!(matches!(
+            post(&mut h, "host:a", ActorKind::Host, down("agent:b/s/x")),
+            Err(Reject::Forbidden(m)) if m.contains("not on a")
+        ));
+        let ok = post(&mut h, "host:a", ActorKind::Host, down("agent:a/s/x"));
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     #[test]
