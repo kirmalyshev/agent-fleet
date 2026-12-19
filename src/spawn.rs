@@ -1430,6 +1430,14 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>)
         return Ok(());
     }
     if !handoff_transferable(&fresh, &sp.request, task, &host.actor().id) {
+        // The spawn's own task, claimed by a third party meanwhile, was never the replaced
+        // agent's: warn, and let the replaced pane close.
+        if spawn_task(&sp.request).as_deref() == Some(task)
+            && fresh.owner_of(task).is_some_and(|o| o != old)
+        {
+            eprintln!("agent-fleet host: {task} was claimed by another agent; not moved");
+            return Ok(());
+        }
         return Err(anyhow!(
             "task.assigned for {task} refused ({first:#}); {task} is no longer {old}'s open work"
         ));

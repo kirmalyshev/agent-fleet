@@ -135,7 +135,7 @@ pub(crate) fn handoff_tell_result(
         )
     } else if !landed {
         format!(
-            "Its start could not be verified, so {old} was left running; its tasks moved to {}. Close {old} once {} is up.",
+            "Its start could not be verified, so {old} was left running; its tasks moved to {}. Once {} is confirmed up, close {old} (`agent-fleet retire {old_agent} --pane-only` closes its pane without its worktree).",
             r.name, r.name
         )
     } else {
@@ -1159,6 +1159,7 @@ mod tests {
         assert!(
             m.text.contains("could not be verified")
                 && m.text.contains("tasks moved to dv-7-2")
+                && m.text.contains("retire agent:h/s/dv-7 --pane-only")
                 && !m.text.contains("no task was moved"),
             "{}",
             m.text
