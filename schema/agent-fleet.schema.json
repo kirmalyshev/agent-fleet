@@ -2666,6 +2666,29 @@
           },
           "type": "object"
         },
+        "TreeClaim": {
+          "additionalProperties": false,
+          "description": "A worktree an agent made on `host` — often not its own host, over ssh — claimed as its own\n(#884). Only the agent it names writes it, and it names, never proves: retire lists the\nclaimed trees in its answer and removes nothing on a claim. Readers only until every host\nruns this; no writer sends it yet.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "host": {
+              "description": "The host the tree is on.",
+              "type": "string"
+            },
+            "tree": {
+              "description": "The tree's absolute path on `host`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "host",
+            "tree"
+          ],
+          "type": "object"
+        },
         "TreesRequested": {
           "additionalProperties": false,
           "description": "A retire asks each other up host to take the trees the retired agent left there (its gates\nrun on another host over ssh): linked worktrees of any clone of `repo` that host knows, whose\ndirectory name is the agent's (`cache::tree_owner`).",
@@ -4073,6 +4096,22 @@
             },
             "type": {
               "const": "proc.detached",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TreeClaim"
+            },
+            "type": {
+              "const": "tree.claim",
               "type": "string"
             }
           },
@@ -9042,6 +9081,23 @@
             }
           ]
         },
+        "TreeClaimed": {
+          "description": "A `tree.claim` fold: the agent that said a tree is its own.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "since"
+          ],
+          "type": "object"
+        },
         "TreesRequested": {
           "additionalProperties": false,
           "description": "A retire asks each other up host to take the trees the retired agent left there (its gates\nrun on another host over ssh): linked worktrees of any clone of `repo` that host knows, whose\ndirectory name is the agent's (`cache::tree_owner`).",
@@ -10143,6 +10199,14 @@
           },
           "default": {},
           "description": "When anyone but a host last told each agent anything: new work after a `MERGED`, so\n`auto_retire` waits for a fresh report. Gone when the agent goes down.",
+          "type": "object"
+        },
+        "tree_claims": {
+          "additionalProperties": {
+            "$ref": "#/$defs/TreeClaimed"
+          },
+          "default": {},
+          "description": "Trees an agent claimed with `tree.claim` (#884), keyed `<host>:<path>`. A name for\nretire's answer, never a proof a tree may go.",
           "type": "object"
         },
         "turns": {

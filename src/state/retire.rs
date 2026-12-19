@@ -130,6 +130,16 @@ pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
 pub const TASK_ENDED_RULE: &str = "idle.task_ended";
 
 impl State {
+    /// The `<host>:<path>` of each tree `agent` claimed on a host other than `host` (#884).
+    pub fn claimed_elsewhere(&self, agent: &str, host: &str) -> Vec<String> {
+        let here = format!("{host}:");
+        self.tree_claims
+            .iter()
+            .filter(|(k, c)| c.agent == agent && !k.starts_with(&here))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// The (repo, worktree, issue) to retire when `agent`'s last pane on `host` closes: the worktree of
     /// its latest answered-ok spawn, if the fleet MADE that tree (some spawn with no `worktree`
     /// in its request answered with it) and no newer spawn handed it to another agent. A handoff
