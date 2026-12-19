@@ -453,6 +453,9 @@ pub struct HogGroup {
     /// When the first hot sample in this run was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
+    /// The report said every member is another uid's or the OS's (#263).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
 }
 
 /// The `Hog` phases: only `Stopped` has data of its own — what the stop path reported.
@@ -509,6 +512,7 @@ impl From<HogWire> for Hog {
                 chain: d.chain,
                 started: d.started,
                 since: d.since,
+                foreign: false,
             },
             phase,
             ts,
@@ -539,6 +543,7 @@ impl From<Hog> for HogWire {
                 since: g.since,
                 stopped,
                 stopped_at,
+                foreign: g.foreign,
             },
             ts,
         }
@@ -584,6 +589,7 @@ pub(super) fn hog_next(prev: Option<&Hog>, d: &ProcessHog, ts: DateTime<Utc>) ->
             .and_then(|h| h.group.since)
             .or(d.since)
             .or(Some(ts)),
+        foreign: d.foreign,
     };
     if d.cpu_pct.is_none() && d.stopped.is_none() {
         // A clear names the start it clears; an older binary's names nothing and still
@@ -2402,6 +2408,7 @@ mod tests {
                     since: None,
                     stopped: stopped.map(str::to_string),
                     stopped_at: stopped.map(|_| Utc::now()),
+                    foreign: false,
                 }),
             )
             .into_event()
@@ -2442,6 +2449,7 @@ mod tests {
                     since: None,
                     stopped: stopped.map(str::to_string),
                     stopped_at: stopped.map(|_| Utc::now()),
+                    foreign: false,
                 }),
             )
             .into_event()
@@ -2528,6 +2536,7 @@ mod tests {
                 since: None,
                 stopped: None,
                 stopped_at: None,
+                foreign: false,
             })
         };
         let mut s = State::default();
