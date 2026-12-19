@@ -965,7 +965,15 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             .held
             .push(Held {
                 agent: root,
-                since: a.since,
+                // The stall began when the last of them stopped, so a long-idle root does not
+                // ask the moment an owner stops.
+                since: s
+                    .tasks
+                    .values()
+                    .filter(|t| !t.state().is_terminal())
+                    .filter_map(|t| s.agents.get(t.owner_or_finisher()?))
+                    .map(|o| o.since)
+                    .fold(a.since, |m, x| m.max(x)),
                 repo: None,
                 prs: Vec::new(),
             });
@@ -2777,10 +2785,14 @@ mod tests {
 
     /// The fixture with the root idle since 0 and its one open task's owner as `owner` says.
     fn root_idle_log(owner: Option<AgentState>) -> Vec<Event> {
+        root_idle_log_at(owner, 0)
+    }
+
+    fn root_idle_log_at(owner: Option<AgentState>, owner_at: i64) -> Vec<Event> {
         let state = |id: &str, agent: &str, state| {
             event(
                 id,
-                0,
+                if agent == ROOT { 0 } else { owner_at },
                 "s",
                 Known::AgentState(AgentStateChanged {
                     agent: agent.into(),
@@ -2826,6 +2838,17 @@ mod tests {
             assert_eq!(cause, "root-idle@h");
             assert!(question.contains("coordinator is idle"), "{question}");
         }
+    }
+
+    #[test]
+    fn the_root_idle_stall_counts_from_the_last_owner_to_stop() {
+        let s = fold(&root_idle_log_at(Some(AgentState::Idle), 10));
+        let cfg = Config::default();
+        assert!(
+            escalations(&s, "h", at(16), &cfg).is_empty(),
+            "owner idle 6 min"
+        );
+        assert_eq!(escalations(&s, "h", at(26), &cfg).len(), 1);
     }
 
     #[test]
