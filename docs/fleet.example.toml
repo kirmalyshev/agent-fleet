@@ -256,6 +256,9 @@ profile = ["devin", "sonnet", "haiku"]
 # [chores.sweep]                 # a command run in this checkout, without a shell
 # run = ["./scripts/clean"]
 # every_min = 5
+# [chores.watch.refresh]         # doctor shows it while its last log line holds `bad`
+# log = "~/.cache/refresh.log"
+# bad = "refused"                # or: unit = "my-unit.service" (not ok while failed)
 
 # `agent-fleet merge`, in a repository's own .agent-fleet/fleet.toml: read from the PR's base
 # branch, so a PR cannot change its own gate.
