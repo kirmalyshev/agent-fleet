@@ -973,6 +973,15 @@ impl Host {
                 }
                 _ => {}
             }
+            // Reviewers' full clones in their scratchpads (#511): idle clones with nothing
+            // unpushed go whatever the free space.
+            crate::sweep::sweep_scratch_clones(
+                &crate::transcripts::scratch_root(),
+                probe,
+                crate::sweep::real_pr_head,
+                &mut trep,
+            )
+            .await;
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
             // grace waited for, until the disk is back above it.
             let floor = !job.floor_short.is_empty();

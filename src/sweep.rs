@@ -1747,6 +1747,162 @@ async fn sweep_scratch_targets_with(
     }
 }
 
+/// The full git clones (a real `.git` directory, not a linked worktree's file) under `dir`
+/// (private, `level` down from the scratch root): from `SCRATCH_MIN_DEPTH` to `SCRATCH_DEPTH`,
+/// same private-dir walk as `cargo_targets`. A clone is not descended into.
+fn scratch_clones(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
+    if level >= SCRATCH_MIN_DEPTH
+        && std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir())
+    {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if level >= SCRATCH_DEPTH {
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.metadata().is_ok_and(|m| private_dir(&m)) {
+            scratch_clones(&e.path(), level + 1, out);
+        }
+    }
+}
+
+/// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
+/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
+/// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
+async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
+    let gitdir = dir.join(".git");
+    if ["rebase-merge", "rebase-apply", "BISECT_LOG"]
+        .iter()
+        .any(|f| gitdir.join(f).exists())
+    {
+        return Err("a rebase or bisect in progress".into());
+    }
+    if dir.join(".gitmodules").exists() {
+        return Err("has submodules".into());
+    }
+    let status = ["status", "--porcelain", "--untracked-files=normal"];
+    if !git(dir, &status).await?.trim().is_empty() {
+        return Err("dirty".into());
+    }
+    if !git(dir, &["stash", "list"]).await?.trim().is_empty() {
+        return Err("has a stash".into());
+    }
+    let wt = git(dir, &["worktree", "list", "--porcelain"]).await?;
+    if wt.lines().filter(|l| l.starts_with("worktree ")).count() > 1 {
+        return Err("has linked worktrees".into());
+    }
+    let head = git(dir, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    let extra = git(
+        dir,
+        &[
+            "rev-list",
+            "--count",
+            "HEAD",
+            "--branches",
+            "--tags",
+            "--not",
+            "--remotes",
+        ],
+    )
+    .await?;
+    if extra.trim() != "0" {
+        // Commits on no remote are fine only as the head of a merged or closed PR.
+        let refs = git(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads",
+                "refs/tags",
+            ],
+        )
+        .await?;
+        let tips: BTreeSet<&str> = refs.lines().chain([head.as_str()]).collect();
+        for tip in tips {
+            if git(dir, &["branch", "-r", "--contains", tip])
+                .await?
+                .trim()
+                .is_empty()
+            {
+                match pr_head(dir, tip).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err("unpushed".into()),
+                    Err(e) => return Err(format!("unpushed; PR lookup failed: {e}")),
+                }
+            }
+        }
+    }
+    Ok(head)
+}
+
+/// The newest mtime of a clone's root and its `.git`'s HEAD, index and reflog.
+fn clone_touch(dir: &Path) -> Option<SystemTime> {
+    let g = dir.join(".git");
+    [
+        dir.to_path_buf(),
+        g.clone(),
+        g.join("HEAD"),
+        g.join("index"),
+        g.join("logs/HEAD"),
+    ]
+    .iter()
+    .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+    .max()
+}
+
+/// #511: the full clones reviewers leave in their Claude scratchpads (under `root`). Neither
+/// the orphan sweep (linked worktrees only) nor `sweep_scratch_targets` takes them. One goes
+/// when it was untouched for `TREE_IDLE`, nothing has it open and `judge_clone` proves nothing
+/// in it exists nowhere else. Not gated on free disk: each is gigabytes, and idle for hours.
+pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, rep: &mut Report) {
+    // Like the targets: only a root this user made and no one else may write in is walked.
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| private_dir(&m)) {
+        return;
+    }
+    let walk = root.to_path_buf();
+    let mut clones = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        scratch_clones(&walk, 0, &mut out);
+        out
+    })
+    .await
+    .unwrap_or_default();
+    clones.sort();
+    for c in clones {
+        let path = c.display().to_string();
+        let Some(touched) = clone_touch(&c) else {
+            rep.kept.push((path, 0, "unproven: no mtime".into()));
+            continue;
+        };
+        if touched.elapsed().unwrap_or_default() < TREE_IDLE {
+            continue;
+        }
+        let verdict = match probe(&c).await {
+            Err(e) => Err(format!("unproven: {e}")),
+            Ok(p) if !p.holders.is_empty() => Err("in use".into()),
+            Ok(_) => judge_clone(&c, pr_head).await,
+        };
+        let vetted = match verdict {
+            Ok(v) => v,
+            Err(why) => {
+                rep.kept.push((path, measured_size(&c).await, why));
+                continue;
+            }
+        };
+        // The proof is read again right before the move: HEAD and the tree as vetted.
+        let again = git(&c, &["rev-parse", "HEAD"]).await.ok();
+        let clean = git(&c, &["status", "--porcelain", "--untracked-files=normal"])
+            .await
+            .is_ok_and(|s| s.trim().is_empty());
+        if again.as_deref().map(str::trim) != Some(vetted.as_str()) || !clean {
+            rep.kept.push((path, 0, "changed since the proof".into()));
+            continue;
+        }
+        reap_target(&c, probe, None, rep).await;
+    }
+}
+
 /// A connected repo's own cleanup, `[sweep] clean` in its committed `.agent-fleet/fleet.toml`
 /// (#430): the disk sweep runs it in the checkout, at most once a pressure interval.
 const REPO_CLEAN_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -4593,6 +4749,70 @@ mod tests {
             cache.join(".c-target").exists(),
             "a dot-name is never taken"
         );
+    }
+
+    /// #511: a full clone in a scratchpad goes only when idle and every commit, change and ref
+    /// in it is safe elsewhere.
+    #[tokio::test]
+    async fn the_scratch_sweep_takes_idle_clean_clones_with_nothing_unpushed() {
+        let root = tmp("t511");
+        let mk = |n: &str| {
+            let d = root.join(format!("s/1/scratchpad/{n}"));
+            std::fs::create_dir_all(&d).unwrap();
+            sh(&d, &["init", "-q", "-b", "main"]);
+            sh(&d, &["commit", "-q", "--allow-empty", "-m", "c"]);
+            sh(&d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            d
+        };
+        let age = |d: &Path| {
+            for f in ["", ".git", ".git/HEAD", ".git/index", ".git/logs/HEAD"] {
+                let f = d.join(f);
+                if f.exists() {
+                    ancient(&f);
+                }
+            }
+        };
+        let good = mk("good");
+        let fresh = mk("fresh");
+        let dirty = mk("dirty");
+        std::fs::write(dirty.join("f"), "x").unwrap();
+        let stash = mk("stash");
+        std::fs::write(stash.join("f"), "x").unwrap();
+        sh(&stash, &["add", "f"]);
+        sh(&stash, &["stash", "-q"]);
+        let unpushed = mk("unpushed");
+        sh(&unpushed, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        let merged = mk("merged");
+        sh(&merged, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        let linked = mk("linked");
+        sh(
+            &linked,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &root.join("wt").to_string_lossy(),
+            ],
+        );
+        let busy = mk("busy");
+        for d in [&good, &dirty, &stash, &unpushed, &merged, &linked, &busy] {
+            age(d);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut rep = Report::default();
+        sweep_scratch_clones(&root, busy_probe(), no_pr, &mut rep).await;
+        assert!(good.exists() && busy.exists(), "in use: {rep:?}");
+        sweep_scratch_clones(&root, idle_probe(), no_pr, &mut rep).await;
+        assert!(!good.exists() && !busy.exists(), "{rep:?}");
+        for d in [&fresh, &dirty, &stash, &unpushed, &merged, &linked] {
+            assert!(d.exists(), "{}", d.display());
+        }
+        // A closed PR's head proves the local commit.
+        sweep_scratch_clones(&root, idle_probe(), a_pr, &mut rep).await;
+        assert!(!merged.exists() && !unpushed.exists(), "{rep:?}");
+        assert!(dirty.exists() && stash.exists() && linked.exists() && fresh.exists());
     }
 
     /// #484: under disk pressure, a cargo target an agent left in its Claude scratchpad goes once
