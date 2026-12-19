@@ -183,7 +183,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<Ret
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "no retire.result for {id} within 31 min — the agent's host may be down, running no session that can answer, or too old an agent-fleet to answer retire requests"
+                "no retire.result for {id} within 31 min — the agent's host may be down, running no session that can answer, or too old an agent-fleet to answer retire requests, or this CLI and the hub run different versions (the host may have answered in a form this CLI does not read: check `agent-fleet doctor` and the hub's version)"
             );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

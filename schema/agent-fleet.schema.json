@@ -7266,16 +7266,18 @@
           "description": "A `retire.requested` and what became of it.",
           "properties": {
             "by": {
-              "description": "Who asked (the request's actor id).",
               "type": "string"
             },
             "phase": {
-              "$ref": "#/$defs/Phase2",
-              "default": {
-                "phase": "requested",
-                "superseded": false
-              },
-              "description": "Absent from an older hub's state: the whole state must still parse."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Phase2"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "project": {
               "type": "string"
@@ -7283,8 +7285,18 @@
             "request": {
               "$ref": "#/$defs/RetireRequested"
             },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RetireResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "since": {
-              "description": "The request's `ts`.",
               "format": "date-time",
               "type": "string"
             }
@@ -7366,6 +7378,40 @@
           "required": [
             "agent",
             "host"
+          ],
+          "type": "object"
+        },
+        "RetireResult": {
+          "additionalProperties": false,
+          "description": "The `retire.requested` named by `re`, answered by the host that ran it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "ok": {
+              "description": "False when nothing was retired: refused over uncommitted changes, or an error.",
+              "type": "boolean"
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RetireOutcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What became of it. Absent from an older host: `ok` then reads as retired or refused."
+            },
+            "text": {
+              "description": "What `agent-fleet retire` prints on that host.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "ok",
+            "text"
           ],
           "type": "object"
         },

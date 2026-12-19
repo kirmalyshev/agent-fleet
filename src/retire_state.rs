@@ -47,6 +47,7 @@ impl Default for Phase {
 
 /// A `retire.requested` and what became of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "RetireWire")]
 pub struct Retire {
     pub request: RetireRequested,
     /// Who asked (the request's actor id).
@@ -57,6 +58,35 @@ pub struct Retire {
     /// Absent from an older hub's state: the whole state must still parse.
     #[serde(default)]
     phase: Phase,
+}
+
+/// `Retire` as an older hub wrote it: the answer in `result`, with no `phase` (#579).
+#[derive(Deserialize, JsonSchema)]
+struct RetireWire {
+    request: RetireRequested,
+    by: String,
+    project: String,
+    since: DateTime<Utc>,
+    #[serde(default)]
+    phase: Option<Phase>,
+    #[serde(default)]
+    result: Option<RetireResult>,
+}
+
+impl From<RetireWire> for Retire {
+    fn from(w: RetireWire) -> Self {
+        let mut r = Retire::requested(w.request, w.by, w.project, w.since, None);
+        match (w.phase, w.result) {
+            (Some(phase), _) => r.phase = phase,
+            // The same move the host's answer makes, so a legacy `ok` for a keep reads as kept.
+            (None, Some(res)) => {
+                let actor = format!("host:{}", r.request.host);
+                r.answer(&actor, &res, false);
+            }
+            (None, None) => {}
+        }
+        r
+    }
 }
 
 impl Retire {
@@ -255,6 +285,25 @@ mod tests {
         r.began("up-1");
         assert!(r.answer("host:h", &ran, false));
         assert!(r.removed());
+    }
+
+    #[test]
+    fn an_older_hubs_result_reads_as_the_closed_state() {
+        let mut new = serde_json::to_value(asked()).unwrap();
+        let o = new.as_object_mut().unwrap();
+        o.remove("phase");
+        o.insert(
+            "result".into(),
+            serde_json::json!({"agent": "agent:h/s/a", "ok": true, "text": "done"}),
+        );
+        let r: Retire = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(r.closed().map(|c| c.0), Some(RetireOutcome::Retired));
+        new["result"]["ok"] = false.into();
+        let r: Retire = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(r.closed().map(|c| c.0), Some(RetireOutcome::Refused));
+        // Neither: still asked.
+        new.as_object_mut().unwrap().remove("result");
+        assert!(serde_json::from_value::<Retire>(new).unwrap().open());
     }
 
     #[test]
