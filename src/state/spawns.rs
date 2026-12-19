@@ -528,6 +528,53 @@ impl State {
         self.current_handoff_target(replacement)
     }
 
+    /// #574: why the hub refuses a lifecycle, role or replacement fact the writer was not
+    /// entitled to assert. The shared (operator) token asserts anything; a scoped token may not
+    /// make a root coordinator unless a host declares one of its own agents or the writer is
+    /// already root, may only end agents on its own host, and may replace only its own agent,
+    /// one it leads, or as a host or root.
+    pub fn refuses_provenance(&self, e: &Event, scope: &crate::hub::Scope) -> Option<String> {
+        let own = scope.host()?;
+        let who = e.actor.id.as_str();
+        let host_of = |agent: &str| {
+            agent
+                .strip_prefix("agent:")?
+                .split('/')
+                .next()
+                .map(str::to_string)
+        };
+        match &e.body {
+            crate::event::Body::Known(Known::AgentRole(d))
+                if d.level == Some(crate::event::Level::RootCoordinator)
+                    && !self.is_root(who)
+                    && !(who.starts_with("host:") && host_of(&d.agent).as_deref() == Some(own)) =>
+            {
+                Some(format!(
+                    "{who} may not declare {} a root coordinator",
+                    d.agent
+                ))
+            }
+            crate::event::Body::Known(Known::AgentDown(d))
+                if host_of(&d.agent).is_some_and(|h| h != own) =>
+            {
+                Some(format!(
+                    "this token may not end {}: it is not on {own}",
+                    d.agent
+                ))
+            }
+            crate::event::Body::Known(Known::SpawnRequested(d)) => {
+                let (_, victim) = self.replacement_target(d.replaces.as_deref()?)?;
+                let victim = victim.request.agent.as_str();
+                let allowed = who.starts_with("host:")
+                    || self.is_root(who)
+                    || who == victim
+                    || self.chain(victim).contains(&who);
+                (!allowed).then(|| format!("{who} may not replace {victim}"))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the hub must refuse this `spawn.requested` under the handoff table (#640).
     /// Like the ownership writes, the check runs under the hub lock, making the check and the
     /// append one step.
