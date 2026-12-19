@@ -29,6 +29,9 @@ pub struct Config {
     pub nudge: Option<NudgeCfg>,
     pub queue: Option<QueueCfg>,
     pub sweep: Option<SweepCfg>,
+    /// `[chores.watch.<name>]`: things on this host whose failure doctor should show.
+    #[serde(default)]
+    pub watch: BTreeMap<String, WatchCfg>,
 }
 
 /// `[chores.nudge]`: which agents get the nudges, and what else counts as an unsent prompt.
@@ -94,6 +97,86 @@ fn default_every() -> u64 {
     5
 }
 
+/// `[chores.watch.<name>]`: one thing a host reports as `watch.reported` when it changes. Set
+/// exactly one of `log` and `unit`. Names are unique per host.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchCfg {
+    /// A log file (absolute, or `~/…`): not ok while its last non-empty line holds `bad`.
+    #[serde(default)]
+    pub log: Option<String>,
+    /// The text that marks a bad last line of `log`.
+    #[serde(default)]
+    pub bad: Option<String>,
+    /// A systemd user unit: not ok while its ActiveState is `failed`.
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// Only the host with this name reports it; absent, every host that serves the checkout.
+    #[serde(default)]
+    pub on: Option<String>,
+}
+
+const WATCH_LINE: usize = 300;
+
+/// The last non-empty line of a log's tail and whether it is clean. No line is clean.
+fn judge_log(tail: &str, bad: &str) -> (bool, String) {
+    let line = tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    (
+        !line.contains(bad),
+        line.trim().chars().take(WATCH_LINE).collect(),
+    )
+}
+
+/// `systemctl show -p ActiveState -p Result` output: not ok while the unit is `failed`.
+fn judge_unit(show: &str) -> (bool, String) {
+    let ok = !show.lines().any(|l| l.trim() == "ActiveState=failed");
+    let line = show.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    (ok, line.chars().take(WATCH_LINE).collect())
+}
+
+/// What one watch reads now; `None` when the read itself failed (no report either way).
+async fn read_watch(w: &WatchCfg) -> Option<(bool, String)> {
+    if let (Some(log), Some(bad)) = (&w.log, &w.bad) {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = match std::fs::File::open(expand(log)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Some((true, String::new()));
+            }
+            Err(e) => {
+                eprintln!("agent-fleet host: watch {log}: {e}");
+                return None;
+            }
+        };
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(8192))).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        return Some(judge_log(&String::from_utf8_lossy(&buf), bad));
+    }
+    let unit = w.unit.as_ref()?;
+    let mut c = tokio::process::Command::new("systemctl");
+    c.args(["--user", "show", unit, "-p", "ActiveState", "-p", "Result"]);
+    match crate::kill::limited(c, Wait::from_secs(5)).await {
+        Ok(o) if o.status.success() => Some(judge_unit(&String::from_utf8_lossy(&o.stdout))),
+        Ok(o) => {
+            eprintln!(
+                "agent-fleet host: watch {unit}: systemctl exited {}",
+                o.status
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("agent-fleet host: watch {unit}: {e:#}");
+            None
+        }
+    }
+}
+
 impl Config {
     /// What fleet.toml may not say: an empty command, a zero interval.
     pub fn check(&self, profiles: &BTreeMap<String, crate::spawn::Profile>) -> Result<(), String> {
@@ -101,6 +184,17 @@ impl Config {
             && (s.run.is_empty() || s.every_min == 0)
         {
             return Err("[chores.sweep] needs a `run` command and every_min >= 1".into());
+        }
+        for (name, w) in &self.watch {
+            let log_ok = w.log.is_some()
+                && w.unit.is_none()
+                && w.bad.as_ref().is_some_and(|b| !b.is_empty());
+            let unit_ok = w.unit.is_some() && w.log.is_none() && w.bad.is_none();
+            if name.is_empty() || !(log_ok || unit_ok) {
+                return Err(format!(
+                    "[chores.watch.{name}] needs `log` with a non-empty `bad`, or `unit` alone"
+                ));
+            }
         }
         if let Some(pr) = self.queue.as_ref().and_then(|q| q.profile.as_ref()) {
             match profiles.get(pr) {
@@ -700,6 +794,8 @@ pub struct Seen {
     /// Each queue file's slots, the working copy: the file beside it only restores them after
     /// a restart, so a failed write loses no cooldown.
     slots: HashMap<PathBuf, Slots>,
+    /// The last (ok, line) each watch reported, by name: only a change is written.
+    watched: Arc<std::sync::Mutex<HashMap<String, (bool, String)>>>,
 }
 
 fn expand(p: &str) -> PathBuf {
@@ -1360,6 +1456,38 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),
             }
         }
+        let watches: Vec<_> = c
+            .watch
+            .iter()
+            .filter(|(n, w)| on_here(&w.on, host, &format!("watch {n}"), &repo, seen))
+            .map(|(n, w)| (n.clone(), w.clone()))
+            .collect();
+        if !watches.is_empty() {
+            let (h, seen_w, project) = (host.clone(), seen.watched.clone(), repo.clone());
+            tokio::spawn(async move {
+                for (name, w) in watches {
+                    let Some(now) = read_watch(&w).await else {
+                        continue;
+                    };
+                    if seen_w.lock().is_ok_and(|mut m| {
+                        m.insert(name.clone(), now.clone()).as_ref() == Some(&now)
+                    }) {
+                        continue;
+                    }
+                    h.publish(Envelope::new(
+                        h.actor(),
+                        project.clone(),
+                        Known::WatchReported(crate::event::WatchReported {
+                            host: h.cfg.host.clone(),
+                            name,
+                            ok: now.0,
+                            line: now.1,
+                        }),
+                    ))
+                    .await;
+                }
+            });
+        }
         if let Some(sw) = c
             .sweep
             .as_ref()
@@ -1395,6 +1523,27 @@ mod tests {
 
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    }
+
+    #[test]
+    fn a_log_is_bad_by_its_last_line_only_and_a_unit_only_when_failed() {
+        let (ok, l) = judge_log("refused: dirty tree\nok pulled\n\n", "refused");
+        assert!(ok && l == "ok pulled");
+        let (ok, l) = judge_log("ok\nrefused: dirty tree\n", "refused");
+        assert!(!ok && l == "refused: dirty tree");
+        assert_eq!(judge_log("", "refused"), (true, String::new()));
+        assert!(!judge_unit("ActiveState=failed\nResult=exit-code\n").0);
+        assert!(judge_unit("ActiveState=inactive\nResult=success\n").0);
+    }
+
+    #[test]
+    fn a_watch_names_a_log_with_bad_or_a_unit_alone() {
+        let c = |t: &str| toml::from_str::<Config>(t).unwrap().check(&BTreeMap::new());
+        assert!(c("[watch.a]\nlog = \"~/x.log\"\nbad = \"refused\"").is_ok());
+        assert!(c("[watch.a]\nunit = \"u\"").is_ok());
+        assert!(c("[watch.a]\nlog = \"x\"").is_err());
+        assert!(c("[watch.a]\nunit = \"u\"\nlog = \"x\"\nbad = \"b\"").is_err());
+        assert!(c("[watch.a]").is_err());
     }
 
     const BOX: &str = "────────────────────────────────────────\n ❭ fix the login test\n────────────────────────────────────────\nModel: x  Context: 1 / 2 tokens (3%)";
