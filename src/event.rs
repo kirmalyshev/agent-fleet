@@ -1246,7 +1246,7 @@ pub struct MsgDelivered {
     pub session: Option<String>,
     /// The ring is proven taken: it started a turn on that prompt, or a mailbox doorbell was
     /// taken at a tool call, so the agent already holds the text and `hook unread` need not
-    /// print it again (#811). Readers only for now: no writer sets it yet.
+    /// print it again (#811). The host sets it; see PROTOCOL.md.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken: bool,
 }

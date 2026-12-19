@@ -311,7 +311,8 @@ impl Host {
                             attempts: Some(ring.attempts),
                             ack: true,
                             session: None,
-                            taken: false,
+                            // The mailbox file was read at a tool call: the text is in context.
+                            taken: true,
                         };
                         let how = format!("{} to {} at a tool call", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
@@ -523,6 +524,12 @@ impl Host {
                         if !self.still(&key) {
                             continue;
                         }
+                        // Proven taken only for a ring typed into a pane that was not busy and
+                        // whose program reported the turn it started on that prompt (#811). A
+                        // queued ring can still be dropped from the input box.
+                        let taken = !queue
+                            && observed == AgentState::Working
+                            && self.prompt_after(to, kind, rung);
                         let delivered = MsgDelivered {
                             to: to.to_string(),
                             observed,
@@ -530,7 +537,7 @@ impl Host {
                             attempts: Some(attempt),
                             ack: true,
                             session: None,
-                            taken: false,
+                            taken,
                         };
                         let how = format!("{} to {}", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
@@ -758,6 +765,22 @@ impl Host {
             .map(|t| has_id(&t, id))
     }
 
+    /// Whether `to`'s program `kind` reported a `prompt` at or after `rung` (`after`), or before it.
+    fn prompt_seen(&self, to: &str, kind: &str, rung: DateTime<Utc>, after: bool) -> bool {
+        self.view().is_ok_and(|v| {
+            v.events.iter().rev().any(|e| {
+                matches!(&e.body, Body::Known(Known::AgentSignal(d))
+                    if d.agent == to && d.signal == "prompt" && d.program == kind)
+                    && (e.ts >= rung) == after
+            })
+        })
+    }
+
+    /// Whether a `prompt` of `to`'s program came after the ring at `rung`: the turn it started.
+    fn prompt_after(&self, to: &str, kind: Option<&str>, rung: DateTime<Utc>) -> bool {
+        kind.is_some_and(|k| self.prompt_seen(to, k, rung, true))
+    }
+
     /// After a ring at `rung`: whether `to`'s program (`kind`) reported the turn it started
     /// (`prompt`), waiting up to `PROMPT_WAIT`. Only an agent whose program has reported a
     /// `prompt` under that name before is asked — a pane's name outlives a program swapped in
@@ -766,18 +789,7 @@ impl Host {
         let Some(kind) = kind else {
             return true;
         };
-        let prompt = |e: &Event| {
-            matches!(&e.body, Body::Known(Known::AgentSignal(d))
-                if d.agent == to && d.signal == "prompt" && d.program == kind)
-        };
-        let seen = |after: bool| {
-            self.view().is_ok_and(|v| {
-                v.events
-                    .iter()
-                    .rev()
-                    .any(|e| prompt(e) && (e.ts >= rung) == after)
-            })
-        };
+        let seen = |after: bool| self.prompt_seen(to, kind, rung, after);
         if !seen(false) {
             return true;
         }
@@ -2385,6 +2397,20 @@ mod tests {
         assert!(take_mail(&mail_of(dir.path())).is_some());
         host.wake.notify_one();
         assert!(until(|| delivered_count(&host) == 2).await);
+        // The mailbox file was read at a tool call: the ring is proven taken (#811).
+        let last_taken = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgDelivered(d)) => Some(d.taken),
+                _ => None,
+            });
+        assert_eq!(last_taken, Some(true));
         for _ in 0..2 {
             host.wake.notify_one();
             tokio::time::sleep(Duration::from_millis(150)).await;
