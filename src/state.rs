@@ -1169,7 +1169,7 @@ impl State {
 
     /// When the `agent.up` `life` (a ULID) was written — an event-id timestamp, no log read.
     /// The epoch for an id that does not parse, so a missing one guards nothing.
-    fn ulid_ts(id: &str) -> DateTime<Utc> {
+    pub(crate) fn ulid_ts(id: &str) -> DateTime<Utc> {
         ulid::Ulid::from_string(id)
             .ok()
             .and_then(|u| DateTime::from_timestamp_millis(u.timestamp_ms() as i64))

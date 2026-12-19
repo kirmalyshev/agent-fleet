@@ -1798,7 +1798,10 @@ pub fn due(
     }
     let by_tokens = threshold.and_then(|threshold| {
         let snap = read_context(data_dir, coord)?;
-        let fresh = now - snap.read_at <= SNAPSHOT_FRESH;
+        // A snapshot written before this incarnation's `agent.up` is the previous session's
+        // (a coordinator replaced by hand or after a crash): never the fresh one's size (#492).
+        let fresh = now - snap.read_at <= SNAPSHOT_FRESH
+            && snap.read_at >= State::ulid_ts(&current_session);
         // A session that started a rotation is retired, unless that rotation failed: then it
         // is still the coordinator, and asked again.
         let failed = matches!(
@@ -3777,8 +3780,8 @@ mod tests {
     #[test]
     fn the_rotation_is_due_only_for_this_hosts_claude_coordinator_over_the_threshold() {
         let d = tempfile::tempdir().unwrap();
-        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 75.5);
         let s = coordinator_state("h", Some("claude"));
+        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 75.5);
         let found = due(
             &s,
             "h",
@@ -4056,6 +4059,48 @@ mod tests {
         assert!(
             due_at(&log, 53 + 7 * 60, &rotation).is_none(),
             "a fresh session counts anew"
+        );
+    }
+
+    /// #492: a coordinator replaced by hand or after a crash within the snapshot's freshness
+    /// window is not asked to rotate for the old session's size.
+    #[test]
+    fn a_snapshot_older_than_the_incarnation_never_nudges_it() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        snapshot(d.path(), c, "sess-1", 80.0);
+        let file = context_file(d.path(), c);
+        let mut snap: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        snap["read_at"] = json!(Utc::now() - chrono::Duration::minutes(2));
+        std::fs::write(&file, snap.to_string()).unwrap();
+        // The incarnation comes up after that snapshot.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let s = coordinator_state("h", Some("claude"));
+        assert!(
+            due(
+                &s,
+                "h",
+                d.path(),
+                &idle_rotation(),
+                Some(150_000),
+                Utc::now()
+            )
+            .is_none(),
+            "the previous session's snapshot"
+        );
+        snapshot(d.path(), c, "sess-2", 80.0);
+        assert!(
+            due(
+                &s,
+                "h",
+                d.path(),
+                &idle_rotation(),
+                Some(150_000),
+                Utc::now()
+            )
+            .is_some(),
+            "its own snapshot still counts"
         );
     }
 
