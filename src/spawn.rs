@@ -1149,19 +1149,28 @@ async fn run_spawn(
         }
         _ => bail!("browser tools off: no home or scratch dir for {}", r.agent),
     };
-    agent_start(
-        host,
-        &r.name,
-        &prof,
-        made.pane.as_deref().unwrap_or_default(),
-    )
-    .await?;
     let pane = made.pane.as_deref().unwrap_or_default();
     let brief = match note {
         Some(n) => format!("{}\n\n{n}", r.brief),
         None => r.brief.clone(),
     };
-    let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
+    let mut tries = 0;
+    let sent = loop {
+        agent_start(host, &r.name, &prof, pane).await?;
+        let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
+        // #799: a start whose typed command got a stray `~` is cleared and made once more.
+        if !matches!(sent, Ok(Brief::Taken { .. }))
+            && tries == 0
+            && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
+        {
+            tries += 1;
+            pane_ctrl_c_retried(&host.cfg.mux, pane)
+                .await
+                .context("ctrl-c before the agent.start retry")?;
+            continue;
+        }
+        break sent;
+    };
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
     let screen = screen_tail(&host.cfg.mux, pane).await;
