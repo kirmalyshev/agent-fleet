@@ -13,7 +13,8 @@ head=${1:?usage: merge-gate.sh <head sha>}
 pr=${AGENT_FLEET_MERGE_PR:?AGENT_FLEET_MERGE_PR is not set}
 n=${pr##*#}
 here=$(cd "$(dirname "$0")" && pwd)
-base_tip=$(git rev-parse HEAD)
+# The fetched base tip `agent-fleet merge` passes: HEAD of a checkout on the base branch may lag it.
+base_tip=${AGENT_FLEET_MERGE_BASE:-$(git rev-parse HEAD)}
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 tree="$(dirname "$(dirname "$common")")/merge-gate.result"
 
@@ -21,9 +22,8 @@ step() { echo "merge gate: $*"; }
 fail() { echo "MERGE GATE: $*" >&2; exit 1; }
 
 # Build the merge here, not from GitHub's refs/pull/N/merge: that ref goes stale after a base push
-# and stays so until something touches the PR (#1084). The base tip is this script's own HEAD
-# (`agent-fleet merge` runs it from origin/<base>), so the result is that tip plus this head,
-# which is what the squash merge will hold.
+# and stays so until something touches the PR (#1084). The result is the fetched base tip plus this
+# head, which is what the squash merge will hold.
 step "fetching the head of #$n"
 git fetch -q origin "+refs/pull/$n/head:refs/merge-gate/$n" ||
     fail "cannot fetch the head of #$n"

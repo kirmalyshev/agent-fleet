@@ -87,7 +87,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     (work, head)
 }
 
-fn gate(t: &Path, work: &Path, head: &str) -> (bool, String) {
+fn gate(t: &Path, work: &Path, head: &str, base: &str) -> (bool, String) {
     let path = format!(
         "{}:{}",
         t.join("bin").display(),
@@ -99,6 +99,7 @@ fn gate(t: &Path, work: &Path, head: &str) -> (bool, String) {
         .current_dir(work)
         .env("PATH", path)
         .env("AGENT_FLEET_MERGE_PR", "o/r#7")
+        .env("AGENT_FLEET_MERGE_BASE", base)
         .env("FAKE_CARGO_LOG", t.join("cargo.log"))
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -114,9 +115,11 @@ fn gate(t: &Path, work: &Path, head: &str) -> (bool, String) {
 fn the_gate_builds_the_head_on_a_base_that_moved_after_the_pr_opened() {
     let t = tempfile::tempdir().unwrap();
     let (work, head) = setup(t.path());
-    commit(&work, "later.txt", "2");
+    let tip = commit(&work, "later.txt", "2");
     git(&work, &["push", "-q", "origin", "main"]);
-    let (ok, err) = gate(t.path(), &work, &head);
+    // The checkout's main lags origin: the gate still merges into the base it is given.
+    git(&work, &["reset", "-q", "--hard", "HEAD~1"]);
+    let (ok, err) = gate(t.path(), &work, &head, &tip);
     assert!(ok, "{err}");
     let seen = std::fs::read_to_string(t.path().join("cargo.log")).unwrap();
     for f in ["base.txt", "later.txt", "pr.txt"] {
@@ -126,17 +129,17 @@ fn the_gate_builds_the_head_on_a_base_that_moved_after_the_pr_opened() {
         );
     }
     // A second run reuses the warm tree.
-    assert!(gate(t.path(), &work, &head).0);
+    assert!(gate(t.path(), &work, &head, &tip).0);
 }
 
 #[test]
 fn a_conflict_refuses_and_a_moved_head_refuses() {
     let t = tempfile::tempdir().unwrap();
     let (work, head) = setup(t.path());
-    commit(&work, "pr.txt", "base wrote it too");
+    let tip = commit(&work, "pr.txt", "base wrote it too");
     git(&work, &["push", "-q", "origin", "main"]);
-    let (ok, err) = gate(t.path(), &work, &head);
+    let (ok, err) = gate(t.path(), &work, &head, &tip);
     assert!(!ok && err.contains("does not merge cleanly"), "{err}");
-    let (ok, err) = gate(t.path(), &work, &"0".repeat(40));
+    let (ok, err) = gate(t.path(), &work, &"0".repeat(40), &tip);
     assert!(!ok && err.contains("not 0000"), "{err}");
 }

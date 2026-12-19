@@ -1296,11 +1296,13 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
 
 /// The gate process itself, in its own process group. The caller owns any worktree cleanup,
 /// so an error here cannot skip it.
+#[allow(clippy::too_many_arguments)] // one process spawn: each is a distinct argument or env
 async fn gate_output(
     script: &Path,
     cwd: &Path,
     gate: &str,
     head: &str,
+    base_sha: &str,
     merge_pr: &str,
     allow_pin_rewind: Option<&str>,
     pr: u64,
@@ -1309,6 +1311,7 @@ async fn gate_output(
     cmd.arg(head)
         .current_dir(cwd)
         .env("AGENT_FLEET_MERGE_PR", merge_pr)
+        .env("AGENT_FLEET_MERGE_BASE", base_sha)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1389,16 +1392,28 @@ async fn run_gate(
         gate_root.display()
     ));
     let merge_pr = format!("{}#{}", a.repo, a.pr);
-    let out = gate_output(
-        &script,
-        &gate_root,
-        gate,
-        head,
-        &merge_pr,
-        a.allow_pin_rewind,
-        a.pr,
+    // The fetched base tip, not the tree's HEAD: a checkout on the base branch may lag it.
+    let out = match git(
+        &checkout,
+        &["rev-parse", &format!("refs/remotes/origin/{base}")],
     )
-    .await;
+    .await
+    {
+        Ok(base_sha) => {
+            gate_output(
+                &script,
+                &gate_root,
+                gate,
+                head,
+                &base_sha,
+                &merge_pr,
+                a.allow_pin_rewind,
+                a.pr,
+            )
+            .await
+        }
+        Err(e) => Err(anyhow!("git rev-parse origin/{base}: {e}")),
+    };
     let cleanup = tree.cleanup(&checkout).await;
     let out = match (out, cleanup) {
         (Err(gate), Err(c)) => bail!("{gate:#}; base worktree cleanup: {c}"),
