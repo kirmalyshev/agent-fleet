@@ -2923,7 +2923,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    is the merge of this head into the current base tip, and in one warm worktree with its own `target/` runs
    `cargo build`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, skipping the tests named in
    `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; the
-   required CI checks are still not replaced by it.
+   required CI checks still apply after it (it adds to them; a repository with none merges on the gate alone).
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
    `merge.result` (75 min); that host runs every step below itself, each request in its own
    task, and writes `merge.done`. A request it first sees more than 15 min old is answered

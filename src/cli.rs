@@ -513,7 +513,7 @@ pub(crate) enum Cmd {
     /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
     /// still `sha`, a due independent reviewer has written `review.posted` (unless
     /// `--skip-review <reason>` overrides), no submodule pin moves backwards, and the
-    /// repository's gate (`[merge] gate` in the base branch's fleet.toml) or else its required
+    /// repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required
     /// checks pass (a required check cancelled before any step of its job ran is re-run once per
     /// merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host`
     /// names the host it runs on, asked through the hub.

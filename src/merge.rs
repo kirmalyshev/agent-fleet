@@ -1390,7 +1390,10 @@ async fn run_gate(
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// The required checks, waited on while they run.
-async fn required_checks(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+///
+/// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
+/// checks merges on the gate alone; without a gate, none refuses.
+async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let n = a.pr.to_string();
     let args = [
         "pr",
@@ -1408,7 +1411,7 @@ async fn required_checks(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<(
     for _ in 0..27 {
         let out = gh(a.gh, &args, &[1, 8]).await.map_err(|e| {
             anyhow!(
-                "#{}: no [merge] gate and its required checks are unreadable ({e:#}); nothing proves the head",
+                "#{}: the required checks are unreadable ({e:#}); nothing proves the head",
                 a.pr
             )
         })?;
@@ -1416,6 +1419,7 @@ async fn required_checks(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<(
         match checks(&v) {
             Ok(None) => return Ok(()),
             Ok(Some(_)) => {}
+            Err(f) if f.is_empty() && gated => return Ok(()),
             Err(f) if f.is_empty() => bail!(
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
                 a.pr
@@ -1685,10 +1689,11 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     if mergeable == "CONFLICTING" {
         bail!("#{n} CONFLICTS with {}", pr.base);
     }
-    match &cfg.merge.gate {
-        Some(g) => run_gate(a, g, &pr.base, &head, say).await?,
-        None => required_checks(a, say).await?,
+    // The gate adds to the head's required checks and does not replace them (#1051).
+    if let Some(g) = &cfg.merge.gate {
+        run_gate(a, g, &pr.base, &head, say).await?;
     }
+    required_checks(a, cfg.merge.gate.is_some(), say).await?;
     // The head's CI proved the head, not its merge with the base as it is now: two PRs green on
     // their own can break each other (#595). So the base must not have moved past the head.
     // The base can still move between this read and `gh pr merge`; the check narrows the window.
@@ -3926,10 +3931,7 @@ prefix = \"s-\"
             said.iter().any(|l| l == &format!("gate {H} o/r#7")),
             "{said:?}"
         );
-        assert!(
-            !f.calls().contains("pr checks"),
-            "a gate replaces the checks"
-        );
+        assert!(f.calls().contains("pr checks"), "a gate adds to the checks");
 
         let f = gated(1);
         let (r, _) = f.run(H, None).await;
@@ -4102,6 +4104,18 @@ prefix = \"s-\"
         assert!(said.iter().any(|l| l == &format!("gate {H}")), "{said:?}");
         // A passing one merges.
         let (r, _) = fx(0, None).run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        // The gate adds to the required checks: a red one refuses a passing gate...
+        let f = fx(0, None);
+        f.put("checks", r#"[{"name":"build","bucket":"fail"}]"#);
+        f.put("checks_rc", "1");
+        let (r, _) = f.run(H, None).await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("REQUIRED CHECK FAILED"));
+        // ...and a repository with none merges on the gate alone.
+        let f = fx(0, None);
+        f.put("checks", "[]");
+        f.put("checks_rc", "1");
+        let (r, _) = f.run(H, None).await;
         assert!(r.is_ok(), "{r:?}");
         // A repository file without a gate wins: the machine's failing gate never runs.
         let f = fx(3, Some("[merge]\nup_to_date = false\n"));
