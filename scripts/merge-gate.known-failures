@@ -10,3 +10,4 @@ an_asked_sweep_takes_stale_target_caches_though_the_disk_has_room
 # Same umask cause (all sweep tests pass under umask 022); seen failing under umask 002.
 a_stash_made_during_the_pr_lookup_keeps_the_clone
 the_scratch_sweep_takes_idle_clean_clones_with_nothing_unpushed
+a_retired_agents_extra_trees_go_with_it
