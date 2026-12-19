@@ -838,7 +838,7 @@ is unreachable; an unwritten one is owed again by the next tick.
 The same tick tells an open PR's implementer straight from the host (#454), kind `CHANGES`, ref
 `<repo>#<pr>`: `review CHANGES at <sha> by <reviewer>: ...` for a kept `changes` verdict, and
 `merge gate refused at <sha>: <last line of the gate's output>; fix, send READY` for a
-`merge.result` with `ok` false whose last line names `MERGE GATE FAILED`, `REQUIRED CHECK
+`merge.result` with `ok` false whose last line names `MERGE GATE FAILED (<status>): MERGE GATE: <the gate's failing step>`, `REQUIRED CHECK
 FAILED` or `CONFLICTS`. Each needs the sha to be the one the implementer's newest READY names, and
 is sent once per kind and sha (a same-kind tell naming the sha in the implementer's mail or this
 host's spool stops it). It needs no `gh`. The root coordinator is never told.

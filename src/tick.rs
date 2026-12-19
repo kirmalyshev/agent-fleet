@@ -981,7 +981,8 @@ mod tests {
         // Spooled, it is not built again.
         assert!(changes_rings(&s, &got).is_empty());
         // The gate's refusal names the failing step and the sha; a host that was down does not.
-        let gate = "log\nError: #2: REQUIRED CHECK FAILED: build-macos\n";
+        let gate =
+            "Error: #2: MERGE GATE FAILED (exit status: 1): MERGE GATE: cargo test failed (rc 1)\n";
         s.prs.insert(
             "o/r#2".into(),
             open(VerdictState::None, refused(A, gate), A),
@@ -991,7 +992,7 @@ mod tests {
             panic!("{got:?}")
         };
         assert!(
-            ring.text.contains(A) && ring.text.contains("REQUIRED CHECK FAILED: build-macos"),
+            ring.text.contains(A) && ring.text.contains("MERGE GATE: cargo test failed"),
             "{}",
             ring.text
         );

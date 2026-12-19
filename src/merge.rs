@@ -1397,11 +1397,19 @@ async fn run_gate(
         String::from_utf8_lossy(&out.stderr)
     );
     let said = crate::spawn::tail(said.trim());
+    // The gate's own last `MERGE GATE:` line names the failing step. `said` goes to the
+    // terminal only; the bail is what reaches `merge.result`, and the implementer's CHANGES (#454).
+    let step = said
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("MERGE GATE:"))
+        .map(|l| format!(": {l}"))
+        .unwrap_or_default();
     if !said.is_empty() {
         say(said);
     }
     if !out.status.success() {
-        bail!("#{}: MERGE GATE FAILED ({})", a.pr, out.status);
+        bail!("#{}: MERGE GATE FAILED ({}){step}", a.pr, out.status);
     }
     Ok(())
 }
@@ -3981,7 +3989,7 @@ prefix = \"s-\"
             crate::write_script(
                 &g,
                 &format!(
-                    "#!/bin/sh\necho \"gate $1 $AGENT_FLEET_MERGE_PR\"\ntouch {d}/gated\nexit {exit}\n",
+                    "#!/bin/sh\necho \"gate $1 $AGENT_FLEET_MERGE_PR\"\ntouch {d}/gated\n[ {exit} = 0 ] || echo \"MERGE GATE: cargo test failed (rc {exit})\" >&2\nexit {exit}\n",
                     d = f.dir.path().display()
                 ),
             );
@@ -4024,7 +4032,12 @@ prefix = \"s-\"
 
         let f = gated(1);
         let (r, _) = f.run(H, None).await;
-        assert!(format!("{:#}", r.unwrap_err()).contains("MERGE GATE FAILED"));
+        // The refusal that reaches `merge.result` carries the gate's failing step (#454).
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(
+            e.ends_with("MERGE GATE FAILED (exit status: 1): MERGE GATE: cargo test failed (rc 1)"),
+            "{e}"
+        );
         assert!(!f.calls().contains("pr merge"));
 
         let f = gated(0);
