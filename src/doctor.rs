@@ -435,7 +435,8 @@ pub fn cache_finding(e: &crate::cache::Entry, suffix: &str) -> Finding {
         "cache",
         &e.agent,
         format!(
-            "{} in {}; agent down{suffix}",
+            "{}{} in {}; agent down{suffix}",
+            if e.exact { "" } else { "at least " },
             mb(e.bytes / 1024),
             e.path.display()
         ),
@@ -443,10 +444,16 @@ pub fn cache_finding(e: &crate::cache::Entry, suffix: &str) -> Finding {
 }
 
 pub fn cache_findings(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
-    crate::cache::entries_in(s, host, root)
-        .iter()
-        .filter(|e| !crate::cache::in_use(s, &e.agent))
-        .map(|e| cache_finding(e, ""))
+    let unreadable =
+        crate::cache::unreadable(root).map(|why| finding("cache", root.display().to_string(), why));
+    unreadable
+        .into_iter()
+        .chain(
+            crate::cache::entries_in(s, host, root)
+                .iter()
+                .filter(|e| !crate::cache::in_use(s, &e.agent))
+                .map(|e| cache_finding(e, "")),
+        )
         .collect()
 }
 
@@ -491,19 +498,28 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
 /// `doctor --apply`'s cache step: remove each down agent's attributed cache directory only
 /// after the process probe proves nothing has it open; report what happened in the finding.
 pub async fn cache_apply(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
-    let mut out = Vec::new();
+    let mut out: Vec<Finding> = crate::cache::unreadable(root)
+        .map(|why| finding("cache", root.display().to_string(), why))
+        .into_iter()
+        .collect();
     for e in crate::cache::entries_in(s, host, root) {
         if crate::cache::in_use(s, &e.agent) {
             continue;
         }
         let suffix = match crate::cache::remove_unused(&e.path).await {
-            Ok(Some(f)) if f.unseen.is_empty() => "; removed".to_string(),
             Ok(Some(f)) => {
-                let pids: Vec<String> = f.unseen.iter().map(u32::to_string).collect();
-                format!(
-                    "; removed (pids {} unreadable, not checked)",
-                    pids.join(" ")
-                )
+                let mut notes = Vec::new();
+                if !f.exact {
+                    notes.push("size understated, part unreadable".to_string());
+                }
+                if !f.unseen.is_empty() {
+                    let pids: Vec<String> = f.unseen.iter().map(u32::to_string).collect();
+                    notes.push(format!("pids {} unreadable, not checked", pids.join(" ")));
+                }
+                match notes.is_empty() {
+                    true => "; removed".to_string(),
+                    false => format!("; removed ({})", notes.join("; ")),
+                }
             }
             Ok(None) => "; left in use".to_string(),
             Err(err) => format!("; not removed: {err}"),
@@ -2387,6 +2403,26 @@ mod tests {
         );
         assert!(root.join("dv-2-book").exists(), "live agent's cache stays");
         assert!(f.iter().any(|x| x.detail.contains("; removed")), "{f:#?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_cache_root_is_a_finding_not_a_clean_bill() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&root).is_err(); // false as root: modes are ignored
+        let s = State::default();
+        let f = cache_findings(&s, "h", &root);
+        let apply = cache_apply(&s, "h", &root).await;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unreadable {
+            for f in [f, apply] {
+                assert_eq!(f.len(), 1);
+                assert!(f[0].detail.contains("could not read"), "{}", f[0].detail);
+            }
+        }
     }
 
     #[tokio::test]

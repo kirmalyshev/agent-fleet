@@ -60,18 +60,28 @@ pub fn remove_logged(dir: &Path) {
     }
 }
 
-/// Bytes under `d` (files only, symlinks not followed); 0 when it is missing.
+/// Bytes under `d` (files only, symlinks not followed); 0 when it is missing or unreadable.
 pub fn size(d: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(d) else {
-        return 0;
+    size_known(d).0
+}
+
+/// `size`, and whether every directory and file under `d` was read: false means the bytes are a
+/// lower bound (a missing `d` is read: 0 bytes).
+pub fn size_known(d: &Path) -> (u64, bool) {
+    let rd = match std::fs::read_dir(d) {
+        Ok(rd) => rd,
+        Err(e) => return (0, e.kind() == std::io::ErrorKind::NotFound),
     };
-    rd.flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => size(&e.path()),
-            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
-            _ => 0,
-        })
-        .sum()
+    rd.map(|e| {
+        let Ok(e) = e else { return (0, false) };
+        match e.file_type() {
+            Ok(t) if t.is_dir() => size_known(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or((0, false), |m| (m.len(), true)),
+            Ok(_) => (0, true),
+            Err(_) => (0, false),
+        }
+    })
+    .fold((0, true), |(b, ok), (x, k)| (b + x, ok && k))
 }
 
 #[cfg(test)]
@@ -90,6 +100,24 @@ mod tests {
             .unwrap()
             .status
             .success()
+    }
+
+    #[test]
+    fn an_unreadable_subdir_makes_the_size_a_lower_bound() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("a"), [0u8; 10]).unwrap();
+        let sub = t.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("b"), [0u8; 5]).unwrap();
+        assert_eq!(size_known(t.path()), (15, true));
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let got = size_known(t.path());
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if std::fs::read_dir(&sub).is_err() {
+            assert_eq!(got, (10, false));
+        }
+        assert_eq!(size_known(&t.path().join("missing")), (0, true));
     }
 
     #[test]
