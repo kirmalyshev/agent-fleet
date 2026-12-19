@@ -2506,7 +2506,13 @@ mod tests {
     #[tokio::test]
     async fn a_handed_socket_that_is_not_listening_is_not_taken() {
         use std::os::fd::AsRawFd;
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // A UDP port whose TCP twin is free: another test may hold that TCP port.
+        let udp = loop {
+            let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            if std::net::TcpListener::bind(u.local_addr().unwrap()).is_ok() {
+                break u;
+            }
+        };
         let a = udp.local_addr().unwrap();
         let mut from = HashMap::from([(a, udp.as_raw_fd())]);
         // TCP and UDP ports are separate, so the fresh TCP bind on the same address succeeds.

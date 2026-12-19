@@ -46,6 +46,20 @@ pub fn real_probe(p: &Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>
     Box::pin(crate::scan::open_in(p))
 }
 
+/// `real_probe` without the unreadable processes: a host test's sweep must not keep a tree
+/// because another test's short-lived process was unreadable for a moment (#1121). Holders
+/// are still found.
+pub fn holders_only_probe(
+    p: &Path,
+) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
+    Box::pin(async move {
+        crate::scan::open_in(p).await.map(|mut r| {
+            r.unseen.clear();
+            r
+        })
+    })
+}
+
 /// The extra trees (git toplevels other than the agent's own worktree) each agent's processes
 /// have run in, by agent id.
 pub type Attribution = BTreeMap<String, BTreeSet<String>>;
