@@ -186,7 +186,10 @@ fn linux_open_in(dir: &Path) -> Result<Probe, String> {
         let mut look = |r: std::io::Result<bool>, what: &str| -> Result<(), String> {
             match r {
                 Ok(h) => hit |= h,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                // ESRCH: the process exited mid-probe (`/proc/<pid>/maps` says so, not ENOENT).
+                Err(e)
+                    if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+                }
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => unreadable |= mine(pid),
                 Err(e) => return Err(format!("pid {pid} {what}: {e}")),
             }

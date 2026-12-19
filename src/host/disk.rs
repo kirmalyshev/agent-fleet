@@ -855,7 +855,7 @@ impl Host {
     /// The removals (see `sweep_once`): reap each retired agent, then sweep orphans when due.
     async fn run_sweep(&self, job: SweepJob) -> SweepDone {
         let cache = crate::cache::root();
-        let probe: crate::sweep::Prober = crate::sweep::real_probe;
+        let probe = self.probe;
         let mut done = SweepDone::default();
         // A tree can surface in more than one part of one sweep — first as a retired
         // agent's attributed extra, then among the orphans or dead worktrees. What this

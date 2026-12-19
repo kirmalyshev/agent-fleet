@@ -3819,14 +3819,16 @@ mod tests {
         // answered, and the orphan clock then reads the latest death.
         host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, |_: &str| vec![])
             .await;
-        let procs = scan::Procs::read();
-        let ambient = scan::open_in(&wt)
-            .await
-            .map(|p| p.unseen)
-            .unwrap_or_default();
-        if crate::sweep::unseen_after(&procs, &ambient, born) == 0 {
-            assert!(!wt.exists(), "the dwell over, the tree goes: {by_lead:?}");
-        }
+        // Another test's process may be unreadable for a moment: the sweep then keeps the
+        // tree, fail closed, and says so.
+        let unproven = by_lead
+            .values()
+            .flat_map(|r| r.kept.iter())
+            .any(|(_, _, w)| w.starts_with("unproven"));
+        assert!(
+            !wt.exists() || unproven,
+            "the dwell over, the tree goes: {by_lead:?}"
+        );
     }
 
     /// Under the floor the decision card needs a real size even for a keep time alone
@@ -3931,7 +3933,6 @@ mod tests {
         // forgotten by the log.
         mark(&wt1, "agent:h/x/dv");
         mark(&wt2, "agent:h/s/old-1");
-        let born2 = chrono::Utc::now();
         let made: Vec<(PathBuf, String)> = [
             (wt1.clone(), co1.to_string_lossy().into_owned()),
             (wt2.clone(), co2.to_string_lossy().into_owned()),
@@ -3949,19 +3950,13 @@ mod tests {
             wt1.exists() && rep.removed.iter().all(|l| !l.contains("foreign-wt")),
             "another session's marker keeps its tree: {rep:?}"
         );
-        let procs = scan::Procs::read();
-        let ambient = scan::open_in(&wt2)
-            .await
-            .map(|p| p.unseen)
-            .unwrap_or_default();
-        if crate::sweep::unseen_after(&procs, &ambient, born2) == 0 {
-            assert!(
-                !wt2.exists() && rep.removed.iter().any(|l| l.contains("own-wt")),
-                "this session's forgotten marker still orphans: {rep:?}"
-            );
-        } else {
-            assert!(wt2.exists(), "{rep:?}");
-        }
+        // Another test's process may be unreadable for a moment: the sweep then keeps the
+        // tree, fail closed, and says so.
+        let unproven = rep.kept.iter().any(|(_, _, w)| w.starts_with("unproven"));
+        assert!(
+            (!wt2.exists() && rep.removed.iter().any(|l| l.contains("own-wt"))) || unproven,
+            "this session's forgotten marker still orphans: {rep:?}"
+        );
     }
 
     /// #442, the retire half: a retired agent's attributed extra trees go under the same

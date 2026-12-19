@@ -148,6 +148,8 @@ pub(crate) struct Host {
     incarnations: Mutex<Incarnations>,
     /// Reads a filesystem's free space (#577): `real_fs`; a test's never short.
     pub(crate) fs: crate::sweep::FsReader,
+    /// Finds who has a tree open: `real_probe`; a test's ignores unreadable processes (#1121).
+    pub(crate) probe: crate::sweep::Prober,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
     /// Fires after an `agent.state` is recorded.
@@ -352,6 +354,11 @@ impl Host {
                 crate::sweep::roomy_fs
             } else {
                 crate::sweep::real_fs
+            },
+            probe: if cfg!(test) {
+                crate::sweep::holders_only_probe
+            } else {
+                crate::sweep::real_probe
             },
             wake: Notify::new(),
             seen: Notify::new(),
