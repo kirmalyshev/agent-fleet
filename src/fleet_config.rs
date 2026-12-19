@@ -101,6 +101,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub coordinator_tick: crate::setup::TickConfig,
+    /// `[doctor]`: the machine's `heavy` limits (`setup::heavy_limits`). Ignored in a checkout's
+    /// own fleet.toml, but accepted so the machine file remains a valid fleet config.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub doctor: crate::setup::DoctorConfig,
     /// `[heavy]`: the machine's heavy-job queue ceiling (`setup::heavy_config`). Read only from
     /// the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
     /// the machine file stays a valid `FleetConfig`.
@@ -956,6 +961,16 @@ default_expect = 30
                 "{slow}"
             );
         }
+    }
+
+    #[test]
+    fn a_machine_file_with_doctor_loads_as_a_fleet_config() {
+        let c = cfg(&format!(
+            "{CFG}\n[doctor]\nheavy_rss_gb = 2\nheavy_cpu_pct = 300\n"
+        ))
+        .unwrap();
+        assert_eq!(c.doctor.heavy_rss_gb, Some(2.0));
+        assert_eq!(c.doctor.heavy_cpu_pct, Some(300));
     }
 
     #[test]

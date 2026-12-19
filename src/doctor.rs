@@ -20,6 +20,23 @@ pub const HUNG_UNPROVEN: Duration = Duration::minutes(90);
 pub const HUNG_CPU_PCT: u32 = 2;
 pub const HEAVY_RSS_KB: u64 = 4 * 1024 * 1024;
 pub const HEAVY_CPU_PCT: u32 = 200;
+
+/// Where an agent or a stray process group becomes a `heavy` finding: the machine's `[doctor]`
+/// table, these defaults when unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeavyLimits {
+    pub rss_kb: u64,
+    pub cpu_pct: u32,
+}
+
+impl Default for HeavyLimits {
+    fn default() -> Self {
+        Self {
+            rss_kb: HEAVY_RSS_KB,
+            cpu_pct: HEAVY_CPU_PCT,
+        }
+    }
+}
 /// Commits this old and still on no remote are worth a nudge.
 pub const UNPUSHED: Duration = Duration::hours(1);
 /// How long a worktree no agent holds keeps commits on no remote before the coordinator is asked
@@ -1299,6 +1316,10 @@ fn hung_pids_of(s: &State, id: &str, now: DateTime<Utc>) -> bool {
 }
 
 pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
+    findings_with(s, now, HeavyLimits::default())
+}
+
+pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, h) in &s.hosts {
         if now - h.ts > HOST_LIVE {
@@ -1424,7 +1445,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
         let Some(u) = &a.usage else { continue };
         if let (Some(rss), Some(cpu)) = (u.rss_kb, u.cpu_pct)
-            && (rss >= HEAVY_RSS_KB || cpu >= HEAVY_CPU_PCT)
+            && (rss >= heavy.rss_kb || cpu >= heavy.cpu_pct)
         {
             out.push(finding(
                 "heavy",
@@ -1539,7 +1560,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
                     mb(p.rss_kb),
                 ),
             ));
-        } else if p.rss_kb >= HEAVY_RSS_KB || p.cpu_pct >= HEAVY_CPU_PCT {
+        } else if p.rss_kb >= heavy.rss_kb || p.cpu_pct >= heavy.cpu_pct {
             out.push(finding(
                 "heavy",
                 key,
@@ -3354,6 +3375,31 @@ mod tests {
         assert!(k.contains(&("unpushed", "h:/w/late")));
         // the agent-level hung and the process-level hung it needs
         assert_eq!(f.len(), 8, "{f:#?}");
+    }
+
+    #[test]
+    fn the_heavy_limit_is_the_machines_when_it_sets_one() {
+        let now = Utc::now();
+        let mut s = State::default();
+        // 5 GB at 250% CPU is heavy by default; 5 GB at 250% is under a 6 GB / 300% limit.
+        s.agents.insert(
+            "agent:h/s/busy".into(),
+            agent(AgentState::Working, now, "/w/b", 250, 5 * 1024 * 1024),
+        );
+        let heavy = |l| {
+            findings_with(&s, now, l)
+                .iter()
+                .any(|f| f.kind == "heavy" && f.subject == "agent:h/s/busy")
+        };
+        assert!(heavy(HeavyLimits::default()));
+        assert!(!heavy(HeavyLimits {
+            rss_kb: 6 * 1024 * 1024,
+            cpu_pct: 300
+        }));
+        assert!(heavy(HeavyLimits {
+            rss_kb: 6 * 1024 * 1024,
+            cpu_pct: 250
+        }));
     }
 
     #[test]
