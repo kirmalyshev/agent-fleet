@@ -1524,6 +1524,10 @@ pub struct ProcessHog {
     pub stopped: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<DateTime<Utc>>,
+    /// Every member runs as another uid or from an OS path: `doctor` gives it one info line, not
+    /// a hog finding (#263).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
 }
 
 /// Why an agent on the writer's host is stopped, read off its screen. Sent when the cause

@@ -223,7 +223,14 @@ pub fn handoff_request(
         },
         |i| i.to_string(),
     );
-    let name = format!("{}{}", p.prefix, suffix);
+    // A longer prefix than the old one pushes a 32-character name over herdr's limit: cut the
+    // suffix (not an issue number) to fit.
+    let mut name = format!("{}{}", p.prefix, suffix);
+    let cut = name.len() > 32 && name.is_ascii();
+    if cut {
+        name.truncate(32);
+        name.truncate(name.trim_end_matches(['-', '_']).len());
+    }
     // Every handoff (CLI, quota, stuck) comes through here: a name herdr would refuse fails
     // now, not at the host after `spawn.requested` (#338).
     if let Some(why) = name_problem(&name) {
@@ -232,13 +239,16 @@ pub fn handoff_request(
     // A handoff to the agent's own profile is a fresh session of it (#457): the next free
     // `<name>-N`, never the agent it replaces nor one up, down or spawned under that name.
     let id_of = |n: &str| format!("agent:{}/{}/{n}", old.host, cfg.session);
-    let mut name = name;
-    if old.name == name || old.name.starts_with(&format!("{name}-")) {
-        let taken = |id: &str| {
-            id == old.agent
-                || state.life(id, Utc::now()) != crate::presence::Life::Unknown
-                || state.spawns.values().any(|s| s.request.agent == id)
-        };
+    let taken = |id: &str| {
+        id == old.agent
+            || state.life(id, Utc::now()) != crate::presence::Life::Unknown
+            || state.spawns.values().any(|s| s.request.agent == id)
+    };
+    // A cut name can equal another agent's: two long names sharing their first 30 characters.
+    if old.name == name
+        || old.name.starts_with(&format!("{name}-"))
+        || (cut && taken(&id_of(&name)))
+    {
         // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
         // (`cl-a-2` → `cl-a-2-2`): a name cannot tell a generation from an issue number.
         let base = name.as_str();
@@ -1608,6 +1618,32 @@ mod tests {
         sp.request.name = "dv-1.2".into();
         let e = to(&sp).unwrap_err().to_string();
         assert!(e.contains("herdr wants a lowercase letter first"), "{e}");
+        // A longer new prefix (#1036): the derived name is cut to 32, not refused.
+        sp.request.name = "s-directory-sort-new-options-and".into();
+        sp.request.profile = "sonnet".into();
+        let n = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "devin",
+            "",
+            "",
+            None,
+        )
+        .unwrap()
+        .name;
+        assert_eq!(n, "dv-directory-sort-new-options-an");
+        // Another long name cutting to the same value: its agent holds the cut name, so take -2.
+        let mut other = sp.request.clone();
+        other.name = n.clone();
+        other.agent = format!("agent:{}/{}/{n}", other.host, c.session);
+        let mut st = State::default();
+        st.spawns.insert("x".into(), spawn_of(other));
+        let n2 = handoff_request(&st, &c, dir.path(), &sp, "devin", "", "", None)
+            .unwrap()
+            .name;
+        assert_eq!(n2, "dv-directory-sort-new-options-2");
     }
 
     #[test]

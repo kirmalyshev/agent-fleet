@@ -647,6 +647,29 @@ fn replaced_tree_gone(target: &Spawn) -> Result<()> {
 /// (`handoff --worktree`, #779): an absolute path to a linked worktree of this host's checkout
 /// of the repo, that the fold lets go (`handed_tree_problem`).
 async fn check_handed_tree(state: &State, checkout: &Path, r: &SpawnRequested) -> Result<()> {
+    // An in-place handoff takes this host's checkout, or the tree the replaced agent was in
+    // (a checkout the repo mapping has since left); nothing else (#635). The path compared is
+    // the one `workspace.create` gets. No target (a pruned record): nothing to compare with.
+    if let (true, Some(wt), Some(replaces)) =
+        (r.in_place, r.worktree.as_deref(), r.replaces.as_deref())
+        && let Some((_, target)) = state.replacement_target(replaces)
+    {
+        let real = crate::scan::real;
+        let own = [
+            target.result().and_then(|x| x.worktree.as_deref()),
+            target.request.worktree.as_deref(),
+        ];
+        if real(wt) != real(&checkout.to_string_lossy())
+            && !own.into_iter().flatten().any(|t| real(t) == real(wt))
+        {
+            bail!(
+                "{wt} is neither {}'s checkout {} nor {}'s own tree: an in-place handoff takes one of them",
+                r.repo,
+                checkout.display(),
+                target.request.name
+            );
+        }
+    }
     let (Some(wt), Some(replaces), false) =
         (r.worktree.as_deref(), r.replaces.as_deref(), r.in_place)
     else {
@@ -7883,6 +7906,37 @@ profile = "devin"
             "the inherited checkout, not the host checkout {co:?}: {got:?}"
         );
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn an_in_place_handoff_of_an_unrelated_tree_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        let mut r = req(Some(other.to_str().unwrap().into()));
+        r.in_place = true;
+        r.replaces = Some("agent:h/s/dv-7".into());
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        let mut st = State::default();
+        for e in spawned_old("agent:h/s/dv-7") {
+            st.apply(&e);
+        }
+        let asked = replacement_asked(&r, "req1");
+        host.replica.lock().unwrap().append(&asked).unwrap();
+        execute(&host, "req1", &spawn_of(r), &st, busy(&host)).await;
+        let res = result(&host).unwrap();
+        assert!(!res.ok, "{res:?}");
+        assert!(
+            stub.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(m, _)| m != "workspace.create"),
+            "no workspace opened on an unrelated tree"
+        );
     }
 
     #[tokio::test]
