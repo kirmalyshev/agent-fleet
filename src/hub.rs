@@ -4289,6 +4289,7 @@ console.log("ok");
                 attempts: None,
                 ack: false,
                 session: None,
+                taken: false,
             }),
         )
         .re(mid.clone());

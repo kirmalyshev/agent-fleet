@@ -29,6 +29,9 @@ pub enum MailState {
         rings: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
+        /// The last ring was proven taken (#811): the agent holds the text.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        taken: bool,
     },
     /// The coordinator digest `digest` stands for it.
     Digested { digest: String },
@@ -47,11 +50,15 @@ pub enum MailEvent<'a> {
     Ring {
         at: DateTime<Utc>,
         shown: bool,
+        taken: bool,
         from_host: bool,
         to: &'a str,
     },
     /// The program of the agent it was rung to left.
     Left,
+    /// The ring may no longer be in the agent's context (a compaction, a program under the
+    /// same id that did not see it). Still unread, no longer `taken`.
+    Untake,
     Digest {
         digest: &'a str,
     },
@@ -80,6 +87,7 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
             E::Ring {
                 at,
                 shown,
+                taken,
                 from_host: true,
                 to,
             },
@@ -87,6 +95,7 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
             at,
             rings: 1,
             to: Some(to.into()),
+            taken,
         },
         (
             S::Sent,
@@ -101,6 +110,7 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
             E::Ring {
                 at,
                 shown: true,
+                taken,
                 from_host: true,
                 to,
             },
@@ -112,11 +122,20 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
                 1
             },
             to: Some(to.into()),
+            taken,
         },
+        (S::Delivered { at, rings, to, .. }, E::Untake) => S::Delivered {
+            at: *at,
+            rings: *rings,
+            to: to.clone(),
+            taken: false,
+        },
+        // A new program holds none of the text: it is shown in full again.
         (S::Delivered { at, .. }, E::Left) => S::Delivered {
             at: *at,
             rings: 0,
             to: None,
+            taken: false,
         },
         (S::Sent | S::Delivered { .. }, E::Digest { digest }) => S::Digested {
             digest: digest.into(),
@@ -151,6 +170,7 @@ impl Mail {
                 at,
                 rings,
                 to: None,
+                taken: false,
             },
         }
     }
@@ -391,12 +411,69 @@ mod tests {
     }
 
     #[test]
+    fn taken_follows_the_ring_and_is_cleared_by_left_and_untake() {
+        use MailState as S;
+        let ring = |taken| MailEvent::Ring {
+            at: at(2),
+            shown: true,
+            from_host: true,
+            to: "b",
+            taken,
+        };
+        let sent = S::Sent;
+        let taken = next(&sent, &ring(true)).unwrap();
+        assert!(matches!(taken, S::Delivered { taken: true, .. }));
+        // a re-ring carries its own value
+        let re = next(&taken, &ring(false)).unwrap();
+        assert!(matches!(
+            re,
+            S::Delivered {
+                taken: false,
+                rings: 2,
+                ..
+            }
+        ));
+        let re = next(&re, &ring(true)).unwrap();
+        assert!(matches!(
+            re,
+            S::Delivered {
+                taken: true,
+                rings: 3,
+                ..
+            }
+        ));
+        // Left clears it (and the ring count)
+        assert!(matches!(
+            next(&re, &MailEvent::Left),
+            Some(S::Delivered {
+                taken: false,
+                rings: 0,
+                to: None,
+                ..
+            })
+        ));
+        // Untake clears it and keeps the rest
+        assert!(matches!(
+            next(&re, &MailEvent::Untake),
+            Some(S::Delivered {
+                taken: false,
+                rings: 3,
+                to: Some(_),
+                ..
+            })
+        ));
+        // Untake moves nothing else
+        assert!(next(&sent, &MailEvent::Untake).is_none());
+    }
+
+    #[test]
     fn the_fold_allows_only_the_listed_moves() {
         use MailState as S;
         let delivered = S::Delivered {
             at: at(1),
             rings: 1,
             to: Some("b".into()),
+            taken: false,
         };
         let digested = S::Digested { digest: "g".into() };
         let finals = [
@@ -415,6 +492,7 @@ mod tests {
             shown,
             from_host,
             to: "b",
+            taken: false,
         };
         let events = [
             ring(true, true),
@@ -463,6 +541,7 @@ mod tests {
             attempts: Some(1),
             ack: true,
             session: None,
+            taken: false,
         };
         let post = Move::Post {
             key: key("1"),

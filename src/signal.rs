@@ -233,13 +233,23 @@ pub fn unread_output(
     project: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<(String, Vec<Envelope<Known>>)> {
-    let lines: Vec<String> = s
-        .unread_for(&me.id, now)
+    let unread = s.unread_for(&me.id, now);
+    if unread.is_empty() {
+        return None;
+    }
+    // A tell whose ring was proven taken is already in the agent's context (#811): one line.
+    let (taken, shown): (Vec<_>, Vec<_>) = unread.iter().partition(|(id, _)| s.taken(id, &me.id));
+    let mut lines: Vec<String> = shown
         .iter()
         .map(|(id, m)| crate::ui::mail_line(id, m))
         .collect();
-    if lines.is_empty() {
-        return None;
+    if !taken.is_empty() {
+        let ids: Vec<&str> = taken.iter().map(|(id, _)| id.as_str()).collect();
+        lines.push(format!(
+            "{} tell(s) already typed into your prompt, now marked read (event {})",
+            ids.len(),
+            ids.join(", ")
+        ));
     }
     let text = format!(
         "agent-fleet: tells sent to you while you worked (now marked read; act on them):\n{}",
@@ -683,6 +693,51 @@ mod tests {
         assert_eq!(acks.len(), 1);
         assert_eq!(acks[0].re.as_deref(), Some(es[0].id.as_str()));
         assert_eq!(acks[0].actor.id, b.id);
+    }
+
+    #[test]
+    fn unread_output_acks_a_taken_tell_without_printing_it() {
+        let (_, b, mut es) = tell_to_b("do the secret thing");
+        let sent = es[0].id.clone();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        es.push(
+            Envelope::new(
+                host,
+                "p",
+                Known::MsgDelivered(crate::event::MsgDelivered {
+                    to: b.id.clone(),
+                    observed: crate::event::AgentState::Working,
+                    rung: None,
+                    attempts: Some(1),
+                    ack: true,
+                    session: None,
+                    taken: true,
+                }),
+            )
+            .re(&sent),
+        );
+        let s = fold(&es);
+        assert!(s.taken(&sent, &b.id), "the fold records it");
+        assert!(
+            !s.taken(&sent, "agent:h/s/other"),
+            "only for the agent rung"
+        );
+        let (out, acks) = unread_output(&s, &b, "p", chrono::Utc::now()).unwrap();
+        assert!(!out.contains("do the secret thing"), "{out}");
+        assert!(out.contains(&sent), "{out}");
+        assert_eq!(acks.len(), 1, "still acked");
+    }
+
+    #[test]
+    fn a_msg_delivered_without_taken_reads_untaken_and_writes_no_field() {
+        let d: crate::event::MsgDelivered =
+            serde_json::from_str(r#"{"to":"agent:h/s/b","observed":"working","ack":true}"#)
+                .unwrap();
+        assert!(!d.taken);
+        assert!(!serde_json::to_string(&d).unwrap().contains("taken"));
     }
 
     #[test]

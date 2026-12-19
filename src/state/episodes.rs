@@ -2789,6 +2789,7 @@ mod tests {
                 attempts: Some(1),
                 ack: true,
                 session: None,
+                taken: false,
             }),
         ));
         assert_eq!(s.stalls[a].current_delivery(), Some((l1, at(22))));
@@ -2803,6 +2804,7 @@ mod tests {
                 attempts: Some(2),
                 ack: true,
                 session: None,
+                taken: false,
             }),
         ));
         assert_eq!(s.stalls[a].current_delivery(), Some((l1, at(22))));
@@ -2862,6 +2864,7 @@ mod tests {
                 attempts: Some(3),
                 ack: true,
                 session: None,
+                taken: false,
             }),
         ));
         assert_eq!(s.stalls[a].current_delivery(), None);
@@ -2878,6 +2881,7 @@ mod tests {
                 attempts: Some(1),
                 ack: true,
                 session: None,
+                taken: false,
             }),
         ));
         assert_eq!(s.stalls[a].current_delivery(), Some((l2, at(40))));
@@ -3086,6 +3090,7 @@ mod tests {
                 attempts: Some(1),
                 ack: true,
                 session: None,
+                taken: false,
             }),
         ));
         assert_eq!(s.stalls[a].current_delivery(), Some((root, at(92))));
@@ -3325,6 +3330,7 @@ mod tests {
                     attempts: Some(n),
                     ack: true,
                     session: Some(ses.clone()),
+                    taken: false,
                 }),
             ));
         }

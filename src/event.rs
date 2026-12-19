@@ -1244,6 +1244,11 @@ pub struct MsgDelivered {
     /// later): an older one refuses the whole log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The ring is proven taken: it started a turn on that prompt, or a mailbox doorbell was
+    /// taken at a tool call, so the agent already holds the text and `hook unread` need not
+    /// print it again (#811). Readers only for now: no writer sets it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
 }
 
 /// The recipient read the `msg.sent` named by `re` itself (`agent-fleet read`): its ack. Only

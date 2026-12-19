@@ -1186,6 +1186,10 @@
                 "null"
               ]
             },
+            "taken": {
+              "description": "The ring is proven taken: it started a turn on that prompt, or a mailbox doorbell was\ntaken at a tool call, so the agent already holds the text and `hook unread` need not\nprint it again (#811). Readers only for now: no writer sets it yet.",
+              "type": "boolean"
+            },
             "to": {
               "type": "string"
             }
@@ -5493,6 +5497,10 @@
                 "state": {
                   "const": "delivered",
                   "type": "string"
+                },
+                "taken": {
+                  "description": "The last ring was proven taken (#811): the agent holds the text.",
+                  "type": "boolean"
                 },
                 "to": {
                   "type": [

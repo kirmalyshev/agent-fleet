@@ -538,6 +538,7 @@ mod tests {
                 attempts: Some(2),
                 ack: false,
                 session: None,
+                taken: false,
             }))
             .re(&m1.id),
             s(10),

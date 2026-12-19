@@ -458,6 +458,7 @@ mod tests {
                     attempts: Some(1),
                     ack: true,
                     session: None,
+                    taken: false,
                 }),
             )
         };

@@ -338,7 +338,7 @@ impl State {
         self.mail
             .iter()
             .filter_map(|(id, m)| match m.state() {
-                MailState::Delivered { at, rings, to } => Some((
+                MailState::Delivered { at, rings, to, .. } => Some((
                     id.clone(),
                     Unread {
                         msg: &m.msg,
@@ -848,6 +848,15 @@ impl State {
         v
     }
 
+    /// Whether the last ring of the tell `id` is proven taken by `me` (#811): rung to `me`, not
+    /// to another holder of its role.
+    pub fn taken(&self, id: &str, me: &str) -> bool {
+        matches!(
+            self.mail.get(id).map(Mail::state),
+            Some(MailState::Delivered { taken: true, to: Some(to), .. }) if to == me
+        )
+    }
+
     /// Tells `me` sent that the state still holds, oldest first, with where each is.
     pub fn outbox(&self, me: &str) -> Vec<(&String, &str, DateTime<Utc>, MailStatus)> {
         let mut v: Vec<_> = self
@@ -1239,6 +1248,7 @@ mod tests {
                 attempts: Some(1),
                 ack: true,
                 session: None,
+                taken: false,
             })
         };
         let mut s = State::default();
@@ -1381,6 +1391,7 @@ mod tests {
                 attempts: Some(0),
                 ack: false,
                 session: None,
+                taken: false,
             }),
         ));
         assert!(s.unread().is_empty());
@@ -1398,6 +1409,7 @@ mod tests {
                 attempts: Some(1),
                 ack: false,
                 session: None,
+                taken: false,
             }),
         ));
         assert!(s.msgs().is_empty() && s.unread().is_empty());
@@ -1803,6 +1815,7 @@ mod tests {
                     attempts: Some(0),
                     ack: false,
                     session: None,
+                    taken: false,
                 }),
             )
             .re(re)
@@ -1903,6 +1916,7 @@ mod tests {
                     attempts: Some(0),
                     ack: false,
                     session: None,
+                    taken: false,
                 }),
             )
             .re(re)
@@ -2102,6 +2116,7 @@ mod tests {
                 attempts: Some(0),
                 ack: false,
                 session: None,
+                taken: false,
             }),
         )
         .re("FYI")
@@ -3530,6 +3545,7 @@ mod tests {
                 attempts: Some(1),
                 ack,
                 session: None,
+                taken: false,
             })
         };
         use ActorKind::{Agent, Host};
@@ -3603,6 +3619,7 @@ mod tests {
                 attempts: Some(1),
                 ack: true,
                 session: session.map(str::to_string),
+                taken: false,
             })
         };
         apply(&mut s, "t1", "agent:h/s/a", None, sent(COORDINATOR));
@@ -3663,6 +3680,7 @@ mod tests {
             attempts: Some(1),
             ack: true,
             session: Some("u1".into()),
+            taken: false,
         });
         apply(&mut s, "u1", "agent:h/s/b", None, up);
         apply(&mut s, "t1", "agent:h/s/a", None, sent("ASK", &[]));
@@ -3720,6 +3738,7 @@ mod tests {
                 attempts: Some(1),
                 ack: true,
                 session: None,
+                taken: false,
             })
         };
         let sent = Known::MsgSent(MsgSent {

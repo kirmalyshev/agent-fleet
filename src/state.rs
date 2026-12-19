@@ -1286,6 +1286,11 @@ impl State {
 
     /// What was rung to `agent` reached a conversation that is over.
     fn forget_rings(&mut self, agent: &str) {
+        self.move_rung(agent, MailEvent::Left);
+    }
+
+    /// Moves every tell rung to `agent` by `event`.
+    fn move_rung(&mut self, agent: &str, event: MailEvent) {
         let rung: Vec<String> = self
             .mail
             .iter()
@@ -1295,7 +1300,7 @@ impl State {
             .map(|(id, _)| id.clone())
             .collect();
         for id in rung {
-            self.move_mail(&id, MailEvent::Left);
+            self.move_mail(&id, event);
         }
     }
 
@@ -1353,6 +1358,8 @@ impl State {
         }
         match k {
             Known::AgentUp(d) => 'up: {
+                // A program that comes up under this id holds none of what was typed before.
+                self.move_rung(&d.agent, MailEvent::Untake);
                 let old = self.agents.get(&d.agent).cloned();
                 let up = Move::Up {
                     host: &d.host,
@@ -1706,6 +1713,9 @@ impl State {
                 // (`gone from herdr`) is no such proof.
                 if d.reason.as_deref() != Some("gone from herdr") {
                     self.forget_rings(&d.agent);
+                } else {
+                    // Not proof the program left, but the next one under this id holds none of it.
+                    self.move_rung(&d.agent, MailEvent::Untake);
                 }
                 self.first_cwd.remove(&d.agent);
                 self.job_sessions.retain(|_, j| j.agent != d.agent);
@@ -1743,6 +1753,8 @@ impl State {
                         .or_insert(Compactions { count: 0, last: ts });
                     c.count += 1;
                     c.last = c.last.max(ts);
+                    // The typed prompt may be gone from the context (#811).
+                    self.move_rung(&d.agent, MailEvent::Untake);
                 }
                 if d.signal == "turn_end"
                     && let Some(a) = self.agents.get(&d.agent)
@@ -2089,6 +2101,7 @@ impl State {
                             MailEvent::Ring {
                                 at: ts,
                                 shown,
+                                taken: d.taken,
                                 from_host,
                                 to: &d.to,
                             },
