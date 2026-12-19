@@ -254,6 +254,8 @@ pub enum Known {
     KillRefused(KillRefused),
     #[serde(rename = "pane.refused")]
     PaneRefused(PaneRefused),
+    #[serde(rename = "watch.reported")]
+    WatchReported(WatchReported),
     #[serde(rename = "task.created")]
     TaskCreated(TaskCreated),
     #[serde(rename = "task.assigned")]
@@ -1038,6 +1040,17 @@ pub struct PaneRefused {
     pub pane: String,
     pub agent: String,
     pub command: String,
+}
+
+/// A host's latest read of one thing it watches (a log's last refusal line, a unit's state):
+/// `ok` false is a finding until a later report of the same `name` says `ok`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WatchReported {
+    pub host: String,
+    pub name: String,
+    pub ok: bool,
+    pub line: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2056,6 +2069,7 @@ impl Known {
             Self::ResourceLimit(_) => "resource.limit",
             Self::KillRefused(_) => "kill.refused",
             Self::PaneRefused(_) => "pane.refused",
+            Self::WatchReported(_) => "watch.reported",
             Self::TaskCreated(_) => "task.created",
             Self::TaskRenamed(_) => "task.renamed",
             Self::TaskAssigned(_) => "task.assigned",
@@ -2136,6 +2150,7 @@ impl Known {
             | Self::ProcessUnkept(_)
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
+            | Self::WatchReported(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)
             | Self::SpawnStarted(_)

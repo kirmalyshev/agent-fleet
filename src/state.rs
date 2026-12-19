@@ -123,6 +123,9 @@ pub struct State {
     /// most `MAX_REFUSED`.
     #[serde(default)]
     pub refused_panes: Vec<RefusedPane>,
+    /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
+    #[serde(default)]
+    pub watches: BTreeMap<String, Watch>,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -856,6 +859,15 @@ pub struct RefusedPane {
     pub pane: String,
     pub agent: String,
     pub command: String,
+    pub ts: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Watch {
+    pub host: String,
+    pub name: String,
+    pub ok: bool,
+    pub line: String,
     pub ts: DateTime<Utc>,
 }
 
@@ -1672,6 +1684,20 @@ impl State {
                 let over = self.refused_panes.len().saturating_sub(MAX_REFUSED);
                 self.refused_panes.drain(..over);
             }
+            // Only the named host's own report counts: another host cannot clear or forge it.
+            Known::WatchReported(d) if e.actor.id == format!("host:{}", d.host) => {
+                self.watches.insert(
+                    format!("{}:{}", d.host, d.name),
+                    Watch {
+                        host: d.host.clone(),
+                        name: d.name.clone(),
+                        ok: d.ok,
+                        line: d.line.clone(),
+                        ts,
+                    },
+                );
+            }
+            Known::WatchReported(_) => {}
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 self.worktrees.remove(&key);
@@ -5061,6 +5087,33 @@ mod tests {
         let s = State::fold(&events);
         assert_eq!(s.refused_kills.len(), MAX_REFUSED);
         assert_eq!(s.refused_kills[0].pid, 3);
+    }
+
+    #[test]
+    fn a_snapshot_without_watches_loads_and_only_the_named_hosts_latest_report_counts() {
+        let mut v = serde_json::to_value(State::default()).unwrap();
+        v.as_object_mut().unwrap().remove("watches");
+        let s: State = serde_json::from_value(v).unwrap();
+        assert!(s.watches.is_empty());
+        let report = |host: &str, ok: bool| {
+            ev(
+                ActorKind::Host,
+                Known::WatchReported(WatchReported {
+                    host: host.into(),
+                    name: "n".into(),
+                    ok,
+                    line: "l".into(),
+                }),
+            )
+            .into_event()
+        };
+        // The actor is host:h; a report naming host g changes nothing.
+        let evs = vec![report("h", false), report("g", true), report("g", false)];
+        let s = State::fold(&evs);
+        assert_eq!(s.watches.len(), 1, "{:?}", s.watches);
+        assert!(!s.watches["h:n"].ok);
+        let s = State::fold(&[report("h", false), report("h", true)]);
+        assert!(s.watches["h:n"].ok, "the latest own report wins");
     }
 
     #[test]

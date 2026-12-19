@@ -2782,6 +2782,31 @@
           ],
           "type": "string"
         },
+        "WatchReported": {
+          "additionalProperties": false,
+          "description": "A host's latest read of one thing it watches (a log's last refusal line, a unit's state):\n`ok` false is a finding until a later report of the same `name` says `ok`.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "line": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "host",
+            "name",
+            "ok",
+            "line"
+          ],
+          "type": "object"
+        },
         "Why": {
           "description": "Who initiated the handoff.",
           "oneOf": [
@@ -3350,6 +3375,22 @@
             },
             "type": {
               "const": "pane.refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WatchReported"
+            },
+            "type": {
+              "const": "watch.reported",
               "type": "string"
             }
           },
@@ -9183,6 +9224,34 @@
           ],
           "type": "object"
         },
+        "Watch": {
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "line": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "ts": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "name",
+            "ok",
+            "line",
+            "ts"
+          ],
+          "type": "object"
+        },
         "Why": {
           "description": "Who initiated the handoff.",
           "oneOf": [
@@ -9927,6 +9996,14 @@
           },
           "default": {},
           "description": "Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).",
+          "type": "object"
+        },
+        "watches": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Watch"
+          },
+          "default": {},
+          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.",
           "type": "object"
         },
         "withdrawn": {
