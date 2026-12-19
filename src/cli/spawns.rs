@@ -378,7 +378,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         // The host only logs a failed assignment: say it here, where someone reads it.
         // An unowned open task is assigned here, for a host older than #376; a 409 then
         // means the host did it after all.
-        let state = ctx.client()?.state().await.ok();
+        let state = match ctx.client()?.state().await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!(
+                    "warning: {task} is not confirmed assigned to {agent_id}: the hub's state could not be read: {e:#}"
+                );
+                None
+            }
+        };
         let owner = state.as_ref().and_then(|s| {
             s.tasks
                 .get(&task)
@@ -389,11 +397,20 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             Some(o) if o == agent_id => {}
             None if may_assign => match ctx.client()?.write_exclusive(&assign).await {
                 Ok(_) => println!("task.assigned {task}"),
+                // A 409 is the host's own assignment landing first, a one-PR refusal, or a race
+                // with a finish: the hub's reason says which.
                 Err(e)
                     if e.downcast_ref::<client::Refused>()
-                        .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) => {}
+                        .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) =>
+                {
+                    eprintln!(
+                        "warning: {task} is not assigned to {agent_id}: the hub refused (409): {e:#}"
+                    )
+                }
                 Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
             },
+            // A failed state read already warned above.
+            None if state.is_none() => {}
             None => eprintln!(
                 "warning: {task} is not assigned to {agent_id}: the hub did not prove it open and unowned"
             ),
