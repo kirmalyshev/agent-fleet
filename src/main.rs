@@ -31,6 +31,7 @@ mod proof;
 mod prs;
 mod queued;
 mod quota;
+mod recommend;
 mod replay;
 mod retire;
 mod retire_state;
