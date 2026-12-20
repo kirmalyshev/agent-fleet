@@ -1371,6 +1371,7 @@ pub async fn serve(
     }
     release::run(host, state, &repos, warned).await;
     release::run_fixes(host, state, &repos, warned).await;
+    release::run_clean(host, state, &repos, warned).await;
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
         // A skip already said once says nothing new: no GitHub call for it.
         if let Err(e) = &w
@@ -3823,6 +3824,18 @@ mod tests {
     fn no_fix_agent_for_a_clean_review_keep_or_a_live_implementer() {
         let (clean, r) = reviewed_and_released(0);
         assert!(release::fix_due(&clean, "h", "s", &r).is_empty(), "n = 0");
+        let c = release::clean_due(&clean, "h", "s", &r);
+        assert_eq!((c.len(), c[0].pr), (1, 12), "the lead is told once per sha");
+        let keep = repos(TOML, None);
+        assert!(
+            release::clean_due(&clean, "h", "s", &keep).is_empty(),
+            "keep"
+        );
+        let (found, r2) = reviewed_and_released(1);
+        assert!(
+            release::clean_due(&found, "h", "s", &r2).is_empty(),
+            "n > 0"
+        );
         let (s, r) = reviewed_and_released(1);
         assert_eq!(release::fix_due(&s, "h", "s", &r).len(), 1);
         let keep = repos(TOML, None);
