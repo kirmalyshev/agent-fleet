@@ -892,6 +892,14 @@ mod tests {
                 .to_string()
                 .contains("hook bash")
         );
+        assert!(
+            fleet["statusLine"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("hook statusline")
+        );
+        assert_eq!(fleet["skipDangerousModePermissionPrompt"], true);
+        assert_eq!(fleet["env"]["BASH_DEFAULT_TIMEOUT_MS"], "600000");
     }
 
     #[test]
