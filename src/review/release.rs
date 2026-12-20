@@ -374,3 +374,96 @@ pub(crate) async fn run_fixes(
         host.publish(host.presence(m)).await;
     }
 }
+
+/// A clean review of a released implementer's PR (#566): `Reviewed` with no findings at the sha
+/// of its newest READY, in a `release = "ready"` repository, its implementer on this host and
+/// down. Nothing is spawned; the lead is told the PR is clean at that sha.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Clean {
+    pub repo: String,
+    pub pr: u64,
+    pub sha: String,
+    pub lead: String,
+}
+
+pub(crate) fn clean_due(
+    s: &State,
+    host: &str,
+    session: &str,
+    repos: &BTreeMap<String, Repo>,
+) -> Vec<Clean> {
+    let now = Utc::now();
+    let mut out = Vec::new();
+    for (key, lifecycle) in &s.prs {
+        let PrLifecycle::Open(open) = lifecycle else {
+            continue;
+        };
+        let ReviewState::Reviewed {
+            sha, findings: 0, ..
+        } = &open.review
+        else {
+            continue;
+        };
+        let (Some(imp), Some(ready)) = (
+            open.implementer.as_ref(),
+            open.ready.as_ref().filter(|r| same_sha(&r.sha, sha)),
+        ) else {
+            continue;
+        };
+        let Some((slug, pr)) = pr_of(key, "") else {
+            continue;
+        };
+        if agent_place(imp) != Some((host, session))
+            || !matches!(s.life(imp, now), Life::Down { .. } | Life::Gone { .. })
+        {
+            continue;
+        }
+        let Some((_, sp)) = crate::spawn::find_spawn_entry(s, imp) else {
+            continue;
+        };
+        let released = repos.get(&sp.request.repo).is_some_and(|r| {
+            r.cfg.review.release == Release::Ready
+                && !sp.request.in_place
+                && r.cfg
+                    .profiles
+                    .get(&sp.request.profile)
+                    .is_some_and(|p| !p.review.is_empty())
+        });
+        if released {
+            out.push(Clean {
+                repo: slug,
+                pr,
+                sha: sha.clone(),
+                lead: lead_of(s, imp, ready.lead.clone()),
+            });
+        }
+    }
+    out
+}
+
+/// One tell per clean review, kept in `warned` (a host restart may repeat it once).
+pub(crate) async fn run_clean(
+    host: &crate::host::Host,
+    state: &State,
+    repos: &BTreeMap<String, Repo>,
+    warned: &mut std::collections::HashSet<String>,
+) {
+    for c in clean_due(state, &host.cfg.host, &host.cfg.session, repos) {
+        let text = format!(
+            "{}#{}: reviewed at {}, no findings; the PR is clean at that sha and nothing was spawned.",
+            c.repo, c.pr, c.sha
+        );
+        if !warned.insert(format!("clean {}#{}@{}", c.repo, c.pr, c.sha)) {
+            continue;
+        }
+        let m = crate::event::Known::MsgSent(crate::event::MsgSent {
+            to: c.lead,
+            kind: "REVIEW".into(),
+            reference: format!("{}#{}", c.repo, c.pr),
+            text,
+            closes: Vec::new(),
+            group: None,
+        });
+        host.publish(host.presence(m)).await;
+    }
+}
