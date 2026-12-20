@@ -99,7 +99,31 @@ pub fn breakdown(
     out
 }
 
-pub fn render(b: &BTreeMap<Option<String>, BTreeMap<Kind, (u32, u64)>>) -> String {
+/// Bytes of the host's cached disk breakdown held per agent: a cache path attributed to it, or
+/// its own worktree.
+pub fn disk_by_agent(s: &State, host: &str) -> BTreeMap<String, u64> {
+    let Some(d) = s.hosts.get(host).and_then(|h| h.disk.as_ref()) else {
+        return BTreeMap::new();
+    };
+    let trees: BTreeMap<String, String> = s
+        .assigned_worktree_details(host)
+        .into_iter()
+        .filter_map(|a| Some((a.worktree?, a.agent)))
+        .collect();
+    let mut out = BTreeMap::new();
+    for e in &d.breakdown {
+        if let Some(a) = e.agent.clone().or_else(|| trees.get(&e.path).cloned()) {
+            *out.entry(a).or_default() += e.bytes;
+        }
+    }
+    out
+}
+
+pub fn render(
+    b: &BTreeMap<Option<String>, BTreeMap<Kind, (u32, u64)>>,
+    disk: &BTreeMap<String, u64>,
+    disk_total: u64,
+) -> String {
     let mb = |kb: u64| kb / 1024;
     let total = |k: &BTreeMap<Kind, (u32, u64)>| k.values().map(|v| v.1).sum::<u64>();
     let mut owners: Vec<_> = b.iter().collect();
@@ -108,7 +132,19 @@ pub fn render(b: &BTreeMap<Option<String>, BTreeMap<Kind, (u32, u64)>>) -> Strin
     for (owner, kinds) in owners {
         let n: u32 = kinds.values().map(|v| v.0).sum();
         let who = owner.as_deref().unwrap_or("unowned");
-        let _ = writeln!(s, "{who:<44} {:>7} MB {n:>4} procs", mb(total(kinds)));
+        let _ = write!(s, "{who:<44} {:>7} MB {n:>4} procs", mb(total(kinds)));
+        match owner.as_ref().and_then(|o| disk.get(o)) {
+            Some(&d) if disk_total > 0 => {
+                let _ = write!(
+                    s,
+                    "  disk {:.1} GB ({:.1}%)",
+                    d as f64 / 1e9,
+                    d as f64 * 100.0 / disk_total as f64
+                );
+            }
+            _ => {}
+        }
+        s.push('\n');
         let mut rows: Vec<_> = kinds.iter().collect();
         rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
         // Unowned is every process on the machine: only its top rows say anything.
@@ -120,10 +156,14 @@ pub fn render(b: &BTreeMap<Option<String>, BTreeMap<Kind, (u32, u64)>>) -> Strin
 }
 
 /// The host's own totals, shown above the owners (#245).
-fn host_line(m: &crate::event::MachineStats) -> String {
+fn host_line(m: &crate::event::MachineStats, disk: Option<(u64, u64)>) -> String {
     let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let disk = disk
+        .filter(|d| d.1 > 0)
+        .map(|(free, total)| format!(", disk {:.1}/{:.1} GB free", gb(free), gb(total)))
+        .unwrap_or_default();
     format!(
-        "host: load {:.2} {:.2} {:.2}, memory {:.1}/{:.1} GB, swap {:.1}/{:.1} GB\n",
+        "host: load {:.2} {:.2} {:.2}, memory {:.1}/{:.1} GB, swap {:.1}/{:.1} GB{disk}\n",
         m.load1,
         m.load5,
         m.load15,
@@ -144,8 +184,16 @@ pub fn run(s: &State, host: &str) -> String {
         .filter_map(|a| a.worktree.map(|w| (crate::scan::real(&w), a.agent)))
         .collect();
     let attrib = Attrib::of(s, host, &procs, trees, crate::scan::env_mark);
-    host_line(&crate::stats::machine_usage())
-        + &render(&breakdown(&procs, |pid| attrib.owner(&procs, pid)))
+    let h = s.hosts.get(host);
+    let total = h.map_or(0, |h| h.disk_total);
+    host_line(
+        &crate::stats::machine_usage(),
+        h.map(|h| (h.disk_free, h.disk_total)),
+    ) + &render(
+        &breakdown(&procs, |pid| attrib.owner(&procs, pid)),
+        &disk_by_agent(s, host),
+        total,
+    )
 }
 
 #[cfg(test)]
@@ -201,7 +249,11 @@ mod tests {
             (1, 1024)
         );
         assert_eq!(b[&None][&Kind::Other], (1, 512));
-        assert!(render(&b).contains("unowned"));
+        assert!(render(&b, &BTreeMap::new(), 0).contains("unowned"));
+        let disk = [("a".to_string(), 2_000_000_000)].into();
+        let r = render(&b, &disk, 100_000_000_000);
+        assert!(r.contains("disk 2.0 GB (2.0%)"), "{r}");
+        assert_eq!(r.matches("disk ").count(), 1, "{r}");
     }
 
     #[test]
@@ -215,8 +267,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            host_line(&m),
+            host_line(&m, None),
             "host: load 1.50 0.00 0.00, memory 2.0/8.0 GB, swap 1.0/4.0 GB\n"
+        );
+        assert!(
+            host_line(&m, Some((10 << 30, 100 << 30))).ends_with(", disk 10.0/100.0 GB free\n")
         );
     }
 }
