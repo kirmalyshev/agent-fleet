@@ -1222,7 +1222,7 @@ how many worktrees may hold any of a set of resources at once.
 |---|---|
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
-| `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU |
+| `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
