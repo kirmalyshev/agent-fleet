@@ -359,29 +359,37 @@ pub(crate) fn claude_untrusted(
         .collect()
 }
 
-/// A profile without `browser`: drop its program's browser tools for this run (`config` from
-/// `agent_config`) and return the brief's note.
+/// Start the program lean for this run (`config` from `agent_config`): a profile without
+/// `browser` loses its browser tools (the brief's note comes back); claude, with or without,
+/// also drops the operator's user-level plugins, skills, MCP servers and CLAUDE.md (#1162).
 pub(super) fn browser_launch(
     prof: &mut Profile,
     config: &Path,
     wt: &str,
     scratch: &Path,
-) -> Result<&'static str> {
-    let args = browser_off_args(&prof.kind, config, wt, scratch)?;
+) -> Result<Option<&'static str>> {
+    let args = browser_off_args(&prof.kind, config, wt, scratch, prof.browser)?;
     prof.args.extend(args);
-    Ok(BROWSER_OFF_NOTE)
+    Ok((!prof.browser).then_some(BROWSER_OFF_NOTE))
 }
 
 /// The arguments that start `kind` (claude or codex) without its browser tools, given the
 /// `config` file it reads its servers from; a missing file has none.
-/// claude: the servers of its user scope and of `wt`'s local scope (local wins a name), browser
-/// ones dropped, written to `scratch/mcp.json` (mode 0600: env holds tokens) and loaded alone.
+/// claude: the servers of its user scope and of `wt`'s local scope (local wins a name), only the
+/// browser ones kept and only with `keep_browser`, written to `scratch/mcp.json` (mode 0600: env holds tokens) and loaded alone.
 /// A checkout's `.mcp.json` is not carried over: claude asks before running those, and
 /// `--mcp-config` would skip the ask. Plugin servers do not load under `--strict-mcp-config`
-/// either.
+/// either. User settings, plugins, skills and CLAUDE.md are not read (`--setting-sources`):
+/// the fleet's hooks must sit in the repo's `.claude/settings.json`.
 /// codex: `enabled=false` for each browser server.
 /// The dropped servers are logged by name.
-fn browser_off_args(kind: &str, config: &Path, wt: &str, scratch: &Path) -> Result<Vec<String>> {
+fn browser_off_args(
+    kind: &str,
+    config: &Path,
+    wt: &str,
+    scratch: &Path,
+    keep_browser: bool,
+) -> Result<Vec<String>> {
     let text = match std::fs::read_to_string(config) {
         Ok(s) => Some(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -408,8 +416,13 @@ fn browser_off_args(kind: &str, config: &Path, wt: &str, scratch: &Path) -> Resu
                     all.insert(n.clone(), v.clone());
                 }
             }
-            let (dropped, kept): (Vec<_>, Vec<_>) =
+            let (browser, other): (Vec<_>, Vec<_>) =
                 all.into_iter().partition(|(n, v)| is_browser_server(n, v));
+            let (kept, dropped) = if keep_browser {
+                (browser, other)
+            } else {
+                (vec![], browser.into_iter().chain(other).collect())
+            };
             log(&dropped.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
             let kept: serde_json::Map<String, Value> = kept.into_iter().collect();
             std::fs::create_dir_all(scratch)
@@ -428,12 +441,15 @@ fn browser_off_args(kind: &str, config: &Path, wt: &str, scratch: &Path) -> Resu
                 json!({ "mcpServers": kept }).to_string().as_bytes(),
             )
             .with_context(|| format!("write {}", file.display()))?;
-            Ok(vec![
-                "--no-chrome".into(),
-                "--strict-mcp-config".into(),
-                "--mcp-config".into(),
-                file.to_string_lossy().into_owned(),
-            ])
+            let mut args: Vec<String> = ["--setting-sources", "project,local"]
+                .map(String::from)
+                .into();
+            if !keep_browser {
+                args.push("--no-chrome".into());
+            }
+            args.extend(["--strict-mcp-config".into(), "--mcp-config".into()]);
+            args.push(file.to_string_lossy().into_owned());
+            Ok(args)
         }
         "codex" => {
             let cfg: toml::Table = match text {
@@ -657,10 +673,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
-        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
+        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, false).unwrap();
         assert_eq!(
             args,
             [
+                "--setting-sources",
+                "project,local",
                 "--no-chrome",
                 "--strict-mcp-config",
                 "--mcp-config",
@@ -670,12 +688,10 @@ mod tests {
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         let names: Vec<&String> = written["mcpServers"].as_object().unwrap().keys().collect();
-        assert_eq!(
-            names,
-            ["pdf", "posthog"],
-            "user and the tree's local scope, no browser"
+        assert!(
+            names.is_empty(),
+            "no browser and no other server: {names:?}"
         );
-        assert_eq!(written["mcpServers"]["posthog"]["env"]["T"], "secret");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -707,14 +723,14 @@ mod tests {
         )
         .unwrap();
         let scratch = home.path().join("s");
-        browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
+        browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, false).unwrap();
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
                 .unwrap();
         assert_eq!(
             written,
-            json!({ "mcpServers": { "db": { "command": "db-local" } } }),
-            "the local browser `web` replaces the user one and is dropped with it"
+            json!({ "mcpServers": {} }),
+            "the local browser `web` replaces the user one; no other server is kept"
         );
     }
 
@@ -722,8 +738,8 @@ mod tests {
     fn claude_without_any_config_still_starts_strict_and_without_chrome() {
         let home = tempfile::tempdir().unwrap();
         let scratch = home.path().join("scratch");
-        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
-        assert_eq!(args[..2], ["--no-chrome", "--strict-mcp-config"]);
+        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, false).unwrap();
+        assert_eq!(args[2..4], ["--no-chrome", "--strict-mcp-config"]);
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
                 .unwrap();
@@ -734,13 +750,25 @@ mod tests {
     fn a_broken_config_fails_the_spawn_rather_than_dropping_every_server() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join(".claude.json"), "{ not json").unwrap();
-        let e = browser_off_args("claude", &claude_cfg(&home), "/wt", &home.path().join("s"))
-            .unwrap_err();
+        let e = browser_off_args(
+            "claude",
+            &claude_cfg(&home),
+            "/wt",
+            &home.path().join("s"),
+            false,
+        )
+        .unwrap_err();
         assert!(format!("{e:#}").contains(".claude.json"), "{e:#}");
         std::fs::create_dir(home.path().join(".codex")).unwrap();
         std::fs::write(home.path().join(".codex/config.toml"), "[[").unwrap();
-        let e = browser_off_args("codex", &codex_cfg(&home), "/wt", &home.path().join("s"))
-            .unwrap_err();
+        let e = browser_off_args(
+            "codex",
+            &codex_cfg(&home),
+            "/wt",
+            &home.path().join("s"),
+            false,
+        )
+        .unwrap_err();
         assert!(format!("{e:#}").contains("config.toml"), "{e:#}");
     }
 
@@ -748,7 +776,8 @@ mod tests {
     fn codex_without_browser_disables_each_browser_server() {
         let home = browser_home();
         let config = codex_cfg(&home);
-        let args = browser_off_args("codex", &config, "/wt", &home.path().join("s")).unwrap();
+        let args =
+            browser_off_args("codex", &config, "/wt", &home.path().join("s"), false).unwrap();
         assert_eq!(
             args,
             [
@@ -760,7 +789,8 @@ mod tests {
         );
         let toml = std::fs::read_to_string(&config).unwrap();
         std::fs::write(&config, toml.replace("my-browser", "\"my.browser\"")).unwrap();
-        let e = browser_off_args("codex", &config, "/wt", &home.path().join("s")).unwrap_err();
+        let e =
+            browser_off_args("codex", &config, "/wt", &home.path().join("s"), false).unwrap_err();
         assert!(
             format!("{e:#}").contains("\"my.browser\"") && format!("{e:#}").contains("rename"),
             "a dotted name would split codex's -c key: {e:#}"
@@ -774,13 +804,28 @@ mod tests {
         for (kind, config) in [("claude", claude_cfg(&home)), ("codex", codex_cfg(&home))] {
             let mut off = Profile {
                 kind: kind.into(),
+                browser: false,
                 ..base.clone()
             };
             let before = off.args.len();
             let note = browser_launch(&mut off, &config, "/wt", &home.path().join("s")).unwrap();
-            assert_eq!(note, BROWSER_OFF_NOTE);
+            assert_eq!(note, Some(BROWSER_OFF_NOTE));
             assert!(off.args.len() > before, "{kind}");
         }
+    }
+
+    #[test]
+    fn claude_with_browser_keeps_only_its_browser_servers_and_chrome() {
+        let home = browser_home();
+        let scratch = home.path().join("s");
+        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
+        assert!(!args.contains(&"--no-chrome".to_string()));
+        assert_eq!(args[..2], ["--setting-sources", "project,local"]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
+                .unwrap();
+        let names: Vec<&String> = written["mcpServers"].as_object().unwrap().keys().collect();
+        assert!(!names.is_empty() && !names.iter().any(|n| *n == "pdf" || *n == "posthog"));
     }
 
     #[test]
