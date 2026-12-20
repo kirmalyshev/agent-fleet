@@ -1166,11 +1166,15 @@ async fn run_spawn(
     prof.args
         .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
     let note = match (config, crate::tmpdir::dir(&r.agent)) {
-        _ if prof.browser || !matches!(prof.kind.as_str(), "claude" | "codex") => None,
-        (Some(config), Some(scratch)) => {
-            Some(browser_launch(&mut prof, &config, &wt, &scratch).context("browser tools off")?)
+        _ if !matches!(prof.kind.as_str(), "claude" | "codex")
+            || (prof.browser && prof.kind != "claude") =>
+        {
+            None
         }
-        _ => bail!("browser tools off: no home or scratch dir for {}", r.agent),
+        (Some(config), Some(scratch)) => {
+            browser_launch(&mut prof, &config, &wt, &scratch).context("lean start")?
+        }
+        _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
     let pane = made.pane.as_deref().unwrap_or_default();
     let brief = match note {
@@ -9918,10 +9922,14 @@ profile = "devin"
             .1
             .clone();
         assert_eq!(start["kind"], "claude");
+        let args = start["args"].as_array().unwrap();
         assert_eq!(
-            start["args"],
-            json!(["--model", "sonnet"]),
-            "a profile without `browser` starts claude with its browser tools"
+            args[..4],
+            ["--model", "sonnet", "--setting-sources", "project,local"]
+        );
+        assert!(
+            !args.contains(&json!("--no-chrome")),
+            "a profile with `browser` keeps claude's browser tools"
         );
         let prompt = &got.iter().find(|(m, _)| m == "agent.prompt").unwrap().1;
         assert!(
