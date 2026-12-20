@@ -238,7 +238,9 @@ const BROWSER_MCP: &[&str] = &[
     "cua_node",
 ];
 
-/// The hooks every claude agent needs from the fleet (#1162); a repo's own entries may repeat them.
+/// The settings every claude agent needs from the fleet (#1162), as user settings are not read:
+/// its hooks (a repo's own entries may repeat them), the status line that feeds quota and
+/// rotation, no bypass-mode confirmation, and the long Bash timeout.
 fn fleet_hooks() -> Value {
     let cmd = |c: &str| json!([{ "hooks": [{ "type": "command", "command": c }] }]);
     let guard = |c: &str| format!("command -v agent-fleet >/dev/null 2>&1 || exit 0; {c}");
@@ -260,7 +262,12 @@ fn fleet_hooks() -> Value {
         "PreToolUse".into(),
         json!([{ "matcher": "Bash|exec", "hooks": [{ "type": "command", "command": guard("agent-fleet hook bash") }] }]),
     );
-    json!({ "hooks": hooks })
+    json!({
+        "hooks": hooks,
+        "statusLine": { "type": "command", "command": guard("agent-fleet hook statusline"), "refreshInterval": 60 },
+        "skipDangerousModePermissionPrompt": true,
+        "env": { "BASH_DEFAULT_TIMEOUT_MS": "600000" },
+    })
 }
 
 /// What the brief says when `browser_launch` turned the browser tools off.
@@ -405,7 +412,8 @@ pub(super) fn browser_launch(
 /// A checkout's `.mcp.json` is not carried over: claude asks before running those, and
 /// `--mcp-config` would skip the ask. Plugin servers do not load under `--strict-mcp-config`
 /// either. User settings, plugins, skills and CLAUDE.md are not read (`--setting-sources`):
-/// the fleet's hooks must sit in the repo's `.claude/settings.json`.
+/// the fleet's hooks, status line and the settings a bypass-mode start needs ride in
+/// `scratch/fleet-settings.json` (`--settings`).
 /// codex: `enabled=false` for each browser server.
 /// The dropped servers are logged by name.
 fn browser_off_args(

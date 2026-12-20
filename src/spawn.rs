@@ -1174,7 +1174,7 @@ async fn run_spawn(
         (Some(config), Some(scratch)) => {
             browser_launch(&mut prof, &config, &wt, &scratch).context("lean start")?
         }
-        _ => bail!("browser tools off: no home or scratch dir for {}", r.agent),
+        _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
     let pane = made.pane.as_deref().unwrap_or_default();
     let brief = match note {
