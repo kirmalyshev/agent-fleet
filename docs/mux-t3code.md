@@ -13,8 +13,7 @@ A T3 Code backend is feasible for the **reader** (list threads, their state, the
 and for **send, interrupt and archive**. It is not a pane backend: T3 Code owns the agent
 process and the agent has no terminal, so four things the host takes for granted have no
 mapping: the agent's pid, the screen, key presses, and the fleet's own command line and
-environment for the agent. Step 3 (the writer) needs an operator decision on those; see
-"Decisions for the operator".
+environment for the agent. The operator has decided on those; see "Decisions".
 
 ## 1. The server API
 
@@ -184,7 +183,7 @@ Rule for the backend (#902: act only on positive proof):
 1. **The ledger is the proof.** The host records, on disk, every `threadId` its own launch
    returned, under its instance (a new file with `#[serde(default)]` fields, written before
    the first send). A thread is the fleet's only if its id is in this ledger.
-2. The title prefix `fleet:<name>` and group id `fleet-<instance>` are for the person's
+2. The title prefix `fleet:<name>` (no thread groups, by decision) is for the person's
    eyes and for `agent.list`'s name; the list shows an unledgered thread with that title as
    **not ours** and never acts on it.
 3. `interrupt`, `archive` and `send` refuse any thread not in the ledger, as `Tmux`
@@ -236,24 +235,64 @@ Config proposal for step 3: `fleet.toml` `mux = "t3code"` plus `[t3code] url = "
 and `token_file` (a path, never the token inline), `project` (the id the fleet's threads live
 in).
 
-## Decisions for the operator
+## Spike results (a throwaway server, run once)
 
-1. **Per-launch command line and env.** The fleet launches `claude` with its own args and env;
-   T3 launches its own provider process. Accept "one T3 provider instance per fleet
-   configuration" (the operator sets args and env in T3), and no `AGENT_FLEET_*` identity
-   inside the agent unless a spike shows T3 can pass one? Without identity the agent's
-   `agent-fleet` commands (`done`, `ask`, `block`) cannot reach the hub.
-2. **Token.** An OAuth-approved session (person approves once, 30 days) or
-   `t3 auth session issue --subject mcp-client` (headless, unconfirmed). Both need a running
-   server, which I did not start: say if I may run a throwaway T3 Code in a temp `--base-dir`
-   for a spike.
-3. **Close.** Archive keeps the thread in the person's T3 history. Acceptable, or must a closed
-   fleet thread vanish (no MCP tool found; would need the WebSocket RPC)?
-4. **Thread groups** (a Labs flag) as the visible mark, or title prefix only.
+One `t3 serve` v0.1.17 (npm, temp `--base-dir`, temp `HOME`, `127.0.0.1` only, no provider signed in,
+so no agent ran and nothing was spent). The source read above is a later commit than 0.1.17;
+what follows is observed on 0.1.17.
+
+- **Headless token: works.** `t3 auth session issue --subject mcp-client --token-only
+  --base-dir <dir>` (run as the server's OS user) prints a bearer token that `/mcp` accepts:
+  `initialize` returned 200 with `mcp-session-id` and `serverInfo` "T3 Code 0.1.17", then
+  `tools/list` (67 tools; `t3_thread_group` is absent, as the Labs flag is off) and
+  `tools/call`. Plain JSON in, JSON out; no SSE needed for these calls.
+- **But its access is `approval-required`, not full.** The CLI issues a session with no runtime-mode
+  ceiling, so `t3_project_create` fails `capability_denied` ("needs a ... full-access client").
+  Fix: add the project once with `t3 project add <dir> --base-dir <dir>` (works), then
+  `t3_thread_launch` with the default `approval-required` mode succeeds. A fleet agent that
+  must not stop on approvals needs a `full-access` session, which only OAuth approval or
+  the T3 CLI's own internal path gives; **open** for the writer's first run.
+- **`t3_thread_launch` with no message makes an idle thread** (needs `modelSelection`
+  `{instanceId, model}`; `orchestrator_capabilities` lists them). The thread id was
+  `mcp:launch:<sha256>`, the same from a second MCP session with the same `clientRequestId`
+  (`t3_thread_list ... clientRequestId` found it). So the id is derived from the key, not the
+  session: the host can re-derive and find a launch after a restart. `createdBy` is `agent`,
+  `creationSource` `mcp` for it.
+- **Stop and close.** `t3_thread_interrupt {stop:true}` on an idle thread: `no_active_run`.
+  `t3_thread_organize archive`: `{sequence}`. After it `t3_thread_read` shows
+  `archived: true` and the thread **disappears from `t3_thread_list`** (even with
+  `allProjects`). The ledger, not the list, must say a closed thread is closed.
+- **Identity reach.** Per-thread environment: **none found**. The only environment a provider
+  process gets from T3 is the provider instance's `environment` list in server settings
+  (`packages/contracts/src/providerInstance.ts:83`), static per instance; no MCP tool edits it
+  (`t3_environment_preferences_update` lists only five unrelated fields,
+  `apps/server/src/mcp/toolkits/environment/tools.ts:85-96`). So `AGENT_FLEET_INSTANCE` and
+  the hub URL and token path can reach every thread through one provider instance set up by
+  the operator; an agent's own id cannot. Not run with a real agent (none signed in on the
+  spike): **unconfirmed** that the variable reaches the agent's shell. The first version
+  passes the agent id in the prompt.
+- **A side effect to expect.** T3 probes the installed provider CLIs at startup and starts
+  them as children of the server (a `codex` showed up in the tree). Fleet tools that scan
+  for agent processes will see them; they are T3's, not the fleet's.
+
+## Decisions (operator, 2026-12-20)
+
+1. **Per-launch args and env: not mapped.** The operator configures a T3 provider instance; the
+   fleet gives its identity to the agent in the brief (agent id), and the instance carries the
+   instance-level environment.
+2. **Token and spike:** the spike above was allowed; the headless token works as shown.
+3. **Close = interrupt with `stop`, then archive.** The GUIDE says the thread's history stays in
+   T3 Code.
+4. **Mark = title prefix `fleet:<name>` only.** No thread groups.
+
+## Still open
+
+Full-access session for the writer; whether a provider-instance variable reaches the agent; the
+WebSocket RPC (skimmed only); `events/stream` payloads.
 
 ## What I could not confirm
 
-Everything about a live server: token minting with `--subject mcp-client`, the exact
+The spike settled token minting; what is left: the exact
 `events/stream` payloads, `waiting` semantics, boot id, outside-client request namespace
 across restarts, whether `existing_worktree` accepts a path outside the project's repo, and
 per-thread environment. Also the WebSocket RPC was only skimmed, and the 40 000-file
