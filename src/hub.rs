@@ -2506,18 +2506,26 @@ mod tests {
     #[tokio::test]
     async fn a_handed_socket_that_is_not_listening_is_not_taken() {
         use std::os::fd::AsRawFd;
-        // A UDP port whose TCP twin is free: another test may hold that TCP port.
-        let udp = loop {
-            let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            if std::net::TcpListener::bind(u.local_addr().unwrap()).is_ok() {
-                break u;
+        // A UDP port whose TCP twin is free is only free for the moment: the probe is dropped and
+        // another test can take the port before `listener` binds it (#1121). Retry the setup.
+        let (udp, l) = 'setup: {
+            for _ in 0..50 {
+                let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let a = u.local_addr().unwrap();
+                if std::net::TcpListener::bind(a).is_err() {
+                    continue;
+                }
+                let mut from = HashMap::from([(a, u.as_raw_fd())]);
+                // TCP and UDP ports are separate, so the fresh TCP bind on the same address succeeds.
+                match listener(a, &mut from).await {
+                    Ok(l) => break 'setup (u, l),
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                    Err(e) => panic!("{e}"),
+                }
             }
+            panic!("no UDP port with a free TCP twin in 50 tries");
         };
-        let a = udp.local_addr().unwrap();
-        let mut from = HashMap::from([(a, udp.as_raw_fd())]);
-        // TCP and UDP ports are separate, so the fresh TCP bind on the same address succeeds.
-        let l = listener(a, &mut from).await.unwrap();
-        assert_eq!(l.local_addr().unwrap(), a);
+        assert_eq!(l.local_addr().unwrap(), udp.local_addr().unwrap());
         assert!(udp.local_addr().is_ok(), "the UDP socket is left open");
     }
 
