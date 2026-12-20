@@ -204,6 +204,10 @@ impl Host {
                 if dead.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
                     continue;
                 }
+                // A host's status line waits for the recipient's next `read` (`Msg::silent`).
+                if msg.silent() {
+                    continue;
+                }
                 // A digest whose batched tells all moved on — read, as their acks written
                 // before the window closed land after it — stands for nothing: it never
                 // rings, first time or again (#456).
