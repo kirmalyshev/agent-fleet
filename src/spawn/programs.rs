@@ -238,6 +238,31 @@ const BROWSER_MCP: &[&str] = &[
     "cua_node",
 ];
 
+/// The hooks every claude agent needs from the fleet (#1162); a repo's own entries may repeat them.
+fn fleet_hooks() -> Value {
+    let cmd = |c: &str| json!([{ "hooks": [{ "type": "command", "command": c }] }]);
+    let guard = |c: &str| format!("command -v agent-fleet >/dev/null 2>&1 || exit 0; {c}");
+    let mut hooks = serde_json::Map::new();
+    for ev in [
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "Notification",
+        "PreCompact",
+    ] {
+        hooks.insert(ev.into(), cmd("agent-fleet hook signal || true"));
+    }
+    hooks.insert(
+        "PostToolUse".into(),
+        cmd(&guard("agent-fleet hook unread || true")),
+    );
+    hooks.insert(
+        "PreToolUse".into(),
+        json!([{ "matcher": "Bash|exec", "hooks": [{ "type": "command", "command": guard("agent-fleet hook bash") }] }]),
+    );
+    json!({ "hooks": hooks })
+}
+
 /// What the brief says when `browser_launch` turned the browser tools off.
 pub(super) const BROWSER_OFF_NOTE: &str = "browser tools: off (profile)";
 
@@ -441,9 +466,14 @@ fn browser_off_args(
                 json!({ "mcpServers": kept }).to_string().as_bytes(),
             )
             .with_context(|| format!("write {}", file.display()))?;
-            let mut args: Vec<String> = ["--setting-sources", "project,local"]
+            // User settings are not read, so the fleet's own hooks ride in a flag file.
+            let hooks = scratch.join("fleet-settings.json");
+            std::fs::write(&hooks, fleet_hooks().to_string())
+                .with_context(|| format!("write {}", hooks.display()))?;
+            let mut args: Vec<String> = ["--setting-sources", "project,local", "--settings"]
                 .map(String::from)
                 .into();
+            args.push(hooks.to_string_lossy().into_owned());
             if !keep_browser {
                 args.push("--no-chrome".into());
             }
@@ -679,6 +709,8 @@ mod tests {
             [
                 "--setting-sources",
                 "project,local",
+                "--settings",
+                scratch.join("fleet-settings.json").to_str().unwrap(),
                 "--no-chrome",
                 "--strict-mcp-config",
                 "--mcp-config",
@@ -739,7 +771,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let scratch = home.path().join("scratch");
         let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, false).unwrap();
-        assert_eq!(args[2..4], ["--no-chrome", "--strict-mcp-config"]);
+        assert_eq!(args[4..6], ["--no-chrome", "--strict-mcp-config"]);
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
                 .unwrap();
@@ -826,6 +858,32 @@ mod tests {
                 .unwrap();
         let names: Vec<&String> = written["mcpServers"].as_object().unwrap().keys().collect();
         assert!(!names.is_empty() && !names.iter().any(|n| *n == "pdf" || *n == "posthog"));
+        let fleet: Value =
+            serde_json::from_str(&std::fs::read_to_string(&args[3]).unwrap()).unwrap();
+        assert_eq!(args[2], "--settings");
+        assert!(args[3].ends_with("fleet-settings.json"));
+        for ev in [
+            "UserPromptSubmit",
+            "Stop",
+            "StopFailure",
+            "Notification",
+            "PreCompact",
+        ] {
+            assert!(
+                fleet["hooks"][ev].to_string().contains("hook signal"),
+                "{ev}"
+            );
+        }
+        assert!(
+            fleet["hooks"]["PostToolUse"]
+                .to_string()
+                .contains("hook unread")
+        );
+        assert!(
+            fleet["hooks"]["PreToolUse"]
+                .to_string()
+                .contains("hook bash")
+        );
     }
 
     #[test]
