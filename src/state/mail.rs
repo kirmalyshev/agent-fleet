@@ -148,12 +148,12 @@ impl Msg {
 }
 
 impl Msg {
-    /// A host's observation about an agent (`HELD`, `IDLE`, `ORPHAN`, `HUNG`, ...): what the
+    /// A host's observation about an agent (`HELD`, `IDLE`, `SLOW`, ...): what the
     /// board already shows, nothing its recipient must act on this minute. It never rings and is
     /// never digested: it waits unread for the recipient's next `agent-fleet read`, at its next
     /// turn, and past `MSG_EXPIRE` it drops unrung like any quiet tell. Ringing each one woke a
     /// lead with its whole context for a status line, about 35 times a day per lead (#1162). A host's `STILL-WAITING`, `SPAWN-FAILED`, `DEADLETTER`,
-    /// `DECISION`, `HUNG`, `STALLED`, `QUOTA`, `ACCOUNT` and the root's `WAKE`/`TICK` are calls to act and still ring.
+    /// `DECISION`, `HUNG`, `STALLED`, `QUOTA`, `ACCOUNT`, `ORPHAN` and the root's `WAKE`/`TICK` are calls to act and still ring.
     pub fn silent(&self) -> bool {
         self.from.starts_with("host:") && SILENT_HOST_KINDS.contains(&self.kind.as_str())
     }
@@ -161,11 +161,11 @@ impl Msg {
 
 /// The host-written kinds `Msg::silent` keeps off the doorbell.
 /// Not `HUNG`/`STALLED` (the stall ladder escalates to the root only from their delivery),
-/// `QUOTA` (sent once: the lead must re-route) or `ACCOUNT` (the only notice of an expired login).
-pub const SILENT_HOST_KINDS: [&str; 9] = [
+/// `QUOTA` (sent once: the lead must re-route), `ACCOUNT` (the only notice of an expired login) or
+/// `ORPHAN` (a process to kill, possibly holding the simulator lock; the hog tell is one too).
+pub const SILENT_HOST_KINDS: [&str; 8] = [
     "HELD",
     "IDLE",
-    "ORPHAN",
     "SLOW",
     "RATE_LIMIT",
     "INFO",
@@ -3185,6 +3185,7 @@ mod tests {
             "STALLED",
             "QUOTA",
             "ACCOUNT",
+            "ORPHAN",
         ] {
             assert!(!m("host:h", kind).silent(), "{kind} is a call to act");
         }

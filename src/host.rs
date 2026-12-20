@@ -1816,7 +1816,7 @@ impl Host {
                 let pids: Vec<String> = hog.pids.iter().map(u32::to_string).collect();
                 self.tell_ref(
                     owner.to_string(),
-                    "INFO",
+                    "ORPHAN",
                     &format!("pgid:{}", hog.pgid),
                     format!(
                         "your worktree has an orphaned process group at {}% CPU for over {} \
