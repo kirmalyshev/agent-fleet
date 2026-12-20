@@ -266,6 +266,9 @@ fn fleet_hooks(config_root: &Path) -> Value {
         "hooks": hooks,
         "statusLine": { "type": "command", "command": guard("agent-fleet hook statusline"), "refreshInterval": 60 },
         "skipDangerousModePermissionPrompt": true,
+        // Each of these is a one-time notice or dialog that parks an unattended claude as blocked.
+        "skipAutoPermissionPrompt": true,
+        "skipWorkflowUsageWarning": true,
         // `--setting-sources` leaves the user CLAUDE.md loaded, and its imports then raise an
         // "Allow external imports?" dialog nobody answers. Its home (`~/.claude/` or
         // `$CLAUDE_CONFIG_DIR/`) sits beside the `.claude.json` the profile reads.
@@ -275,6 +278,34 @@ fn fleet_hooks(config_root: &Path) -> Value {
         ],
         "env": { "BASH_DEFAULT_TIMEOUT_MS": "600000" },
     })
+}
+
+/// What a lean claude may do stays what the operator's own settings say (#1162): their
+/// `permissions` (allow, deny, ask, defaultMode) and `autoMode` rules, read at each spawn from
+/// `<config_root>/.claude/settings.json` (home) or `<config_root>/settings.json`
+/// (`CLAUDE_CONFIG_DIR`). No file carries nothing; one that does not parse fails the spawn,
+/// as the deny list is a safety net.
+fn user_policy(config_root: &Path) -> Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    for file in [
+        config_root.join(".claude/settings.json"),
+        config_root.join("settings.json"),
+    ] {
+        let text = match std::fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+        };
+        let v: Value =
+            serde_json::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
+        for k in ["permissions", "autoMode"] {
+            if !v[k].is_null() {
+                out.insert(k.into(), v[k].clone());
+            }
+        }
+        break;
+    }
+    Ok(out)
 }
 
 /// What the brief says when `browser_launch` turned the browser tools off.
@@ -483,11 +514,11 @@ fn browser_off_args(
             .with_context(|| format!("write {}", file.display()))?;
             // User settings are not read, so the fleet's own hooks ride in a flag file.
             let hooks = scratch.join("fleet-settings.json");
-            std::fs::write(
-                &hooks,
-                fleet_hooks(config.parent().unwrap_or(Path::new("/"))).to_string(),
-            )
-            .with_context(|| format!("write {}", hooks.display()))?;
+            let root = config.parent().unwrap_or(Path::new("/"));
+            let mut settings = fleet_hooks(root);
+            settings.as_object_mut().unwrap().extend(user_policy(root)?);
+            std::fs::write(&hooks, settings.to_string())
+                .with_context(|| format!("write {}", hooks.display()))?;
             let mut args: Vec<String> = ["--setting-sources", "project,local", "--settings"]
                 .map(String::from)
                 .into();
@@ -909,6 +940,8 @@ mod tests {
                 .contains("hook statusline")
         );
         assert_eq!(fleet["skipDangerousModePermissionPrompt"], true);
+        assert_eq!(fleet["skipAutoPermissionPrompt"], true);
+        assert_eq!(fleet["skipWorkflowUsageWarning"], true);
         let excl = fleet["claudeMdExcludes"].to_string();
         assert!(
             excl.contains(
@@ -920,6 +953,50 @@ mod tests {
             )
         );
         assert_eq!(fleet["env"]["BASH_DEFAULT_TIMEOUT_MS"], "600000");
+    }
+
+    #[test]
+    fn the_operators_permissions_and_auto_mode_rules_reach_the_lean_start() {
+        let home = browser_home();
+        let scratch = home.path().join("s");
+        let read = || -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(scratch.join("fleet-settings.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        // No settings file: nothing carried.
+        browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
+        assert!(read()["permissions"].is_null());
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        let user = home.path().join(".claude/settings.json");
+        std::fs::write(
+            &user,
+            json!({
+                "permissions": { "deny": ["Bash(rm -rf /)"], "defaultMode": "auto" },
+                "autoMode": { "allow": ["routine"] },
+                "theme": "dark",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
+        let got = read();
+        assert_eq!(got["permissions"]["deny"][0], "Bash(rm -rf /)");
+        assert_eq!(got["permissions"]["defaultMode"], "auto");
+        assert_eq!(got["autoMode"]["allow"][0], "routine");
+        assert!(got["theme"].is_null(), "only the two policy keys");
+        // Read at each spawn: an edit reaches the next one.
+        std::fs::write(
+            &user,
+            json!({ "permissions": { "deny": ["X"] } }).to_string(),
+        )
+        .unwrap();
+        browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
+        assert_eq!(read()["permissions"]["deny"][0], "X");
+        // A broken file fails the spawn instead of dropping the deny list.
+        std::fs::write(&user, "{ nope").unwrap();
+        assert!(browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).is_err());
     }
 
     #[test]
