@@ -266,6 +266,9 @@ fn fleet_hooks(config_root: &Path) -> Value {
         "hooks": hooks,
         "statusLine": { "type": "command", "command": guard("agent-fleet hook statusline"), "refreshInterval": 60 },
         "skipDangerousModePermissionPrompt": true,
+        // Each of these is a one-time notice or dialog that parks an unattended claude as blocked.
+        "skipAutoPermissionPrompt": true,
+        "skipWorkflowUsageWarning": true,
         // `--setting-sources` leaves the user CLAUDE.md loaded, and its imports then raise an
         // "Allow external imports?" dialog nobody answers. Its home (`~/.claude/` or
         // `$CLAUDE_CONFIG_DIR/`) sits beside the `.claude.json` the profile reads.
@@ -909,6 +912,8 @@ mod tests {
                 .contains("hook statusline")
         );
         assert_eq!(fleet["skipDangerousModePermissionPrompt"], true);
+        assert_eq!(fleet["skipAutoPermissionPrompt"], true);
+        assert_eq!(fleet["skipWorkflowUsageWarning"], true);
         let excl = fleet["claudeMdExcludes"].to_string();
         assert!(
             excl.contains(
