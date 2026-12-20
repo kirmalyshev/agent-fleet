@@ -241,7 +241,7 @@ const BROWSER_MCP: &[&str] = &[
 /// The settings every claude agent needs from the fleet (#1162), as user settings are not read:
 /// its hooks (a repo's own entries may repeat them), the status line that feeds quota and
 /// rotation, no bypass-mode confirmation, and the long Bash timeout.
-fn fleet_hooks() -> Value {
+fn fleet_hooks(config_root: &Path) -> Value {
     let cmd = |c: &str| json!([{ "hooks": [{ "type": "command", "command": c }] }]);
     let guard = |c: &str| format!("command -v agent-fleet >/dev/null 2>&1 || exit 0; {c}");
     let mut hooks = serde_json::Map::new();
@@ -266,6 +266,13 @@ fn fleet_hooks() -> Value {
         "hooks": hooks,
         "statusLine": { "type": "command", "command": guard("agent-fleet hook statusline"), "refreshInterval": 60 },
         "skipDangerousModePermissionPrompt": true,
+        // `--setting-sources` leaves the user CLAUDE.md loaded, and its imports then raise an
+        // "Allow external imports?" dialog nobody answers. Its home (`~/.claude/` or
+        // `$CLAUDE_CONFIG_DIR/`) sits beside the `.claude.json` the profile reads.
+        "claudeMdExcludes": [
+            config_root.join(".claude/CLAUDE.md"),
+            config_root.join("CLAUDE.md"),
+        ],
         "env": { "BASH_DEFAULT_TIMEOUT_MS": "600000" },
     })
 }
@@ -476,8 +483,11 @@ fn browser_off_args(
             .with_context(|| format!("write {}", file.display()))?;
             // User settings are not read, so the fleet's own hooks ride in a flag file.
             let hooks = scratch.join("fleet-settings.json");
-            std::fs::write(&hooks, fleet_hooks().to_string())
-                .with_context(|| format!("write {}", hooks.display()))?;
+            std::fs::write(
+                &hooks,
+                fleet_hooks(config.parent().unwrap_or(Path::new("/"))).to_string(),
+            )
+            .with_context(|| format!("write {}", hooks.display()))?;
             let mut args: Vec<String> = ["--setting-sources", "project,local", "--settings"]
                 .map(String::from)
                 .into();
@@ -899,6 +909,16 @@ mod tests {
                 .contains("hook statusline")
         );
         assert_eq!(fleet["skipDangerousModePermissionPrompt"], true);
+        let excl = fleet["claudeMdExcludes"].to_string();
+        assert!(
+            excl.contains(
+                &home
+                    .path()
+                    .join(".claude/CLAUDE.md")
+                    .to_string_lossy()
+                    .to_string()
+            )
+        );
         assert_eq!(fleet["env"]["BASH_DEFAULT_TIMEOUT_MS"], "600000");
     }
 
