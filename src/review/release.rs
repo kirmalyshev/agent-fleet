@@ -11,6 +11,7 @@ use chrono::Utc;
 use super::{Repo, agent_place, find_spawn, lead_of, pr_of};
 use crate::event::AgentState;
 use crate::fleet_config::Release;
+use crate::handoff::Why;
 use crate::pr_lifecycle::{PrLifecycle, ReviewState, same_sha};
 use crate::presence::Life;
 use crate::state::State;
@@ -179,6 +180,193 @@ pub(crate) async fn run(
             to: d.lead,
             kind: "BLOCKED".into(),
             reference: format!("{}#{}", d.repo, d.pr),
+            text,
+            closes: Vec::new(),
+            group: None,
+        });
+        host.publish(host.presence(m)).await;
+    }
+}
+
+/// One fix agent owed: the released implementer is down and its PR's review posted findings.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Fix {
+    /// The released implementer's spawn id, and its record's agent.
+    pub spawn: String,
+    pub agent: String,
+    /// The profile of the fix agent: the author's, else its `fallback` while the author's kind
+    /// is out of quota.
+    pub to: String,
+    pub note: String,
+    pub repo: String,
+    pub pr: u64,
+    pub lead: String,
+}
+
+/// The fix agents this host owes (#566): a PR whose review is `Reviewed` with findings at the
+/// sha of its implementer's newest READY, in a repository set to `release = "ready"`, whose
+/// implementer (on this host, a profile with `review`) is down and has no replacement open or
+/// done. The handoff table is the "never two for one review": a `Requested` or `Replaced` spawn
+/// refuses a second request, and the fix agent's own READY at a new sha starts a new review.
+#[cfg(test)]
+pub(crate) fn fix_due(
+    s: &State,
+    host: &str,
+    session: &str,
+    repos: &BTreeMap<String, Repo>,
+) -> Vec<Fix> {
+    fixes(s, host, session, repos)
+        .into_iter()
+        .filter_map(|(f, failed)| failed.is_none().then_some(f))
+        .collect()
+}
+
+/// Every fix agent in play, with why its handoff failed when it did. The table lets a request
+/// follow `Failed`, so a failed fix agent would be respawned on every pass: it is not due
+/// again, and the lead decides (a new READY starts a new review).
+fn fixes(
+    s: &State,
+    host: &str,
+    session: &str,
+    repos: &BTreeMap<String, Repo>,
+) -> Vec<(Fix, Option<String>)> {
+    let now = Utc::now();
+    let mut out = Vec::new();
+    for (key, lifecycle) in &s.prs {
+        let PrLifecycle::Open(open) = lifecycle else {
+            continue;
+        };
+        let ReviewState::Reviewed {
+            sha, findings, by, ..
+        } = &open.review
+        else {
+            continue;
+        };
+        let (Some(imp), Some(ready)) = (
+            open.implementer.as_ref(),
+            open.ready.as_ref().filter(|r| same_sha(&r.sha, sha)),
+        ) else {
+            continue;
+        };
+        let Some((slug, pr)) = pr_of(key, "") else {
+            continue;
+        };
+        if *findings == 0
+            || agent_place(imp) != Some((host, session))
+            || !matches!(s.life(imp, now), Life::Down { .. } | Life::Gone { .. })
+        {
+            continue;
+        }
+        let Some((spawn, sp)) = crate::spawn::find_spawn_entry(s, imp) else {
+            continue;
+        };
+        let Some(repo) = repos.get(&sp.request.repo) else {
+            continue;
+        };
+        let Some(prof) = repo.cfg.profiles.get(&sp.request.profile) else {
+            continue;
+        };
+        if repo.cfg.review.release != Release::Ready
+            || prof.review.is_empty()
+            || sp.request.in_place
+        {
+            continue;
+        }
+        let failed = match &sp.handoff {
+            crate::handoff::Handoff::Failed { why, .. } => Some(why.clone()),
+            h if !crate::handoff::may_request(h, Why::Release) => continue,
+            _ => None,
+        };
+        let blocked = |p: &crate::fleet_config::Profile| {
+            crate::spawn::quota_block_reason(s, host, &crate::spawn::quota_kind(p), now).is_some()
+        };
+        let to = if blocked(prof) {
+            match prof
+                .fallback
+                .as_ref()
+                .filter(|f| repo.cfg.profiles.get(*f).is_some_and(|p| !blocked(p)))
+            {
+                Some(f) => f.clone(),
+                None => continue,
+            }
+        } else {
+            sp.request.profile.clone()
+        };
+        let n = if *findings == 1 {
+            "1 finding".to_string()
+        } else {
+            format!("{findings} findings")
+        };
+        out.push((Fix {
+            spawn: spawn.clone(),
+            agent: imp.clone(),
+            to,
+            note: format!(
+                "{slug}#{pr} was reviewed at {sha} by {}: {n}. Read the review comment on the PR, fix them, push, and report READY with the new sha. {} was released at READY and this is its worktree.",
+                crate::host::short(by),
+                crate::host::short(imp)
+            ),
+            repo: slug,
+            pr,
+            lead: lead_of(s, imp, ready.lead.clone()),
+        }, failed));
+    }
+    out
+}
+
+/// The host's side: one handoff per `fix_due`, into the released tree. A refusal is told to the
+/// lead once per reason and asked again on the next pass.
+pub(crate) async fn run_fixes(
+    host: &crate::host::Host,
+    state: &State,
+    repos: &BTreeMap<String, Repo>,
+    warned: &mut std::collections::HashSet<String>,
+) {
+    for (f, failed) in fixes(state, &host.cfg.host, &host.cfg.session, repos) {
+        let Some(sp) = state.spawns.get(&f.spawn) else {
+            continue;
+        };
+        let err = match failed {
+            Some(why) => {
+                format!("its last try failed ({why}); not retried, send a new READY or hand it off")
+            }
+            None => {
+                match crate::spawn::hand_off(
+                    host,
+                    state,
+                    &f.spawn,
+                    sp,
+                    &f.to,
+                    &f.note,
+                    Why::Release,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        eprintln!(
+                            "agent-fleet host: review: {}#{}: fix agent ({}) spawned into {}'s tree",
+                            f.repo,
+                            f.pr,
+                            f.to,
+                            crate::host::short(&f.agent)
+                        );
+                        continue;
+                    }
+                    Err(e) => format!("{e:#}"),
+                }
+            }
+        };
+        let text = format!(
+            "{}#{}: the fix agent for its review findings was not started: {err}",
+            f.repo, f.pr
+        );
+        if !super::warn_once(warned, text.clone()) {
+            continue;
+        }
+        let m = crate::event::Known::MsgSent(crate::event::MsgSent {
+            to: f.lead,
+            kind: "BLOCKED".into(),
+            reference: format!("{}#{}", f.repo, f.pr),
             text,
             closes: Vec::new(),
             group: None,
