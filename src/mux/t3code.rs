@@ -671,6 +671,7 @@ impl T3Code {
             })),
             Err(e) => {
                 for args in [
+                    // lint-allow(proof): takes back the tree this very call made a moment ago, as tmux's `unmake` does
                     &["worktree", "remove", "--force", tree.as_str()][..],
                     &["branch", "-D", branch][..],
                 ] {
@@ -901,6 +902,7 @@ impl T3Code {
                     }
                 }
                 let main = crate::mux::main_checkout(&tree).await.map_err(acted)?;
+                // lint-allow(proof): only a tree in the ledger (made by this host's `worktree.create`) gets here; the retire's own proofs ran before it asked, as with tmux's `worktree.remove`
                 let mut args = vec!["worktree", "remove"];
                 if p["force"] == json!(true) {
                     args.push("--force");
