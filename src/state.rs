@@ -2296,6 +2296,8 @@ impl State {
                                 || quiet_kind(&m.msg.kind)
                                     && (from_host && (m.msg.expired(ts) || self.moot(&m.msg))
                                         || from_coordinator && m.msg.expired(ts))
+                                // a host's status line drops unrung when it expires (#1162)
+                                || m.msg.silent() && m.msg.expired(ts) && (from_host || from_coordinator)
                         });
                     if drop_unrung {
                         self.move_mail(re, MailEvent::Drop { at: ts });

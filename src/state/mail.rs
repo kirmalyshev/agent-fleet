@@ -147,6 +147,33 @@ impl Msg {
     }
 }
 
+impl Msg {
+    /// A host's observation about an agent (`HELD`, `IDLE`, `SLOW`, ...): what the
+    /// board already shows, nothing its recipient must act on this minute. It never rings and is
+    /// never digested: it waits unread for the recipient's next `agent-fleet read`, at its next
+    /// turn, and past `MSG_EXPIRE` it drops unrung like any quiet tell. Ringing each one woke a
+    /// lead with its whole context for a status line, about 35 times a day per lead (#1162). A host's `STILL-WAITING`, `SPAWN-FAILED`, `DEADLETTER`,
+    /// `DECISION`, `HUNG`, `STALLED`, `QUOTA`, `ACCOUNT`, `ORPHAN` and the root's `WAKE`/`TICK` are calls to act and still ring.
+    pub fn silent(&self) -> bool {
+        self.from.starts_with("host:") && SILENT_HOST_KINDS.contains(&self.kind.as_str())
+    }
+}
+
+/// The host-written kinds `Msg::silent` keeps off the doorbell.
+/// Not `HUNG`/`STALLED` (the stall ladder escalates to the root only from their delivery),
+/// `QUOTA` (sent once: the lead must re-route), `ACCOUNT` (the only notice of an expired login) or
+/// `ORPHAN` (a process to kill, possibly holding the simulator lock; the hog tell is one too).
+pub const SILENT_HOST_KINDS: [&str; 8] = [
+    "HELD",
+    "IDLE",
+    "SLOW",
+    "RATE_LIMIT",
+    "INFO",
+    "FYI",
+    "UNMANAGED",
+    "UNREAD",
+];
+
 /// The kind of the tell that hands an expired or orphaned tell to the coordinator.
 pub const DEADLETTER: &str = "DEADLETTER";
 
@@ -432,7 +459,9 @@ impl State {
     /// in flight to a live reader: delivered, or digested, as before.
     pub fn quiet_drops(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
         self.queued()
-            .filter(|(_, m)| m.msg.kind != DEADLETTER && quiet_kind(&m.msg.kind))
+            .filter(|(_, m)| {
+                m.msg.kind != DEADLETTER && (quiet_kind(&m.msg.kind) || m.msg.silent())
+            })
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
                 let to = self.recipient(&m.to)?;
@@ -464,7 +493,10 @@ impl State {
             .filter(|(_, m)| m.msg.kind != DEADLETTER)
             // #456: a quiet tell dead anyway — moot, or expired — is the drop of
             // `quiet_drops`, never a relay.
-            .filter(|(_, m)| !self.moot(&m.msg) && !(quiet_kind(&m.msg.kind) && m.msg.expired(now)))
+            .filter(|(_, m)| {
+                !self.moot(&m.msg)
+                    && !((quiet_kind(&m.msg.kind) || m.msg.silent()) && m.msg.expired(now))
+            })
             // A digest standing for nothing stays unrung and never dead-letters either (#456).
             .filter(|(id, _)| !self.digest_spent(id))
             .filter_map(|(id, mail)| {
@@ -701,7 +733,7 @@ impl State {
     /// Only BLOCKED, ASK, the merge brake (STOP, HOLD) and a human's tell bypass the root's
     /// five-minute digest. The digest never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
-        m.kind != TELL_DIGEST && !Self::digest_bypass(&m.from, &m.kind)
+        m.kind != TELL_DIGEST && !m.silent() && !Self::digest_bypass(&m.from, &m.kind)
     }
 
     /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
@@ -3127,6 +3159,111 @@ mod tests {
             "- agent:h/s/worker INFO owner/repo#1: first (event a-first)"
         );
         assert!(lines[5].ends_with("fifth (event z-last)"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_hosts_status_line_is_silent_but_its_calls_to_act_and_agents_tells_are_not() {
+        let m = |from: &str, kind: &str| Msg {
+            from: from.into(),
+            to: "agent:h/s/lead".into(),
+            kind: kind.into(),
+            reference: "o/r#1".into(),
+            text: "t".into(),
+            since: Utc::now(),
+        };
+        for kind in SILENT_HOST_KINDS {
+            assert!(m("host:h", kind).silent(), "{kind} from a host");
+        }
+        for kind in [
+            "STILL-WAITING",
+            "SPAWN-FAILED",
+            "DEADLETTER",
+            "DECISION",
+            "WAKE",
+            "TICK",
+            "HUNG",
+            "STALLED",
+            "QUOTA",
+            "ACCOUNT",
+            "ORPHAN",
+        ] {
+            assert!(!m("host:h", kind).silent(), "{kind} is a call to act");
+        }
+        // The same words from an agent are its own: a lead's FIX, a worker's INFO, an IDLE.
+        for kind in ["HELD", "IDLE", "INFO", "FIX", "READY"] {
+            assert!(
+                !m("agent:h/s/worker", kind).silent(),
+                "{kind} from an agent"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hosts_status_line_to_the_root_is_not_digested() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        let (id, held) = relay(
+            "held",
+            "host:h",
+            "HELD",
+            "waits",
+            now - chrono::Duration::seconds(100),
+        );
+        s.mail.insert(id, crate::tell::Mail::sent(held));
+        let (id, info) = relay(
+            "info",
+            "agent:h/s/worker",
+            "INFO",
+            "x",
+            now - chrono::Duration::seconds(90),
+        );
+        s.mail.insert(id, crate::tell::Mail::sent(info));
+        let (id, info2) = relay(
+            "info2",
+            "agent:h/s/worker",
+            "INFO",
+            "y",
+            now - chrono::Duration::seconds(80),
+        );
+        s.mail.insert(id, crate::tell::Mail::sent(info2));
+        let plan = s.tell_digest(
+            "h",
+            now + chrono::Duration::seconds(60),
+            chrono::Duration::seconds(120),
+        );
+        let (ids, _) = plan.digest.expect("the worker's INFO is digested");
+        assert_eq!(
+            ids,
+            vec!["info", "info2"],
+            "the host's HELD waits for the root's read"
+        );
+    }
+
+    #[test]
+    fn an_expired_silent_tell_drops_unrung_instead_of_dead_lettering() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/lead".into(),
+            serde_json::from_value(serde_json::json!({"host": "h", "state": "idle", "since": now}))
+                .unwrap(),
+        );
+        s.mail.insert(
+            "held".into(),
+            crate::tell::Mail::sent(Msg {
+                from: "host:h".into(),
+                to: "agent:h/s/lead".into(),
+                kind: "HELD".into(),
+                reference: "o/r#1".into(),
+                text: "waits".into(),
+                since: now - MSG_EXPIRE - chrono::Duration::minutes(1),
+            }),
+        );
+        assert!(s.dead_letters("h", now).is_empty(), "never a dead letter");
+        assert_eq!(
+            s.quiet_drops("h", now),
+            vec![("held".to_string(), "agent:h/s/lead".to_string())]
+        );
     }
 
     #[test]
