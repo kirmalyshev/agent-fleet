@@ -124,7 +124,7 @@ pub fn render(
     disk: &BTreeMap<String, u64>,
     disk_total: u64,
 ) -> String {
-    let mb = |kb: u64| kb / 1024;
+    let gb = |kb: u64| kb as f64 / (1024.0 * 1024.0);
     let total = |k: &BTreeMap<Kind, (u32, u64)>| k.values().map(|v| v.1).sum::<u64>();
     let mut owners: Vec<_> = b.iter().collect();
     owners.sort_by_key(|(_, k)| std::cmp::Reverse(total(k)));
@@ -132,13 +132,13 @@ pub fn render(
     for (owner, kinds) in owners {
         let n: u32 = kinds.values().map(|v| v.0).sum();
         let who = owner.as_deref().unwrap_or("unowned");
-        let _ = write!(s, "{who:<44} {:>7} MB {n:>4} procs", mb(total(kinds)));
+        let _ = write!(s, "{who:<44} {:>6.1} GB {n:>4} procs", gb(total(kinds)));
         match owner.as_ref().and_then(|o| disk.get(o)) {
             Some(&d) if disk_total > 0 => {
                 let _ = write!(
                     s,
                     "  disk {:.1} GB ({:.1}%)",
-                    d as f64 / 1e9,
+                    d as f64 / (1u64 << 30) as f64,
                     d as f64 * 100.0 / disk_total as f64
                 );
             }
@@ -149,7 +149,7 @@ pub fn render(
         rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
         // Unowned is every process on the machine: only its top rows say anything.
         for (k, (c, kb)) in rows.into_iter().take(if owner.is_none() { 8 } else { 40 }) {
-            let _ = writeln!(s, "  {:<42} {:>7} MB {c:>4} procs", k.label(), mb(*kb));
+            let _ = writeln!(s, "  {:<42} {:>6.1} GB {c:>4} procs", k.label(), gb(*kb));
         }
     }
     s
@@ -250,8 +250,8 @@ mod tests {
         );
         assert_eq!(b[&None][&Kind::Other], (1, 512));
         assert!(render(&b, &BTreeMap::new(), 0).contains("unowned"));
-        let disk = [("a".to_string(), 2_000_000_000)].into();
-        let r = render(&b, &disk, 100_000_000_000);
+        let disk = [("a".to_string(), 2 << 30)].into();
+        let r = render(&b, &disk, 100 << 30);
         assert!(r.contains("disk 2.0 GB (2.0%)"), "{r}");
         assert_eq!(r.matches("disk ").count(), 1, "{r}");
     }
