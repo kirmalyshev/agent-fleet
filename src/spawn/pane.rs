@@ -405,6 +405,16 @@ pub(super) async fn brief_send(
     // claude gets no key until its own input box shows (#487): not a known dialog's absence,
     // which a new wording defeats, but the ready prompt's presence. Checked before every key.
     let claude = kind == "claude";
+    // No screen, no dialog, no key: the agent rests at idle or done, and the brief goes once.
+    if !sock.has_shell() {
+        wait(&["idle", "done"], 120_000)
+            .await
+            .context("the agent never went idle or done")?;
+        return Ok(match prompt(30_000).await {
+            Ok(_) => Brief::Taken { n: 1 },
+            Err(_) => Brief::NeverTook,
+        });
+    }
     let mut state = Brief::Waiting;
     loop {
         match state {
@@ -553,7 +563,8 @@ mod tests {
             ])
         );
         // A tmux pane has no HERDR_* env either.
-        let tmux = crate::mux::for_host(crate::setup::MuxKind::Tmux, None, "inst", "s").unwrap();
+        let tmux =
+            crate::mux::for_host(crate::setup::MuxKind::Tmux, None, "inst", "s", None).unwrap();
         assert_eq!(
             pane_identity(&tmux, "agent:h/s/w-1"),
             pane_identity(&orca, "agent:h/s/w-1")

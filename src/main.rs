@@ -387,7 +387,23 @@ async fn main() -> Result<()> {
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                mux: mux::for_host(kind, herdr_socket.clone(), &ctx.cli.instance, session)?,
+                mux: mux::for_host(
+                    kind,
+                    herdr_socket.clone(),
+                    &ctx.cli.instance,
+                    session,
+                    match (&config_dir, kind) {
+                        (Some(d), setup::MuxKind::T3Code) => {
+                            setup::t3code_config(d)?.map(|c| mux::T3Settings {
+                                url: c.url,
+                                token_file: c.token_file,
+                                project: c.project,
+                                data_dir: ctx.paths.dir.clone(),
+                            })
+                        }
+                        _ => None,
+                    },
+                )?,
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos

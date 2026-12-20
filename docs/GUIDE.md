@@ -725,6 +725,32 @@ pid, so the host knows one only for terminals it made since it started: after a 
 the watch cannot attribute an older Orca pane's processes. The issue,
 [#626](https://github.com/kirmalyshev/agent-fleet/issues/626), has the full mapping and its gaps.
 
+### Run on T3 Code
+
+[T3 Code](https://github.com/pingdotgg/t3code) runs the agents itself, not in a terminal. To use it
+as a machine's multiplexer, run a T3 Code server on that machine (`t3 serve`), add the repository as a
+project (`t3 project add <checkout>`), mint a token (`t3 auth session issue --subject mcp-client
+--token-only > <file>`), and set in the machine's `fleet.toml`:
+
+```toml
+mux = "t3code"
+
+[t3code]
+url = "http://127.0.0.1:3773"
+token_file = "/path/to/token"
+project = "<the project's id>"
+```
+
+Each spawn makes a git worktree under the host's data dir and a thread in it, titled `fleet:<name>`.
+The host records every thread it launches in `t3code-ledger.json` there and reads, prompts, stops
+and archives only those: your own threads are never touched. Closing an agent interrupts it and
+archives its thread; the thread's history stays in T3 Code. The model comes from the profile's
+`--model`, else the first T3 Code lists; only `claude` and `codex` start. The agent has no shell: the
+profile's `env`, `unset` and per-launch `args` do not apply (set them on the T3 Code provider
+instance), and its fleet identity is in its brief. One project is one repository, so a spawn in
+another repository is refused by T3 Code. The token's access is `approval-required`, so an agent
+asks before it acts. `pane.read` is the transcript, and there is no pid, key or screen.
+
 ### Run on tmux
 
 To run a machine's agents in tmux, set `mux = "tmux"` at the top of the machine's `fleet.toml`

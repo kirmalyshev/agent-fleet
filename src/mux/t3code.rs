@@ -1,0 +1,1289 @@
+//! T3 Code behind the multiplexer port (`mux.rs`): herdr's vocabulary answered through T3 Code's
+//! MCP endpoint (`<url>/mcp`, the tools `t3 thread` itself uses), in herdr's reply shape. The
+//! research is `docs/mux-t3code.md`; this is its first version.
+//!
+//! T3 Code runs the agents itself, in no terminal: a pane here is a T3 thread, its screen the
+//! thread's transcript, its state the thread's run status. There is no shell, no pid and no key
+//! press, so `pane.process_info` and every key but an interrupt fail as `unknown_method`
+//! (`Mux::has_shell` is false: the spawn skips the shell setup lines it would type).
+//!
+//! **The ledger is the only proof of ours.** T3 Code stores no label on a thread, and the person's
+//! own threads sit in the same list. The host records every thread its own launch made in a file
+//! (`Ledger`), before the launch and again with the thread's id; it reads, sends to, interrupts and
+//! archives only threads in it (#902). The title prefix `fleet:<name>` is for the person's eyes.
+//! A pane's id is the ledger key, which is also the launch's `clientRequestId`.
+//!
+//! No events: presence is the shared poller's diffs (`mux::feed`) over `t3_thread_list`.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::mux::NotTaken;
+use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
+
+/// The title a fleet thread carries before its fleet name.
+const TITLE_PREFIX: &str = "fleet:";
+/// The MCP protocol version the server answered `initialize` with when this was written.
+const MCP_VERSION: &str = "2025-06-18";
+/// How many of a thread's newest items `pane.read` renders.
+const READ_ITEMS: u64 = 40;
+
+/// Where a ledger entry stands. One value, one table (`can_become`); the thread's id sits on the
+/// states that have one. `Reserved` is a pane the host asked for (`workspace.create`) that has no
+/// thread yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum Life {
+    Reserved,
+    Open {
+        thread: String,
+    },
+    /// The stop was asked; the archive may still be due.
+    Closing {
+        thread: String,
+    },
+    Closed,
+}
+
+impl Life {
+    /// The moves a writer may make; any other is refused, and an older attempt's late write
+    /// (a `Closed` entry made `Open` again) is one of them.
+    fn can_become(&self, to: &Life) -> bool {
+        match (self, to) {
+            (Life::Reserved, Life::Open { .. } | Life::Closed) => true,
+            (Life::Open { thread: a }, Life::Closing { thread: b }) => a == b,
+            (Life::Open { .. } | Life::Closing { .. }, Life::Closed) => true,
+            _ => false,
+        }
+    }
+
+    fn thread(&self) -> Option<&str> {
+        match self {
+            Life::Open { thread } | Life::Closing { thread } => Some(thread),
+            _ => None,
+        }
+    }
+}
+
+/// One pane the fleet made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    /// The pane id, and the launch's `clientRequestId`.
+    key: String,
+    #[serde(default)]
+    name: Option<String>,
+    /// The agent program, as `agent.start` named it.
+    #[serde(default)]
+    kind: Option<String>,
+    /// The directory the thread works in.
+    #[serde(default)]
+    cwd: String,
+    /// The worktree the fleet made for it with `worktree.create`, the only kind `worktree.remove`
+    /// may remove.
+    #[serde(default)]
+    tree: Option<String>,
+    life: Life,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct LedgerFile {
+    #[serde(default)]
+    entries: Vec<Entry>,
+}
+
+/// The file of everything the fleet launched through T3 Code, for one instance.
+pub(crate) struct Ledger {
+    path: PathBuf,
+    entries: Mutex<Vec<Entry>>,
+}
+
+impl Ledger {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let entries = match std::fs::read_to_string(path) {
+            Ok(s) => {
+                serde_json::from_str::<LedgerFile>(&s)
+                    .with_context(|| format!("{}: not a t3code ledger", path.display()))?
+                    .entries
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            entries: Mutex::new(entries),
+        })
+    }
+
+    fn save(&self, entries: &[Entry]) -> Result<()> {
+        if let Some(d) = self.path.parent() {
+            std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+        }
+        let tmp = self.path.with_extension("tmp");
+        let body = serde_json::to_vec_pretty(&LedgerFile {
+            entries: entries.to_vec(),
+        })?;
+        std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path).with_context(|| format!("write {}", self.path.display()))
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<Entry> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    fn add(&self, e: Entry) -> Result<()> {
+        let mut all = self.entries.lock().unwrap();
+        all.push(e);
+        self.save(&all)
+    }
+
+    /// The entry `target` names: its key, its thread's id, or the fleet name of a live one.
+    fn find(&self, target: &str) -> Option<Entry> {
+        let all = self.entries.lock().unwrap();
+        all.iter()
+            .find(|e| e.key == target || e.life.thread() == Some(target))
+            .or_else(|| {
+                all.iter().find(|e| {
+                    e.name.as_deref() == Some(target) && matches!(e.life, Life::Open { .. })
+                })
+            })
+            .cloned()
+    }
+
+    /// Changes the fields of `key`'s entry other than its life.
+    fn edit(&self, key: &str, f: impl FnOnce(&mut Entry)) -> Result<()> {
+        let mut all = self.entries.lock().unwrap();
+        let e = all.iter_mut().find(|e| e.key == key).context("no entry")?;
+        f(e);
+        self.save(&all)
+    }
+
+    /// `key`'s entry moves to `to` if the table lists the move.
+    fn advance(&self, key: &str, to: Life) -> Result<()> {
+        let mut all = self.entries.lock().unwrap();
+        let e = all
+            .iter_mut()
+            .find(|e| e.key == key)
+            .with_context(|| format!("t3code ledger: no entry {key}"))?;
+        if !e.life.can_become(&to) {
+            bail!(
+                "t3code ledger: {key} may not go from {:?} to {to:?}",
+                e.life
+            );
+        }
+        e.life = to;
+        self.save(&all)
+    }
+}
+
+/// herdr's word for a thread's state. A finished run is `done` (herdr's "worked, not yet looked
+/// at"), so a prompt that ran between two polls is still seen to have taken.
+fn status_of(status: &str, waiting_for_input: bool) -> &'static str {
+    if waiting_for_input {
+        return "blocked";
+    }
+    match status {
+        "idle" => "idle",
+        "waiting" => "blocked",
+        "preparing" | "queued" | "starting" | "running" => "working",
+        "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back" => "done",
+        _ => "unknown",
+    }
+}
+
+/// The panes of the ledger's open entries, from `t3_thread_list`'s threads. A thread the list does
+/// not hold (archived, deleted) is no pane. Only ledger entries are ever read.
+pub(crate) fn panes_from(entries: &[Entry], threads: &[Value]) -> Panes {
+    let mut out = Panes::new();
+    for e in entries {
+        let (Life::Open { thread } | Life::Closing { thread }) = &e.life else {
+            continue;
+        };
+        let Some(t) = threads.iter().find(|t| t["threadId"] == json!(thread)) else {
+            continue;
+        };
+        out.insert(
+            e.key.clone(),
+            Pane {
+                name: e.name.clone(),
+                cwd: e.cwd.clone(),
+                kind: e.kind.clone(),
+                status: status_of(
+                    t["status"].as_str().unwrap_or_default(),
+                    t["waitingForInput"] == json!(true),
+                ),
+                server: 0,
+            },
+        );
+    }
+    out
+}
+
+/// A thread's items as the plain text `pane.read` answers: oldest first, one block each.
+pub(crate) fn render(items: &[Value]) -> String {
+    let mut items: Vec<&Value> = items.iter().collect();
+    items.sort_by_key(|i| i["position"].as_u64().unwrap_or(0));
+    let mut out = String::new();
+    for i in items {
+        let who = match (i["type"].as_str(), i["createdBy"].as_str()) {
+            (Some("user_message"), _) => "user",
+            (Some("assistant_message"), _) => "assistant",
+            (Some(t), _) => t,
+            _ => "item",
+        };
+        for (label, text) in [("", &i["text"]), ("output: ", &i["commandOutput"])] {
+            if let Some(t) = text.as_str().filter(|t| !t.is_empty()) {
+                out.push_str(&format!("[{who}] {label}{t}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// What `fleet.toml`'s `[t3code]` names, with where the ledger and the fleet's trees go.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The server's address, `http://127.0.0.1:<port>`.
+    pub url: String,
+    /// A file holding the MCP bearer token (never the token itself in fleet.toml).
+    pub token_file: PathBuf,
+    /// The T3 Code project the fleet's threads live in: one repository.
+    pub project: String,
+    /// The host's data dir: the ledger and the fleet's worktrees go under it.
+    pub data_dir: PathBuf,
+}
+
+/// T3 Code, through its MCP endpoint.
+pub struct T3Code {
+    settings: Settings,
+    /// The fleet instance an agent's `agent-fleet` must be told (`spawn::pane_identity`).
+    pub(crate) instance: String,
+    pub(crate) ledger: Ledger,
+    http: reqwest::Client,
+    /// The MCP session id, once initialized.
+    sid: tokio::sync::Mutex<Option<String>>,
+    feed: OnceLock<watch::Sender<Shot>>,
+}
+
+impl std::fmt::Debug for T3Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+/// A server answer that refused the call before acting: `NotTaken`, named herdr's way.
+fn refused(tool: &str, code: &str, msg: &str) -> anyhow::Error {
+    let code = match code {
+        "not_found" | "thread_not_found" => "pane_not_found",
+        c => c,
+    };
+    NotTaken(format!("t3code {tool}: {code}: {msg}")).into()
+}
+
+impl T3Code {
+    pub fn new(settings: Settings, instance: &str) -> Result<Self> {
+        let ledger = Ledger::load(&settings.data_dir.join("t3code-ledger.json"))?;
+        Ok(Self {
+            http: reqwest::Client::builder()
+                .timeout(CALL_TIMEOUT)
+                .build()
+                .context("http client")?,
+            instance: instance.to_string(),
+            ledger,
+            settings,
+            sid: tokio::sync::Mutex::new(None),
+            feed: OnceLock::new(),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        self.settings.url.clone()
+    }
+
+    /// One JSON-RPC post to `/mcp`; the answer's body and its `mcp-session-id`. A server that
+    /// cannot be reached is `NotTaken`: nothing was sent.
+    async fn post(&self, sid: Option<&str>, body: &Value) -> Result<(Value, Option<String>)> {
+        let token = std::fs::read_to_string(&self.settings.token_file).map_err(|e| {
+            NotTaken(format!(
+                "t3code: cannot read the token file {}: {e}",
+                self.settings.token_file.display()
+            ))
+        })?;
+        let mut req = self
+            .http
+            .post(format!("{}/mcp", self.settings.url.trim_end_matches('/')))
+            .bearer_auth(token.trim())
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", MCP_VERSION)
+            .json(body);
+        if let Some(s) = sid {
+            req = req.header("mcp-session-id", s);
+        }
+        let resp = req.send().await.map_err(|e| {
+            if e.is_connect() {
+                anyhow::Error::from(NotTaken(format!(
+                    "t3code: cannot reach {}: {e}",
+                    self.settings.url
+                )))
+            } else {
+                anyhow::anyhow!("t3code: {e}")
+            }
+        })?;
+        let status = resp.status();
+        let new_sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let text = resp.text().await.context("t3code: read the answer")?;
+        if !status.is_success() {
+            let e = anyhow::anyhow!(
+                "t3code: HTTP {status}: {}",
+                text.chars().take(200).collect::<String>()
+            );
+            return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
+                NotTaken(format!("{e:#}")).into()
+            } else {
+                e
+            });
+        }
+        // A server may answer as one SSE event; the last `data:` line is the reply.
+        let json = text
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("data:"))
+            .unwrap_or(&text);
+        let v = serde_json::from_str(json.trim()).context("t3code: the answer is no JSON")?;
+        Ok((v, new_sid))
+    }
+
+    /// The MCP session, started on first use.
+    async fn session(&self) -> Result<String> {
+        let mut g = self.sid.lock().await;
+        if let Some(s) = g.as_ref() {
+            return Ok(s.clone());
+        }
+        let (v, sid) = self
+            .post(
+                None,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": MCP_VERSION, "capabilities": {},
+                    "clientInfo": {"name": "agent-fleet", "version": env!("CARGO_PKG_VERSION")}}}),
+            )
+            .await?;
+        if v.get("error").is_some() {
+            return Err(NotTaken(format!("t3code initialize: {}", v["error"])).into());
+        }
+        let sid = sid.context("t3code: initialize gave no mcp-session-id")?;
+        let _ = self
+            .post(
+                Some(&sid),
+                &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            )
+            .await;
+        *g = Some(sid.clone());
+        Ok(sid)
+    }
+
+    /// One tool call; its `structuredContent`. A failure the server states (`isError`, or a
+    /// JSON-RPC error) is `NotTaken`: the tool refused. One more try with a fresh session when
+    /// the server no longer knows ours.
+    async fn tool(&self, name: &str, args: Value) -> Result<Value> {
+        let mut retried = false;
+        loop {
+            let sid = self.session().await?;
+            let sent = self
+                .post(
+                    Some(&sid),
+                    &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": name, "arguments": args}}),
+                )
+                .await;
+            let v = match sent {
+                Err(e) if !retried && format!("{e:#}").contains("HTTP 404") => {
+                    *self.sid.lock().await = None;
+                    retried = true;
+                    continue;
+                }
+                other => other?.0,
+            };
+            if let Some(err) = v.get("error") {
+                return Err(refused(
+                    name,
+                    "invalid_params",
+                    err["message"].as_str().unwrap_or("error"),
+                ));
+            }
+            let r = &v["result"];
+            if r["isError"] == json!(true) {
+                let text = r["content"][0]["text"].as_str().unwrap_or("{}");
+                let f: Value = serde_json::from_str(text).unwrap_or_default();
+                return Err(refused(
+                    name,
+                    f["code"].as_str().unwrap_or("failed"),
+                    f["message"].as_str().unwrap_or(text),
+                ));
+            }
+            return Ok(r["structuredContent"].clone());
+        }
+    }
+
+    /// Every thread the server lists, all projects, newest first.
+    async fn threads(&self) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = self
+                .tool(
+                    "t3_thread_list",
+                    json!({"allProjects": true, "includeSubagents": false, "limit": 100, "cursor": cursor}),
+                )
+                .await?;
+            out.extend(page["threads"].as_array().cloned().unwrap_or_default());
+            match page["nextCursor"].as_u64() {
+                Some(c) => cursor = c,
+                None => return Ok(out),
+            }
+        }
+    }
+
+    async fn poll(&self) -> Result<Panes> {
+        Ok(panes_from(&self.ledger.snapshot(), &self.threads().await?))
+    }
+
+    /// The open entry `target` names, with its thread.
+    fn open(&self, target: &str) -> Result<(Entry, String)> {
+        let Some(e) = self.ledger.find(target) else {
+            return Err(NotTaken(format!(
+                "pane_refused: {target} is no thread this host launched"
+            ))
+            .into());
+        };
+        match e.life.thread().map(str::to_string) {
+            Some(t) if matches!(e.life, Life::Open { .. }) => Ok((e, t)),
+            _ => Err(NotTaken(format!("pane_not_found: {target} is not an open thread")).into()),
+        }
+    }
+
+    async fn state_of(&self, key: &str) -> Result<&'static str> {
+        let (_, thread) = self.open(key)?;
+        let t = self
+            .threads()
+            .await?
+            .into_iter()
+            .find(|t| t["threadId"] == json!(thread))
+            .ok_or_else(|| NotTaken(format!("pane_not_found: thread {thread} is not listed")))?;
+        Ok(status_of(
+            t["status"].as_str().unwrap_or_default(),
+            t["waitingForInput"] == json!(true),
+        ))
+    }
+
+    async fn wait_state(&self, target: &str, until: &Value, ms: u64) -> Result<()> {
+        let until: Vec<&str> = until
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let last = match self.state_of(target).await {
+                Ok(s) if until.contains(&s) => return Ok(()),
+                Ok(s) => anyhow::anyhow!("{target} is {s}"),
+                Err(e) => e,
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(last.context(format!("timeout: not {until:?} after {ms} ms")));
+            }
+            tokio::time::sleep(WAIT_POLL).await;
+        }
+    }
+
+    async fn transcript(&self, thread: &str) -> Result<String> {
+        let r = self
+            .tool(
+                "t3_thread_read",
+                json!({"threadId": thread, "limit": READ_ITEMS}),
+            )
+            .await?;
+        Ok(render(r["items"].as_array().map_or(&[][..], Vec::as_slice)))
+    }
+
+    async fn send(&self, thread: &str, text: &str) -> Result<()> {
+        self.tool(
+            "t3_thread_send",
+            json!({"threadId": thread, "message": text, "mode": "auto"}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Stops and archives the thread of `key`, and ends the entry. Only a ledger entry is ever
+    /// stopped; one already closing is finished.
+    async fn close(&self, key: &str) -> Result<()> {
+        let Some(e) = self.ledger.find(key).filter(|e| e.key == key) else {
+            return Err(NotTaken(format!(
+                "pane_refused: {key} is no thread this host launched"
+            ))
+            .into());
+        };
+        let thread = match &e.life {
+            Life::Closed => {
+                return Err(NotTaken(format!("pane_not_found: {key} is closed")).into());
+            }
+            Life::Reserved => return self.ledger.advance(key, Life::Closed),
+            Life::Open { thread } => {
+                self.ledger.advance(
+                    key,
+                    Life::Closing {
+                        thread: thread.clone(),
+                    },
+                )?;
+                thread.clone()
+            }
+            Life::Closing { thread } => thread.clone(),
+        };
+        // Stored as closing: from here a failure is not `NotTaken`.
+        for (tool, args) in [
+            (
+                "t3_thread_interrupt",
+                json!({"threadId": thread, "stop": true}),
+            ),
+            (
+                "t3_thread_organize",
+                json!({"threadId": thread, "action": "archive"}),
+            ),
+        ] {
+            match self.tool(tool, args).await {
+                Ok(_) => {}
+                // Gone already is as good.
+                Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => break,
+                Err(e) => return Err(acted(e)),
+            }
+        }
+        self.ledger.advance(key, Life::Closed)
+    }
+
+    /// herdr's agent record of a pane.
+    fn info(key: &str, p: &Pane) -> Value {
+        json!({
+            "pane_id": key,
+            "name": p.name,
+            "agent": p.kind,
+            "agent_status": p.status,
+            "cwd": p.cwd,
+            "workspace_id": p.cwd,
+        })
+    }
+
+    async fn pane(&self, target: &str) -> Result<(String, Pane)> {
+        let (e, _) = self.open(target)?;
+        let panes = self.poll().await?;
+        match panes.get(&e.key) {
+            Some(p) => Ok((e.key, p.clone())),
+            None => Err(NotTaken(format!("pane_not_found: {target} is not listed")).into()),
+        }
+    }
+
+    fn reserve(&self, cwd: &str, tree: Option<&str>) -> Result<String> {
+        let key = format!("fleet-{}-{}", self.instance, ulid::Ulid::new());
+        self.ledger.add(Entry {
+            key: key.clone(),
+            name: None,
+            kind: None,
+            cwd: cwd.to_string(),
+            tree: tree.map(str::to_string),
+            life: Life::Reserved,
+        })?;
+        Ok(key)
+    }
+
+    /// The provider instance and model a fleet agent kind starts as: the model from the profile's
+    /// `--model`, else the first one the server lists for the provider.
+    async fn provider_for(&self, kind: &str, args: &[String]) -> Result<(&'static str, String)> {
+        let program = Path::new(kind)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let instance = match program.as_str() {
+            "claude" => "claudeAgent",
+            "codex" => "codex",
+            other => {
+                return Err(NotTaken(format!(
+                    "unsupported_program: t3code starts claude and codex, not {other}"
+                ))
+                .into());
+            }
+        };
+        if let Some(m) = args
+            .windows(2)
+            .find(|w| w[0] == "--model" || w[0] == "-m")
+            .map(|w| w[1].clone())
+        {
+            return Ok((instance, m));
+        }
+        let caps = self.tool("orchestrator_capabilities", json!({})).await?;
+        caps["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["providerInstanceId"] == json!(instance))
+            .and_then(|p| p["models"][0]["id"].as_str())
+            .map(|m| (instance, m.to_string()))
+            .ok_or_else(|| {
+                NotTaken(format!("no_model: t3code lists no model for {instance}")).into()
+            })
+    }
+
+    /// `worktree.create`: a plain `git worktree`, as tmux makes its trees, under the host's data
+    /// dir; the pane is reserved for it. A failure after git acted takes the tree back.
+    async fn worktree_create(&self, p: &Value) -> Result<Value> {
+        let s = |k: &str| p[k].as_str().unwrap_or_default();
+        let (checkout, branch) = (Path::new(s("cwd")), s("branch"));
+        let repo = checkout
+            .file_name()
+            .map_or("repo".into(), |r| r.to_string_lossy().into_owned());
+        let path = p["path"].as_str().map(PathBuf::from).unwrap_or_else(|| {
+            self.settings
+                .data_dir
+                .join("t3code-trees")
+                .join(repo)
+                .join(branch.replace('/', "-"))
+        });
+        let tree = path.to_string_lossy().into_owned();
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+        }
+        let base = Some(s("base")).filter(|b| !b.is_empty()).unwrap_or("HEAD");
+        crate::spawn::git(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
+        let tree = crate::scan::real(&tree);
+        match self.reserve(&tree, Some(&tree)) {
+            Ok(key) => Ok(json!({
+                "root_pane": { "pane_id": key },
+                "workspace": { "workspace_id": tree },
+                "worktree": { "path": tree },
+            })),
+            Err(e) => {
+                for args in [
+                    &["worktree", "remove", "--force", tree.as_str()][..],
+                    &["branch", "-D", branch][..],
+                ] {
+                    let _ = crate::spawn::git(checkout, args).await;
+                }
+                Err(acted(e))
+            }
+        }
+    }
+
+    /// One herdr method, answered by T3 Code.
+    pub async fn call(self: &Arc<Self>, method: &str, p: Value) -> Result<Value> {
+        let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+        match method {
+            "ping" => {
+                let projects = self.tool("t3_project_list", json!({})).await?;
+                let there = projects["projects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|pr| {
+                        pr["id"] == json!(self.settings.project)
+                            || pr["projectId"] == json!(self.settings.project)
+                    });
+                if !there {
+                    return Err(NotTaken(format!(
+                        "t3code: project {} is not on the server",
+                        self.settings.project
+                    ))
+                    .into());
+                }
+                Ok(json!({ "protocol": crate::mux::HERDR_PROTOCOL }))
+            }
+            "agent.list" => {
+                let agents: Vec<Value> = self
+                    .poll()
+                    .await?
+                    .iter()
+                    .filter(|(_, p)| p.kind.is_some() || p.name.is_some())
+                    .map(|(k, p)| Self::info(k, p))
+                    .collect();
+                Ok(json!({ "agents": agents }))
+            }
+            "agent.get" => {
+                let (k, pane) = self.pane(&s("target")).await?;
+                Ok(json!({ "agent": Self::info(&k, &pane) }))
+            }
+            "agent.rename" => {
+                let (e, thread) = self.open(&s("target"))?;
+                let name = s("name");
+                self.tool(
+                    "t3_thread_update",
+                    json!({"threadId": thread, "action": "rename", "title": format!("{TITLE_PREFIX}{name}")}),
+                )
+                .await?;
+                self.ledger
+                    .edit(&e.key, |e| e.name = Some(name))
+                    .map_err(acted)?;
+                Ok(json!({}))
+            }
+            "workspace.create" => {
+                let cwd = s("cwd");
+                let key = self.reserve(&cwd, None)?;
+                Ok(json!({
+                    "root_pane": { "pane_id": key },
+                    "workspace": { "workspace_id": cwd, "worktree": { "checkout_path": cwd } },
+                }))
+            }
+            "worktree.create" => self.worktree_create(&p).await,
+            "agent.start" => {
+                let (key, name, kind) = (s("pane_id"), s("name"), s("kind"));
+                let e = self
+                    .ledger
+                    .find(&key)
+                    .filter(|e| e.key == key && e.life == Life::Reserved)
+                    .ok_or_else(|| {
+                        NotTaken(format!("agent_pane_busy: {key} is not a reserved pane"))
+                    })?;
+                let args: Vec<String> = p["args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                let (instance, model) = self.provider_for(&kind, &args).await?;
+                self.ledger
+                    .edit(&key, |e| {
+                        e.name = Some(name.clone());
+                        e.kind = Some(kind.clone());
+                    })
+                    .map_err(acted)?;
+                let launched = self
+                    .tool(
+                        "t3_thread_launch",
+                        json!({
+                            "projectId": self.settings.project,
+                            "title": format!("{TITLE_PREFIX}{name}"),
+                            "clientRequestId": key,
+                            "modelSelection": { "instanceId": instance, "model": model },
+                            "workspaceStrategy": { "type": "existing_worktree", "worktreePath": e.cwd },
+                        }),
+                    )
+                    .await?;
+                // Launched: from here a failure is not `NotTaken`.
+                let thread = launched["threadId"]
+                    .as_str()
+                    .context("t3_thread_launch: no threadId")
+                    .map_err(acted)?
+                    .to_string();
+                self.ledger
+                    .advance(&key, Life::Open { thread })
+                    .map_err(acted)?;
+                let (k, pane) = self.pane(&key).await.map_err(acted)?;
+                Ok(json!({ "agent": Self::info(&k, &pane) }))
+            }
+            "agent.wait" => {
+                let ms = p["timeout_ms"].as_u64().unwrap_or(30_000);
+                self.wait_state(&s("target"), &p["until"], ms).await?;
+                Ok(json!({}))
+            }
+            "agent.prompt" => {
+                let (_, thread) = self.open(&s("target"))?;
+                self.send(&thread, &s("text")).await?;
+                // Sent: a failed wait from here on is not `NotTaken`, or a ring is sent twice.
+                if p["wait"].is_object() {
+                    let ms = p["wait"]["timeout_ms"].as_u64().unwrap_or(30_000);
+                    self.wait_state(&s("target"), &p["wait"]["until"], ms)
+                        .await
+                        .map_err(acted)?;
+                }
+                Ok(json!({}))
+            }
+            "pane.send_input" => {
+                let (_, thread) = self.open(&s("pane_id"))?;
+                // Enter is what a send is; any other key has no meaning to a thread.
+                let other = p["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .find(|k| *k != "enter");
+                if let Some(k) = other {
+                    return Err(NotTaken(format!(
+                        "unknown_method: key {k} has no T3 Code equivalent"
+                    ))
+                    .into());
+                }
+                self.send(&thread, &s("text")).await?;
+                Ok(json!({}))
+            }
+            "pane.send_keys" | "agent.send_keys" => {
+                let target = if method == "pane.send_keys" {
+                    "pane_id"
+                } else {
+                    "target"
+                };
+                let (_, thread) = self.open(&s(target))?;
+                let keys: Vec<&str> = p["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                // The one key a thread has: stop the turn.
+                if keys.is_empty() || !keys.iter().all(|k| matches!(*k, "ctrl+c" | "escape")) {
+                    return Err(NotTaken(format!(
+                        "unknown_method: keys {keys:?} have no T3 Code equivalent"
+                    ))
+                    .into());
+                }
+                self.tool("t3_thread_interrupt", json!({"threadId": thread}))
+                    .await?;
+                Ok(json!({}))
+            }
+            "pane.read" | "agent.read" => {
+                let target = if method == "pane.read" {
+                    "pane_id"
+                } else {
+                    "target"
+                };
+                let (_, thread) = self.open(&s(target))?;
+                Ok(json!({ "read": { "text": self.transcript(&thread).await? } }))
+            }
+            "pane.wait_for_output" => {
+                let (_, thread) = self.open(&s("pane_id"))?;
+                let marker = p["match"]["value"].as_str().unwrap_or_default();
+                let ms = p["timeout_ms"].as_u64().unwrap_or(2_000);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+                loop {
+                    if self.transcript(&thread).await?.contains(marker) {
+                        return Ok(json!({}));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        bail!("timeout: {marker:?} not in {thread} after {ms} ms");
+                    }
+                    tokio::time::sleep(WAIT_POLL).await;
+                }
+            }
+            "pane.close" => {
+                self.close(&s("pane_id")).await?;
+                Ok(json!({}))
+            }
+            // A workspace is its tree's thread: the pane close already closed the fleet's.
+            "workspace.close" => Ok(json!({})),
+            "worktree.remove" => {
+                let tree = s("workspace_id");
+                let entries: Vec<Entry> = self
+                    .ledger
+                    .snapshot()
+                    .into_iter()
+                    .filter(|e| e.tree.as_deref() == Some(tree.as_str()))
+                    .collect();
+                if entries.is_empty() {
+                    return Err(NotTaken(format!(
+                        "invalid_target: {tree} is no worktree the fleet made here"
+                    ))
+                    .into());
+                }
+                for e in &entries {
+                    if e.life != Life::Closed {
+                        match self.close(&e.key).await {
+                            Err(e) if !crate::mux::mux_gone(&e, &["pane_not_found"]) => {
+                                return Err(e);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let main = crate::mux::main_checkout(&tree).await.map_err(acted)?;
+                let mut args = vec!["worktree", "remove"];
+                if p["force"] == json!(true) {
+                    args.push("--force");
+                }
+                args.push(&tree);
+                crate::spawn::git(Path::new(&main), &args)
+                    .await
+                    .map_err(acted)?;
+                Ok(json!({}))
+            }
+            other => {
+                Err(NotTaken(format!("unknown_method: {other} has no T3 Code equivalent")).into())
+            }
+        }
+    }
+
+    /// herdr's `events.subscribe`, from the shared poller.
+    pub async fn subscribe(self: &Arc<Self>, subs: &Value) -> Result<Feed> {
+        let me = self.clone();
+        Ok(crate::mux::feed(
+            &self.feed,
+            self.poll().await?,
+            subs,
+            move || {
+                let me = me.clone();
+                async move { me.poll().await }
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(key: &str, life: Life) -> Entry {
+        Entry {
+            key: key.into(),
+            name: Some("w-1".into()),
+            kind: Some("claude".into()),
+            cwd: "/trees/w-1".into(),
+            tree: None,
+            life,
+        }
+    }
+
+    /// `t3_thread_list` as a T3 Code 0.1.17 answered it (fields this reader does not use dropped).
+    const LIST: &str = r#"{"projectId":null,"currentThreadId":null,"nextCursor":null,"total":3,"threads":[
+      {"threadId":"mcp:launch:aaa","projectId":"p","title":"fleet:w-1","createdBy":"agent","creationSource":"mcp","status":"completed","latestRunId":"run:1","waitingForInput":false},
+      {"threadId":"thread-persons","projectId":"p","title":"fleet:w-9","createdBy":"user","creationSource":"web","status":"running","waitingForInput":false},
+      {"threadId":"mcp:launch:bbb","projectId":"p","title":"fleet:w-2","createdBy":"agent","creationSource":"mcp","status":"running","waitingForInput":true}]}"#;
+
+    /// `t3_thread_read`'s items for a thread that answered PONG, as recorded.
+    const READ: &str = r#"{"items":[
+      {"position":1,"createdBy":"agent","type":"assistant_message","status":"completed","text":"PONG","commandOutput":null},
+      {"position":0,"createdBy":"agent","type":"user_message","status":"completed","text":"Reply with exactly the word PONG and nothing else."}]}"#;
+
+    #[test]
+    fn the_reader_lists_only_ledger_threads_and_maps_their_state() {
+        let threads: Vec<Value> = serde_json::from_str::<Value>(LIST).unwrap()["threads"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let entries = [
+            entry(
+                "k-a",
+                Life::Open {
+                    thread: "mcp:launch:aaa".into(),
+                },
+            ),
+            entry(
+                "k-b",
+                Life::Open {
+                    thread: "mcp:launch:bbb".into(),
+                },
+            ),
+            // In the ledger, not on the server (archived): no pane.
+            entry(
+                "k-c",
+                Life::Open {
+                    thread: "mcp:launch:ccc".into(),
+                },
+            ),
+            entry("k-d", Life::Reserved),
+            entry("k-e", Life::Closed),
+        ];
+        let panes = panes_from(&entries, &threads);
+        // The person's own thread is on the server and in no pane: it is not in the ledger.
+        assert_eq!(
+            panes.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["k-a", "k-b"]
+        );
+        assert_eq!(panes["k-a"].status, "done");
+        assert_eq!(panes["k-b"].status, "blocked", "a question waits");
+        assert_eq!(panes["k-a"].kind.as_deref(), Some("claude"));
+        assert_eq!(panes["k-a"].name.as_deref(), Some("w-1"));
+    }
+
+    #[test]
+    fn every_run_status_has_a_herdr_word() {
+        for (s, w) in [
+            ("idle", "idle"),
+            ("preparing", "working"),
+            ("queued", "working"),
+            ("starting", "working"),
+            ("running", "working"),
+            ("waiting", "blocked"),
+            ("completed", "done"),
+            ("interrupted", "done"),
+            ("failed", "done"),
+            ("cancelled", "done"),
+            ("rolled_back", "done"),
+            ("something new", "unknown"),
+        ] {
+            assert_eq!(status_of(s, false), w, "{s}");
+        }
+    }
+
+    #[test]
+    fn the_transcript_reads_oldest_first() {
+        let v: Value = serde_json::from_str(READ).unwrap();
+        assert_eq!(
+            render(v["items"].as_array().unwrap()),
+            "[user] Reply with exactly the word PONG and nothing else.\n[assistant] PONG\n"
+        );
+    }
+
+    #[test]
+    fn a_closed_entry_never_opens_again_and_only_the_tables_moves_are_made() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Ledger::load(&d.path().join("l.json")).unwrap();
+        l.add(entry("k", Life::Reserved)).unwrap();
+        let open = Life::Open { thread: "t".into() };
+        l.advance("k", open.clone()).unwrap();
+        // A late event of an older attempt: another thread cannot be closed under this entry.
+        assert!(
+            l.advance(
+                "k",
+                Life::Closing {
+                    thread: "other".into()
+                }
+            )
+            .is_err()
+        );
+        l.advance("k", Life::Closing { thread: "t".into() })
+            .unwrap();
+        assert!(
+            l.advance("k", open.clone()).is_err(),
+            "closing is not undone"
+        );
+        l.advance("k", Life::Closed).unwrap();
+        assert!(l.advance("k", open).is_err(), "closed stays closed");
+        assert!(l.advance("k", Life::Reserved).is_err());
+        // It was saved, and a new host reads it.
+        let again = Ledger::load(&d.path().join("l.json")).unwrap();
+        assert_eq!(again.snapshot()[0].life, Life::Closed);
+    }
+
+    #[test]
+    fn an_old_ledger_without_the_newer_fields_still_loads() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("l.json");
+        std::fs::write(
+            &p,
+            r#"{"entries":[{"key":"k","life":{"state":"reserved"}}]}"#,
+        )
+        .unwrap();
+        let l = Ledger::load(&p).unwrap();
+        assert_eq!(l.snapshot()[0].cwd, "");
+        std::fs::write(&p, "not json").unwrap();
+        assert!(Ledger::load(&p).is_err(), "a broken ledger is no empty one");
+    }
+
+    /// A loopback stand-in for T3 Code's `/mcp`: answers each tool from a table, records calls.
+    async fn stub(
+        answers: Vec<(&'static str, Value)>,
+    ) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+        use axum::{Router, extract::State, http::HeaderMap, routing::post};
+        type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+        #[derive(Clone)]
+        struct S(Arc<Vec<(&'static str, Value)>>, Seen);
+        async fn h(
+            State(s): State<S>,
+            h: HeaderMap,
+            axum::Json(b): axum::Json<Value>,
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            assert_eq!(h["authorization"], "Bearer tok");
+            let id = b["id"].clone();
+            match b["method"].as_str().unwrap() {
+                "initialize" => (
+                    [("mcp-session-id", "sid-1")],
+                    axum::Json(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":MCP_VERSION}}),
+                    ),
+                )
+                    .into_response(),
+                "tools/call" => {
+                    let name = b["params"]["name"].as_str().unwrap().to_string();
+                    assert_eq!(h["mcp-session-id"], "sid-1");
+                    s.1.lock()
+                        .unwrap()
+                        .push((name.clone(), b["params"]["arguments"].clone()));
+                    let r = s.0.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone());
+                    axum::Json(match r {
+                        Some(v) if v.get("isError").is_some() => json!({"jsonrpc":"2.0","id":id,"result":v}),
+                        Some(v) => json!({"jsonrpc":"2.0","id":id,"result":{"isError":false,"structuredContent":v}}),
+                        None => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Tool not found"}}),
+                    })
+                    .into_response()
+                }
+                _ => axum::http::StatusCode::ACCEPTED.into_response(),
+            }
+        }
+        let seen: Seen = Arc::default();
+        let app = Router::new()
+            .route("/mcp", post(h))
+            .with_state(S(Arc::new(answers), seen.clone()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (url, seen)
+    }
+
+    fn t3(dir: &Path, url: &str) -> Arc<T3Code> {
+        std::fs::write(dir.join("tok"), "tok\n").unwrap();
+        Arc::new(
+            T3Code::new(
+                Settings {
+                    url: url.into(),
+                    token_file: dir.join("tok"),
+                    project: "proj".into(),
+                    data_dir: dir.to_path_buf(),
+                },
+                "inst",
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_pane_is_launched_prompted_read_and_closed_only_when_the_ledgers() {
+        let d = tempfile::tempdir().unwrap();
+        let list: Value = serde_json::from_str(LIST).unwrap();
+        let (url, seen) = stub(vec![
+            ("t3_thread_launch", json!({"threadId": "mcp:launch:aaa"})),
+            ("t3_thread_list", list),
+            ("t3_thread_send", json!({"delivery": "started"})),
+            ("t3_thread_read", serde_json::from_str(READ).unwrap()),
+            (
+                "t3_thread_interrupt",
+                json!({"status": "interrupt_requested"}),
+            ),
+            ("t3_thread_organize", json!({"sequence": 4})),
+        ])
+        .await;
+        let m = t3(d.path(), &url);
+        let made = m
+            .call("workspace.create", json!({"cwd": "/trees/w-1"}))
+            .await
+            .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        m.call(
+            "agent.start",
+            json!({"pane_id": pane, "name": "w-1", "kind": "claude", "args": ["--model", "claude-haiku-5-5"]}),
+        )
+        .await
+        .unwrap();
+        let launch = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(n, _)| n == "t3_thread_launch")
+            .cloned()
+            .unwrap()
+            .1;
+        assert_eq!(launch["title"], "fleet:w-1");
+        assert_eq!(launch["clientRequestId"], json!(pane));
+        assert_eq!(
+            launch["modelSelection"],
+            json!({"instanceId": "claudeAgent", "model": "claude-haiku-5-5"})
+        );
+        assert_eq!(launch["workspaceStrategy"]["worktreePath"], "/trees/w-1");
+        // The list holds the person's thread too; the agent list holds only ours.
+        let got = m.call("agent.list", json!({})).await.unwrap();
+        assert_eq!(got["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(got["agents"][0]["name"], "w-1");
+        m.call("agent.prompt", json!({"target": "w-1", "text": "hi"}))
+            .await
+            .unwrap();
+        let read = m.call("pane.read", json!({"pane_id": pane})).await.unwrap();
+        assert!(
+            read["read"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[assistant] PONG")
+        );
+        // A thread that is not in the ledger is refused, whatever the server lists.
+        for (method, p) in [
+            (
+                "agent.prompt",
+                json!({"target": "thread-persons", "text": "x"}),
+            ),
+            ("pane.close", json!({"pane_id": "thread-persons"})),
+            ("pane.read", json!({"pane_id": "thread-persons"})),
+        ] {
+            let e = m.call(method, p).await.unwrap_err();
+            assert!(format!("{e:#}").contains("pane_refused"), "{method}: {e:#}");
+        }
+        // Keys: an interrupt is mapped, a letter is not.
+        let e = m
+            .call("pane.send_keys", json!({"pane_id": pane, "keys": ["a"]}))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("unknown_method"));
+        let e = m
+            .call("pane.process_info", json!({"pane_id": pane}))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("unknown_method"));
+        m.call("pane.close", json!({"pane_id": pane}))
+            .await
+            .unwrap();
+        let names: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        assert_eq!(
+            &names[names.len() - 2..],
+            ["t3_thread_interrupt", "t3_thread_organize"]
+        );
+        for (n, a) in seen.lock().unwrap().iter() {
+            if matches!(
+                n.as_str(),
+                "t3_thread_interrupt" | "t3_thread_organize" | "t3_thread_send"
+            ) {
+                assert_eq!(
+                    a["threadId"], "mcp:launch:aaa",
+                    "{n} touched only the ledger's thread"
+                );
+            }
+        }
+        assert_eq!(m.ledger.snapshot()[0].life, Life::Closed);
+        // Closed: gone.
+        let e = m
+            .call("pane.close", json!({"pane_id": pane}))
+            .await
+            .unwrap_err();
+        assert!(crate::mux::mux_gone(&e, &["pane_not_found"]));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_a_launch_leaves_a_reserved_pane_and_nothing_acted() {
+        let d = tempfile::tempdir().unwrap();
+        let (url, _) = stub(vec![(
+            "t3_thread_launch",
+            json!({"isError": true, "content": [{"text": r#"{"code":"invalid_request","message":"worktreePath must be one of the project's git worktrees"}"#}]}),
+        )])
+        .await;
+        let m = t3(d.path(), &url);
+        let made = m
+            .call("workspace.create", json!({"cwd": "/elsewhere"}))
+            .await
+            .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap();
+        let e = m
+            .call(
+                "agent.start",
+                json!({"pane_id": pane, "name": "w", "kind": "claude", "args": ["--model", "m"]}),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.downcast_ref::<NotTaken>().is_some(), "{e:#}");
+        assert_eq!(m.ledger.snapshot()[0].life, Life::Reserved);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_not_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let m = t3(d.path(), "http://127.0.0.1:1");
+        let e = m.call("agent.list", json!({})).await.unwrap_err();
+        assert!(e.downcast_ref::<NotTaken>().is_some(), "{e:#}");
+    }
+}
