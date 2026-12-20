@@ -3842,4 +3842,16 @@ mod tests {
         );
         assert!(release::fix_due(&up, "h", "s", &r).is_empty(), "still up");
     }
+
+    #[test]
+    fn a_failed_fix_agent_handoff_is_not_retried_on_the_next_pass() {
+        let (mut s, r) = reviewed_and_released(1);
+        let id = release::fix_due(&s, "h", "s", &r)[0].spawn.clone();
+        s.spawns.get_mut(&id).unwrap().handoff = crate::handoff::Handoff::Failed {
+            spawn: "req".into(),
+            why: "no room".into(),
+            at: Utc::now(),
+        };
+        assert!(release::fix_due(&s, "h", "s", &r).is_empty());
+    }
 }
