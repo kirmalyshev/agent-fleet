@@ -2146,15 +2146,14 @@ pub(crate) fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     })
 }
 
-/// Whether a PR `id` sent a `READY` for has ended its merge lifecycle (`merge.done`): its work
-/// is delivered and merged, whatever its task's state says.
+/// Whether a PR `id` sent a `READY` for has merged: its work is delivered and merged, whatever its task's state says.
 fn merged(s: &State, events: &[Event], id: &str) -> bool {
     events.iter().any(|e| {
         e.actor.id == id
             && matches!(&e.body, Body::Known(Known::MsgSent(m))
                 if m.kind == "READY"
                     && crate::review::pr_of(&m.reference, &m.text)
-                        .is_some_and(|(slug, n)| s.pr_ended(&State::verdict_key(&slug, n))))
+                        .is_some_and(|(slug, n)| s.pr_merged(&State::verdict_key(&slug, n))))
     })
 }
 

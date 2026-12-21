@@ -289,6 +289,15 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
+    // #1215: a READY opens a PR lifecycle, so it must not name an issue.
+    if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready
+        && let Some((slug, n)) = state::pr_of(reference, &said)
+    {
+        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        if crate::tick::not_a_pr(&gh, &slug, n).await {
+            anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR");
+        }
+    }
     // The replica never sees the acks `read` spooled, so it cannot gate: let it through.
     let gated = if replica.is_some() {
         eprintln!("agent-fleet: unread tells not checked (hub unreachable)");

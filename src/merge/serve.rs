@@ -442,6 +442,7 @@ mod tests {
                 commit: Some("m1".into()),
                 skip_review: None,
                 recorded_reviews: Vec::new(),
+                closed: false,
                 at: Utc::now(),
             }),
         );

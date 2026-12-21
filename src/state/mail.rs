@@ -271,7 +271,7 @@ impl State {
                         || w.strip_prefix('#') == Some(&pr.to_string())
                         || w.to_ascii_lowercase() == key
                 };
-                self.pr_ended(&key)
+                self.pr_merged(&key)
                     && [&m.reference, &m.text]
                         .iter()
                         .flat_map(|s| s.split_whitespace())

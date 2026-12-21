@@ -6930,6 +6930,10 @@
               "format": "date-time",
               "type": "string"
             },
+            "closed": {
+              "description": "GitHub showed the PR closed without a merge (`pr.state`). False, as in every state\nwritten before the field, is a merge.",
+              "type": "boolean"
+            },
             "commit": {
               "type": [
                 "string",
@@ -6960,7 +6964,7 @@
           "type": "object"
         },
         "PrLifecycle": {
-          "description": "One pull request's lifecycle. `Ended` is terminal for the attempt that ended: spooled\nevidence written before that end changes nothing, while a READY written after it can open\nthe reopened PR's new attempt.",
+          "description": "One pull request's lifecycle. `Ended` by a merge is terminal. `Ended` by a close is terminal\nfor the attempt that ended: spooled evidence written before that end changes nothing, while\na READY written after it can open the reopened PR's new attempt.",
           "oneOf": [
             {
               "additionalProperties": false,

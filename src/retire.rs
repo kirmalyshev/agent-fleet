@@ -2990,7 +2990,7 @@ pub(crate) fn attributed(
                     // nothing (#903).
                     let ended = s.prs.iter().find_map(|(k, p)| match p {
                         crate::pr_lifecycle::PrLifecycle::Ended(e)
-                            if k.starts_with(&prefix) && e.sha == w.state.head =>
+                            if !e.closed && k.starts_with(&prefix) && e.sha == w.state.head =>
                         {
                             k[prefix.len()..].parse::<u64>().ok()
                         }
@@ -6083,6 +6083,7 @@ profile = "p"
                     commit: None,
                     skip_review: None,
                     recorded_reviews: Vec::new(),
+                    closed: false,
                     at: now,
                 }),
             );
@@ -6162,6 +6163,7 @@ profile = "p"
                 commit: commit.map(Into::into),
                 skip_review: None,
                 recorded_reviews: Vec::new(),
+                closed: false,
                 at: now,
             })
         };

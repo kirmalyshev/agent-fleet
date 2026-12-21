@@ -57,12 +57,20 @@ impl State {
         }
     }
 
-    /// Whether `merge.done` ended this `<repo>#<pr>` key. Terminal lifecycle state is the only
-    /// done set: late verdicts or READYs cannot resurrect entries beside it.
+    /// Whether this `<repo>#<pr>` key's lifecycle ended, merged or closed. Terminal lifecycle
+    /// state is the only done set: late verdicts or READYs cannot resurrect entries beside it.
     pub fn pr_ended(&self, key: &str) -> bool {
         matches!(
             self.prs.get(key),
             Some(crate::pr_lifecycle::PrLifecycle::Ended(_))
+        )
+    }
+
+    /// Whether it ended by a merge.
+    pub fn pr_merged(&self, key: &str) -> bool {
+        matches!(
+            self.prs.get(key),
+            Some(crate::pr_lifecycle::PrLifecycle::Ended(e)) if !e.closed
         )
     }
 
@@ -437,8 +445,14 @@ impl State {
                         })
                         .unwrap_or_else(|| e.actor.id.clone());
                     let (profile, repo, lead) = self.ready_context(&worker);
+                    // A READY that folds after the end was observed still meets it.
+                    let observed = self.pr_states.get(&key).map(|o| PrEvent::Observed {
+                        phase: o.state.state,
+                        head: o.state.head.clone(),
+                        at: o.at,
+                    });
                     one.push((
-                        key,
+                        key.clone(),
                         PrEvent::Ready {
                             worker: worker.clone(),
                             sha: crate::state::sha_of(&d.text),
@@ -446,6 +460,25 @@ impl State {
                             profile,
                             repo,
                             lead,
+                            at: ts,
+                        },
+                    ));
+                    one.extend(observed.map(|o| (key, o)));
+                }
+            }
+            // Only an observation the fold kept, and only of a PR that has a lifecycle.
+            Known::PrState(d) => {
+                let key = Self::verdict_key(&d.repo, d.pr);
+                let kept = self
+                    .pr_states
+                    .get(&key)
+                    .is_some_and(|o| o.at == ts && o.state == *d);
+                if kept && self.prs.contains_key(&key) {
+                    one.push((
+                        key,
+                        PrEvent::Observed {
+                            phase: d.state,
+                            head: d.head.clone(),
                             at: ts,
                         },
                     ));
@@ -1050,6 +1083,44 @@ mod tests {
     use crate::state::tests::{
         agent_ev, ev, from, prior_spawn_req_ev, ready_by, role, role_led, spawn_req_ev,
     };
+
+    fn pr_state_at(pr: u64, state: PrPhase, seconds: i64) -> Event {
+        let mut e = ev(
+            ActorKind::Host,
+            Known::PrState(PrState {
+                repo: "O/R".into(),
+                pr,
+                state,
+                head: None,
+                checks: None,
+                review: None,
+                mergeable: None,
+            }),
+        )
+        .into_event();
+        e.ts += chrono::Duration::seconds(seconds);
+        e
+    }
+
+    /// #1215: `pr.state` ends the lifecycle, whether it folds after the READY or before it.
+    #[test]
+    fn an_observed_end_ends_the_lifecycle_in_either_order() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let ready = ready_by("agent:h/s/dv-7", "o/r", 7, sha);
+        let merged = pr_state_at(7, PrPhase::Merged, 1);
+        for order in [[&ready, &merged], [&merged, &ready]] {
+            let mut s = State::default();
+            for e in order {
+                s.apply(e);
+            }
+            // Before the READY there is no lifecycle yet; the READY then meets the observation.
+            assert!(s.pr_merged("o/r#7"), "{:?}", s.prs);
+        }
+        let mut s = State::default();
+        s.apply(&ready);
+        s.apply(&pr_state_at(7, PrPhase::Closed, 1));
+        assert!(s.pr_ended("o/r#7") && !s.pr_merged("o/r#7"));
+    }
 
     #[test]
     fn a_handoff_replacement_continues_the_prs_lifecycle_as_its_implementer() {

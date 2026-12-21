@@ -6,9 +6,9 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// One pull request's lifecycle. `Ended` is terminal for the attempt that ended: spooled
-/// evidence written before that end changes nothing, while a READY written after it can open
-/// the reopened PR's new attempt.
+/// One pull request's lifecycle. `Ended` by a merge is terminal. `Ended` by a close is terminal
+/// for the attempt that ended: spooled evidence written before that end changes nothing, while
+/// a READY written after it can open the reopened PR's new attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PrLifecycle {
@@ -335,6 +335,10 @@ pub struct PrEnded {
     /// still due after the terminal merge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recorded_reviews: Vec<ReviewPost>,
+    /// GitHub showed the PR closed without a merge (`pr.state`). False, as in every state
+    /// written before the field, is a merge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
     pub at: DateTime<Utc>,
 }
 
@@ -416,6 +420,12 @@ pub enum PrEvent {
         sha: String,
         commit: Option<String>,
         skip_review: Option<String>,
+        at: DateTime<Utc>,
+    },
+    /// A `pr.state`: how GitHub shows the PR. Only merged and closed move the lifecycle.
+    Observed {
+        phase: crate::event::PrPhase,
+        head: Option<String>,
         at: DateTime<Utc>,
     },
     /// A borrowed-tree reviewer stopped on a HEAD mismatch: the attempt failed, and once per
@@ -660,22 +670,44 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
     }
 }
 
+/// Whether the open attempt holds a READY, verdict or merge request written after `at`.
+fn newer_than(open: &OpenPr, at: DateTime<Utc>) -> bool {
+    [
+        open.ready.as_ref().map(|ready| ready.at),
+        open.verdict.at(),
+        open.merge.at(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|evidence_at| evidence_at > at)
+}
+
 /// The one transition table. A move it does not list returns the state unchanged; `Ended`
-/// refuses every event written for the ended PR attempt.
+/// refuses every event written for the ended PR attempt, and a merged one refuses all.
 pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
     let mut state = state.clone();
-    // A close or merge ends the attempt it was written for, not every later use of the same PR
-    // number. A READY written after that end is the reopened PR's new attempt; spooled evidence
-    // written before it stays terminal evidence of the old one.
+    // A close ends the attempt it was written for, not every later use of the same PR number. A
+    // READY written after it is the reopened PR's new attempt; spooled evidence written before it
+    // stays terminal evidence of the old one. A merge is for good.
     if let PrLifecycle::Ended(ended) = &state {
         match event {
             PrEvent::Ready {
                 sha: Some(_), at, ..
-            } if at > &ended.at => {
+            } if ended.closed && at > &ended.at => {
                 state = PrLifecycle::Open(Box::new(OpenPr {
                     recorded_reviews: ended.recorded_reviews.clone(),
                     ..OpenPr::default()
                 }));
+            }
+            // Reopened and merged with no READY in between.
+            PrEvent::MergeDone { .. }
+            | PrEvent::Observed {
+                phase: crate::event::PrPhase::Merged,
+                ..
+            } if ended.closed => {
+                let mut merged = ended.clone();
+                merged.closed = false;
+                return PrLifecycle::Ended(merged);
             }
             _ => return state,
         }
@@ -1025,15 +1057,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             // Terminal evidence ends only attempts that existed when it was written. A close
             // itself is terminal at any head, but a spooled `merge.done` written before this
             // open attempt's READY, verdict or merge request must not end that newer attempt.
-            let newer_attempt = [
-                open.ready.as_ref().map(|ready| ready.at),
-                open.verdict.at(),
-                open.merge.at(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|evidence_at| evidence_at > *at);
-            if newer_attempt {
+            if newer_than(&open, *at) {
                 return PrLifecycle::Open(open);
             }
             remember_review(&mut open);
@@ -1042,6 +1066,27 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 commit: commit.clone(),
                 skip_review: skip_review.clone(),
                 recorded_reviews: open.recorded_reviews.clone(),
+                closed: false,
+                at: *at,
+            });
+        }
+        PrEvent::Observed { phase, head, at } => {
+            use crate::event::PrPhase;
+            let closed = match phase {
+                PrPhase::Open | PrPhase::Draft => return PrLifecycle::Open(open),
+                // A close older than this attempt's evidence was the attempt before.
+                PrPhase::Closed if newer_than(&open, *at) => return PrLifecycle::Open(open),
+                PrPhase::Closed => true,
+                PrPhase::Merged => false,
+            };
+            remember_review(&mut open);
+            let ready = open.ready.as_ref().map(|r| r.sha.clone());
+            return PrLifecycle::Ended(PrEnded {
+                sha: head.clone().or(ready).unwrap_or_default(),
+                commit: None,
+                skip_review: None,
+                recorded_reviews: open.recorded_reviews.clone(),
+                closed,
                 at: *at,
             });
         }
@@ -2486,28 +2531,58 @@ mod tests {
         assert_eq!(s, before, "the close evidence predates this attempt");
     }
 
+    /// #1215: a merge is for good; after a close a READY written later opens a new attempt, and
+    /// one spooled from before the close does not.
     #[test]
-    fn a_ready_written_after_the_end_reopens_the_pr_but_a_spooled_one_does_not() {
-        let mut s = PrLifecycle::default();
-        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
-        s = next(
+    fn only_a_closed_pr_reopens_and_only_for_a_ready_written_after_the_close() {
+        use crate::event::PrPhase;
+        let open = next(
             "o/r#7",
-            &s,
-            &PrEvent::MergeDone {
+            &PrLifecycle::default(),
+            &ready("agent:h/s/dv", SHA, 1, true),
+        );
+        let observed = |phase, seconds| PrEvent::Observed {
+            phase,
+            head: Some(SHA.into()),
+            at: at(seconds),
+        };
+        assert_eq!(next("o/r#7", &open, &observed(PrPhase::Open, 5)), open);
+        assert_eq!(
+            next("o/r#7", &open, &observed(PrPhase::Closed, 0)),
+            open,
+            "a close older than the READY was the attempt before"
+        );
+        for end in [
+            observed(PrPhase::Merged, 5),
+            PrEvent::MergeDone {
                 sha: SHA.into(),
                 commit: Some("m".into()),
                 skip_review: None,
                 at: at(5),
             },
-        );
-        let ended = s.clone();
-        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 4, true));
-        assert_eq!(s, ended, "written before the end: old attempt evidence");
-        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 6, true));
-        assert!(
-            matches!(s, PrLifecycle::Open(_)),
-            "written after it: a reopened PR's new attempt"
-        );
+        ] {
+            let merged = next("o/r#7", &open, &end);
+            let late = ready("agent:h/s/dv", OTHER, 6, true);
+            assert_eq!(next("o/r#7", &merged, &late), merged);
+        }
+        let closed = next("o/r#7", &open, &observed(PrPhase::Closed, 5));
+        assert!(matches!(&closed, PrLifecycle::Ended(e) if e.closed));
+        let spooled = ready("agent:h/s/dv", SHA, 4, true);
+        assert_eq!(next("o/r#7", &closed, &spooled), closed);
+        let later = ready("agent:h/s/dv", SHA, 6, true);
+        assert!(matches!(
+            next("o/r#7", &closed, &later),
+            PrLifecycle::Open(_)
+        ));
+        let merged = next("o/r#7", &closed, &observed(PrPhase::Merged, 9));
+        assert!(matches!(merged, PrLifecycle::Ended(e) if !e.closed));
+    }
+
+    #[test]
+    fn an_end_written_before_the_closed_field_reads_as_a_merge() {
+        let old = r#"{"ended":{"sha":"a","at":"2026-01-01T00:00:00Z"}}"#;
+        let life: PrLifecycle = serde_json::from_str(old).unwrap();
+        assert!(matches!(life, PrLifecycle::Ended(e) if !e.closed));
     }
 
     #[test]

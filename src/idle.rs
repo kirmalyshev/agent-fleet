@@ -907,16 +907,18 @@ mod tests {
 
     /// A reopened PR is a new attempt, but the reviewer of the ended one is still done.
     #[test]
-    fn a_reopen_after_the_merge_does_not_lose_the_reviewers_end() {
+    fn a_reopen_after_a_close_does_not_lose_the_reviewers_end() {
         let (mut s, reviewer) = reviewed_reviewer();
         let mut done = ev(
             "host:h",
-            Known::MergeDone(crate::event::MergeDone {
+            Known::PrState(crate::event::PrState {
                 repo: "o/r".into(),
                 pr: 7,
-                sha: REVIEW_SHA.into(),
-                commit: None,
-                skip_review: None,
+                state: crate::event::PrPhase::Closed,
+                head: Some(REVIEW_SHA.into()),
+                checks: None,
+                review: None,
+                mergeable: None,
             }),
         );
         done.ts = Utc::now() + Duration::seconds(1);
