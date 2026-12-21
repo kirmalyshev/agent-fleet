@@ -2153,8 +2153,12 @@ never deleted bare: the bare delete would leave it registered in its repository.
 
 `retire` also takes the agent's own extra linked worktrees: each linked worktree of any clone of
 the repository the host knows (the connected checkout, and every main checkout its worktree
-reports name with the same `origin`), other than the agent's tree, that no spawn records or marks as
-another agent's tree and whose directory name belongs to the agent. A directory name belongs to an
+reports name with the same `origin`), other than the agent's tree, that no spawn records, whose
+directory name belongs to the agent and that is proven the fleet's. The name alone is no proof:
+either the tree's marker names the agent, or it has no marker, sits under the scratch root, `/tmp`,
+the temp dir or the cache root, and was made while the agent was last up (the same proof an
+attributed extra tree needs, above; for an agent still up, since its current state began). A tree
+with neither is kept, and the retire does not name it. A directory name belongs to an
 agent when the agent's name claims it (the name, the name plus `-` or `.` and a suffix, or one that
 ends in `-<name>`: `<name>-check`, `<cache>/<name>-gates`, `<repo>-check-<name>`) or its compact
 name does (dashes removed, `dv-1050` → `dv1050`, as a whole `-`-separated token at the start or

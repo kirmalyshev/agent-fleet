@@ -948,7 +948,7 @@ pub(crate) fn protect_for<'a>(
 /// worktree of any of `clones` (every clone of the repository the host knows, `clones`) whose
 /// directory name `cache::tree_owner` gives to `agent` (`<name>-check`, `<cache>/<name>-gates`,
 /// `<repo>-check-<name>`, `/tmp/<compact name>-check-<sha>`), that no spawn records as an agent's
-/// tree. Nothing while a respawn under the id is in flight.
+/// tree and that is proven the fleet's (`sweep::fleet_made`): the name alone is not. Nothing while a respawn under the id is in flight.
 pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &str) -> Vec<PathBuf> {
     if crate::cache::name_of(agent).is_none() || crate::cache::respawning(s, agent) {
         return Vec::new();
@@ -964,6 +964,7 @@ pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &st
         .iter()
         .map(|c| crate::scan::real(&c.to_string_lossy()))
         .collect();
+    let now = chrono::Utc::now();
     let mut out: Vec<PathBuf> = Vec::new();
     for c in clones {
         let Some(list) = git(c, &["worktree", "list", "--porcelain"]) else {
@@ -974,15 +975,12 @@ pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &st
             if r == own || mains.contains(&r) || recorded.contains(&r) {
                 continue;
             }
-            // The marker a spawn left names the agent the tree was made for.
-            if crate::scan::marked_agent(&p).is_some_and(|m| m != agent) {
-                continue;
-            }
             let mine = Path::new(&p)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|d| crate::cache::tree_owner(s, d).as_deref() == Some(agent));
             if mine
+                && crate::sweep::fleet_made(s, agent, &r, now)
                 && !out
                     .iter()
                     .any(|o| crate::scan::real(&o.to_string_lossy()) == r)
@@ -5356,6 +5354,9 @@ profile = "p"
         );
         p
     }
+    fn mark(tree: &Path, agent: &str) {
+        crate::sweep::mark(tree.to_str().unwrap(), agent);
+    }
     fn listed(f: &Fx, p: &Path) -> bool {
         git(&f.co, &["worktree", "list", "--porcelain"])
             .unwrap()
@@ -5366,8 +5367,12 @@ profile = "p"
     fn extras_are_the_agents_named_linked_trees_and_not_another_up_agents() {
         let f = fx();
         let mine = ["dv-1-check", "cache/dv-1-gates", "co-check-dv-1"].map(|r| extra_tree(&f, r));
+        // Every tree carries dv-1's marker, so only the name and the records decide here.
+        for t in &mine {
+            mark(t, "agent:h/s/dv-1");
+        }
         for r in ["dv-10-check", "dv-1-x-check", "dv-1-x"] {
-            extra_tree(&f, r);
+            mark(&extra_tree(&f, r), "agent:h/s/dv-1");
         }
         let mut s = crate::state::State::default();
         s.spawned.insert("agent:h/s/dv-1".into());
@@ -5574,6 +5579,8 @@ profile = "p"
         let f = fx();
         let check = extra_tree(&f, "dv-1-check");
         let other = extra_tree(&f, "x-dv-1");
+        mark(&check, "agent:h/s/dv-1");
+        mark(&other, "agent:h/s/dv-1");
         let mut s = crate::state::State::default();
         s.spawned.insert("agent:h/s/dv-1".into());
         let mut sp: crate::state::Spawn = serde_json::from_value(serde_json::json!({
@@ -5604,9 +5611,8 @@ profile = "p"
         // A tree a spawn marker gives to another agent, and one a down agent's longer name
         // (`dv-1-shots`, known only by its compact spawn proof) claims too.
         let marked = extra_tree(&f, "dv-1-marked");
-        let gd = crate::scan::worktree_gitdir(marked.to_str().unwrap()).unwrap();
-        std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/zz-9").unwrap();
-        extra_tree(&f, "dv-1-shots-check");
+        mark(&marked, "agent:h/s/zz-9");
+        mark(&extra_tree(&f, "dv-1-shots-check"), "agent:h/s/dv-1");
         s.spawned.insert("agent:h/s/dv-1-shots".into());
         assert_eq!(
             extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1"),
@@ -5620,6 +5626,30 @@ profile = "p"
             extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1").is_empty(),
             "a respawn in flight reuses them"
         );
+    }
+
+    /// #1210: a name is no proof. A hand-made `acme-dv-12` with no marker stays, with its
+    /// ignored files; the marked one beside it goes.
+    #[tokio::test]
+    async fn a_name_alone_never_takes_an_extra_tree() {
+        let f = fx();
+        with_origin(&f);
+        std::fs::write(f.co.join(".git/info/exclude"), ".env\n").unwrap();
+        let hand = extra_tree(&f, "acme-dv-12");
+        std::fs::write(hand.join(".env"), "k=v\n").unwrap();
+        std::fs::write(hand.join("wip.txt"), "wip\n").unwrap();
+        let marked = extra_tree(&f, "dv-12-check");
+        mark(&marked, "agent:h/s/dv-12");
+        let s = knows("agent:h/s/dv-12");
+        let clones = std::slice::from_ref(&f.co);
+        assert_eq!(
+            extras(&s, clones, "", "agent:h/s/dv-12"),
+            std::slice::from_ref(&marked)
+        );
+        let (ok, text) = sweep(&s, clones, "agent:h/s/dv-12", &none_merged).await;
+        assert!(ok, "{text}");
+        assert!(!marked.exists(), "{text}");
+        assert!(hand.join(".env").exists() && hand.join("wip.txt").exists());
     }
 
     #[tokio::test]
@@ -7447,6 +7477,9 @@ profile = "p"
         let gone = tree_of(&co2, "tmp/dv1050-check-1a2b3c4d");
         let held = tree_of(&co2, "tmp/dv-1050-held");
         let stranger = tree_of(&co2, "tmp/dv1051-check");
+        for t in [&gone, &held, &stranger] {
+            mark(t, "agent:a/s/dv-1050");
+        }
         let mut sleeper = Command::new("sleep")
             .arg("30")
             .current_dir(&held)
@@ -7508,6 +7541,7 @@ profile = "p"
                 t.file_name().unwrap().to_str().unwrap()
             );
             sh(&t, &["push", "-q", "origin", &b]);
+            mark(&t, "agent:a/s/dv-1050");
             t
         });
         let sub = work.join("s");

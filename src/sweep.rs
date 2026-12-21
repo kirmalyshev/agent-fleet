@@ -174,6 +174,33 @@ pub fn made_while_up(
     up <= made && made <= down
 }
 
+/// The one proof that lets a retire or a sweep take an extra tree of `agent`'s (#902, #1210):
+/// its marker names the agent, or it has no marker, sits under `agent_tree_roots` and was
+/// `made_while_up`. A name alone never is. `tree` is canonical.
+pub fn fleet_made(s: &State, agent: &str, tree: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    match crate::scan::marked_agent(tree) {
+        Some(marked) => marked == agent,
+        None => under_extra_roots(Path::new(tree)) && made_while_up(s, agent, tree, now),
+    }
+}
+
+/// Where a gate run over ssh leaves an agent's extra tree: /tmp, the temp dir, the cache root.
+pub fn agent_tree_roots() -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("/tmp"), std::env::temp_dir()];
+    out.extend(crate::cache::root());
+    out.dedup();
+    out
+}
+
+/// Whether the canonical `tree` sits under `agent_tree_roots` (the Claude scratch root is
+/// under its `/tmp`), where an unmarked extra can still be proven.
+pub fn under_extra_roots(tree: &Path) -> bool {
+    agent_tree_roots()
+        .into_iter()
+        // Canonical like the trees: on macOS `/tmp` is a symlink.
+        .any(|r| tree.starts_with(std::fs::canonicalize(&r).unwrap_or(r)))
+}
+
 /// `agent` holds a standing-lead role: leads retire only with `--replace-lead`, so nothing
 /// is ever attributed or marked for one.
 fn is_lead(s: &State, agent: &str) -> bool {
