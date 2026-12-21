@@ -1231,6 +1231,7 @@ how many worktrees may hold any of a set of resources at once.
 
 | Finding | When |
 |---|---|
+| `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and proposes `agent-fleet retire` only when it has no open task and nothing unpushed or dirty. The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
 | `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
