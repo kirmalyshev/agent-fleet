@@ -161,8 +161,11 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 asker's doorbell, so an answer is never recorded without its message. `msg` names that send, and
 the host's `msg.delivered` for it is the ack: the Inbox item reads *sent*, then *acked*. `approve`
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
-question text it applies to. Only asks from a `root-coordinator`, `domain-lead` or
-`implementation-lead` are in the Inbox and answerable; an implementer's lead answers for it.
+question text it applies to. Every ask from an agent with a declared role is in the Inbox and
+answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
+tells its lead (`msg.sent`, kind `FYI`, `ref` = the ask). An implementer's ask takes one answer:
+a second, different one is `409`; a repeat of it is a duplicate. An agent with no declared role
+is not in the Inbox.
 
 Answering an already-answered ask is a re-answer: the fold replaces the answer, its `msg` and
 its time, and the ack restarts on the new tell (a late `msg.delivered` of the replaced tell
@@ -375,7 +378,7 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `msg.sent.to` only, the role name `coordinator`. A malformed or oversized event is `400`; a forbidden actor (any `human`,
   any `hub`, or a kind not in the table) is `403`. The board's `POST /board/answer`
   (`{ask, answer, approve?, replaces?}`) is `400` for an unknown ask or an empty answer, `403` for
-  an ask outside the Inbox; on one already answered a post that repeats the held answer and
+  an ask outside the Inbox (an asker with no declared role); on one already answered a post that repeats the held answer and
   `approve` is a duplicate (the held tell's id back, nothing appended), a differing answer is a
   re-answer only when `replaces` names the held one (`409` otherwise, so a stale tab cannot
   silently replace a newer answer). Clients apply the same rules before sending,

@@ -238,19 +238,16 @@ impl State {
         writer == ask.by || self.chain(&ask.by).contains(&writer) || root
     }
 
-    /// The questions the board's Inbox shows: asks from a domain lead, implementation lead or root
-    /// coordinator, or a host's escalation (#567), open first, then the answered ones.
-    /// Implementers, and agents with no declared role, go through their lead.
+    /// The questions the board's Inbox shows: asks from any agent with a declared role (an
+    /// implementer's too, #1181) or a host's escalation (#567), open first, then the answered
+    /// ones. Agents with no declared role go through their lead.
     pub fn inbox(&self) -> Vec<InboxItem> {
         // A host's escalation rings the root: it shows at the root's level.
         let level = |by: &str| {
             if by.starts_with("host:") {
                 return Some(Level::RootCoordinator);
             }
-            self.roles
-                .get(by)
-                .map(|r| r.level)
-                .filter(|l| *l >= Level::ImplementationLead)
+            self.roles.get(by).map(|r| r.level)
         };
         self.asks
             .iter()
@@ -407,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn the_inbox_holds_only_lead_level_questions() {
+    fn the_inbox_holds_every_asker_with_a_role() {
         let mut s = State::default();
         for (agent, level) in [
             ("agent:h/s/impl", Level::Implementer),
@@ -422,13 +419,10 @@ mod tests {
         let by: Vec<_> = s.inbox().into_iter().map(|i| i.ask.by).collect();
         assert_eq!(
             by.len(),
-            3,
-            "implementer and role-less asks stay out: {by:?}"
+            4,
+            "an implementer's ask is in; a role-less one stays out: {by:?}"
         );
-        assert!(
-            !by.iter()
-                .any(|b| b.ends_with("/impl") || b.ends_with("/norole"))
-        );
+        assert!(!by.iter().any(|b| b.ends_with("/norole")));
         assert_eq!(
             s.asks.len(),
             5,
