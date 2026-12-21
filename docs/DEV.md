@@ -21,7 +21,7 @@ Run them anywhere inside the worktree.
 | `dev url` | Each service's URL. |
 | `dev info` | JSON: slot, id, root, main, ports, env, services (running, pid, phase, url, log), the recorded set. |
 | `dev prune` | Run anywhere. Frees the claim, state and logs of each worktree in your `slots.json` that is gone from disk and runs no service any more — a database-only claim of a deleted checkout is dropped too. A deleted worktree whose services still run, or whose processes cannot be inspected, keeps its slot, and the line names them. |
-| `dev ls`, `dev clean` | Across every connected repository: each worktree's branch, PR, slot, ports and running services, and which finished worktrees and branches `clean` retires. Before it retires a worktree, `clean --execute` runs its `dev down --release`. See [Clean up worktrees](GUIDE.md#clean-up-worktrees) in the guide. |
+| `dev ls`, `dev clean` | Across every connected repository: each worktree's branch, PR, slot, ports and running services, and which finished worktrees and branches `clean` retires. Before it retires a worktree, `clean` runs its `dev down --release`. See [Clean up worktrees](GUIDE.md#clean-up-worktrees) in the guide. |
 | `dev db setup\|reset\|drop` | Run the `[db]` command with the `[env]`, in the root. `reset` and `drop` refuse when another of your worktrees that still exists, or another user, uses the same database name (see [Slots](#slots)). After `drop` succeeds it stops the services and frees the slot, as `down --release`. |
 | `dev test <name> [args…]` | Run `[test.<name>]` with the `[env]` and the test's own `env`; the args go after its `run`, and its exit code is `dev test`'s. |
 | `dev agents` | The fleet's agents in the repository you are in, on this machine: state, slot, branch, the branch's open PR and its health, worktree. |
@@ -152,7 +152,7 @@ A shell's `${VAR}` is left as is, so `run = "serve --port ${PORT}"` with
 ## Slots
 
 - The main checkout is slot 0. A linked worktree claims the lowest free slot ≥ 1 on first use
-  and keeps it while it exists; `dev down --release` frees it, as does `dev clean --execute` when
+  and keeps it while it exists; `dev down --release` frees it, as does `dev clean` when
   it retires the worktree, and `dev prune` once the worktree is deleted and its services stopped.
 - Each user's claims are in `<data dir>/dev/slots.json` (worktree path → its slot and the
   database it uses, for every repository), changed under an exclusive `flock`. A pre-state-machine

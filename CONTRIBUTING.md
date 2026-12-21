@@ -63,9 +63,8 @@ to this repository (see the guide's [Clean up worktrees](docs/GUIDE.md#clean-up-
 branch, PR, commits not in `origin/main`, uncommitted files, and what `clean` would do.
 `./dev agents` and `./dev prs` show the agents in this repository and your open PRs with their
 health.
-`./dev clean` shows which worktrees of merged or closed PRs it would remove (after their `dev down
---release`), the processes it would stop there, and which finished local branches it would
-delete; `--execute` does it. It needs `gh` for PR states.
+`./dev clean` removes the worktrees of merged or closed PRs (after their `dev down --release`),
+stops the processes left there, and deletes the finished local branches; it deletes at once. It needs `gh` for PR states.
 
 ## Code map
 

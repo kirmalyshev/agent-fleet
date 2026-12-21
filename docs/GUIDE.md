@@ -185,8 +185,7 @@ keys are explained in [docs/fleet.example.toml](fleet.example.toml).
 
 ```sh
 agent-fleet dev ls                        # every connected repo; --repo owner/repo for one
-agent-fleet dev clean                     # what it would retire and delete (a dry run)
-agent-fleet dev clean --execute
+agent-fleet dev clean                     # retires the finished worktrees and deletes their branches
 agent-fleet dev prune                     # free the slots of deleted worktrees
 ```
 
@@ -198,7 +197,7 @@ default branch, or is in `origin/<branch>`. A branch with an open PR, or with co
 is never deleted. Only a finished PR retires a worktree, and never the main checkout, the one you
 are in, a locked one, one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
-first (TERM, then KILL after 5 s); `ls` and the dry run list them, pid and command. A process an
+first (TERM, then KILL after 5 s); `ls` lists them, pid and command. A process an
 agent program runs, a herdr pane and your own shell are never stopped: one of those in a worktree
 keeps it; when the working directories of processes cannot be read (no `/proc`, no `lsof`), every
 worktree is kept. It never unlocks a worktree: a lock whose pid is gone is called stale, with its
