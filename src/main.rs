@@ -774,6 +774,7 @@ async fn main() -> Result<()> {
                 for repo in c.keys() {
                     if let Ok((rc, _)) = spawn::find_for(&ctx.cli.instance, repo) {
                         f.extend(doctor::review_capacity(&state, repo, &rc, Utc::now()));
+                        f.extend(doctor::seat_findings(&state, repo, &rc, Utc::now()));
                     }
                 }
             }
