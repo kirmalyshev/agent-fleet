@@ -1723,6 +1723,10 @@ pub async fn check(
     a: &Agent,
     now: DateTime<Utc>,
 ) -> Option<(Cause, String)> {
+    // A restart's shell says nothing about the agent.
+    if a.pane.as_deref().is_some_and(|p| host.restart_holds(p)) {
+        return None;
+    }
     let stall = Duration::minutes(host.cfg.stall_min as i64);
     let deaf = crate::doctor::deaf(s, id, a, now, stall);
     // The stretch's start: the unread tell's send for a deaf agent, else its state's own.

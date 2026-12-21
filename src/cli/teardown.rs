@@ -1,5 +1,5 @@
 //! Taking agents and their leftovers down: `sweep` asks the hosts to sweep, `keep` exempts a
-//! process, `retire` retires an agent or a tree.
+//! process, `retire` retires an agent or a tree, `restart` restarts an agent's program.
 
 use crate::*;
 
@@ -247,6 +247,112 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     } else {
         eprintln!("{}", done.text);
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// How long the CLI waits for a host's answer: the turn's end, the exit and the resume.
+const RESTART_WAIT: std::time::Duration =
+    std::time::Duration::from_secs((crate::restart::IDLE_BOUND_MIN + 15) * 60);
+
+pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
+    let Cmd::Restart { agent, all } = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    let state = ctx.state().await?;
+    // Outside a pane a person asks, written as this machine's host, as `sweep` does.
+    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
+    let by = match ctx.me().await {
+        Ok(a) => a,
+        Err(e) if in_pane => return Err(e),
+        Err(_) => Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{}", ctx.host_name()),
+        },
+    };
+    let here = ctx.host_name();
+    let ids: Vec<String> = match agent {
+        Some(a) => vec![ctx.resolve_agent(a).await?],
+        None => {
+            debug_assert!(*all);
+            let mine = state.agents.iter().filter(|(_, a)| a.host == here);
+            mine.map(|(id, _)| id.clone()).collect()
+        }
+    };
+    let mut skipped: Vec<String> = Vec::new();
+    let mut left = ids.iter();
+    let mut broke = None;
+    for id in left.by_ref() {
+        let name = crate::spawn::short(id);
+        if *all && *id == by.id {
+            skipped.push(format!("{name}: the caller"));
+            continue;
+        }
+        let Some(up) = state.agents.get(id) else {
+            bail!("{name} is not up");
+        };
+        if !state.may_restart(by.kind, &by.id, id) {
+            let why = format!("{name}: only itself, its lead chain or the root coordinator may");
+            match all {
+                true => skipped.push(why),
+                false => bail!("{why}"),
+            }
+            continue;
+        }
+        if state
+            .hosts
+            .get(&up.host)
+            .is_none_or(|h| chrono::Utc::now() - h.ts > chrono::Duration::minutes(3))
+        {
+            bail!("host {} has not reported in the last 3 minutes", up.host);
+        }
+        let body = Known::RestartRequested(crate::event::RestartRequested {
+            agent: id.clone(),
+            host: up.host.clone(),
+        });
+        let e = Envelope::new(by.clone(), &ctx.cli.project, body);
+        let request = e.id.clone();
+        ctx.client()?.write_unspooled(&e).await?;
+        // Waiting here would keep the turn open that the host waits to end.
+        if *id == by.id {
+            println!("{name} restarts once your turn ends: end it now");
+            return Ok(());
+        }
+        eprintln!("asked host {} to restart {name}", up.host);
+        let deadline = tokio::time::Instant::now() + RESTART_WAIT;
+        let result = loop {
+            let s = ctx.client()?.state().await.ok();
+            let answered = s.and_then(|s| s.restarts.get(&request)?.result.clone());
+            if answered.is_some() || tokio::time::Instant::now() >= deadline {
+                break answered;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        };
+        let Some(r) = result else {
+            broke = Some(format!(
+                "{name}: host {} gave no answer (is its agent-fleet older than `restart`?)",
+                up.host
+            ));
+            break;
+        };
+        match r.outcome {
+            crate::event::RestartOutcome::Restarted => println!("{}", r.text),
+            crate::event::RestartOutcome::Refused if *all => skipped.push(r.text),
+            _ => {
+                broke = Some(r.text);
+                break;
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        println!("skipped:\n  {}", skipped.join("\n  "));
+    }
+    if let Some(why) = broke {
+        let rest: Vec<&str> = left.map(|id| crate::spawn::short(id)).collect();
+        if !rest.is_empty() {
+            eprintln!("stopped; not restarted: {}", rest.join(", "));
+        }
+        bail!("{why}");
     }
     Ok(())
 }

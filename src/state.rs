@@ -21,6 +21,7 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+pub use restarts::Restart;
 
 mod asks;
 mod episodes;
@@ -29,6 +30,7 @@ mod mail;
 mod org;
 pub(crate) mod pr;
 mod proofs;
+mod restarts;
 mod retire;
 mod spawns;
 mod sweeps;
@@ -224,6 +226,9 @@ pub struct State {
     /// `MAX_GATES`, oldest first out.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, GateRun>,
+    /// `restart.requested` and its answer, keyed by the request's event id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub restarts: BTreeMap<String, Restart>,
     /// Each up agent's stall push/escalation ladder (`Classified -> Pushed -> Escalated`),
     /// keyed by full agent id and guarded by its `agent.up` session; absent is `Ladder::None`.
     /// `crate::stall::next_ladder` is its only transition table (#659).
@@ -1996,6 +2001,7 @@ impl State {
             Known::GateStarted(_) | Known::GateLane(_) | Known::GateFinished(_) => {
                 self.fold_gates(e, k)
             }
+            Known::RestartRequested(_) | Known::RestartResult(_) => self.fold_restarts(e, k),
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
                 if let Some(q) = Quota::next(self.quotas.get(&key), d, ts) {
@@ -7315,6 +7321,7 @@ mod tests {
             include_str!("state/gates.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
+            include_str!("state/restarts.rs"),
             include_str!("state/retire.rs"),
             include_str!("state/spawns.rs"),
             include_str!("state/sweeps.rs"),

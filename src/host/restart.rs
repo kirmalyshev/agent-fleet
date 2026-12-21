@@ -1,0 +1,1024 @@
+//! The host's side of `agent-fleet restart`: wait for the agent's turn to end, `/exit`, resume
+//! the same session in the same pane with the arguments it ran with, and prove it is back. While
+//! the pane is the restart's (`Phase::holds_pane`) nothing else types into it and its shell is
+//! no news: no `agent.down`, no at-shell report. The shell keeps the environment it exported.
+
+use std::collections::HashSet;
+
+use super::*;
+use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
+
+/// The runs not yet answered, so a host that restarts knows which panes were cut off.
+const FILE: &str = "restarts.json";
+
+struct Waits {
+    idle: Duration,
+    exit: Duration,
+    shell: Duration,
+    proof: Duration,
+    poll: Duration,
+}
+
+const fn ms(test: u64, real: u64) -> Duration {
+    Duration::from_millis(if cfg!(test) { test } else { real })
+}
+
+const WAITS: Waits = Waits {
+    idle: ms(300, IDLE_BOUND_MIN * 60_000),
+    exit: ms(300, 5 * 60_000),
+    shell: ms(100, 5 * 60_000),
+    proof: ms(300, 3 * 60_000),
+    poll: ms(5, 1_000),
+};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Run {
+    agent: String,
+    by: String,
+    project: String,
+    pane: String,
+    #[serde(flatten)]
+    phase: Phase,
+    /// The command that brings the agent back by hand, once something was typed.
+    #[serde(default)]
+    recover: String,
+}
+
+/// This host's restarts, by request id.
+#[derive(Default)]
+pub(crate) struct Runs {
+    runs: BTreeMap<String, Run>,
+    /// The ones a task of this process works on.
+    live: HashSet<String>,
+}
+
+impl Runs {
+    pub(super) fn load(dir: &Path) -> Self {
+        let file = dir.join(FILE);
+        let runs = match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            r => r
+                .map_err(anyhow::Error::from)
+                .and_then(|t| Ok(serde_json::from_str(&t)?))
+                .unwrap_or_else(|e| {
+                    eprintln!("agent-fleet host: {}: {e:#}", file.display());
+                    Default::default()
+                }),
+        };
+        Self {
+            runs,
+            live: Default::default(),
+        }
+    }
+
+    fn save(&self, dir: &Path) {
+        let tmp = dir.join(format!(".{FILE}.tmp"));
+        let done = serde_json::to_vec(&self.runs)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(std::fs::write(&tmp, b)?))
+            .and_then(|()| Ok(std::fs::rename(&tmp, dir.join(FILE))?));
+        if let Err(e) = done {
+            eprintln!("agent-fleet host: save {FILE}: {e:#}");
+        }
+    }
+}
+
+/// What one restart resumes.
+struct Plan {
+    kind: String,
+    session: String,
+    args: Vec<String>,
+    cwd: String,
+}
+
+/// Why a restart stopped short.
+enum Stop {
+    Refuse(String),
+    Fail(String),
+    /// The host is draining for a new binary; nothing was typed, so the next one takes it.
+    Later,
+}
+
+fn refuse<T>(why: impl Into<String>) -> Result<T, Stop> {
+    Err(Stop::Refuse(why.into()))
+}
+
+fn resting(agent: &Value) -> bool {
+    matches!(agent["agent_status"].as_str(), Some("idle" | "done"))
+}
+
+impl Host {
+    /// Whether `pane` is a restart's: nothing else types into it, and its shell is no news.
+    pub(crate) fn restart_holds(&self, pane: &str) -> bool {
+        let r = self.restarts.lock().unwrap();
+        r.runs
+            .values()
+            .any(|x| x.pane == pane && x.phase.holds_pane())
+    }
+
+    /// Moves a run by its table and writes it down.
+    fn restart_move(&self, id: &str, m: Move) -> bool {
+        let mut r = self.restarts.lock().unwrap();
+        let Some(run) = r.runs.get_mut(id) else {
+            return false;
+        };
+        let Some(next) = run.phase.next(&m) else {
+            eprintln!(
+                "agent-fleet host: restart {id}: {:?} refused in {:?}",
+                m, run.phase
+            );
+            return false;
+        };
+        run.phase = next;
+        r.save(&self.cfg.data_dir);
+        true
+    }
+
+    /// Takes up the requests of this host, and answers what a task or an earlier process left.
+    pub(crate) async fn restarts_serve(self: &Arc<Self>) {
+        let Ok(view) = self.view() else { return };
+        // Cut off by a host restart.
+        let cut: Vec<(String, Run)> = {
+            let r = self.restarts.lock().unwrap();
+            r.runs
+                .iter()
+                .filter(|(id, _)| !r.live.contains(*id))
+                .map(|(id, x)| (id.clone(), x.clone()))
+                .collect()
+        };
+        for (id, run) in cut {
+            match run.phase {
+                Phase::Waiting => {
+                    let mut r = self.restarts.lock().unwrap();
+                    r.runs.remove(&id);
+                    r.save(&self.cfg.data_dir);
+                }
+                p if p.is_final() => self.restart_answer(&id).await,
+                _ => {
+                    let why = "the host restarted in the middle of it: look at the pane".into();
+                    self.restart_end(&id, Move::Fail(why)).await;
+                }
+            }
+        }
+        let prefix = self.agent_id("");
+        for (id, ask) in &view.state.restarts {
+            if ask.result.is_some() || ask.request.host != self.cfg.host {
+                continue;
+            }
+            // Another session's host on this machine answers its own.
+            if !ask.request.agent.starts_with(&prefix) {
+                continue;
+            }
+            {
+                let mut r = self.restarts.lock().unwrap();
+                if r.runs.contains_key(id) {
+                    continue;
+                }
+                let agent = &ask.request.agent;
+                let busy = r.runs.values().any(|x| x.agent == *agent);
+                let old = Utc::now() - ask.since > crate::spawn::REQUEST_MAX_AGE;
+                let pane = self.pane_of(agent);
+                let phase = match () {
+                    _ if old => Some("older than a request may be; ask again"),
+                    _ if busy => Some("a restart of it already runs"),
+                    _ if pane.is_none() => Some("it is not up in a pane of this host"),
+                    _ => None,
+                }
+                .map_or(Phase::Waiting, |why| Phase::Refused { why: why.into() });
+                let start = !phase.is_final();
+                let run = Run {
+                    agent: agent.clone(),
+                    by: ask.by.clone(),
+                    project: ask.project.clone(),
+                    pane: pane.unwrap_or_default(),
+                    phase,
+                    recover: String::new(),
+                };
+                r.runs.insert(id.clone(), run);
+                r.live.insert(id.clone());
+                r.save(&self.cfg.data_dir);
+                if start {
+                    tokio::spawn(self.clone().restart_run(id.clone()));
+                    continue;
+                }
+            }
+            self.restart_answer(id).await;
+            self.restarts.lock().unwrap().live.remove(id);
+        }
+    }
+
+    async fn restart_run(self: Arc<Self>, id: String) {
+        let run = self.restarts.lock().unwrap().runs.get(&id).cloned();
+        let Some(run) = run else { return };
+        match self.restart_steps(&id, &run.agent, &run.pane).await {
+            Ok(()) => self.restart_end(&id, Move::Proved).await,
+            Err(Stop::Refuse(why)) => self.restart_end(&id, Move::Refuse(why)).await,
+            Err(Stop::Fail(why)) => self.restart_end(&id, Move::Fail(why)).await,
+            Err(Stop::Later) => {
+                let mut r = self.restarts.lock().unwrap();
+                r.runs.remove(&id);
+                r.save(&self.cfg.data_dir);
+            }
+        }
+        self.restarts.lock().unwrap().live.remove(&id);
+        self.wake.notify_one();
+    }
+
+    /// The last move of a run, what follows from it, and its answer.
+    async fn restart_end(self: &Arc<Self>, id: &str, m: Move) {
+        let failed = matches!(m, Move::Fail(_));
+        let run = {
+            // No doorbell between releasing the pane and taking a lost agent down.
+            let _typing = self.typing.lock().await;
+            if !self.restart_move(id, m) {
+                return;
+            }
+            let run = self.restarts.lock().unwrap().runs.get(id).cloned();
+            let Some(run) = run else { return };
+            if failed
+                && matches!(
+                    crate::rotate::holds_agent(&self.cfg.mux, &run.pane).await,
+                    Ok(false)
+                )
+            {
+                self.agent_down(&run.pane, "agent left the pane").await;
+            }
+            run
+        };
+        self.restart_answer(id).await;
+        let name = short(&run.agent);
+        let tells: Vec<(String, &str, String)> = match &run.phase {
+            Phase::Failed { why } => self
+                .at_shell_leads(&run.agent)
+                .into_iter()
+                .map(|to| {
+                    let text = format!(
+                        "restart of {name} failed: {why}. Recover it with: {}",
+                        run.recover
+                    );
+                    (to, "BLOCKED", text)
+                })
+                .collect(),
+            // Nothing waits on its own restart: tell it why it did not happen.
+            Phase::Refused { why } if run.by == run.agent => vec![(
+                run.agent.clone(),
+                "INFO",
+                format!("you were not restarted: {why}"),
+            )],
+            _ => Vec::new(),
+        };
+        for (to, kind, text) in tells {
+            eprintln!("agent-fleet host: {text}");
+            self.publish(self.presence(Known::MsgSent(MsgSent {
+                to,
+                kind: kind.into(),
+                reference: name.into(),
+                text,
+                closes: Vec::new(),
+                group: None,
+            })))
+            .await;
+        }
+    }
+
+    /// Writes a finished run's result; kept, and tried again next tick, until it is written.
+    async fn restart_answer(&self, id: &str) {
+        let run = self.restarts.lock().unwrap().runs.get(id).cloned();
+        let Some(run) = run else { return };
+        let name = short(&run.agent);
+        let (outcome, text) = match &run.phase {
+            Phase::Restarted => (
+                RestartOutcome::Restarted,
+                format!("{name} restarted in {} with its session", run.pane),
+            ),
+            Phase::Refused { why } => (RestartOutcome::Refused, format!("{name}: {why}")),
+            Phase::Failed { why } if run.recover.is_empty() => {
+                (RestartOutcome::Failed, format!("{name}: {why}"))
+            }
+            Phase::Failed { why } => (
+                RestartOutcome::Failed,
+                format!("{name}: {why}. Recover it with: {}", run.recover),
+            ),
+            _ => return,
+        };
+        let body = Known::RestartResult(RestartResult {
+            agent: run.agent.clone(),
+            outcome,
+            text,
+        });
+        let mut event = self.presence(body).re(id);
+        event.project = run.project.clone();
+        if self.publish(event).await {
+            let mut r = self.restarts.lock().unwrap();
+            r.runs.remove(id);
+            r.save(&self.cfg.data_dir);
+        }
+    }
+
+    /// The agent `herdr` sees in `pane`.
+    async fn restart_agent(&self, pane: &str) -> Result<Value, Stop> {
+        match herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await {
+            Ok(got) if running_agent(&got).is_some() => Ok(got["agent"].clone()),
+            Ok(_) => refuse("no program runs in its pane"),
+            Err(e) => refuse(format!("herdr cannot say what runs in {pane}: {e:#}")),
+        }
+    }
+
+    async fn restart_plan(&self, agent: &str, pane: &str) -> Result<Plan, Stop> {
+        if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
+            return refuse("only herdr says how a program was started");
+        }
+        let got = self.restart_agent(pane).await?;
+        let kind = got["agent"].as_str().unwrap_or_default().to_string();
+        if !matches!(kind.as_str(), "claude" | "codex") {
+            return refuse(format!("a {kind} session cannot be resumed"));
+        }
+        let saved = self.sessions.lock().unwrap().get(agent).cloned();
+        let session = got["agent_session"]["value"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| saved.filter(|s| s.kind == kind).map(|s| s.id))
+            .filter(|s| !s.is_empty());
+        let Some(session) = session else {
+            return refuse("no session id is known");
+        };
+        let target = json!({ "pane_id": pane });
+        let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
+            Ok(v) => v["process_info"].clone(),
+            Err(e) => return refuse(format!("its processes cannot be read: {e:#}")),
+        };
+        let procs: Vec<(Value, Vec<String>)> = info["foreground_processes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
+                let args = crate::restart::program_args(&kind, &argv)?.to_vec();
+                Some((p.clone(), args))
+            })
+            .collect();
+        let leader = &info["foreground_process_group_id"];
+        let found = procs
+            .iter()
+            .find(|(p, _)| p["pid"] == *leader)
+            .or(procs.first());
+        let Some((proc, args)) = found else {
+            return refuse(format!("herdr does not say how {kind} was started"));
+        };
+        let cwd = proc["cwd"].as_str().unwrap_or_default().to_string();
+        let tree = self.view().ok().and_then(|v| {
+            let spawn = crate::spawn::find_spawn(&v.state, agent)?;
+            spawn.result()?.worktree.clone()
+        });
+        for dir in std::iter::once(&cwd).chain(&tree) {
+            if !Path::new(dir).is_dir() {
+                return refuse(format!("its directory {dir:?} no longer exists"));
+            }
+        }
+        let Some(args) = crate::restart::resume_args(&kind, &session, args) else {
+            return refuse(format!("a {kind} session cannot be resumed"));
+        };
+        Ok(Plan {
+            kind,
+            session,
+            args,
+            cwd,
+        })
+    }
+
+    /// Why the prompt line or the screen forbids `/exit` now.
+    async fn restart_screen(&self, pane: &str, kind: &str) -> Result<(), Stop> {
+        let params = json!({ "target": pane, "source": "visible", "format": "ansi",
+            "strip_ansi": false });
+        let got = herdr_call(&self.cfg.mux, "agent.read", params).await;
+        let Ok(Some(ansi)) = got.map(|v| v["read"]["text"].as_str().map(str::to_string)) else {
+            return refuse("its screen cannot be read");
+        };
+        match crate::restart::draft(kind, &ansi) {
+            Some(false) => {}
+            Some(true) => return refuse("its prompt line holds an unsent draft"),
+            None => return refuse("its prompt line is not on the screen (a dialog?)"),
+        }
+        let plain = crate::stuck::screen_of(self, pane).await;
+        let Some(plain) = plain else {
+            return refuse("its screen cannot be read");
+        };
+        if crate::stuck::background_shell(&plain) {
+            return refuse("a background shell of it still runs; a restart would stop it");
+        }
+        Ok(())
+    }
+
+    async fn restart_steps(&self, id: &str, agent: &str, pane: &str) -> Result<(), Stop> {
+        // What can never work is said at once, not after the wait.
+        self.restart_plan(agent, pane).await?;
+        let deadline = tokio::time::Instant::now() + WAITS.idle;
+        let (plan, _busy) = loop {
+            let got = self.restart_agent(pane).await?;
+            if resting(&got) {
+                let _typing = self.typing.lock().await;
+                // A doorbell may have started a turn meanwhile.
+                if resting(&self.restart_agent(pane).await?) {
+                    let Some(busy) = self.busy_guard(format!("restart of {agent}")) else {
+                        return Err(Stop::Later);
+                    };
+                    let plan = self.restart_plan(agent, pane).await?;
+                    self.restart_screen(pane, &plan.kind).await?;
+                    self.restart_exit(id, agent, pane, &plan).await?;
+                    break (plan, busy);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let status = got["agent_status"].as_str().unwrap_or("unknown");
+                return refuse(format!(
+                    "still {status} after {IDLE_BOUND_MIN} min; not interrupted"
+                ));
+            }
+            tokio::time::sleep(WAITS.poll).await;
+        };
+        self.restart_left(pane).await?;
+        self.restart_move(id, Move::Left);
+        crate::rotate::shell_back(&self.cfg.mux, pane, WAITS.shell).await;
+        self.restart_move(id, Move::Start);
+        self.restart_start(agent, pane, &plan).await?;
+        self.restart_move(id, Move::Started);
+        self.restart_prove(agent, pane, &plan).await
+    }
+
+    /// Records the way back, then sends `/exit`. The caller holds the typing lock.
+    async fn restart_exit(
+        &self,
+        id: &str,
+        agent: &str,
+        pane: &str,
+        plan: &Plan,
+    ) -> Result<(), Stop> {
+        let quote = crate::rotate::sh_quote;
+        let command: Vec<String> = std::iter::once(&plan.kind)
+            .chain(&plan.args)
+            .map(|a| quote(a))
+            .collect();
+        let command = format!("cd {} && {}", quote(&plan.cwd), command.join(" "));
+        let recover = format!(
+            "herdr pane run {pane} {} && herdr agent rename {pane} {}",
+            quote(&command),
+            short(agent)
+        );
+        if let Some(run) = self.restarts.lock().unwrap().runs.get_mut(id) {
+            run.recover = recover;
+        }
+        self.restart_move(id, Move::Exit);
+        let params = json!({ "target": pane, "text": "/exit" });
+        if let Err(e) = herdr_call(&self.cfg.mux, "agent.prompt", params).await {
+            return refuse(format!("herdr did not take /exit: {e:#}"));
+        }
+        Ok(())
+    }
+
+    async fn restart_left(&self, pane: &str) -> Result<(), Stop> {
+        let deadline = tokio::time::Instant::now() + WAITS.exit;
+        loop {
+            if let Ok(false) = crate::rotate::holds_agent(&self.cfg.mux, pane).await {
+                return Ok(());
+            }
+            let screen = crate::stuck::screen_of(self, pane).await;
+            if screen.is_some_and(|s| crate::rotate::exit_dialog(&s)) {
+                // Stay: what it runs in the background is not ours to stop.
+                let params = json!({ "target": pane, "keys": ["esc"] });
+                if let Err(e) = herdr_call(&self.cfg.mux, "agent.send_keys", params).await {
+                    return Err(Stop::Fail(format!(
+                        "its exit dialog is up and esc failed: {e:#}"
+                    )));
+                }
+                return refuse("it has background work a restart would stop (claude's dialog)");
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Stop::Fail("it did not leave after /exit".into()));
+            }
+            tokio::time::sleep(WAITS.poll).await;
+        }
+    }
+
+    async fn restart_start(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+        let params = json!({
+            "name": short(agent),
+            "kind": plan.kind,
+            "pane_id": pane,
+            "args": plan.args,
+            "timeout_ms": 120_000,
+        });
+        let deadline = tokio::time::Instant::now() + WAITS.proof;
+        loop {
+            let Err(e) = herdr_call(&self.cfg.mux, "agent.start", params.clone()).await else {
+                return Ok(());
+            };
+            // herdr can answer `timeout` while the program is still starting (#411).
+            if let Ok(true) = crate::rotate::holds_agent(&self.cfg.mux, pane).await {
+                return Ok(());
+            }
+            let busy = format!("{e:#}").contains("agent_pane_busy");
+            if !busy || tokio::time::Instant::now() >= deadline {
+                return Err(Stop::Fail(format!("the resume did not start: {e:#}")));
+            }
+            tokio::time::sleep(WAITS.poll).await;
+        }
+    }
+
+    /// The program is back in the pane, under the agent's name, in the same session, at its
+    /// prompt or working; and the fleet still has the agent up, so no role, lead, task or keep
+    /// was touched.
+    async fn restart_prove(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+        let deadline = tokio::time::Instant::now() + WAITS.proof;
+        let name = short(agent);
+        loop {
+            let missing = match self.restart_agent(pane).await {
+                Ok(got) => {
+                    let session = got["agent_session"]["value"].as_str();
+                    if session.is_some_and(|s| s != plan.session) {
+                        return Err(Stop::Fail(format!(
+                            "it came back in another session ({})",
+                            session.unwrap_or_default()
+                        )));
+                    }
+                    if got["name"].as_str() != Some(name) {
+                        let params = json!({ "target": pane, "name": name });
+                        if let Err(e) = herdr_call(&self.cfg.mux, "agent.rename", params).await {
+                            eprintln!("agent-fleet host: restart: name {pane} {name}: {e:#}");
+                        }
+                        "under its name"
+                    } else if session.is_none() {
+                        "with a session herdr reports"
+                    } else if got["agent_status"] == "working" {
+                        break;
+                    } else {
+                        let screen = crate::stuck::screen_of(self, pane).await;
+                        let ready = screen.is_some_and(|s| {
+                            plan.kind != "claude" || crate::spawn::claude_ready(&s)
+                        });
+                        if resting(&got) && ready {
+                            break;
+                        }
+                        "at its prompt (a dialog?)"
+                    }
+                }
+                Err(_) => "in its pane",
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Stop::Fail(format!("it did not come back {missing}")));
+            }
+            tokio::time::sleep(WAITS.poll).await;
+        }
+        if !self
+            .view()
+            .is_ok_and(|v| v.state.agents.contains_key(agent))
+        {
+            return Err(Stop::Fail("the fleet no longer has it up".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::{UnixListener, unix::OwnedWriteHalf};
+
+    use super::*;
+
+    const AGENT: &str = "agent:h/s/a";
+
+    /// herdr with one pane `w:1`: a program that `/exit` ends and `agent.start` starts.
+    struct Fake {
+        running: bool,
+        kind: String,
+        status: String,
+        session: Option<String>,
+        name: String,
+        cwd: String,
+        /// The composer's text, ANSI.
+        typed: String,
+        below: String,
+        argv: bool,
+        /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
+        stays: bool,
+        dialog: bool,
+        start_fails: bool,
+        comes_back_as: Option<String>,
+        start_ms: u64,
+        prompts: Vec<String>,
+        starts: Vec<Value>,
+        keys: Vec<Value>,
+        subs: Vec<std::sync::Arc<tokio::sync::Mutex<OwnedWriteHalf>>>,
+    }
+
+    impl Fake {
+        fn screen(&self) -> String {
+            if self.dialog {
+                return "Background work is running\n❯ 1. Exit and stop tasks\n  2. Stay\n\n\
+                        Enter to confirm · Esc to cancel\n"
+                    .into();
+            }
+            if !self.running {
+                return "$ \n".into();
+            }
+            let rule = "─".repeat(20);
+            format!("{rule}\n❯ {}\n{rule}\n{}\n", self.typed, self.below)
+        }
+
+        fn agent(&self) -> Value {
+            let mut a = json!({ "name": self.name, "pane_id": "w:1", "agent_status": self.status });
+            if self.running {
+                a["agent"] = self.kind.clone().into();
+            }
+            if let Some(s) = &self.session {
+                a["agent_session"] = json!({ "value": s });
+            }
+            a
+        }
+
+        fn answer(&mut self, method: &str, p: &Value) -> Result<Value, &'static str> {
+            Ok(match method {
+                "agent.get" => json!({ "agent": self.agent() }),
+                "agent.read" => json!({ "read": { "text": self.screen() } }),
+                "pane.process_info" => {
+                    let argv = json!(["claude", "--model", "opus", "--resume", "old", "--", "go"]);
+                    let procs = match self.argv && self.running {
+                        true => json!([{ "pid": 7, "argv": argv, "cwd": self.cwd }]),
+                        false => json!([]),
+                    };
+                    let fg = if self.running { 7 } else { 1 };
+                    json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg,
+                        "foreground_processes": procs } })
+                }
+                "agent.prompt" => {
+                    let text = p["text"].as_str().unwrap().to_string();
+                    if text == "/exit" && !self.stays {
+                        self.running = false;
+                    } else if text == "/exit" {
+                        self.dialog = self.dialog || self.below == "dialog-after-exit";
+                    }
+                    self.prompts.push(text);
+                    json!({ "agent": { "agent_status": "working" } })
+                }
+                "agent.send_keys" => {
+                    self.keys.push(p["keys"].clone());
+                    self.dialog = false;
+                    json!({})
+                }
+                "agent.start" => {
+                    self.starts.push(p.clone());
+                    if self.start_fails {
+                        return Err("no_such_program");
+                    }
+                    self.running = true;
+                    self.name = p["name"].as_str().unwrap().into();
+                    if let Some(s) = &self.comes_back_as {
+                        self.session = Some(s.clone());
+                    }
+                    json!({})
+                }
+                "agent.rename" => json!({}),
+                "agent.list" => json!({ "agents": [self.agent()] }),
+                m => panic!("unexpected herdr call {m}"),
+            })
+        }
+    }
+
+    struct Fx {
+        host: Arc<Host>,
+        fake: Arc<Mutex<Fake>>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn serve(fake: Arc<Mutex<Fake>>, listener: UnixListener) {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let fake = fake.clone();
+            tokio::spawn(async move {
+                let (rd, mut wr) = s.into_split();
+                let Ok(Some(line)) = BufReader::new(rd).lines().next_line().await else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                if method == "events.subscribe" {
+                    let ok = json!({ "id": "fleet", "result": { "type": "subscription_started" } });
+                    wr.write_all(format!("{ok}\n").as_bytes()).await.unwrap();
+                    let wr = Arc::new(tokio::sync::Mutex::new(wr));
+                    fake.lock().unwrap().subs.push(wr);
+                    return;
+                }
+                let start_ms = fake.lock().unwrap().start_ms;
+                if method == "agent.start" {
+                    tokio::time::sleep(Duration::from_millis(start_ms)).await;
+                }
+                let answer = fake.lock().unwrap().answer(&method, &req["params"]);
+                let reply = match answer {
+                    Ok(result) => json!({ "id": "fleet", "result": result }),
+                    Err(code) => {
+                        json!({ "id": "fleet", "error": { "code": code, "message": "no" } })
+                    }
+                };
+                // The watcher hears the program leave.
+                if method == "agent.prompt" && !fake.lock().unwrap().running {
+                    let ev = json!({ "event": "pane.agent_status_changed",
+                        "data": { "pane_id": "w:1", "agent": null } });
+                    let subs = fake.lock().unwrap().subs.clone();
+                    for s in subs {
+                        let _ = s.lock().await.write_all(format!("{ev}\n").as_bytes()).await;
+                    }
+                }
+                wr.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            });
+        }
+    }
+
+    /// A host on the fake, `a` up in `w:1` in session `s1`, its watcher running.
+    async fn fx(change: impl FnOnce(&mut Fake)) -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock");
+        let mut fake = Fake {
+            running: true,
+            kind: "claude".into(),
+            status: "idle".into(),
+            session: Some("s1".into()),
+            name: "a".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            typed: "\x1b[2mtry this\x1b[0m".into(),
+            below: String::new(),
+            argv: true,
+            stays: false,
+            dialog: false,
+            start_fails: false,
+            comes_back_as: None,
+            start_ms: 0,
+            prompts: Vec::new(),
+            starts: Vec::new(),
+            keys: Vec::new(),
+            subs: Vec::new(),
+        };
+        change(&mut fake);
+        let info = fake.agent();
+        let fake = Arc::new(Mutex::new(fake));
+        tokio::spawn(serve(fake.clone(), UnixListener::bind(&sock).unwrap()));
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(sock),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let client = Client::new(
+            "http://127.0.0.1:1",
+            "t".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        let store = Store::open(&dir.path().join("replica.db")).unwrap();
+        let host = Arc::new(Host::new(cfg, client, store));
+        let epoch = host.agent_up("w:1", &info).await;
+        host.watch_pane("w:1".into(), epoch);
+        Fx {
+            host,
+            fake,
+            _dir: dir,
+        }
+    }
+
+    impl Fx {
+        fn append(&self, event: crate::event::Event) {
+            self.host.replica.lock().unwrap().append(&event).unwrap();
+        }
+
+        fn ask(&self) -> String {
+            let by = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let body = Known::RestartRequested(RestartRequested {
+                agent: AGENT.into(),
+                host: "h".into(),
+            });
+            let e = Envelope::new(by, "p", body).into_event();
+            let id = e.id.clone();
+            self.append(e);
+            id
+        }
+
+        async fn answer(&self, id: &str) -> RestartResult {
+            for _ in 0..600 {
+                let view = self.host.view().unwrap();
+                if let Some(r) = view.state.restarts[id].result.clone() {
+                    return r;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("no restart.result");
+        }
+
+        async fn restart(&self) -> RestartResult {
+            let id = self.ask();
+            self.host.restarts_serve().await;
+            self.answer(&id).await
+        }
+
+        fn events(&self) -> Vec<Known> {
+            let all = self.host.replica.lock().unwrap().all().unwrap();
+            all.into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Known(k) => Some(k),
+                    Body::Unknown(_) => None,
+                })
+                .collect()
+        }
+
+        fn told(&self, kind: &str) -> Vec<MsgSent> {
+            self.events()
+                .into_iter()
+                .filter_map(|k| match k {
+                    Known::MsgSent(m) if m.kind == kind => Some(m),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn downs(&self) -> usize {
+            let down = |k: &Known| matches!(k, Known::AgentDown(_));
+            self.events().iter().filter(|k| down(k)).count()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_resumes_the_session_in_the_pane_with_no_down_or_alarm() {
+        let f = fx(|f| f.start_ms = 100).await;
+        let session = f
+            .host
+            .view()
+            .unwrap()
+            .state
+            .agents
+            .get(AGENT)
+            .unwrap()
+            .session
+            .clone();
+        let id = f.ask();
+        f.host.restarts_serve().await;
+        while f.fake.lock().unwrap().starts.is_empty() && !f.host.restart_holds("w:1") {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // herdr's list shows the shell while the restart holds the pane.
+        f.host.inventory().await.unwrap();
+        let r = f.answer(&id).await;
+        assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+        let fake = f.fake.lock().unwrap();
+        assert_eq!(fake.prompts, ["/exit"]);
+        assert_eq!(fake.starts[0]["name"], "a");
+        assert_eq!(fake.starts[0]["pane_id"], "w:1");
+        assert_eq!(
+            fake.starts[0]["args"],
+            json!(["--resume", "s1", "--model", "opus"])
+        );
+        drop(fake);
+        assert_eq!(f.downs(), 0);
+        assert!(f.told("BLOCKED").is_empty());
+        let view = f.host.view().unwrap();
+        assert_eq!(view.state.agents.get(AGENT).unwrap().session, session);
+        assert!(!f.host.restart_holds("w:1"));
+    }
+
+    #[tokio::test]
+    async fn every_refusal_says_why_and_types_nothing() {
+        type Change = fn(&mut Fake);
+        let cases: [(Change, &str); 9] = [
+            (|f| f.kind = "devin".into(), "cannot be resumed"),
+            (|f| f.session = None, "no session id"),
+            (|f| f.argv = false, "was started"),
+            (|f| f.cwd = "/no/such/tree".into(), "no longer exists"),
+            (|f| f.typed = "half a thought".into(), "unsent draft"),
+            (|f| f.dialog = true, "not on the screen"),
+            (
+                |f| f.below = "  ⏵⏵ auto mode on · 1 shell still running".into(),
+                "background shell",
+            ),
+            (|f| f.status = "working".into(), "still working"),
+            (|f| f.status = "blocked".into(), "still blocked"),
+        ];
+        for (change, why) in cases {
+            let f = fx(change).await;
+            let r = f.restart().await;
+            assert_eq!(r.outcome, RestartOutcome::Refused, "{why}: {}", r.text);
+            assert!(r.text.contains(why), "{why}: {}", r.text);
+            let fake = f.fake.lock().unwrap();
+            assert!(fake.prompts.is_empty() && fake.starts.is_empty(), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exit_dialog_gets_esc_and_the_agent_stays() {
+        let f = fx(|f| {
+            f.stays = true;
+            f.below = "dialog-after-exit".into();
+        })
+        .await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("background work"), "{}", r.text);
+        assert_eq!(f.fake.lock().unwrap().keys, [json!(["esc"])]);
+        assert_eq!(f.downs(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_does_not_come_back_is_reported_with_the_command() {
+        type Change = fn(&mut Fake);
+        let cases: [(Change, &str, usize); 3] = [
+            (|f| f.start_fails = true, "did not start", 1),
+            (
+                |f| f.comes_back_as = Some("s2".into()),
+                "another session",
+                0,
+            ),
+            (|f| f.stays = true, "did not leave", 0),
+        ];
+        for (change, why, downs) in cases {
+            let f = fx(change).await;
+            let r = f.restart().await;
+            assert_eq!(r.outcome, RestartOutcome::Failed, "{why}: {}", r.text);
+            assert!(r.text.contains(why), "{why}: {}", r.text);
+            let told = f.told("BLOCKED");
+            assert_eq!(told.len(), 1, "{why}: {told:?}");
+            assert!(
+                told[0].text.contains("claude --resume s1"),
+                "{}",
+                told[0].text
+            );
+            assert!(told[0].text.contains("herdr agent rename w:1 a"), "{why}");
+            assert_eq!(f.downs(), downs, "{why}");
+            assert!(!f.host.restart_holds("w:1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_doorbell_during_the_restart_rings_after_it() {
+        let f = fx(|f| f.start_ms = 100).await;
+        let delivery = tokio::spawn(f.host.clone().delivery_loop());
+        let id = f.ask();
+        f.host.restarts_serve().await;
+        while !f.host.restart_holds("w:1") {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let tell = crate::host::tests::tell("ASK").into_event();
+        let msg = tell.id.clone();
+        f.append(tell);
+        f.host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            f.fake.lock().unwrap().prompts,
+            ["/exit"],
+            "nothing into the shell"
+        );
+        assert_eq!(f.answer(&id).await.outcome, RestartOutcome::Restarted);
+        for _ in 0..400 {
+            if f.fake.lock().unwrap().prompts.len() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let prompts = f.fake.lock().unwrap().prompts.clone();
+        assert!(
+            prompts.len() == 2 && prompts[1].contains(&msg),
+            "{prompts:?}"
+        );
+        delivery.abort();
+    }
+
+    #[tokio::test]
+    async fn a_restart_cut_off_by_a_host_restart_is_answered_failed() {
+        let f = fx(|_| {}).await;
+        let id = f.ask();
+        let run = Run {
+            agent: AGENT.into(),
+            by: "host:h".into(),
+            project: "p".into(),
+            pane: "w:1".into(),
+            phase: Phase::AtShell,
+            recover: "the command".into(),
+        };
+        f.host.restarts.lock().unwrap().runs.insert(id.clone(), run);
+        f.host.restarts.lock().unwrap().save(&f.host.cfg.data_dir);
+        let loaded = Runs::load(&f.host.cfg.data_dir);
+        assert_eq!(loaded.runs[&id].phase, Phase::AtShell);
+        f.host.restarts_serve().await;
+        let r = f.answer(&id).await;
+        assert_eq!(r.outcome, RestartOutcome::Failed);
+        assert!(r.text.contains("the command"), "{}", r.text);
+    }
+}
