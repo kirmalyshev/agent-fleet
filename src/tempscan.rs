@@ -1,6 +1,6 @@
 //! `doctor`'s temp-dir report (#1179): each folder under the machine's temp roots that holds
-//! more than a limit (Claude's per-session scratchpads `claude-<uid>/s/<id>/scratchpad`, and
-//! any other directory in a temp root, a stray git worktree among them) with its size, its
+//! more than a limit (any directory in a temp root, a stray git worktree among them; Claude's
+//! scratchpads `claude-<uid>/s/<id>/scratchpad` have their own finding) with its size, its
 //! owner by positive proof, and whether that owner is up. Report only: nothing is removed here.
 //!
 //! Proof of an owner is one of: a spawn record of this host whose worktree is the folder, or
@@ -40,9 +40,9 @@ pub enum Owner {
     Unknown,
 }
 
-/// The directories of `roots` (temp roots, such as `/tmp`) and `scratch` (Claude's per-uid
-/// scratch root) worth listing: every scratchpad `<scratch>/s/<id>/scratchpad`, and every other
-/// child directory of a temp root, symlinks and the fleet's own per-agent dir (`own`) excluded.
+/// The child directories of `roots` (temp roots, such as `/tmp`) worth listing, symlinks, the
+/// fleet's own per-agent dir (`own`) and Claude's per-uid scratch root excluded: scratchpads
+/// are `doctor`'s `scratchpad` finding (#1180), not repeated here.
 pub fn candidates(roots: &[PathBuf], scratch: &Path, own: Option<&Path>) -> Vec<PathBuf> {
     let dirs = |d: &Path| -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(d)
@@ -55,11 +55,7 @@ pub fn candidates(roots: &[PathBuf], scratch: &Path, own: Option<&Path>) -> Vec<
         v.sort();
         v
     };
-    let mut out: Vec<PathBuf> = dirs(&scratch.join("s"))
-        .into_iter()
-        .map(|s| s.join("scratchpad"))
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut out: Vec<PathBuf> = Vec::new();
     for r in roots {
         out.extend(dirs(r).into_iter().filter(|d| {
             d != scratch && Some(d.as_path()) != own && !own.is_some_and(|o| o.starts_with(d))
@@ -170,17 +166,16 @@ mod tests {
     }
 
     #[test]
-    fn candidates_are_scratchpads_and_other_temp_children_not_the_fleets_own() {
+    fn candidates_are_temp_children_not_scratchpads_or_the_fleets_own() {
         let t = tempfile::tempdir().unwrap();
         let (tmp, scratch) = (t.path().join("tmp"), t.path().join("tmp/claude-1"));
         let own = t.path().join("tmp/own");
-        fill(&scratch.join("s/a/scratchpad"), 1);
-        fill(&scratch.join("s/b/other"), 1); // no scratchpad: not a candidate
+        fill(&scratch.join("s/a/scratchpad"), 1); // a scratchpad has its own finding
         fill(&tmp.join("wt"), 1);
         fill(&own, 1);
         std::fs::write(tmp.join("file"), "x").unwrap();
         let got = candidates(std::slice::from_ref(&tmp), &scratch, Some(&own));
-        assert_eq!(got, [scratch.join("s/a/scratchpad"), tmp.join("wt")]);
+        assert_eq!(got, [tmp.join("wt")]);
     }
 
     #[test]
