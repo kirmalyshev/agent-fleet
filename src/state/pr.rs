@@ -273,6 +273,12 @@ impl State {
         "the lifecycle names no reviewer at this sha".into()
     }
 
+    /// Whether `writer`'s READY may lift a CHANGES at the same sha written by someone else:
+    /// the root, or an agent made as a reviewer of this PR. A lead or another agent may not.
+    fn lifts_veto(&self, writer: &str, repo: &str, pr: u64, at: DateTime<Utc>) -> bool {
+        self.is_root(writer) || self.made_reviewer_before(repo, pr, writer, at)
+    }
+
     /// Why a `review.verdict` written by `writer` does not count for `<repo>#<pr>` at `sha`:
     /// the writer is the PR's own implementer, or neither the reviewer spawned for
     /// it at this sha nor a lead or root (the implementer's chain, or a domain-lead or
@@ -554,6 +560,7 @@ impl State {
                         verdict: d.verdict,
                         by: e.actor.id.clone(),
                         refused: self.verdict_refused(&e.actor.id, d, ts),
+                        lifts_veto: self.lifts_veto(&e.actor.id, &d.repo, d.pr, ts),
                         at: ts,
                         at_head: d.at_head,
                     },
@@ -955,6 +962,7 @@ impl State {
                         verdict: crate::event::Verdict::Ready,
                         by: by.clone(),
                         refused,
+                        lifts_veto: self.lifts_veto(by, repo, pr, *at),
                         at: *at,
                         at_head: *at_head,
                     },
