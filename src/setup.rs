@@ -643,7 +643,7 @@ pub fn lock_notify(dir: &Path) -> Result<BTreeMap<String, Vec<String>>> {
 
 /// The context size past which a lead or the coordinator is asked to rotate when the
 /// machine's fleet.toml sets none (#1168: about 80% of a long session's cost is re-reading it).
-pub const DEFAULT_ROTATE_AT_TOKENS: u64 = 150_000;
+pub const DEFAULT_ROTATE_AT_TOKENS: u64 = 400_000;
 
 /// The machine's rotation threshold in context tokens: `[coordinator] rotate_at_tokens`, else
 /// `DEFAULT_ROTATE_AT_TOKENS`. Implementers are never capped (`rotate::lead_rotations`).
@@ -1330,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rotation_threshold_defaults_to_150k_unless_the_machine_sets_it() {
+    fn the_rotation_threshold_defaults_to_400k_unless_the_machine_sets_it() {
         let dir = tempfile::tempdir().unwrap();
         let default = Some(DEFAULT_ROTATE_AT_TOKENS);
         assert_eq!(coordinator_rotate_at_tokens(dir.path()).unwrap(), default);

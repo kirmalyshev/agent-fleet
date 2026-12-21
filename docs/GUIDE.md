@@ -556,7 +556,7 @@ A named instance adds `--instance <name>` after `tick` (in the plist, one more `
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
-sets `[coordinator] rotate_at_tokens` (default 150000, #1168; it also caps the domain-leads, never an implementer), the host watches the context size the
+sets `[coordinator] rotate_at_tokens` (default 400000, #1168; it also caps the domain-leads, never an implementer), the host watches the context size the
 claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
 It also tells it after 3 automatic compactions in one session, once its turn is over. A
 coordinator that does not rotate, or whose rotation failed and left it in place, is told again

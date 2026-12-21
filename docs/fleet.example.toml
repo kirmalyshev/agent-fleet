@@ -80,8 +80,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # (an older binary refuses this table: remove it before a rollback)
 
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
-# rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
-#                                # and domain-leads (once per claude session); default 150000
+# rotate_at_tokens = 400000      # context tokens at which the host tells the coordinator to rotate
+#                                # and domain-leads (once per claude session); default 400000
 # model = "opus"                 # the model every Claude coordinator starts on (--model);
 #                                # claude's own default when absent
 
