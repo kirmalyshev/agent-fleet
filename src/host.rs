@@ -213,6 +213,39 @@ const LOCKS_EVERY: Duration = Duration::from_secs(5);
 /// How long an orphan stays proven before the host stops it itself (`reap_orphans`).
 const REAP_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 
+/// The orphans `reap_orphans` may stop: proved by this scan and offered by doctor, recorded
+/// as the same process attempt (`seen`: its start and when it was first proven) and proven for
+/// `REAP_AFTER`, no live keep (`kept`), not a zombie, and never what `kill::never_killable`
+/// refuses.
+fn reap_targets(
+    proved: &HashMap<u32, String>,
+    procs: &scan::Procs,
+    table: &crate::kill::Table,
+    now: DateTime<Utc>,
+    offered: &dyn Fn(u32) -> bool,
+    seen: &dyn Fn(u32) -> Option<(DateTime<Utc>, DateTime<Utc>)>,
+    kept: &dyn Fn(u32) -> bool,
+) -> Vec<scan::Leftover> {
+    let mut pids: Vec<u32> = proved.keys().copied().collect();
+    pids.sort_unstable();
+    pids.into_iter()
+        .filter(|&pid| offered(pid) && !kept(pid))
+        .filter(|&pid| {
+            let started = procs.0.get(&pid).and_then(|p| p.started);
+            seen(pid).is_some_and(|(s, since)| Some(s) == started && now - since >= REAP_AFTER)
+        })
+        .filter(|&pid| crate::kill::never_killable(table, pid).is_none())
+        .filter_map(|pid| {
+            let p = procs.0.get(&pid).filter(|p| !p.zombie)?;
+            Some(scan::Leftover {
+                pid,
+                started: p.started,
+                command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+            })
+        })
+        .collect()
+}
+
 /// A hold or queue seat on the wire, pinned to its process attempt.
 fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     ResourceHold {
@@ -1643,38 +1676,18 @@ impl Host {
     ) {
         let host = &self.cfg.host;
         let offered = crate::doctor::killable(state, now, host);
-        let due: Vec<u32> = proved
-            .keys()
-            .copied()
-            .filter(|pid| offered.contains_key(pid))
-            .filter(|pid| {
-                let started = procs.0.get(pid).and_then(|p| p.started);
-                state
-                    .orphan(host, *pid)
-                    .is_some_and(|o| Some(o.started) == started && now - o.since >= REAP_AFTER)
-            })
-            .collect();
-        if due.is_empty() {
-            return;
-        }
         let Ok(table) = crate::kill::table() else {
             return;
         };
-        let targets: Vec<scan::Leftover> = due
-            .iter()
-            .filter(|pid| crate::kill::never_killable(&table, **pid).is_none())
-            .filter_map(|pid| {
-                procs
-                    .0
-                    .get(pid)
-                    .filter(|p| !p.zombie)
-                    .map(|p| scan::Leftover {
-                        pid: *pid,
-                        started: p.started,
-                        command: p.args.clone().unwrap_or_else(|| p.name.clone()),
-                    })
-            })
-            .collect();
+        let targets = reap_targets(
+            proved,
+            procs,
+            &table,
+            now,
+            &|pid| offered.contains_key(&pid),
+            &|pid| state.orphan(host, pid).map(|o| (o.started, o.since)),
+            &|pid| scan::keep_covers_for_automation(state, procs, host, pid, now),
+        );
         if targets.is_empty() {
             return;
         }
@@ -4413,6 +4426,54 @@ pub(crate) mod tests {
         assert!(host.publish(Envelope::new(actor, "s", kept)).await);
         assert_eq!(host.view().unwrap().state.kepts().count(), 1, "keep folded");
         host
+    }
+
+    /// `reap_targets`: only an orphan proven for the grace, the same process attempt, with no
+    /// keep and not one `never_killable` names, is a target.
+    #[test]
+    fn reap_targets_names_only_an_old_enough_unprotected_orphan() {
+        let now = chrono::Utc::now();
+        let t0 = now - chrono::Duration::hours(1);
+        let old = now - REAP_AFTER - chrono::Duration::seconds(1);
+        let young = now - REAP_AFTER + chrono::Duration::minutes(1);
+        let procs = scan::Procs(
+            [10, 11, 12, 13, 14]
+                .into_iter()
+                .map(|p| (p, test_proc(t0, false)))
+                .collect(),
+        );
+        let proc_row = |name: &str, ppid: u32| crate::kill::Proc {
+            ppid,
+            name: name.into(),
+            args: None,
+            service: None,
+        };
+        // 14 is an agent's own process: `claude` is protected.
+        let mut table = crate::kill::Table::new();
+        for p in [10, 11, 12, 13] {
+            table.insert(p, proc_row("sleep", 1));
+        }
+        table.insert(14, proc_row("claude", 1));
+        let proved: HashMap<u32, String> = [10, 11, 12, 13, 14]
+            .into_iter()
+            .map(|p| (p, "x".into()))
+            .collect();
+        let seen = |pid: u32| match pid {
+            10 | 13 | 14 => Some((t0, old)),
+            11 => Some((t0, young)), // under the grace
+            12 => Some((t0 + chrono::Duration::seconds(5), old)), // a reused pid
+            _ => None,
+        };
+        let go = |kept: &dyn Fn(u32) -> bool| -> Vec<u32> {
+            reap_targets(&proved, &procs, &table, now, &|_| true, &seen, kept)
+                .into_iter()
+                .map(|l| l.pid)
+                .collect()
+        };
+        assert_eq!(go(&|_| false), vec![10, 13], "due, same attempt, killable");
+        assert_eq!(go(&|p| p == 13), vec![10], "a keep spares it");
+        let none = reap_targets(&proved, &procs, &table, now, &|_| false, &seen, &|_| false);
+        assert!(none.is_empty(), "doctor must offer it too");
     }
 
     fn test_proc(started: chrono::DateTime<chrono::Utc>, zombie: bool) -> scan::Proc {
