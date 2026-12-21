@@ -31,6 +31,7 @@ mod delivery;
 mod disk;
 mod presence;
 mod quota;
+mod restart;
 mod retire;
 
 pub(crate) use delivery::*;
@@ -154,6 +155,10 @@ pub(crate) struct Host {
     pub(crate) probe: crate::sweep::Prober,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
+    /// The restarts this host runs (`restart.rs`).
+    pub(crate) restarts: Mutex<restart::Runs>,
+    /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
+    typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
     seen: Notify,
     started: Instant,
@@ -380,6 +385,7 @@ pub(crate) enum PublishOutcome {
 impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
+        let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
         Self {
             cfg,
             client,
@@ -404,6 +410,8 @@ impl Host {
                 crate::sweep::real_probe
             },
             wake: Notify::new(),
+            restarts,
+            typing: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),

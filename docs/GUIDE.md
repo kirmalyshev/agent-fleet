@@ -951,6 +951,20 @@ agent's process only when the watch reported it hung and a sample confirms it is
 agent cannot kill itself or a neighbour's work. A process a live `keep` covers is not reported
 `HUNG`, and no hung report lets anyone but the keep's owner stop it.
 
+## Restarting agents after an update
+
+Claude Code says "Update installed · /restart to apply". `agent-fleet restart <agent>` restarts
+that agent and resumes its session: the host waits for its turn to end, sends `/exit`, and starts
+the program again in the same pane with the arguments it ran with. The conversation, role, lead,
+task and keeps stay. `agent-fleet restart --all` does this host's agents one at a time, without
+the caller, lists the ones it skipped with the reason, and stops at the first that does not come
+back; that agent's lead gets the command to recover it.
+
+What a resume does not carry over: a mode or model changed inside the session (the restart uses
+the start arguments), and scheduled tasks or monitors (claude asks before it stops them, and the
+restart then leaves the agent as it was). If claude asks a question on resume, the restart
+reports the agent as not come back.
+
 ## Roles
 
 | Level | Does | Does not |
@@ -1014,6 +1028,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's |
+| `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |
 | `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused |

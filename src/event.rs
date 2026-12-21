@@ -304,6 +304,10 @@ pub enum Known {
     RetireRequested(RetireRequested),
     #[serde(rename = "retire.result")]
     RetireResult(RetireResult),
+    #[serde(rename = "restart.requested")]
+    RestartRequested(RestartRequested),
+    #[serde(rename = "restart.result")]
+    RestartResult(RestartResult),
     #[serde(rename = "trees.requested")]
     TreesRequested(TreesRequested),
     #[serde(rename = "trees.result")]
@@ -1881,6 +1885,37 @@ pub struct RetireResult {
     pub text: String,
 }
 
+/// `agent-fleet restart` asks the agent's host to end its program and resume the same session
+/// in the same pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestartRequested {
+    /// The agent's full id: `agent:<host>/<session>/<name>`.
+    pub agent: String,
+    /// The host that runs it: the agent's.
+    pub host: String,
+}
+
+/// How a restart ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartOutcome {
+    Restarted,
+    /// The agent was left as it was.
+    Refused,
+    /// The agent did not come back; `text` says how to recover it.
+    Failed,
+}
+
+/// The `restart.requested` named by `re`, answered by the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestartResult {
+    pub agent: String,
+    pub outcome: RestartOutcome,
+    pub text: String,
+}
+
 /// A retire asks each other up host to take the trees the retired agent left there (its gates
 /// run on another host over ssh): linked worktrees of any clone of `repo` that host knows, whose
 /// directory name is the agent's (`cache::tree_owner`).
@@ -2249,6 +2284,8 @@ impl Known {
             Self::SpawnRetry(_) => "spawn.retry",
             Self::RetireRequested(_) => "retire.requested",
             Self::RetireResult(_) => "retire.result",
+            Self::RestartRequested(_) => "restart.requested",
+            Self::RestartResult(_) => "restart.result",
             Self::TreesRequested(_) => "trees.requested",
             Self::TreesResult(_) => "trees.result",
             Self::MergeRequested(_) => "merge.requested",
@@ -2319,6 +2356,7 @@ impl Known {
             | Self::SpawnResult(_)
             | Self::SpawnRetry(_)
             | Self::RetireResult(_)
+            | Self::RestartResult(_)
             | Self::TreesResult(_)
             | Self::MergeResult(_)
             | Self::ReviewHandoff(_)
@@ -2327,6 +2365,7 @@ impl Known {
             | Self::SweepResult(_)
             | Self::SweepKept(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
+            Self::RestartRequested(_) => &[Agent, Host],
             Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)

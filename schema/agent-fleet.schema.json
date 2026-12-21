@@ -2052,6 +2052,67 @@
           ],
           "type": "object"
         },
+        "RestartOutcome": {
+          "description": "How a restart ended.",
+          "oneOf": [
+            {
+              "enum": [
+                "restarted"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "The agent was left as it was.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "The agent did not come back; `text` says how to recover it.",
+              "type": "string"
+            }
+          ]
+        },
+        "RestartRequested": {
+          "additionalProperties": false,
+          "description": "`agent-fleet restart` asks the agent's host to end its program and resume the same session\nin the same pane.",
+          "properties": {
+            "agent": {
+              "description": "The agent's full id: `agent:<host>/<session>/<name>`.",
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that runs it: the agent's.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "host"
+          ],
+          "type": "object"
+        },
+        "RestartResult": {
+          "additionalProperties": false,
+          "description": "The `restart.requested` named by `re`, answered by the host it names.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/RestartOutcome"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "outcome",
+            "text"
+          ],
+          "type": "object"
+        },
         "RetireOutcome": {
           "description": "How a retire ended. Only `retired`, `stashed` and `gone` mean the agent is retired: they\nalone release its tasks, drop its process keeps and ask other hosts for its trees (#507).",
           "oneOf": [
@@ -4061,6 +4122,38 @@
             },
             "type": {
               "const": "retire.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/RestartRequested"
+            },
+            "type": {
+              "const": "restart.requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/RestartResult"
+            },
+            "type": {
+              "const": "restart.result",
               "type": "string"
             }
           },
@@ -7976,6 +8069,102 @@
           ],
           "type": "object"
         },
+        "Restart": {
+          "description": "A restart asked of a host, keyed in `State.restarts` by its `restart.requested` event id.",
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RestartRequested"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RestartResult"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "by",
+            "project",
+            "since"
+          ],
+          "type": "object"
+        },
+        "RestartOutcome": {
+          "description": "How a restart ended.",
+          "oneOf": [
+            {
+              "enum": [
+                "restarted"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "The agent was left as it was.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "The agent did not come back; `text` says how to recover it.",
+              "type": "string"
+            }
+          ]
+        },
+        "RestartRequested": {
+          "additionalProperties": false,
+          "description": "`agent-fleet restart` asks the agent's host to end its program and resume the same session\nin the same pane.",
+          "properties": {
+            "agent": {
+              "description": "The agent's full id: `agent:<host>/<session>/<name>`.",
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that runs it: the agent's.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "host"
+          ],
+          "type": "object"
+        },
+        "RestartResult": {
+          "additionalProperties": false,
+          "description": "The `restart.requested` named by `re`, answered by the host it names.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/RestartOutcome"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "outcome",
+            "text"
+          ],
+          "type": "object"
+        },
         "Retire": {
           "description": "A `retire.requested` and what became of it.",
           "properties": {
@@ -10556,6 +10745,13 @@
           },
           "default": {},
           "description": "Held or queued-for resources by `<host>:<resource>`.",
+          "type": "object"
+        },
+        "restarts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Restart"
+          },
+          "description": "`restart.requested` and its answer, keyed by the request's event id.",
           "type": "object"
         },
         "retires": {

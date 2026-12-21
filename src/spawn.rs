@@ -2993,6 +2993,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
             }
         }
         crate::retire::serve(&host, &mut retire_served).await;
+        host.restarts_serve().await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
         host.renamed(state, &mut rename_failed).await;

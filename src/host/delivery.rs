@@ -234,6 +234,13 @@ impl Host {
                         .find(|(_, l)| l.agent == to)
                         .map(|(p, l)| (p.clone(), l.state, l.working, l.name.clone()))
                 };
+                // A restart's pane takes no doorbell: it rings once the agent is back.
+                if target
+                    .as_ref()
+                    .is_some_and(|(pane, ..)| self.restart_holds(pane))
+                {
+                    continue;
+                }
                 let key = self.key_of(to);
                 let ring = rings.entry(id.clone()).or_default();
                 // A busy agent that cannot take typed input finds its doorbell in its pane's
@@ -512,7 +519,14 @@ impl Host {
                         continue;
                     }
                 }
-                let answer = herdr_call(&self.cfg.mux, "agent.prompt", params).await;
+                let answer = {
+                    // A restart that sends `/exit` holds the lock over its mark.
+                    let _typing = self.typing.lock().await;
+                    match self.restart_holds(&pane) {
+                        true => Err(NotTaken("a restart holds the pane".into()).into()),
+                        false => herdr_call(&self.cfg.mux, "agent.prompt", params).await,
+                    }
+                };
                 let Some(ring) = rings.get_mut(id) else {
                     continue;
                 };
