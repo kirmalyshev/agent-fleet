@@ -2893,7 +2893,7 @@ mod tests {
                     repo: "Owner/Repo".into(),
                     pr: 1,
                     sha: "abc".into(),
-                    commit: None,
+                    commit: Some("m".into()),
                     skip_review: None,
                 }),
             )

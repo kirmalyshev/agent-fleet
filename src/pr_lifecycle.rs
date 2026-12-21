@@ -335,8 +335,8 @@ pub struct PrEnded {
     /// still due after the terminal merge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recorded_reviews: Vec<ReviewPost>,
-    /// GitHub showed the PR closed without a merge (`pr.state`). False, as in every state
-    /// written before the field, is a merge.
+    /// The PR was closed without a merge: GitHub showed it (`pr.state`), or `merge.done`
+    /// names no commit. False, as in every state written before the field, is a merge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
     pub at: DateTime<Utc>,
@@ -700,7 +700,9 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 }));
             }
             // Reopened and merged with no READY in between.
-            PrEvent::MergeDone { .. }
+            PrEvent::MergeDone {
+                commit: Some(_), ..
+            }
             | PrEvent::Observed {
                 phase: crate::event::PrPhase::Merged,
                 ..
@@ -1066,7 +1068,8 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 commit: commit.clone(),
                 skip_review: skip_review.clone(),
                 recorded_reviews: open.recorded_reviews.clone(),
-                closed: false,
+                // `merge` writes no commit for a PR it found closed, not merged.
+                closed: commit.is_none(),
                 at: *at,
             });
         }
@@ -2576,6 +2579,23 @@ mod tests {
         ));
         let merged = next("o/r#7", &closed, &observed(PrPhase::Merged, 9));
         assert!(matches!(merged, PrLifecycle::Ended(e) if !e.closed));
+    }
+
+    /// `merge` writes a `merge.done` with no commit for a PR it found closed (#1223).
+    #[test]
+    fn a_merge_done_with_no_commit_is_a_close() {
+        let open = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &ready("agent:h/s/dv", SHA, 1, true),
+        );
+        let done = PrEvent::MergeDone {
+            sha: SHA.into(),
+            commit: None,
+            skip_review: None,
+            at: at(5),
+        };
+        assert!(matches!(next("o/r#7", &open, &done), PrLifecycle::Ended(e) if e.closed));
     }
 
     #[test]

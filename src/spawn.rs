@@ -2092,7 +2092,12 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             agent: r.agent.clone(),
             level: Some(level),
             lead: lead.clone(),
-            domain: None,
+            // A handoff keeps the replaced lead's domain (#1223).
+            domain: r.replaces.as_deref().and_then(|replaces| {
+                let v = host.view().ok()?;
+                let old = v.state.replaced_agent(replaces);
+                v.state.roles.get(old)?.domain.clone()
+            }),
         })))
         .await;
     }
@@ -2182,7 +2187,7 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     // it stays, and the lead hears why.
     if let Some(replaces) = r.replaces.as_deref() {
         let view = host.view().ok();
-        let mut late = Vec::new();
+        let mut late = Some(Vec::new());
         let mut left_open = false;
         let old_agent = view
             .as_ref()
@@ -2282,7 +2287,12 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     " Closing the old agent's pane failed: `agent-fleet retire {old_agent} --pane-only` closes it without its worktree."
                 ));
             }
-            if !late.is_empty() {
+            if late.is_none() {
+                m.text.push_str(&format!(
+                    " {old_agent}'s down did not fold in time: tasks it took after it was closed were not checked (`agent-fleet ps` shows who holds what)."
+                ));
+            }
+            if let Some(late) = late.as_ref().filter(|l| !l.is_empty()) {
                 m.text.push_str(&format!(
                     " These tasks were released when {old_agent} went down and did not move to {}: {}.",
                     r.agent,
@@ -2307,9 +2317,9 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
 
 /// #710: work the replaced agent acquired after the close-time read is released as its orphan
 /// when its `agent.down` folds. Wait (bounded) until the hub shows that fold, then move what it
-/// released. Returns the tasks that could not be proven moved: the down never folded in time,
-/// or an assignment was refused.
-async fn move_after_down(host: &Host, sp: &Spawn) -> Vec<String> {
+/// released. Returns the tasks whose assignment was refused, or `None` when the down never
+/// folded in time, so that what it released could not be checked.
+async fn move_after_down(host: &Host, sp: &Spawn) -> Option<Vec<String>> {
     let r = &sp.request;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2317,7 +2327,7 @@ async fn move_after_down(host: &Host, sp: &Spawn) -> Vec<String> {
             continue;
         };
         let Some((_, old)) = fresh.current_handoff_target_of_request(r) else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         if !matches!(
             old.handoff,
@@ -2338,13 +2348,13 @@ async fn move_after_down(host: &Host, sp: &Spawn) -> Vec<String> {
                 failed.push(task);
             }
         }
-        return failed;
+        return Some(failed);
     }
     eprintln!(
         "agent-fleet host: handoff of {}: the old agent's down did not fold; late tasks unchecked",
         r.agent
     );
-    Vec::new()
+    None
 }
 
 /// The `agent-fleet role` command that points `sub` at `lead`, keeping its level and domain:
@@ -7042,6 +7052,46 @@ profile = "devin"
         );
     }
 
+    /// #1223: the replacement keeps the replaced lead's domain, and a down that never folds is
+    /// reported as unchecked, not as nothing left behind.
+    #[tokio::test]
+    async fn a_handoff_keeps_the_domain_and_says_when_it_could_not_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let old = "agent:h/s/dv-7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        r.level = Some(Level::DomainLead);
+        let old_spawn = spawned_old(old);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let answered = replacement_answered(&asked, &r);
+        let role = Envelope::new(
+            actor(),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: old.into(),
+                level: Some(Level::DomainLead),
+                lead: None,
+                domain: Some("payments".into()),
+            }),
+        )
+        .into_event();
+        for e in old_spawn.into_iter().chain([role, asked.clone(), answered]) {
+            write_replayed(&host, &e).await;
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        finish_up(&host, &spawn_of(r.clone()), true).await;
+        let fresh = host.client.state().await.unwrap();
+        assert_eq!(fresh.roles[&r.agent].domain.as_deref(), Some("payments"));
+        // No `agent.down` was ever written, though the pane closed.
+        assert_eq!(move_after_down(&host, &spawn_of(r)).await, None);
+    }
+
     /// #743: once the handoff lands, the replaced agent's sub-agents report to the new agent.
     #[tokio::test]
     async fn a_handoff_repoints_the_old_agents_sub_agents_to_the_new_one() {
@@ -7361,7 +7411,7 @@ profile = "devin"
 
         let failed = move_after_down(&host, &spawn_of(r.clone())).await;
 
-        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(failed, Some(Vec::new()));
         let after = host.client.state().await.unwrap();
         assert_eq!(after.tasks[task].owner(), Some(r.agent.as_str()));
     }

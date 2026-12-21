@@ -3252,7 +3252,7 @@ profile = "work"
                 repo: "o/r".into(),
                 pr: 12,
                 sha: "s".into(),
-                commit: None,
+                commit: Some("m".into()),
                 skip_review: None,
             }),
         ));

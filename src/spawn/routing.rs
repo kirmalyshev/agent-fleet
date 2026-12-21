@@ -516,7 +516,8 @@ pub fn decide(
     // it. Reviewers never come through here; leads are not implementers.
     if level == Level::Implementer
         && let Some(max) = cfg.review.max_waiting
-        && let Some(w) = crate::flow::waiting(state, Utc::now()).get(&issue.repo)
+        && let Some(w) =
+            crate::flow::waiting(state, Utc::now()).get(&issue.repo.to_ascii_lowercase())
         && w.len() >= max
     {
         let prs: Vec<String> = w.iter().map(|w| format!("#{}", w.pr)).collect();
@@ -1658,6 +1659,12 @@ profile = ["devin", "codex", "agy"]
         assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
         let reason = e.to_string();
         assert!(reason.contains("review backlog 2/2: #"), "{reason}");
+        // #1223: the backlog is the repository's however the issue spells it.
+        let mut spelled = issue("x", &[]);
+        spelled.repo = spelled.repo.to_ascii_uppercase();
+        let o = Overrides::default();
+        let e = decide(&cfg(&capped).unwrap(), &spelled, &o, &s, "h").unwrap_err();
+        assert!(e.to_string().contains("review backlog"), "{e:#}");
         assert!(reason.contains("#1") && reason.contains("#2"), "{reason}");
         // Reviewers and fixes are not implementer spawns; a lead is no implementer.
         assert!(run(&capped, &s, Some(Level::ImplementationLead)).is_ok());

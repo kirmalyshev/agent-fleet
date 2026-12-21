@@ -6938,7 +6938,7 @@
               "type": "string"
             },
             "closed": {
-              "description": "GitHub showed the PR closed without a merge (`pr.state`). False, as in every state\nwritten before the field, is a merge.",
+              "description": "The PR was closed without a merge: GitHub showed it (`pr.state`), or `merge.done`\nnames no commit. False, as in every state written before the field, is a merge.",
               "type": "boolean"
             },
             "commit": {

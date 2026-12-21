@@ -390,6 +390,10 @@ impl Host {
                     && crate::state::queues_input(
                         view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
                     );
+                // A working agent has no dialog up: the held time starts over (#1223).
+                if state == AgentState::Working {
+                    (ring.held, ring.alerted) = (None, false);
+                }
                 if !queue && !matches!(state, AgentState::Idle | AgentState::Done) {
                     if ring.apply(id, Move::Block) {
                         eprintln!("agent-fleet host: {id} waits: {} is {state:?}", msg.to);
@@ -453,6 +457,8 @@ impl Host {
                     }
                     continue;
                 }
+                // The screen is clear: a later dialog is held from its own start.
+                (ring.held, ring.alerted) = (None, false);
                 // Already on the screen (a retry after a missed check, or a lost
                 // `msg.delivered`): acknowledge, never type it twice.
                 if queue
@@ -2333,6 +2339,56 @@ mod tests {
         assert!(a[0].contains("screen unreadable"), "{}", a[0]);
     }
 
+    /// #1223: once the screen is clear the held time starts over, so a later dialog is not
+    /// charged with the first one's.
+    #[tokio::test]
+    async fn a_cleared_dialog_resets_the_held_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        *fake.unreadable.lock().unwrap() = true;
+        // A readable screen then types nothing that lands, so the ring stays to be rung.
+        *fake.refuse.lock().unwrap() = true;
+        let implementer = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            },
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/a".into(),
+                level: Some(Level::Implementer),
+                lead: Some("agent:h/s/lead".into()),
+                domain: None,
+            }),
+        );
+        for e in [coordinator_role("agent:h/s/lead"), implementer, tell("OK")] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        let alerted =
+            || {
+                host.replica.lock().unwrap().all().unwrap().iter().any(
+                    |e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "STALLED"),
+                )
+            };
+        let pass = async || {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        // The first pass holds it; the screen is readable for the next one.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        *fake.unreadable.lock().unwrap() = false;
+        pass().await;
+        *fake.unreadable.lock().unwrap() = true;
+        pass().await;
+        assert!(!alerted(), "held only since the second dialog");
+    }
+
     async fn not_rung_over_a_dialog_until_it_closes(status: &str) {
         const QUESTION: &str = "Which base?\n❯ 1. main\n  2. dev\n  3. Type something.\n\nEnter to select · ↑/↓ to navigate · Esc to cancel";
         let dir = tempfile::tempdir().unwrap();
@@ -2890,7 +2946,7 @@ mod tests {
                 repo: "owner/repo".into(),
                 pr: 1,
                 sha: "abc".into(),
-                commit: None,
+                commit: Some("m".into()),
                 skip_review: None,
             }),
         )
@@ -2962,7 +3018,7 @@ mod tests {
                             repo: "owner/repo".into(),
                             pr: 1,
                             sha: "abc".into(),
-                            commit: None,
+                            commit: Some("m".into()),
                             skip_review: None,
                         }),
                     )
