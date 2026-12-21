@@ -632,6 +632,7 @@ others.
 | 4 Findings | What `doctor` found: hung, orphaned, stuck or blocked work, and what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks) |
 | 5 Resources | Locks the hosts report, who holds and who waits, capacity rules, quotas | `L` add a capacity rule, `U` remove the selected one |
 | 6 Asks | The board's Inbox: questions from leads and the coordinator, open first, with their options | `a` answer, `A` approve |
+| 9 Usage | What each agent's process tree holds, heaviest first: memory, CPU, processes, sample age; the selected row's host load, memory, swap and disk | |
 | Everywhere | | `:` run any CLI command (Tab completes), `S` spawn, `c` tell the coordinator, `o` the last command's output |
 
 `:` runs the CLI itself, with the screen's flags, so every action writes the same events as the
