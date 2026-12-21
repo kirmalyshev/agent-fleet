@@ -979,6 +979,7 @@ impl Host {
                 &crate::transcripts::scratch_root(),
                 probe,
                 crate::sweep::real_pr_head,
+                crate::transcripts::live_owner_here,
                 &mut trep,
             )
             .await;

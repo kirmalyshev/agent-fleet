@@ -511,6 +511,7 @@ pub async fn scratchpad_findings(
     root: &std::path::Path,
     min: u64,
     probe: crate::sweep::Prober,
+    owner: fn(&str) -> Result<bool, String>,
 ) -> Vec<Finding> {
     let mut pads: Vec<_> = std::fs::read_dir(root.join("s"))
         .into_iter()
@@ -527,7 +528,18 @@ pub async fn scratchpad_findings(
             continue;
         }
         let owner = match probe(&pad).await {
-            Ok(p) if p.holders.is_empty() => "owner gone".to_string(),
+            Ok(p) if p.holders.is_empty() => {
+                let id = pad
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match owner(&id) {
+                    Ok(false) => "owner gone".to_string(),
+                    Ok(true) => "owner up, its Claude session is live".to_string(),
+                    Err(e) => format!("owner unproven: {e}"),
+                }
+            }
             Ok(p) => format!(
                 "owner up, held by pid {}",
                 p.holders
@@ -5722,7 +5734,7 @@ profile = "devin"
         std::fs::create_dir_all(&small).unwrap();
         std::fs::write(small.join("x"), "x").unwrap();
         let idle: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
-        let f = scratchpad_findings(d.path(), 1 << 20, idle).await;
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(false)).await;
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(f[0].detail.contains("3 MB") && f[0].detail.contains("owner gone"));
         let busy: crate::sweep::Prober = |_| {
@@ -5733,7 +5745,9 @@ profile = "devin"
                 })
             })
         };
-        let f = scratchpad_findings(d.path(), 1 << 20, busy).await;
+        let f = scratchpad_findings(d.path(), 1 << 20, busy, |_| Ok(false)).await;
         assert!(f[0].detail.contains("owner up, held by pid 42"), "{f:?}");
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(true)).await;
+        assert!(f[0].detail.contains("session is live"), "{f:?}");
     }
 }

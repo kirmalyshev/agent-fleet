@@ -736,6 +736,7 @@ async fn main() -> Result<()> {
                     &transcripts::scratch_root(),
                     doctor::SCRATCHPAD_MIN,
                     sweep::real_probe,
+                    transcripts::live_owner_here,
                 )
                 .await,
             );

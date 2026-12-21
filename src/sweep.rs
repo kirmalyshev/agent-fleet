@@ -1999,7 +1999,13 @@ fn pad_touch(dir: &Path) -> Option<SystemTime> {
 /// it holds nothing unpushed is that every git repository in it passes `judge_clone` (a linked
 /// worktree, whose commits live in another repo, never does). Not gated on free disk. Each keep
 /// carries the size, so a floor ask names it.
-pub async fn sweep_scratchpads(root: &Path, probe: Prober, pr_head: PrHead, rep: &mut Report) {
+pub async fn sweep_scratchpads(
+    root: &Path,
+    probe: Prober,
+    pr_head: PrHead,
+    owner: fn(&str) -> Result<bool, String>,
+    rep: &mut Report,
+) {
     if !std::fs::symlink_metadata(root).is_ok_and(|m| private_dir(&m)) {
         return;
     }
@@ -2033,8 +2039,20 @@ pub async fn sweep_scratchpads(root: &Path, probe: Prober, pr_head: PrHead, rep:
             Err(e) => Err(format!("unproven: {e}")),
             Ok(p) if !p.holders.is_empty() => Err("in use (owner up)".into()),
             Ok(_) => {
-                let mut v = Ok(());
+                let id = pad
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut v = match owner(&id) {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err("its Claude session is still live".to_string()),
+                    Err(e) => Err(format!("unproven: {e}")),
+                };
                 for (r, is_clone) in &repos {
+                    if v.is_err() {
+                        break;
+                    }
                     if !is_clone {
                         v = Err(format!("{} is a linked worktree", r.display()));
                     } else if let Err(e) = judge_clone(r, pr_head).await {
@@ -6188,8 +6206,9 @@ mod tests {
                 .success();
             assert!(ok);
         };
-        let (gone, fresh, unpushed) = (pad("gone"), pad("fresh"), pad("unpushed"));
-        for d in [&gone, &fresh, &unpushed] {
+        let (gone, fresh, unpushed, live) =
+            (pad("gone"), pad("fresh"), pad("unpushed"), pad("live"));
+        for d in [&gone, &fresh, &unpushed, &live] {
             std::fs::create_dir_all(d).unwrap();
             std::fs::write(d.join("photo"), [0u8; 4096]).unwrap();
         }
@@ -6210,20 +6229,21 @@ mod tests {
                 .success();
             assert!(ok);
         }
-        for d in [&gone, &unpushed] {
+        for d in [&gone, &unpushed, &live] {
             age_all(d, old);
             assert!(pad_touch(d).unwrap() < old, "{} still fresh", d.display());
         }
-        for d in [&gone, &fresh, &unpushed] {
+        for d in [&gone, &fresh, &unpushed, &live] {
             std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut rep = Report::default();
-        sweep_scratchpads(&root, busy_probe(), no_pr, &mut rep).await;
+        sweep_scratchpads(&root, busy_probe(), no_pr, |_| Ok(false), &mut rep).await;
         assert!(gone.exists(), "owner up keeps it: {rep:?}");
-        sweep_scratchpads(&root, idle_probe(), no_pr, &mut rep).await;
+        sweep_scratchpads(&root, idle_probe(), no_pr, |id| Ok(id == "live"), &mut rep).await;
         assert!(!gone.exists(), "{rep:?}");
         assert!(fresh.exists(), "touched within the idle window");
+        assert!(live.exists(), "its Claude session is live: {rep:?}");
         assert!(unpushed.exists(), "{rep:?}");
         assert!(
             rep.kept
