@@ -742,7 +742,10 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         }
         let prep = || -> Result<(String, Vec<String>)> {
             let name = rotate::name_of(&me.id, pane)?.to_string();
-            let prompt = rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
+            let prompt = rotate::rotated_prompt(
+                &setup::with_rules(&dir, setup::coordinator_prompt(&dir)?)?,
+                &handover,
+            );
             // Its own file: a `coordinator claude` meanwhile must not drop the handover
             // from the command a failure reports.
             let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
