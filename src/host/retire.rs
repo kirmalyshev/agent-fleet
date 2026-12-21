@@ -1209,7 +1209,7 @@ impl Host {
                 &agent,
             )
         } else {
-            Vec::new()
+            Default::default()
         };
         let slug = crate::spawn::slug_of(Path::new(repo));
         let merged = |sha: &str| {
@@ -1250,7 +1250,8 @@ impl Host {
             patches: &patches,
             decide_cmd: &decide_cmd,
             cache: &cache,
-            extra: &extra,
+            extra: &extra.take,
+            unproven: &extra.kept,
             merged: &merged,
             reviewer,
             transcripts: &transcripts,
@@ -1742,11 +1743,7 @@ impl Host {
             }
             // Only a proven fleet-made extra goes (`sweep::fleet_made`). Anything else stays.
             if !crate::sweep::fleet_made(&state, agent, &t, cx.now) {
-                let why = if crate::sweep::under_extra_roots(&tree) {
-                    "unproven: unmarked and not made while it was up"
-                } else {
-                    "unproven: outside the scratch roots and unmarked"
-                };
+                let why = crate::sweep::unproven_why(&tree);
                 rep.kept
                     .push((t, crate::sweep::measured_size(&tree).await, why.into()));
                 continue;

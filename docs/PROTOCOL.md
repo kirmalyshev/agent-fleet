@@ -2157,8 +2157,9 @@ reports name with the same `origin`), other than the agent's tree, that no spawn
 directory name belongs to the agent and that is proven the fleet's. The name alone is no proof:
 either the tree's marker names the agent, or it has no marker, sits under the scratch root, `/tmp`,
 the temp dir or the cache root, and was made while the agent was last up (the same proof an
-attributed extra tree needs, above; for an agent still up, since its current state began). A tree
-with neither is kept, and the retire does not name it. A directory name belongs to an
+attributed extra tree needs, above). The agent's time up starts at its latest answered spawn's
+landing (with no spawn record, at its current state's start). A tree with neither stays, and the
+retire names it under `worktrees left` with the reason. A directory name belongs to an
 agent when the agent's name claims it (the name, the name plus `-` or `.` and a suffix, or one that
 ends in `-<name>`: `<name>-check`, `<cache>/<name>-gates`, `<repo>-check-<name>`) or its compact
 name does (dashes removed, `dv-1050` → `dv1050`, as a whole `-`-separated token at the start or

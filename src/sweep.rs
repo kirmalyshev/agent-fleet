@@ -128,30 +128,29 @@ pub fn made_at(tree: &str) -> Option<SystemTime> {
     })
 }
 
-/// The stretch `agent` was last up: `agents.since`..`now` while it is, else its latest answered
-/// spawn's landing..its `gone`. `None` while nothing proves it was ever up, or with no down
+/// The stretch `agent` was last up: from its latest answered spawn's landing to `now` while it
+/// is, else to its `gone`. An agent up with no spawn record starts at `agents.since`. `None` while nothing proves it was ever up, or with no down
 /// on record.
 fn up_since(
     s: &State,
     agent: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+    let landed = s
+        .spawns
+        .values()
+        .filter(|sp| sp.request.agent == agent)
+        .filter_map(|sp| {
+            sp.answered()
+                .or(sp.result().filter(|r| r.ok).map(|_| sp.since))
+        })
+        .max();
     let (up, down) = match s.agents.get(agent) {
-        Some(a) => (a.since, now),
-        None => {
-            let up = s
-                .spawns
-                .values()
-                .filter(|sp| sp.request.agent == agent)
-                .filter_map(|sp| {
-                    sp.answered()
-                        .or(sp.result().filter(|r| r.ok).map(|_| sp.since))
-                })
-                .max()?;
-            // No down on record (forgotten, or a host restart lost it): nothing bounds the
-            // stretch, so nothing proves it (#502).
-            (up, s.agents.away_since(agent)?)
-        }
+        // `since` is the current state's start, not the life's: the landing is older.
+        Some(a) => (landed.unwrap_or(a.since), now),
+        // No down on record (forgotten, or a host restart lost it): nothing bounds the
+        // stretch, so nothing proves it (#502).
+        None => (landed?, s.agents.away_since(agent)?),
     };
     (up <= down).then_some((up, down))
 }
@@ -181,6 +180,15 @@ pub fn fleet_made(s: &State, agent: &str, tree: &str, now: chrono::DateTime<chro
     match crate::scan::marked_agent(tree) {
         Some(marked) => marked == agent,
         None => under_extra_roots(Path::new(tree)) && made_while_up(s, agent, tree, now),
+    }
+}
+
+/// Why a tree `fleet_made` refused stays.
+pub fn unproven_why(tree: &Path) -> &'static str {
+    if under_extra_roots(tree) {
+        "unproven: unmarked and not made while it was up"
+    } else {
+        "unproven: outside the scratch roots and unmarked"
     }
 }
 
