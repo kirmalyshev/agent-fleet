@@ -2564,6 +2564,57 @@ mod tests {
         assert_eq!((&v.by, &v.refused), (&reviewer, &None));
     }
 
+    /// #1129: spawn requested, the host restarts and its `agent.up` folds, the reviewer's verdict
+    /// folds, and only then the spooled `spawn.result`. Up alone (the name in the lifecycle) is
+    /// never proof: the verdict is refused naming the missing result until an ok one folds with
+    /// a stamp before the verdict; a failed one never accepts it.
+    #[test]
+    fn a_spooled_spawn_result_after_agent_up_accepts_the_reviewers_verdict() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (mut s, reviewer, _, spawn_id) = requested_review();
+        let mut failed_path = s.clone();
+        let up = from(
+            "host:h",
+            Known::AgentUp(AgentUp {
+                agent: reviewer.clone(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            }),
+        )
+        .into_event();
+        s.apply(&up);
+        failed_path.apply(&up);
+        let verdict = verdict_by(&reviewer, crate::event::Verdict::Ready, sha);
+        let written = verdict.ts;
+        s.apply(&verdict);
+        failed_path.apply(&verdict);
+        let why = kept_verdict(&s).refused.expect("no result folded yet");
+        assert!(why.contains("has no ok result yet"), "{why}");
+        let result = |ok: bool| {
+            let mut e = from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok,
+                    pane: None,
+                    worktree: None,
+                    error: (!ok).then(|| "no pane".into()),
+                }),
+            )
+            .re(&spawn_id)
+            .into_event();
+            e.ts = written - chrono::Duration::seconds(1);
+            e
+        };
+        failed_path.apply(&result(false));
+        assert!(kept_verdict(&failed_path).refused.is_some());
+        s.apply(&result(true));
+        let v = kept_verdict(&s);
+        assert_eq!((&v.by, &v.refused), (&reviewer, &None));
+    }
+
     #[test]
     fn a_failed_reviewer_spawns_name_does_not_authorize_a_verdict() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
