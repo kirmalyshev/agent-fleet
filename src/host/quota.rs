@@ -1910,7 +1910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_rotation_nudge_without_the_fleet_toml_switch() {
+    async fn the_default_cap_nudges_over_400k_and_not_under() {
         let dir = tempfile::tempdir().unwrap();
         let cfgdir = dir.path().join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
@@ -1931,11 +1931,20 @@ mod tests {
                 "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
             }),
         );
+        let under = |tokens: u64| {
+            json!({
+                "session_id": "sess-1",
+                "context_window": { "current_usage": { "cache_read_input_tokens": tokens } }
+            })
+        };
+        crate::rotate::store_context(dir.path(), root, &under(300_000));
         host.rotate_once(&mut false).await;
-        assert!(
-            rotate_nudges(&host).is_empty(),
-            "off unless fleet.toml sets it"
-        );
+        assert!(rotate_nudges(&host).is_empty(), "under the default 400k");
+        crate::rotate::store_context(dir.path(), root, &under(450_000));
+        host.rotate_once(&mut false).await;
+        assert_eq!(rotate_nudges(&host).len(), 1, "over the default cap");
+        host.rotate_once(&mut false).await;
+        assert_eq!(rotate_nudges(&host).len(), 1, "exactly one");
     }
 
     #[test]

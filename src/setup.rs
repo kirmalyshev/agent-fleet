@@ -458,8 +458,8 @@ impl SweepConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinatorConfig {
-    /// Context tokens at which the host tells the coordinator to rotate. Off when absent: the
-    /// coordinator prompt still asks for a rotation at about 150k, but nothing enforces it.
+    /// Context tokens at which the host tells the coordinator and the domain-leads to rotate.
+    /// Absent: `DEFAULT_ROTATE_AT_TOKENS` (#1168).
     #[serde(default)]
     pub rotate_at_tokens: Option<u64>,
     /// The model every Claude coordinator starts on (`--model`), by hand or by a rotation.
@@ -641,10 +641,18 @@ pub fn lock_notify(dir: &Path) -> Result<BTreeMap<String, Vec<String>>> {
         .collect())
 }
 
-/// The machine's coordinator rotation threshold in context tokens, when `[coordinator]`
-/// sets one; no fleet.toml or no section is off.
+/// The context size past which a lead or the coordinator is asked to rotate when the
+/// machine's fleet.toml sets none (#1168: about 80% of a long session's cost is re-reading it).
+pub const DEFAULT_ROTATE_AT_TOKENS: u64 = 400_000;
+
+/// The machine's rotation threshold in context tokens: `[coordinator] rotate_at_tokens`, else
+/// `DEFAULT_ROTATE_AT_TOKENS`. Implementers are never capped (`rotate::lead_rotations`).
 pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
-    Ok(coordinator_config(dir)?.rotate_at_tokens)
+    Ok(Some(
+        coordinator_config(dir)?
+            .rotate_at_tokens
+            .unwrap_or(DEFAULT_ROTATE_AT_TOKENS),
+    ))
 }
 
 /// The machine's `[coordinator] model`, or none when unset or there is no fleet.toml.
@@ -1322,11 +1330,21 @@ mod tests {
     }
 
     #[test]
-    fn the_coordinator_rotation_threshold_is_off_unless_the_machine_sets_it() {
+    fn the_rotation_threshold_defaults_to_400k_unless_the_machine_sets_it() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(coordinator_rotate_at_tokens(dir.path()).unwrap(), None);
+        let default = Some(DEFAULT_ROTATE_AT_TOKENS);
+        assert_eq!(coordinator_rotate_at_tokens(dir.path()).unwrap(), default);
         std::fs::write(dir.path().join("fleet.toml"), "").unwrap();
-        assert_eq!(coordinator_rotate_at_tokens(dir.path()).unwrap(), None);
+        assert_eq!(coordinator_rotate_at_tokens(dir.path()).unwrap(), default);
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[coordinator]\nrotate_at_tokens = 400000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            coordinator_rotate_at_tokens(dir.path()).unwrap(),
+            Some(400_000)
+        );
         std::fs::write(
             dir.path().join("fleet.toml"),
             "[coordinator]\nrotate_at_tokens = 150000\n",
