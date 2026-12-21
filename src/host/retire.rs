@@ -3617,6 +3617,12 @@ mod tests {
         // for a moment) can stop the removal under load (#748, #1121): the sweep then says
         // so and the tree must still be there. Only an unkept tree must be gone.
         if let Some((_, _, why)) = rep.kept.iter().find(|(p, ..)| p.contains("ownless-wt")) {
+            // Only the two fail-closed keeps, in the sweep's own words: a keep on any other
+            // check is the regression this test exists for.
+            assert!(
+                why.contains("unreadable process") || why.contains("uncommitted change"),
+                "kept on a check that should not apply: {rep:?}"
+            );
             assert!(wt1.exists(), "kept ({why}) yet gone: {rep:?}");
             assert!(
                 rep.removed.iter().all(|l| !l.contains("ownless-wt")),
