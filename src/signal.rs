@@ -277,14 +277,22 @@ pub fn unread_output(
     Some((out.to_string(), crate::read_acks(s, me, project, now)))
 }
 
-/// `hook unread`: one `/state` read from the hub, then the acks, then the tells. A tell is never
-/// lost to a failed ack (it may show twice, never not at all). Silent (`None`) with no tells, a
-/// hub that does not answer inside `HOOK_BUDGET`, or any error.
+/// `hook unread`: one `/state` read from the hub, then the acks, then the tells, all under an
+/// exclusive flock on `lock`, one file per agent. The hook wired twice (user and project
+/// settings) runs twice at once; the copy that finds the lock held prints nothing, as the holder
+/// hands the same tells over (#1231). The kernel drops a dead holder's flock, so a crash blocks
+/// nothing. A tell is never lost to a failed ack (it may show twice, never not at all). Silent
+/// (`None`) with no tells, the lock held, a hub that does not answer inside `HOOK_BUDGET`, or any
+/// error.
 pub async fn unread_with(
     client: &crate::client::Client,
     me: &Actor,
     project: &str,
+    lock: &Path,
 ) -> Option<String> {
+    let _held = crate::retire::lock_file(lock, Duration::ZERO, "another hook unread")
+        .await
+        .ok()?;
     let state = tokio::time::timeout(HOOK_BUDGET, client.state())
         .await
         .ok()?
@@ -297,10 +305,9 @@ pub async fn unread_with(
     Some(out)
 }
 
-/// The cache stamp of `pane`: one per pane, so one agent's empty check never silences another's.
-fn unread_stamp(paths: &Paths, pane: &str) -> std::path::PathBuf {
-    let safe: String = pane
-        .chars()
+/// `name` as a file-name part: ASCII letters, digits and `-` kept, anything else `_`.
+fn file_part(name: &str) -> String {
+    name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
                 c
@@ -308,8 +315,19 @@ fn unread_stamp(paths: &Paths, pane: &str) -> std::path::PathBuf {
                 '_'
             }
         })
-        .collect();
-    paths.dir.join(format!("unread.checked.{safe}"))
+        .collect()
+}
+
+/// The cache stamp of `pane`: one per pane, so one agent's empty check never silences another's.
+fn unread_stamp(paths: &Paths, pane: &str) -> std::path::PathBuf {
+    paths
+        .dir
+        .join(format!("unread.checked.{}", file_part(pane)))
+}
+
+/// The flock of `agent`'s `hook unread`: one per agent, whichever settings file ran the hook.
+fn unread_lock(paths: &Paths, agent: &str) -> std::path::PathBuf {
+    paths.dir.join(format!("unread.lock.{}", file_part(agent)))
 }
 
 /// Whether `stamp` is younger than `UNREAD_CACHE`.
@@ -366,7 +384,8 @@ pub async fn unread_hook(
         kind: ActorKind::Agent,
         id: agent,
     };
-    let out = unread_with(&client, &me, project).await;
+    let lock = unread_lock(paths, &me.id);
+    let out = unread_with(&client, &me, project, &lock).await;
     if out.is_none() {
         let _ = std::fs::write(&stamp, "");
     }
@@ -978,7 +997,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, b, _) = tell_to_b("x");
         let t = std::time::Instant::now();
-        let out = unread_with(&client("http://127.0.0.1:1", dir.path()), &b, "p").await;
+        let out = unread_with(
+            &client("http://127.0.0.1:1", dir.path()),
+            &b,
+            "p",
+            &dir.path().join("lock"),
+        )
+        .await;
         assert!(out.is_none());
         assert!(
             t.elapsed() < Duration::from_millis(500),
@@ -987,18 +1012,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unread_with_a_live_hub_hands_over_once_then_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A live hub on a free port that knows `b` and holds one tell to it, and a client of it.
+    async fn hub_with_a_tell(dir: &Path, text: &str) -> (crate::client::Client, Actor) {
         let hub = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = crate::hub::router(hub, "tok".into());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let c = client(&base, dir.path());
-        let (_, b, es) = tell_to_b("gate: DECIDE");
-        let none = unread_with(&c, &b, "p").await;
-        assert!(none.is_none(), "no tells yet");
+        let c = client(&base, dir);
+        let (_, b, es) = tell_to_b(text);
         // The hub takes a tell only to an agent it knows (#456).
         let up = Envelope::new(
             Actor {
@@ -1016,7 +1038,15 @@ mod tests {
         );
         c.write(&up).await.unwrap();
         c.write(&es[0]).await.unwrap();
-        let out = unread_with(&c, &b, "p").await.expect("the tell");
+        (c, b)
+    }
+
+    #[tokio::test]
+    async fn unread_with_a_live_hub_hands_over_once_then_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lock");
+        let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+        let out = unread_with(&c, &b, "p", &lock).await.expect("the tell");
         assert!(out.contains("gate: DECIDE"));
         // The ack must have reached the hub, not stalled in the spool.
         let spool = dir.path().join("spool");
@@ -1026,8 +1056,42 @@ mod tests {
             "ack not flushed: spool holds {spool_content:?}"
         );
         assert!(
-            unread_with(&c, &b, "p").await.is_none(),
+            unread_with(&c, &b, "p", &lock).await.is_none(),
             "acked: shown once"
         );
+    }
+
+    /// The hook wired in user and project settings runs twice at once (#1231): one copy prints
+    /// the tell, the other nothing.
+    #[tokio::test]
+    async fn two_unread_hooks_at_once_print_a_tell_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lock");
+        let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+        let (one, two) = tokio::join!(
+            unread_with(&c, &b, "p", &lock),
+            unread_with(&c, &b, "p", &lock)
+        );
+        let shown = [one, two]
+            .iter()
+            .flatten()
+            .filter(|o| o.contains("gate: DECIDE"))
+            .count();
+        assert_eq!(shown, 1, "the tell printed {shown} times");
+    }
+
+    /// A holder that died left no lock behind: the next hook still hands the tell over.
+    #[tokio::test]
+    async fn a_dropped_unread_lock_blocks_no_tell() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lock");
+        let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+        drop(
+            crate::retire::lock_file(&lock, Duration::ZERO, "x")
+                .await
+                .unwrap(),
+        );
+        let out = unread_with(&c, &b, "p", &lock).await.expect("the tell");
+        assert!(out.contains("gate: DECIDE"));
     }
 }
