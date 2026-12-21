@@ -3276,8 +3276,17 @@ is in a worktree clean retires, read live (cwds from `/proc` on Linux, from one 
 -Fpn` elsewhere; when neither answers, every worktree is kept as "processes unknown"), are stopped before it goes: TERM, then KILL after 5 s, each re-read just before its signal so a
 pid reused by another process (another start time or cwd) is never hit. `ls` lists
 them, pid and command. A herdr pane, anything under an agent program (`claude`, `codex`, `devin`, `agy`)
-and the caller and its ancestors are never stopped; one of them in the worktree keeps it. Without
-a hub or replica, no agent is known. `ls` shows each worktree's `dev` slot (`docs/DEV.md`), its
+and the caller and its ancestors are never stopped; one of them in the worktree keeps it. When the
+fleet state cannot be read (no hub and no replica, or a hub that answers an error), `clean` refuses
+and `ls` says that agents are unknown. It reads as "no agents" only on a machine that never had a
+fleet: no `--hub`, `--token-file` or `--as` (or their variables), and no token, hub file, hub
+database, replica or spool in any instance's data dir. A worktree whose spawn marker names an agent
+the state does not know is kept until that agent is proven gone, since the state forgets a gone
+agent and its spawn after about a day: the marker is over 25 h old, and no instance on this machine
+knows the agent, up, down, spawned or renamed (each read as `snapshot` reads it, from its replica
+when its hub is unreachable). An instance that cannot be read keeps the tree, and is named.
+Ownership, processes and the branch tip are read again right before each removal, and a branch is
+deleted only at the tip that was checked (`git update-ref -d`), never while a worktree has it out. `ls` shows each worktree's `dev` slot (`docs/DEV.md`), its
 ports and running services; `clean` runs a worktree's `dev down --release` (its
 services' process groups stopped, its state and slot freed) before the leftover processes are
 stopped and it is retired. `:dev ls` runs at once from the screen; `:dev clean` asks first.

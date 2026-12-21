@@ -402,8 +402,8 @@ fn tree_kept(host: &Host, path: &str, own: &str) -> Option<String> {
         // No agent the fleet knows will retire it, so the line names what removes it (#1229).
         crate::tree::Tree::Foreign => Some(format!(
             "no owner of it is proven dead; `agent-fleet retire --worktree {path}` removes it now, \
-             `agent-fleet dev clean` once its branch is finished, its marker is over a day old and \
-             no instance knows its agent"
+             `agent-fleet dev clean` only once its PR is merged or closed, its marker is over \
+             a day old and no instance knows its agent"
         )),
         held => Some(format!("the ownership table reads it {held:?}")),
     }
@@ -8844,7 +8844,8 @@ profile = "devin"
             { "path": crate::scan::real(&wt.to_string_lossy()), "branch": "dv-7", "open_workspace_id": "ws-cut" }
         ] } });
         let (host, stub) = run(dir.path(), &[("worktree.list", vec![list])]).await;
-        let note = undo_cutoff(&host, "req1", &req(None), &State::default()).await;
+        let id = asked(&host, &req(None));
+        let note = undo_cutoff(&host, &id, &req(None), &State::default()).await;
         assert!(note.is_none(), "nothing left: {note:?}");
         assert!(!wt.exists(), "the tree is really removed");
         assert!(branch_gone(&co, "dv-7"), "its branch is really deleted");
@@ -11097,9 +11098,10 @@ profile = "devin"
         assert!(co.join("wt-live").is_dir(), "the live worktree survived");
     }
 
-    /// A tree on `dv-7` marked as `first`'s, which has not reported a cwd, and the answer to a
-    /// later spawn `dv-8` of the same branch.
-    async fn second_spawn_of_a_branch(first_ok: Option<bool>) -> (bool, SpawnResult) {
+    /// A tree on `dv-7` marked as `dv-7`'s, which has not reported a cwd, and the answer to a
+    /// later spawn `dv-8` of the same branch. `first` is what the log holds of `dv-7`'s spawn:
+    /// nothing, the request, or the request and its answer.
+    async fn second_spawn_of_a_branch(first: Option<Option<bool>>) -> (bool, SpawnResult) {
         let dir = tempfile::tempdir().unwrap();
         let (co, wt) = cutoff_tree(dir.path());
         let next = co.join("wt-next");
@@ -11115,18 +11117,19 @@ profile = "devin"
             )],
         )
         .await;
-        let first = req(None);
-        let id = asked(&host, &first);
-        if let Some(ok) = first_ok {
-            let answer = host.presence(Known::SpawnResult(SpawnResult {
-                agent: first.agent.clone(),
-                ok,
-                pane: None,
-                worktree: None,
-                error: None,
-            }));
-            let e = answer.re(&id).into_event();
-            host.replica.lock().unwrap().append(&e).unwrap();
+        if let Some(answered) = first {
+            let id = asked(&host, &req(None));
+            if let Some(ok) = answered {
+                let answer = host.presence(Known::SpawnResult(SpawnResult {
+                    agent: req(None).agent,
+                    ok,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }));
+                let e = answer.re(&id).into_event();
+                host.replica.lock().unwrap().append(&e).unwrap();
+            }
         }
         let second = SpawnRequested {
             name: "dv-8".into(),
@@ -11149,17 +11152,25 @@ profile = "devin"
     /// #1213: a booting agent has no cwd yet, and its tree is clean.
     #[tokio::test]
     async fn a_second_spawn_keeps_the_tree_of_one_still_booting() {
-        for first_ok in [None, Some(true)] {
-            let (kept, r) = second_spawn_of_a_branch(first_ok).await;
-            assert!(kept, "{first_ok:?}: the first agent's tree stays");
-            assert!(!r.ok, "{first_ok:?}: {r:?}");
+        for answered in [None, Some(true)] {
+            let (kept, r) = second_spawn_of_a_branch(Some(answered)).await;
+            assert!(kept, "{answered:?}: the first agent's tree stays");
+            assert!(!r.ok, "{answered:?}: {r:?}");
         }
+    }
+
+    /// #1213: a marker of an agent the state does not know is no proof the tree is dead.
+    #[tokio::test]
+    async fn a_marker_of_an_unknown_agent_keeps_the_tree() {
+        let (kept, r) = second_spawn_of_a_branch(None).await;
+        assert!(kept, "the marked tree stays");
+        assert!(!r.ok, "{r:?}");
     }
 
     /// #1213: the leftovers of a failed spawn are still cleared.
     #[tokio::test]
     async fn a_retry_clears_the_tree_of_a_failed_spawn() {
-        let (kept, r) = second_spawn_of_a_branch(Some(false)).await;
+        let (kept, r) = second_spawn_of_a_branch(Some(Some(false))).await;
         assert!(!kept, "the failed spawn's tree goes");
         assert!(r.ok, "{r:?}");
     }

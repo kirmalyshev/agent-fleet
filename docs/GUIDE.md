@@ -191,6 +191,10 @@ agent-fleet dev prune                     # free the slots of deleted worktrees
 
 ![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](images/cleanup.gif)
 
+`clean` refuses when the fleet state cannot be read. A worktree whose spawn marker names an agent the
+state does not know is kept until the marker is over 25 h old and no instance on this machine knows
+the agent; an instance that cannot be read keeps it, and is named.
+
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
@@ -944,7 +948,8 @@ A process that is alive but not progressing is reported `HUNG`; a process whose 
 is `ORPHAN`. The messages carry the `agent-fleet kill` command that stops the process safely:
 it refuses agents, panes, the fleet's own daemons and your own ancestors, and signals another
 agent's process only when the watch reported it hung and a sample confirms it is idle. So an
-agent cannot kill itself or a neighbour's work.
+agent cannot kill itself or a neighbour's work. A process a live `keep` covers is not reported
+`HUNG`, and no hung report lets anyone but the keep's owner stop it.
 
 ## Roles
 
@@ -996,7 +1001,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `task` | Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename` changes the slug or title |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
-| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else. A refusal kills nothing and is logged |
+| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else. A refusal kills nothing and is logged |
 | `keep` | Declare a process on this host intentional: it — and each descendant of it, whatever the descendant's working directory — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. The keeper may be an agent of another host (a job it started here over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it kept, with `--why` |
 | `run` | Run a command detached, in its own process group, recorded as this agent's job: the `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the group id; its start time pins the record against pid reuse) attribute it and its whole subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers it, and your retire stops the group. For long jobs — dev stacks, release gates — that must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log. With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue, then runs in the foreground with inherited stdio and its exit code |
 | `hook` | Hooks for agent harnesses |

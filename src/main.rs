@@ -431,19 +431,23 @@ async fn main() -> Result<()> {
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
         Cmd::Dev { cmd } => {
-            let s = match ctx.snapshot_state().await {
-                Ok((s, note)) => {
+            let read = match worktree::ownership(&ctx).await {
+                Ok((own, note)) => {
                     if let Some(note) = note {
                         eprintln!("agent-fleet: {note}");
                     }
-                    s
+                    Some(own)
                 }
-                // No hub and no replica: no fleet here, so no fleet agent to keep a worktree for.
+                Err(e) if matches!(cmd, dev::Cmd::Clean { .. }) => bail!(
+                    "cannot read the fleet state, nothing cleaned \
+                     (is it another --instance?): {e:#}"
+                ),
                 Err(e) => {
-                    eprintln!("agent-fleet: no fleet state, agents unknown: {e:#}");
-                    State::default()
+                    eprintln!("agent-fleet: fleet state unreadable, agents unknown: {e:#}");
+                    None
                 }
             };
+            let s = read.as_ref().map(|o| o.state.clone()).unwrap_or_default();
             let registered = match spawn::machine_dir(&ctx.cli.instance) {
                 Some(d) => setup::registered(&d)?,
                 None => Default::default(),
@@ -456,7 +460,10 @@ async fn main() -> Result<()> {
                 dev::Cmd::Ls { repo } | dev::Cmd::Clean { repo, .. } => {
                     let clean = matches!(cmd, dev::Cmd::Clean { .. });
                     let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
-                    print!("{}", worktree::run(&ctx, &repos, &s, clean).await);
+                    print!(
+                        "{}",
+                        worktree::run(&ctx, &repos, read.as_ref(), clean).await
+                    );
                 }
                 dev::Cmd::Agents => {
                     let Some(repo) = here else {

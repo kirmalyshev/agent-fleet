@@ -1036,8 +1036,8 @@ pub(crate) fn is_mcp(p: &Proc) -> bool {
 
 // ---------- the host's tick ----------
 
-/// What the log says of `pid`: `hung` (a `proc.hung` report), `kept` (a `proc.kept` still
-/// covering it — `started` is the process's own start and `None` fails closed), `orphan`
+/// What the log says of `pid`: `kept` (a `proc.kept` still covering it — `started` is the
+/// process's own start and `None` fails closed), `hung` (a `proc.hung` report), `orphan`
 /// (a `proc.orphaned` proof), `waiting` (in a lock's queue), else `no report`; with its
 /// evidence.
 pub fn verdict_of(
@@ -1047,15 +1047,15 @@ pub fn verdict_of(
     started: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> (&'static str, Option<String>) {
+    if let Some(k) = s.keep_of(host, pid, started, None, now) {
+        return ("kept", Some(format!("{} — {}", k.why, k.agent)));
+    }
     if let Some(h) = s
         .hung
         .values()
         .find(|h| h.host == host && (h.pid == pid || h.pids.contains(&pid)))
     {
         return ("hung", h.evidence.clone());
-    }
-    if let Some(k) = s.keep_of(host, pid, started, None, now) {
-        return ("kept", Some(format!("{} — {}", k.why, k.agent)));
     }
     if let Some(unit) = s.service_of(host, pid, started) {
         return ("kept", Some(format!("service {unit}")));
@@ -1485,11 +1485,31 @@ async fn booted() -> Vec<SimDevice> {
     v
 }
 
+/// The topmost hung processes to report, each with the hung pids under it: none a live keep
+/// covers (`scan::keep_covers`, the orphans' rule), so no report and no kill line names one.
+fn hung_tops(
+    s: &State,
+    host: &str,
+    v: &[Classified],
+    procs: &Procs,
+    now: DateTime<Utc>,
+) -> Vec<(u32, Vec<u32>)> {
+    let kept = |pid| crate::scan::keep_covers(s, procs, host, pid, now);
+    tops(v, procs, |v| matches!(v, Verdict::Hung(_)))
+        .into_iter()
+        .filter(|(top, _)| !kept(*top))
+        .map(|(top, mut pids)| {
+            pids.retain(|&p| !kept(p));
+            (top, pids)
+        })
+        .collect()
+}
+
 /// The `proc.hung` reports on `host` to clear. A report that is still a top (`tops`) stands;
 /// so does one whose agent's tree this tick could not walk, for a while. It clears when its
 /// pid is gone or is now another process, when another report now covers it, when its walked
 /// tree found it working or waiting, when it is idle by design, or when no tick confirmed it
-/// for `HUNG_FRESH`.
+/// for `HUNG_FRESH`, or when a live keep covers it.
 pub fn to_clear(
     s: &State,
     host: &str,
@@ -1527,6 +1547,7 @@ pub fn to_clear(
                 || (seen && works)
                 || stale
                 || by_design
+                || crate::scan::keep_covers(s, procs, host, h.pid, now)
         })
         .map(|(k, _)| k.clone())
         .collect()
@@ -1834,7 +1855,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             })
     };
     // Hung: one report per topmost hung process.
-    let hung = tops(&v, procs, |v| matches!(v, Verdict::Hung(_)));
+    let hung = hung_tops(s, &me, &v, procs, now);
     let mins = EVERY.as_secs() as i64 * HUNG_TICKS as i64 / 60;
     for (top, pids) in &hung {
         let Some(c) = of(*top) else { continue };
@@ -4489,6 +4510,58 @@ mod tests {
             verdict(&w.step(wedged(0), at(6), &seen()), 30),
             Some(Verdict::Hung(_))
         ));
+    }
+
+    #[test]
+    fn a_kept_process_is_reported_hung_neither_itself_nor_under_it() {
+        let mut w = Watch::default();
+        w.step(wedged(0), at(0), &seen());
+        w.step(wedged(0), at(2), &seen());
+        let v = w.step(wedged(0), at(4), &seen());
+        let procs = wedged(0);
+        let keep = |pid: u32| {
+            let mut s = State::default();
+            let started = procs.0[&pid].started.unwrap();
+            s.insert_test_keep(crate::state::Kept {
+                start: None,
+                host: "h".into(),
+                pid,
+                agent: "agent:h/s/o-1".into(),
+                by: "agent:h/s/o-1".into(),
+                why: "long quiet run".into(),
+                until: Some(at(60)),
+                started,
+                cwd: None,
+                since: started,
+            });
+            s
+        };
+        let report = |s: &State, now| hung_tops(s, "h", &v, &procs, now);
+        assert_eq!(
+            report(&State::default(), at(4)),
+            vec![(30, vec![30, 31])],
+            "no keep"
+        );
+        assert!(report(&keep(30), at(4)).is_empty(), "its subtree too");
+        assert_eq!(report(&keep(31), at(4)), vec![(30, vec![30])]);
+        assert_eq!(
+            report(&keep(30), at(61)),
+            vec![(30, vec![30, 31])],
+            "lapsed"
+        );
+        // A report older than the keep clears on the next tick, still idle or not.
+        let mut s = keep(30);
+        s.hung
+            .insert("h:30".into(), self::report(30, procs.0[&30].started));
+        let walked = HashSet::new();
+        assert_eq!(
+            to_clear(&s, "h", &v, &procs, &[], &walked, at(4)),
+            vec!["h:30"]
+        );
+        assert_eq!(
+            verdict_of(&s, "h", 30, procs.0[&30].started, at(4)).0,
+            "kept"
+        );
     }
 
     fn report(pid: u32, started: Option<DateTime<Utc>>) -> ProcessHung {
