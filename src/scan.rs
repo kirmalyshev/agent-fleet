@@ -871,25 +871,32 @@ pub fn keep_covers(
     pid: u32,
     now: DateTime<Utc>,
 ) -> bool {
-    let Some(p) = procs.0.get(&pid) else {
-        return false;
-    };
-    state
-        .covering_keep(
-            host,
-            pid,
-            p.started,
-            p.start.as_ref(),
-            |k| {
-                procs
-                    .0
-                    .get(&k.pid)
-                    .is_some_and(|x| k.names(x.started, x.start.as_ref()))
-                    && procs.under_any(pid, &HashSet::from([k.pid]))
-            },
-            now,
-        )
-        .is_some()
+    covering_keep(state, procs, host, pid, now).is_some()
+}
+
+/// The live keep `keep_covers` finds, for a refusal that names it.
+pub fn covering_keep<'a>(
+    state: &'a crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> Option<&'a crate::state::Kept> {
+    let p = procs.0.get(&pid)?;
+    state.covering_keep(
+        host,
+        pid,
+        p.started,
+        p.start.as_ref(),
+        |k| {
+            procs
+                .0
+                .get(&k.pid)
+                .is_some_and(|x| k.names(x.started, x.start.as_ref()))
+                && procs.under_any(pid, &HashSet::from([k.pid]))
+        },
+        now,
+    )
 }
 
 /// The keep covering `pid` under the automation rule: an `until`-less keep lapsed only
