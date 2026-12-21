@@ -1922,12 +1922,16 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
     for c in clones {
         let path = c.display().to_string();
         if lent.contains(&c) {
-            rep.kept
-                .push((path, 0, "another clone borrows its objects".into()));
+            rep.kept.push((
+                path,
+                measured_size(&c).await,
+                "another clone borrows its objects".into(),
+            ));
             continue;
         }
         let Some(touched) = clone_touch(&c) else {
-            rep.kept.push((path, 0, "unproven: no mtime".into()));
+            rep.kept
+                .push((path, measured_size(&c).await, "unproven: no mtime".into()));
             continue;
         };
         if touched.elapsed().unwrap_or_default() < TREE_IDLE {
@@ -1941,13 +1945,17 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
         let vetted = match verdict {
             Ok(v) => v,
             Err(why) => {
-                rep.kept.push((path, 0, why));
+                rep.kept.push((path, measured_size(&c).await, why));
                 continue;
             }
         };
         // The PR lookups take time: the whole proof is read again right before the move.
         if judge_clone(&c, pr_head).await.as_deref() != Ok(vetted.as_str()) {
-            rep.kept.push((path, 0, "changed since the proof".into()));
+            rep.kept.push((
+                path,
+                measured_size(&c).await,
+                "changed since the proof".into(),
+            ));
             continue;
         }
         reap_target(&c, probe, None, rep).await;

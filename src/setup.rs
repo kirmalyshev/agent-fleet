@@ -492,6 +492,9 @@ pub struct DoctorConfig {
     pub heavy_rss_gb: Option<f64>,
     #[serde(default)]
     pub heavy_cpu_pct: Option<u32>,
+    /// Smallest temp folder `doctor` lists, in MB (default 500).
+    #[serde(default)]
+    pub temp_min_mb: Option<u64>,
 }
 
 impl DoctorConfig {
@@ -674,6 +677,22 @@ pub fn heavy_limits(dir: &Path) -> Result<crate::doctor::HeavyLimits> {
             .map_or(d.rss_kb, |g| (g * 1024.0 * 1024.0) as u64),
         cpu_pct: m.doctor.heavy_cpu_pct.unwrap_or(d.cpu_pct),
     })
+}
+
+/// The smallest temp folder `doctor` lists, in bytes: `[doctor] temp_min_mb`, else the default.
+pub fn temp_min_bytes(dir: &Path) -> Result<u64> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crate::tempscan::TEMP_MIN);
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    Ok(m.doctor
+        .temp_min_mb
+        .map_or(crate::tempscan::TEMP_MIN, |mb| mb << 20))
 }
 
 /// The machine's coordinator tick configuration, or its default when there is no fleet.toml.
@@ -1285,6 +1304,21 @@ mod tests {
         assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
         let a = claude_argv(f, None, "GO", None);
         assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
+    }
+
+    #[test]
+    fn doctor_temp_min_defaults_and_reads_the_machine_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            temp_min_bytes(dir.path()).unwrap(),
+            crate::tempscan::TEMP_MIN
+        );
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[doctor]\ntemp_min_mb = 50\n",
+        )
+        .unwrap();
+        assert_eq!(temp_min_bytes(dir.path()).unwrap(), 50 << 20);
     }
 
     #[test]
