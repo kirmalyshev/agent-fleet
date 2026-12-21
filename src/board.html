@@ -818,7 +818,22 @@ function tasksTab(s) {
     // An empty window over nonempty history names the fold instead of "no tasks".
     : all.length ? empty(filter ? "Nothing open or recent matches" : "Nothing open or ended in the last 7 days", "Older tasks sit behind the show-all button below.")
     : table([], [], ["No tasks yet", "Agents record theirs with agent-fleet task add when they start an issue."]);
-  return shown + foot;
+  return gatesPanel(s) + shown + foot;
+}
+
+// Release gate runs (gate.started / gate.lane / gate.finished): newest first, with each lane.
+function gatesPanel(s) {
+  const runs = Object.entries(s.gates || {}).reverse().slice(0, 10)
+    .filter(([id, g]) => match(id, g.gate, g.project, g.sha || "", g.state));
+  if (!runs.length) return "";
+  const lane = r => ({ green: "b-ok", red: "b-bad", waived: "b-dim" }[r] || "b-dim");
+  const rows = runs.map(([id, g]) => {
+    const verdict = g.state === "finished" ? badge(g.verdict === "green" ? "b-ok" : "b-bad", g.verdict) : badge("b-warn", "running");
+    const lanes = Object.entries(g.lanes).map(([n, l]) => `${badge(lane(l.result), n, `${l.result}, ${l.secs}s`)}`).join(" ");
+    return `<tr><td class="mono">${esc(g.project)} ${esc(g.gate)}</td><td>${verdict}</td><td class="mono">${esc((g.sha || "").slice(0, 10)) || `<span class="zero">–</span>`}</td>
+      <td class="wrap">${lanes || `<span class="zero">–</span>`}</td><td class="r num">${ago(g.since)}</td></tr>`;
+  });
+  return `<h2>Release gates</h2>` + table([["Gate"], ["Verdict"], ["Commit"], ["Lanes"], ["Started", "r"]], rows, ["", ""]);
 }
 
 function resourcesTab(s) {
