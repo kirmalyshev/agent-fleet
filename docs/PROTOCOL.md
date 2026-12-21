@@ -894,7 +894,7 @@ spool, so a tell spooled for days arrives expired and goes to the coordinator, n
 ## Presence (herdr)
 
 The host runs its agents in one multiplexer, the machine fleet.toml's `mux`: `herdr` (the
-default), `orca` or `tmux`. Everything below speaks herdr's vocabulary. On Orca (`src/mux/orca.rs`) the host
+default), `orca`, `tmux` or `t3code`. Everything below speaks herdr's vocabulary. On Orca (`src/mux/orca.rs`) the host
 answers each method through the `orca` CLI instead, in herdr's reply shape: a pane is an Orca
 terminal (its handle), its name the `fleet:<name>` title the host gave it, and the subscribed
 events are the diffs of one poll of Orca's terminals and agents every 2 s, since Orca pushes
@@ -912,7 +912,15 @@ an old server as closed, before any pane of the new one is detected. On both, a
 terminal or pane gone from the poll is `pane.closed`, and an agent status subscription on it
 ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
 close (the agent's scratch dir goes with a close, #726, #730). A method with no Orca or tmux
-equivalent fails as `unknown_method`.
+equivalent fails as `unknown_method`. On T3 Code (`src/mux/t3code.rs`, [docs/mux-t3code.md](mux-t3code.md))
+the host answers through T3 Code's MCP endpoint: a pane is a T3 thread (its id the host's ledger key,
+which is the launch's `clientRequestId`), its name the `fleet:<name>` title, its `agent_status` the
+run's (`idle` before a run, `working` while one runs, `blocked` while a question waits, `done` after one),
+`pane.read` the thread's transcript, `pane.close` an interrupt with `stop` and an archive. The ledger
+(`t3code-ledger.json` in the host's data dir) is the only proof a thread is the fleet's: no other thread
+is read, prompted, stopped or archived. No pid, no screen and no key but an interrupt exist, so
+`pane.process_info` and any other key fail as `unknown_method`, and the spawn sends no shell setup
+line (the agent's fleet identity goes in its brief). Events are the same 2 s poll's diffs.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence

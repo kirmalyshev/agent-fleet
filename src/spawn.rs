@@ -1047,13 +1047,18 @@ async fn run_spawn(
             }
         }
     }
-    pane_ready(
-        &host.cfg.mux,
-        made.pane.as_deref().unwrap_or_default(),
-        &r.name,
-    )
-    .await?;
-    if !prof.unset_env.is_empty() {
+    // A mux with no shell in its pane (T3 Code) takes no setup line: it would reach the agent as
+    // a prompt. Its agent's identity goes in the brief instead.
+    let shell = host.cfg.mux.has_shell();
+    if shell {
+        pane_ready(
+            &host.cfg.mux,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+        )
+        .await?;
+    }
+    if shell && !prof.unset_env.is_empty() {
         let scrub = format!("unset {}", prof.unset_env.join(" "));
         // Repeat each guard: the startup reply itself contains a command separator, so the
         // confirmation must depend on the scrubbed state rather than merely on `&&` reaching
@@ -1079,14 +1084,15 @@ async fn run_spawn(
         .await
         .context("env scrub")?;
     }
-    prof.env.extend(pane_identity(&host.cfg.mux, &r.agent));
+    let identity = pane_identity(&host.cfg.mux, &r.agent);
+    prof.env.extend(identity.clone());
     // `task add` in the pane lands in the repo's project by default, so a bare `task add
     // <issue>` cannot split one issue into a second task under `default` (#456). A profile
     // that sets its own project keeps it.
     prof.env
         .entry("AGENT_FLEET_PROJECT".to_string())
         .or_insert_with(|| task_project(&r.repo).to_string());
-    if !prof.env.is_empty() {
+    if shell && !prof.env.is_empty() {
         let home = if cfg!(test) {
             crate::tmpdir::base()
         } else {
@@ -1118,6 +1124,7 @@ async fn run_spawn(
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
     match crate::tmpdir::dir(&r.agent) {
+        _ if !shell => {}
         Some(d) => {
             if let Err(e) = pane_run_confirmed(
                 &host.cfg.mux,
@@ -1145,24 +1152,27 @@ async fn run_spawn(
             .map(std::path::PathBuf::from)
             .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".cargo")))
             .as_deref(),
-    ) && let Err(e) = pane_run_confirmed(
-        &host.cfg.mux,
-        made.pane.as_deref().unwrap_or_default(),
-        &r.name,
-        "cargo split-debuginfo export",
-        &line,
-        "",
-    )
-    .await
+    ) && shell
+        && let Err(e) = pane_run_confirmed(
+            &host.cfg.mux,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+            "cargo split-debuginfo export",
+            &line,
+            "",
+        )
+        .await
     {
         eprintln!(
             "agent-fleet host: spawn {}: cargo split-debuginfo export: {e:#}",
             r.name
         );
     }
-    pane_ctrl_c_retried(&host.cfg.mux, made.pane.as_deref().unwrap_or_default())
-        .await
-        .context("ctrl-c before agent.start")?;
+    if shell {
+        pane_ctrl_c_retried(&host.cfg.mux, made.pane.as_deref().unwrap_or_default())
+            .await
+            .context("ctrl-c before agent.start")?;
+    }
     if prof.kind == "codex" {
         prof.args.extend(codex_start_args(&wt));
     }
@@ -1194,12 +1204,28 @@ async fn run_spawn(
         Some(n) => format!("{}\n\n{n}", r.brief),
         None => r.brief.clone(),
     };
+    let brief = if shell {
+        brief
+    } else {
+        // The repo's project too: a bare `task add` would land in `default` (#456).
+        let mut vars: Vec<(String, String)> = identity
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        vars.extend(
+            prof.env
+                .get("AGENT_FLEET_PROJECT")
+                .map(|p| ("AGENT_FLEET_PROJECT".to_string(), p.clone())),
+        );
+        shellless_brief(&brief, &vars)
+    };
     let mut tries = 0;
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
         let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
         // #799: a start whose typed command got a stray `~` is cleared and made once more.
-        if !matches!(sent, Ok(Brief::Taken { .. }))
+        if shell
+            && !matches!(sent, Ok(Brief::Taken { .. }))
             && tries == 0
             && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
         {
@@ -1213,7 +1239,12 @@ async fn run_spawn(
     };
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
-    let screen = screen_tail(&host.cfg.mux, pane).await;
+    // A transcript is no screen: no startup dialog is read off it.
+    let screen = if shell {
+        screen_tail(&host.cfg.mux, pane).await
+    } else {
+        String::new()
+    };
     if let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
         bail!("{cause}; the screen:\n{screen}");
     }
@@ -2904,8 +2935,36 @@ pub async fn spawn_loop(host: Arc<Host>) {
     }
 }
 
+/// The brief of an agent whose pane has no shell to export its identity from: the variables are
+/// named in the brief, for the agent to put in front of each fleet command.
+fn shellless_brief(brief: &str, vars: &[(String, String)]) -> String {
+    if vars.is_empty() {
+        return brief.to_string();
+    }
+    let vars = vars
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{brief}\n\nYour fleet identity (this pane has no shell to export it from): put {vars} in the environment of every agent-fleet command you run."
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_pane_without_a_shell_gets_its_identity_and_project_in_the_brief() {
+        let vars = vec![
+            ("AGENT_FLEET_AGENT".to_string(), "w-1".to_string()),
+            ("AGENT_FLEET_PROJECT".to_string(), "proj".to_string()),
+        ];
+        let b = super::shellless_brief("do it", &vars);
+        assert!(b.starts_with("do it\n\n"));
+        assert!(b.contains("AGENT_FLEET_AGENT=w-1 AGENT_FLEET_PROJECT=proj"));
+        assert_eq!(super::shellless_brief("do it", &[]), "do it");
+    }
+
     #[test]
     fn a_cross_repository_fetch_uses_the_transport_of_origin() {
         use super::fetch_remote;

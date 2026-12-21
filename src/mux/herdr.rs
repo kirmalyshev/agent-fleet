@@ -49,7 +49,7 @@ impl std::error::Error for NotTaken {}
 
 impl NotTaken {
     /// The refusal's own code, never one quoted in its message. Shapes: herdr's
-    /// `herdr <method>: {"code":..,"message":..}`; `orca|tmux <what>: <code>: ..`; bare `<code>: ..`.
+    /// `herdr <method>: {"code":..,"message":..}`; `orca|tmux|t3code <what>: <code>: ..`; bare `<code>: ..`.
     fn code(&self) -> Option<String> {
         let s = self.0.as_str();
         if s.starts_with("herdr ") {
@@ -57,7 +57,7 @@ impl NotTaken {
             let v: Value = serde_json::from_str(err).ok()?;
             return v["code"].as_str().map(str::to_string);
         }
-        let rest = if s.starts_with("orca ") || s.starts_with("tmux ") {
+        let rest = if s.starts_with("orca ") || s.starts_with("tmux ") || s.starts_with("t3code ") {
             s.split_once(": ")?.1
         } else {
             s
@@ -120,6 +120,7 @@ pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value>
         Mux::Herdr(sock) => Ok(send(sock, method, params).await?.0),
         Mux::Orca(o) => o.call(method, params).await,
         Mux::Tmux(t) => t.call(method, params).await,
+        Mux::T3Code(t) => t.call(method, params).await,
     }
 }
 
@@ -134,6 +135,7 @@ pub(crate) async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<S
         .1),
         Mux::Orca(o) => Ok(Sub::Polled(o.subscribe(&subscriptions).await?)),
         Mux::Tmux(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
+        Mux::T3Code(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
     }
 }
 
@@ -172,6 +174,10 @@ mod tests {
             &herdr("pane_wedged", "pane_not_found"),
             &["pane_not_found"]
         ));
+        let t3 = anyhow::Error::from(NotTaken(
+            "t3code t3_thread_interrupt: pane_not_found: gone".into(),
+        ));
+        assert!(mux_gone(&t3, &["pane_not_found"]));
         let tmux = anyhow::Error::from(NotTaken("tmux kill-pane: pane_not_found: gone".into()));
         assert!(mux_gone(&tmux, &["pane_not_found"]));
         let quoted = anyhow::Error::from(NotTaken("orca x: pane_refused: pane_not_found".into()));

@@ -130,6 +130,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub mux: crate::setup::MuxKind,
+    /// `[t3code]`: where T3 Code is, for `mux = "t3code"` (`setup::t3code_config`). Read only
+    /// from the machine's own fleet.toml, as `mux` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub t3code: Option<crate::setup::T3Config>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,

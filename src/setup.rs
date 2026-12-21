@@ -759,6 +759,33 @@ pub enum MuxKind {
     Herdr,
     Orca,
     Tmux,
+    #[serde(rename = "t3code")]
+    T3Code,
+}
+
+/// `[t3code]` in the machine's fleet.toml: where T3 Code's MCP endpoint is, the file holding its
+/// bearer token, and the T3 Code project (one repository) the fleet's threads live in.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct T3Config {
+    pub url: String,
+    pub token_file: PathBuf,
+    pub project: String,
+}
+
+/// The machine's `[t3code]` section, when it has one and the file parses.
+pub fn t3code_config(dir: &Path) -> Result<Option<T3Config>> {
+    let p = dir.join("fleet.toml");
+    let Ok(s) = std::fs::read_to_string(&p) else {
+        return Ok(None);
+    };
+    let table: toml::Table = s.parse().with_context(|| format!("{}", p.display()))?;
+    table
+        .get("t3code")
+        .map(|v| {
+            T3Config::deserialize(v.clone()).with_context(|| format!("{}: t3code", p.display()))
+        })
+        .transpose()
 }
 
 /// `mux` in the machine's `fleet.toml` in `dir`: herdr when there is no file, no key, or a file
@@ -1196,6 +1223,20 @@ mod tests {
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Orca);
         std::fs::write(&f, "mux = \"tmux\"\n").unwrap();
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Tmux);
+        std::fs::write(&f, "mux = \"t3code\"\n[t3code]\nurl = \"http://127.0.0.1:3773\"\ntoken_file = \"/t\"\nproject = \"p\"\n").unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::T3Code);
+        let c = t3code_config(d.path()).unwrap().unwrap();
+        assert_eq!(
+            (c.url.as_str(), c.project.as_str()),
+            ("http://127.0.0.1:3773", "p")
+        );
+        std::fs::write(&f, "mux = \"t3code\"\n[t3code]\nurl = \"u\"\n").unwrap();
+        assert!(
+            t3code_config(d.path()).is_err(),
+            "a [t3code] with no token_file or project"
+        );
+        std::fs::write(&f, "mux = \"orca\"\n").unwrap();
+        assert!(t3code_config(d.path()).unwrap().is_none());
         std::fs::write(&f, "mux = \"orca\"\n[sweep]\nno_such_key = 1\n").unwrap();
         assert_eq!(
             mux_kind(d.path()).unwrap(),
