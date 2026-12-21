@@ -399,6 +399,12 @@ fn tree_kept(host: &Host, path: &str, own: &str) -> Option<String> {
     );
     match tree {
         crate::tree::Tree::Dead { .. } => None,
+        // No agent the fleet knows will retire it, so the line names what removes it (#1229).
+        crate::tree::Tree::Foreign => Some(format!(
+            "no owner of it is proven dead; `agent-fleet retire --worktree {path}` removes it now, \
+             `agent-fleet dev clean` once its branch is finished, its marker is over a day old and \
+             no instance knows its agent"
+        )),
         held => Some(format!("the ownership table reads it {held:?}")),
     }
 }
