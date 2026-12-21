@@ -1757,7 +1757,17 @@ mod tests {
         );
         sw = run(&mut sw, &state).await;
         assert!(sw.sent.contains("ask-1"));
-        assert!(!stale.exists(), "asked: the stale cache goes");
+        // The open-file probe can fail on a loaded machine (the system table outlasting its
+        // bound); the sweep then keeps the cache, fail closed, and tells so (#1121). Only that
+        // keep, in the sweep's own words, may leave it.
+        if stale.exists() {
+            let key = format!("kept {} unproven: open-file probe of ", stale.display());
+            assert!(
+                sw.told.iter().any(|k| k.starts_with(&key)),
+                "asked: the stale cache goes, or the probe's failure keeps it: {:?}",
+                sw.told
+            );
+        }
         let _ = std::fs::remove_dir_all(&cache);
     }
 

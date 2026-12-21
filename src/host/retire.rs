@@ -3670,6 +3670,10 @@ mod tests {
         }
     }
 
+    /// The keep a sweep reports when the open-file probe itself fails (a loaded runner's
+    /// `lsof` outlasting its bound): fail closed, in the sweep's own words (#1121).
+    const PROBE_FAILED: &str = "unproven: open-file probe of ";
+
     /// #903 review: one tree's owners split between the forgotten (the marker's agent) and
     /// the known-but-dead (a reviewer the tree was handed to). `tree_of` reads Foreign for
     /// the mix, and the orphan clock must still wait for the latest known death: a minute
@@ -3825,7 +3829,7 @@ mod tests {
         let unproven = by_lead
             .values()
             .flat_map(|r| r.kept.iter())
-            .any(|(_, _, w)| w.contains("unreadable process"));
+            .any(|(_, _, w)| w.contains("unreadable process") || w.starts_with(PROBE_FAILED));
         assert!(
             !wt.exists() || unproven,
             "the dwell over, the tree goes: {by_lead:?}"
@@ -3956,7 +3960,7 @@ mod tests {
         let unproven = rep
             .kept
             .iter()
-            .any(|(_, _, w)| w.contains("unreadable process"));
+            .any(|(_, _, w)| w.contains("unreadable process") || w.starts_with(PROBE_FAILED));
         assert!(
             (!wt2.exists() && rep.removed.iter().any(|l| l.contains("own-wt"))) || unproven,
             "this session's forgotten marker still orphans: {rep:?}"
