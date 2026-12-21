@@ -83,6 +83,21 @@ impl tui::Fleet for Ctx {
     fn host(&self) -> String {
         self.host_name()
     }
+
+    fn never_had_fleet(&self) -> bool {
+        let c = &self.cli;
+        // Nothing names a hub, and no instance on this machine has a fleet's file.
+        c.hub.is_none()
+            && c.token_file.is_none()
+            && c.me.is_none()
+            && crate::hostseal::held().is_none()
+            && Paths::instance_dirs().is_some_and(|all| {
+                let mut dirs: Vec<std::path::PathBuf> =
+                    all.into_iter().map(|(_, d)| d.into()).collect();
+                dirs.push(self.paths.dir.clone());
+                worktree::no_fleet_files(&dirs)
+            })
+    }
 }
 
 pub(crate) fn read_token(ctx: &Ctx) -> Result<String> {

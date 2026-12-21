@@ -43,6 +43,10 @@ pub trait Fleet {
     fn instance(&self) -> &str;
     fn hub(&self) -> String;
     fn host(&self) -> String;
+    /// Positive proof this machine never had a fleet, so an unreadable state hides no agent.
+    fn never_had_fleet(&self) -> bool {
+        false
+    }
 }
 
 const REFRESH: Duration = Duration::from_secs(2);
