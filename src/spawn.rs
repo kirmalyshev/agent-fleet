@@ -363,7 +363,53 @@ fn agent_inside(state: &State, path: &str) -> bool {
     })
 }
 
-async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> bool {
+/// Why the ownership table keeps the tree at `path`, on the log as it stands now; `None` once it
+/// reads the tree dead (#1213). `own` is the spawn asking, whose claim holds nothing: it is left
+/// out, or, when it is its agent's only record, counted as failed, so that a marker naming the
+/// agent still finds it known.
+fn tree_kept(host: &Host, path: &str, own: &str) -> Option<String> {
+    let mut s = match host.view() {
+        Ok(v) => v.state.clone(),
+        Err(e) => return Some(format!("no view of the log: {e:#}")),
+    };
+    if let Some(agent) = s.spawns.get(own).map(|sp| sp.request.agent.clone()) {
+        if s.spawns
+            .iter()
+            .any(|(id, sp)| id != own && sp.request.agent == agent)
+        {
+            s.spawns.remove(own);
+        } else {
+            let failed = host.presence(Known::SpawnResult(SpawnResult {
+                agent,
+                ok: false,
+                pane: None,
+                worktree: None,
+                error: None,
+            }));
+            s.apply(&failed.re(own).into_event());
+        }
+    }
+    let tree = crate::worktree::tree_at(
+        &s,
+        &host.cfg.host,
+        &crate::scan::real(path),
+        &[],
+        Utc::now(),
+        &crate::scan::marked_agent,
+    );
+    match tree {
+        crate::tree::Tree::Dead { .. } => None,
+        // No agent the fleet knows will retire it, so the line names what removes it (#1229).
+        crate::tree::Tree::Foreign => Some(format!(
+            "no owner of it is proven dead; `agent-fleet retire --worktree {path}` removes it now, \
+             `agent-fleet dev clean` only once its PR is merged or closed, its marker is over \
+             a day old and no instance knows its agent"
+        )),
+        held => Some(format!("the ownership table reads it {held:?}")),
+    }
+}
+
+async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own: &str) -> bool {
     let sha = format!("refs/heads/{branch}");
     if git(checkout, &["rev-parse", "--verify", "-q", &sha])
         .await
@@ -425,6 +471,14 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
                 return false;
             }
         }
+    }
+    // Asked last, after the lock wait: nothing runs between this read and the removal.
+    if let Some(p) = &stale
+        && Path::new(p).is_dir()
+        && let Some(why) = tree_kept(host, p, own)
+    {
+        eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
+        return false;
     }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
     if let Ok(list) = herdr_call(&host.cfg.mux, "worktree.list", json!({ "cwd": checkout })).await {
@@ -746,6 +800,7 @@ async fn check_handed_tree(state: &State, checkout: &Path, r: &SpawnRequested) -
 /// accumulates what was created so the caller can hand it back on failure.
 async fn run_spawn(
     host: &Host,
+    id: &str,
     r: &SpawnRequested,
     made: &mut Made,
     state: &State,
@@ -933,7 +988,7 @@ async fn run_spawn(
                     // for a handoff, whose branch is the agent's work.
                     Err(err) if handoff => return Err(err.context("worktree.create")),
                     Err(err) => {
-                        if reclaim(host, &checkout, &r.branch, state).await {
+                        if reclaim(host, &checkout, &r.branch, state, id).await {
                             (
                                 worktree_create(host, &checkout, r, &cfg.base, None)
                                     .await
@@ -1320,10 +1375,10 @@ async fn proven_cutoff_tree(host: &Host, r: &SpawnRequested, state: &State) -> O
 /// this agent with no agent running in it; the workspace only the one the spawn's label names
 /// (the attempt's own window) or, on a proven fresh tree, the mux's window on that tree. The
 /// tree and branch go only through `reclaim`'s guards — no unpushed commits, a clean tree, no
-/// agent inside — on a tree the spawn marker proves this attempt made; a handoff's branch is
+/// agent inside, a tree the ownership table reads dead — on a tree the spawn marker proves this attempt made; a handoff's branch is
 /// the replaced agent's work and is never deleted. What cannot be proved stays, and the
 /// answer says so.
-async fn undo_cutoff(host: &Host, r: &SpawnRequested, state: &State) -> Option<String> {
+async fn undo_cutoff(host: &Host, id: &str, r: &SpawnRequested, state: &State) -> Option<String> {
     let mut left: Vec<String> = Vec::new();
     let got = herdr_call(&host.cfg.mux, "agent.get", json!({ "target": r.name })).await;
     if got
@@ -1373,7 +1428,7 @@ async fn undo_cutoff(host: &Host, r: &SpawnRequested, state: &State) -> Option<S
                 let _ = git(co, &["worktree", "remove", "--force", t]).await;
             }
             let _ = git(co, &["worktree", "prune"]).await;
-        } else if !reclaim(host, co, &r.branch, state).await {
+        } else if !reclaim(host, co, &r.branch, state, id).await {
             left.push(format!(
                 "its branch {} stays: unpushed commits, a dirty tree, work only the tree holds or an agent inside",
                 r.branch
@@ -1978,7 +2033,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
         }
     }
     let mut made = Made::default();
-    match run_spawn(host, r, &mut made, state).await {
+    match run_spawn(host, id, r, &mut made, state).await {
         Ok(done) => {
             let result = || {
                 host.presence(Known::SpawnResult(SpawnResult {
@@ -2915,7 +2970,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
                 // First hand back what the cut-off attempt took, then answer for it: once the
                 // result stands nothing follows the spawn, and undo's proofs — not the
                 // answer — decide what is safe to remove. What was left is the answer's text.
-                let note = undo_cutoff(&host, &sp.request, state).await;
+                let note = undo_cutoff(&host, &id, &sp.request, state).await;
                 let error = format!("host restarted{}", note.unwrap_or_default());
                 reject(&host, &id, sp, &error, state).await;
             }
@@ -8789,7 +8844,8 @@ profile = "devin"
             { "path": crate::scan::real(&wt.to_string_lossy()), "branch": "dv-7", "open_workspace_id": "ws-cut" }
         ] } });
         let (host, stub) = run(dir.path(), &[("worktree.list", vec![list])]).await;
-        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        let id = asked(&host, &req(None));
+        let note = undo_cutoff(&host, &id, &req(None), &State::default()).await;
         assert!(note.is_none(), "nothing left: {note:?}");
         assert!(!wt.exists(), "the tree is really removed");
         assert!(branch_gone(&co, "dv-7"), "its branch is really deleted");
@@ -8810,7 +8866,7 @@ profile = "devin"
         let gd = crate::scan::worktree_gitdir(wt.to_str().unwrap()).unwrap();
         std::fs::remove_file(gd.join(crate::scan::SPAWN_MARK)).unwrap();
         let (host, stub) = run(dir.path(), &[]).await;
-        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        let note = undo_cutoff(&host, "req1", &req(None), &State::default()).await;
         assert!(note.is_some(), "the answer says what stays");
         assert!(wt.exists(), "the unproven tree stays");
         assert!(!branch_gone(&co, "dv-7"), "the unproven branch stays");
@@ -8837,7 +8893,7 @@ profile = "devin"
         });
         s.agents.insert("agent:h/s/other".into(), a);
         let (host, _stub) = run(dir.path(), &[]).await;
-        let note = undo_cutoff(&host, &req(None), &s).await;
+        let note = undo_cutoff(&host, "req1", &req(None), &s).await;
         assert!(note.is_some());
         assert!(wt.exists() && !branch_gone(&co, "dv-7"), "everything stays");
     }
@@ -8873,7 +8929,7 @@ profile = "devin"
         let (co, wt) = cutoff_tree(dir.path());
         std::fs::write(wt.join("dirty"), "x\n").unwrap();
         let (host, _stub) = run(dir.path(), &[]).await;
-        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        let note = undo_cutoff(&host, "req1", &req(None), &State::default()).await;
         assert!(note.is_some(), "the answer names the dirty tree");
         assert!(wt.exists(), "the dirty tree stays");
         assert!(!branch_gone(&co, "dv-7"), "and its branch");
@@ -8888,7 +8944,7 @@ profile = "devin"
         commit_in(&wt, "work");
         // The tree is clean (the commit is committed) but ahead of every remote.
         let (host, _stub) = run(dir.path(), &[]).await;
-        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        let note = undo_cutoff(&host, "req1", &req(None), &State::default()).await;
         assert!(note.is_some(), "the refusal is the answer's note");
         assert!(
             !branch_gone(&co, "dv-7"),
@@ -8911,7 +8967,7 @@ profile = "devin"
             { "path": "/elsewhere/old-tree", "branch": "dv-7", "open_workspace_id": "ws-replaced" }
         ] } });
         let (host, stub) = run(dir.path(), &[("worktree.list", vec![list])]).await;
-        undo_cutoff(&host, &r, &State::default()).await;
+        undo_cutoff(&host, "req1", &r, &State::default()).await;
         assert!(!wt.exists(), "the attempt's own tree goes");
         assert!(
             !branch_gone(&co, "dv-7"),
@@ -8933,7 +8989,7 @@ profile = "devin"
         let mut r = req(None);
         r.replaces = Some("agent:h/s/dv-6".into());
         let (host, _stub) = run(dir.path(), &[]).await;
-        undo_cutoff(&host, &r, &State::default()).await;
+        undo_cutoff(&host, "req1", &r, &State::default()).await;
         assert!(!wt.exists(), "the attempt's own tree goes");
         assert!(
             !branch_gone(&co, "dv-7"),
@@ -8950,7 +9006,7 @@ profile = "devin"
         let mut r = req(None);
         r.in_place = true;
         let (host, stub) = run(dir.path(), &[]).await;
-        undo_cutoff(&host, &r, &State::default()).await;
+        undo_cutoff(&host, "req1", &r, &State::default()).await;
         assert!(co.exists() && !branch_gone(&co, "main"));
         let calls = stub.calls.lock().unwrap().clone();
         assert!(
@@ -8973,7 +9029,7 @@ profile = "devin"
             { "path": crate::scan::real(&wt.to_string_lossy()), "branch": "dv-7", "open_workspace_id": "ws-author" }
         ] } });
         let (host, stub) = run(dir.path(), &[("worktree.list", vec![list])]).await;
-        undo_cutoff(&host, &r, &State::default()).await;
+        undo_cutoff(&host, "req1", &r, &State::default()).await;
         assert!(
             wt.exists() && !branch_gone(&co, "dv-7"),
             "the author's tree and branch stay"
@@ -9002,7 +9058,7 @@ profile = "devin"
             { "label": "someone else", "workspace_id": "w42" }
         ] } });
         let (host, stub) = run(dir.path(), &[("workspace.list", vec![list])]).await;
-        undo_cutoff(&host, &req(None), &State::default()).await;
+        undo_cutoff(&host, "req1", &req(None), &State::default()).await;
         let calls = stub.calls.lock().unwrap().clone();
         let close = calls.iter().find(|(m, _)| m == "workspace.close");
         assert!(close.is_some(), "the window closes: {calls:?}");
@@ -9020,7 +9076,7 @@ profile = "devin"
             { "label": "dv-7 #7", "workspace_id": "w98" }
         ] } });
         let (host, stub) = run(dir.path(), &[("workspace.list", vec![list])]).await;
-        let note = undo_cutoff(&host, &req(None), &State::default()).await;
+        let note = undo_cutoff(&host, "req1", &req(None), &State::default()).await;
         let calls = stub.calls.lock().unwrap().clone();
         assert!(
             !calls.iter().any(|(m, _)| m == "workspace.close"),
@@ -9041,7 +9097,7 @@ profile = "devin"
         let running = json!({ "result": { "agent": {
             "name": "dv-7", "agent": "devin", "agent_status": "working", "pane_id": "w:1" } } });
         let (host, stub) = run(dir.path(), &[("agent.get", vec![running])]).await;
-        undo_cutoff(&host, &req(None), &State::default()).await;
+        undo_cutoff(&host, "req1", &req(None), &State::default()).await;
         let calls = stub.calls();
         assert!(
             !calls.contains(&"pane.close".to_string())
@@ -9064,7 +9120,7 @@ profile = "devin"
         let at_shell = json!({ "result": { "agent": {
             "name": "dv-7", "agent_status": "idle", "pane_id": "w:9" } } });
         let (host, stub) = run(dir.path(), &[("agent.get", vec![at_shell])]).await;
-        undo_cutoff(&host, &req(None), &State::default()).await;
+        undo_cutoff(&host, "req1", &req(None), &State::default()).await;
         let calls = stub.calls.lock().unwrap().clone();
         let close = calls.iter().find(|(m, _)| m == "pane.close");
         assert!(close.is_some(), "the shell pane is closed: {calls:?}");
@@ -11040,6 +11096,94 @@ profile = "devin"
         let r = result(&host).unwrap();
         assert!(!r.ok, "{r:?}");
         assert!(co.join("wt-live").is_dir(), "the live worktree survived");
+    }
+
+    /// A tree on `dv-7` marked as `dv-7`'s, which has not reported a cwd, and the answer to a
+    /// later spawn `dv-8` of the same branch. `first` is what the log holds of `dv-7`'s spawn:
+    /// nothing, the request, or the request and its answer.
+    async fn second_spawn_of_a_branch(first: Option<Option<bool>>) -> (bool, SpawnResult) {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, wt) = cutoff_tree(dir.path());
+        let next = co.join("wt-next");
+        std::fs::create_dir(&next).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[(
+                "worktree.create",
+                vec![
+                    err("branch dv-7 already exists"),
+                    created(next.to_str().unwrap()),
+                ],
+            )],
+        )
+        .await;
+        if let Some(answered) = first {
+            let id = asked(&host, &req(None));
+            if let Some(ok) = answered {
+                let answer = host.presence(Known::SpawnResult(SpawnResult {
+                    agent: req(None).agent,
+                    ok,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }));
+                let e = answer.re(&id).into_event();
+                host.replica.lock().unwrap().append(&e).unwrap();
+            }
+        }
+        let second = SpawnRequested {
+            name: "dv-8".into(),
+            agent: "agent:h/s/dv-8".into(),
+            ..req(None)
+        };
+        let id = asked(&host, &second);
+        // The snapshot the request was taken from predates the first one: the log is read.
+        execute(
+            &host,
+            &id,
+            &spawn_of(second),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        (wt.exists(), results(&host).pop().unwrap())
+    }
+
+    /// #1213: a booting agent has no cwd yet, and its tree is clean.
+    #[tokio::test]
+    async fn a_second_spawn_keeps_the_tree_of_one_still_booting() {
+        for answered in [None, Some(true)] {
+            let (kept, r) = second_spawn_of_a_branch(Some(answered)).await;
+            assert!(kept, "{answered:?}: the first agent's tree stays");
+            assert!(!r.ok, "{answered:?}: {r:?}");
+        }
+    }
+
+    /// #1213: a marker of an agent the state does not know is no proof the tree is dead.
+    #[tokio::test]
+    async fn a_marker_of_an_unknown_agent_keeps_the_tree() {
+        let (kept, r) = second_spawn_of_a_branch(None).await;
+        assert!(kept, "the marked tree stays");
+        assert!(!r.ok, "{r:?}");
+    }
+
+    /// #1213: the leftovers of a failed spawn are still cleared.
+    #[tokio::test]
+    async fn a_retry_clears_the_tree_of_a_failed_spawn() {
+        let (kept, r) = second_spawn_of_a_branch(Some(Some(false))).await;
+        assert!(!kept, "the failed spawn's tree goes");
+        assert!(r.ok, "{r:?}");
+    }
+
+    /// #1213: the cut-off spawn's own unanswered claim does not hold its leftovers.
+    #[tokio::test]
+    async fn a_cutoff_spawns_own_claim_does_not_keep_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, wt) = cutoff_tree(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let id = asked(&host, &req(None));
+        let note = undo_cutoff(&host, &id, &req(None), &State::default()).await;
+        assert!(note.is_none() && !wt.exists(), "{note:?}");
     }
 
     #[tokio::test]
