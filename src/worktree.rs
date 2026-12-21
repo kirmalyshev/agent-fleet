@@ -57,7 +57,7 @@ pub fn stale(
 /// a spawn claims or boots, or a retire owns, is not dead however empty its worker list is. A
 /// tree no spawn names is the user's own: dead as of now (a branch finished by hand has no
 /// death time to wait for).
-fn tree_at(
+pub(crate) fn tree_at(
     s: &State,
     host: &str,
     path: &str,
