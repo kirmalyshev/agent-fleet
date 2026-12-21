@@ -307,7 +307,7 @@ pub fn handoff_request(
         ("SLUG", old.repo.as_str()),
         ("ISSUE", &old.issue.map_or(String::new(), |i| i.to_string())),
         ("TITLE", title),
-        ("BRANCH", old.branch.as_str()),
+        ("BRANCH", sp.branch()),
         ("SCOPE", ""),
         ("HOST", old.host.as_str()),
         ("LEVEL", &level.to_string()),
@@ -344,7 +344,7 @@ pub fn handoff_request(
         session: cfg.session.clone(),
         repo: old.repo.clone(),
         issue: old.issue,
-        branch: old.branch.clone(),
+        branch: sp.branch().to_string(),
         profile: to.to_string(),
         brief,
         level: Some(level),
@@ -555,7 +555,7 @@ pub fn handoff_tree(
                 "{}'s worktree {recorded} is gone, so nothing was requested: pass `--worktree <path>` for another live tree of {}{pane}, or `--fresh` for a new worktree on {}",
                 old.name,
                 old.repo,
-                old.branch
+                sp.branch()
             );
         }
         Tree::Recorded => return Ok(()),
@@ -581,12 +581,12 @@ pub fn handoff_tree(
             let checkout = checkout_of(state, &old.host, &old.repo);
             if let Some(w) = state.worktrees.values().find(|w| {
                 w.state.host == old.host
-                    && w.state.branch.as_deref() == Some(&old.branch)
+                    && w.state.branch.as_deref() == Some(sp.branch())
                     && checkout.as_deref().is_none_or(|c| w.state.repo == c)
             }) {
                 bail!(
                     "--fresh: {} is checked out in {}; hand that tree over with `--worktree {}` instead",
-                    old.branch,
+                    sp.branch(),
                     w.state.path,
                     w.state.path
                 );
@@ -772,6 +772,7 @@ mod tests {
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: r.agent.clone(),
                     ok: true,
                     pane: Some("w9:p2".into()),
@@ -1229,6 +1230,7 @@ mod tests {
         old.issue = None;
         let mut sp = spawn_of(old.clone());
         sp.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: old.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
@@ -1500,6 +1502,7 @@ mod tests {
         r.in_place = true;
         let mut sp = spawn_of(r);
         sp.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: sp.request.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
@@ -1537,6 +1540,7 @@ mod tests {
         r.level = Some(Level::DomainLead);
         let mut sp = spawn_of(r);
         sp.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: sp.request.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
@@ -1600,6 +1604,7 @@ mod tests {
         r.name = "dv-directory-sort-new-options-an".into();
         let mut sp = spawn_of(r);
         sp.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: sp.request.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
@@ -1660,6 +1665,7 @@ mod tests {
         let sp = crate::state::Spawn::requested(r, "agent:h/s/me".into(), "p".into(), Utc::now())
             .with_answer_for_test(
                 Some(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/dv-7".into(),
                     ok: true,
                     pane: Some("w:1".into()),

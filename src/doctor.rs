@@ -2891,6 +2891,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: id.into(),
                 ok: true,
                 pane: None,
@@ -5720,6 +5721,7 @@ mod tests {
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    branch: None,
                     agent: id.into(),
                     ok,
                     pane: None,

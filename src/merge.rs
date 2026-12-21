@@ -2224,6 +2224,7 @@ esac
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    branch: None,
                     agent: worker.into(),
                     ok: true,
                     pane: None,
@@ -2505,6 +2506,7 @@ esac
     fn reviewer_running(sha: &str) -> crate::state::Spawn {
         let mut sp = reviewer_spawn(sha, None);
         sp.set_result_for_test(Some(crate::event::SpawnResult {
+            branch: None,
             agent: sp.request.agent.clone(),
             ok: true,
             pane: Some("w:rv".into()),
@@ -2669,6 +2671,7 @@ esac
         let sp = reviewer_spawn(
             H,
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/s-rv7-01234567".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -2749,6 +2752,7 @@ esac
             },
             "r",
             crate::event::Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: next.into(),
                 ok: true,
                 pane: None,
@@ -2784,6 +2788,7 @@ esac
         let f = Fake::new();
         let mut sp = reviewer_spawn(H, None);
         sp.set_result_for_test(Some(crate::event::SpawnResult {
+            branch: None,
             agent: sp.request.agent.clone(),
             ok: false,
             pane: None,
@@ -3425,6 +3430,7 @@ review = \"sonnet\"
         let sp = reviewer_spawn(
             H,
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/s-rv7-01234567".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -3453,6 +3459,7 @@ review = \"sonnet\"
         let sp = reviewer_spawn(
             H,
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/s-rv7-01234567".into(),
                 ok: true,
                 pane: Some("w:1".into()),

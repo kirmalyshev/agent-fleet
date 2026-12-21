@@ -1152,6 +1152,7 @@ mod tests {
         let spawned = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -1233,6 +1234,7 @@ mod tests {
         let spawned = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -1300,6 +1302,7 @@ mod tests {
             from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: a2.into(),
                     ok,
                     pane: ok.then(|| "w:dv-7-2".into()),
@@ -1355,6 +1358,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -1411,6 +1415,7 @@ mod tests {
         let spawned = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -1464,6 +1469,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -1540,6 +1546,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: new.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -1611,6 +1618,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: reviewer.into(),
                 ok: true,
                 pane: Some("w:s-rv7".into()),
@@ -1665,6 +1673,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: reviewer.clone(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -1742,6 +1751,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: replacement.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -1796,6 +1806,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: reviewer.into(),
                 ok: true,
                 pane: Some("w:s-rv7".into()),
@@ -1851,6 +1862,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: reviewer.into(),
                 ok: true,
                 pane: Some("w:s-rv7".into()),
@@ -1921,6 +1933,7 @@ mod tests {
             from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: reviewer.into(),
                     ok: true,
                     pane: Some("w:s-rv7".into()),
@@ -2022,6 +2035,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: reviewer.into(),
                 ok: true,
                 pane: Some("w:s-rv7".into()),
@@ -2076,6 +2090,7 @@ mod tests {
         let mut failed = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: reviewer.into(),
                 ok: false,
                 pane: None,
@@ -2272,6 +2287,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/v-7".into(),
                     ok: true,
                     pane: None,
@@ -2510,6 +2526,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok: true,
                     pane: None,
@@ -2573,6 +2590,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: reviewer.clone(),
                 ok: true,
                 pane: None,
@@ -2605,6 +2623,7 @@ mod tests {
             let mut e = from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok,
                     pane: None,
@@ -2667,6 +2686,7 @@ mod tests {
             let mut e = from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok,
                     pane: None,
@@ -2694,6 +2714,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok: false,
                     pane: None,
@@ -2909,6 +2930,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: first.clone(),
                     ok: true,
                     pane: None,
@@ -2935,6 +2957,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: next.into(),
                     ok: true,
                     pane: None,
@@ -3015,6 +3038,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok: true,
                     pane: None,
@@ -3079,6 +3103,7 @@ mod tests {
             from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok,
                     pane: None,
@@ -3544,6 +3569,7 @@ mod tests {
             "h",
             &spawn_id,
             SpawnResult {
+                branch: None,
                 agent: reviewer.clone(),
                 ok: true,
                 pane: None,
@@ -3775,6 +3801,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok: true,
                     pane: None,
@@ -3935,6 +3962,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: next.into(),
                     ok: true,
                     pane: None,

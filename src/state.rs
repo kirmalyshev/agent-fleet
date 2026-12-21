@@ -3379,6 +3379,7 @@ mod tests {
         s.apply(&req);
         let result = |agent: &str| {
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok: true,
                 pane: None,
@@ -4169,6 +4170,7 @@ mod tests {
         let replacement_answer = ev(
             ActorKind::Host,
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: a2.into(),
                 ok: true,
                 pane: None,
@@ -5733,6 +5735,7 @@ mod tests {
             },
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok,
                 pane: None,
@@ -6837,6 +6840,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/a".into(),
                     ok: true,
                     pane: Some("p".into()),
@@ -6850,6 +6854,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/a".into(),
                     ok: false,
                     pane: None,
@@ -6973,6 +6978,7 @@ mod tests {
             "h",
             &id,
             SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: Some("p".into()),
@@ -7054,6 +7060,7 @@ mod tests {
         ev(
             ActorKind::Host,
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("p".into()),

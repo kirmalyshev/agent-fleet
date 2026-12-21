@@ -1750,6 +1750,7 @@ async fn write_reject(
     let left = proven_cutoff_tree(host, r, s).await;
     let mut answer = host
         .presence(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: r.agent.clone(),
             ok: false,
             pane: None,
@@ -1872,6 +1873,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     };
     let e = host
         .presence(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: host.agent_id(crate::agent_id::short(&r.agent)),
             ok: true,
             pane: Some(pane),
@@ -1982,6 +1984,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
         Ok(done) => {
             let result = || {
                 host.presence(Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: host.agent_id(crate::agent_id::short(&r.agent)),
                     ok: true,
                     pane: Some(done.pane.clone()),
@@ -3368,6 +3371,7 @@ pub(crate) mod tests {
             },
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -3910,6 +3914,7 @@ profile = "devin"
         let mut s = spawn_of(r);
         s.since = Utc::now() + chrono::Duration::seconds(secs);
         s.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: agent.into(),
             ok: true,
             pane: None,
@@ -3967,6 +3972,7 @@ profile = "devin"
     fn retire_target_reaches_the_tree_a_failed_spawn_left() {
         let mut left = answered(req(None), "agent:h/s/a", "/w/a", 0);
         left.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: "agent:h/s/a".into(),
             ok: false,
             pane: None,
@@ -3980,6 +3986,7 @@ profile = "devin"
         );
         let mut bare = answered(req(None), "agent:h/s/b", "/w/b", 0);
         bare.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: "agent:h/s/b".into(),
             ok: false,
             pane: None,
@@ -4343,6 +4350,7 @@ profile = "devin"
             let mut sp = spawn_of(old.clone());
             sp.since = Utc::now() - chrono::Duration::minutes(40);
             sp.set_result_for_test(Some(SpawnResult {
+                branch: None,
                 agent: old.agent.clone(),
                 ok: true,
                 pane: Some("w:7".into()),
@@ -4898,6 +4906,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: r.agent.clone(),
                 ok: true,
                 pane: Some("w9:p2".into()),
@@ -4948,6 +4957,7 @@ profile = "devin"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: r.agent.clone(),
                     ok: true,
                     pane: Some("w9:p2".into()),
@@ -4971,6 +4981,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok: true,
                 pane: Some("w9:p1".into()),
@@ -5178,6 +5189,7 @@ profile = "devin"
 
     fn answer_ok(host: &Host, id: &str, r: &SpawnRequested) {
         let ok = host.presence(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: r.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
@@ -7595,6 +7607,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: r.agent.clone(),
                 ok: true,
                 pane: None,
@@ -7699,6 +7712,7 @@ profile = "devin"
             },
             "r",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: r.agent.clone(),
                 ok: true,
                 pane: None,
@@ -8430,6 +8444,7 @@ profile = "devin"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: stale.agent.clone(),
                     ok: false,
                     pane: None,
@@ -9452,6 +9467,7 @@ profile = "devin"
         let r = req(None);
         let id = asked(&host, &r);
         let failed = host.presence(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: r.agent.clone(),
             ok: false,
             pane: None,
@@ -9593,6 +9609,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -9672,6 +9689,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7-2".into(),
                 ok: false,
                 pane: None,
@@ -9687,6 +9705,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7-2".into(),
                 ok: true,
                 pane: None,
@@ -9749,6 +9768,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7-2".into(),
                 ok: true,
                 pane: None,
@@ -9823,6 +9843,7 @@ profile = "devin"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/dv-7-2".into(),
                     ok,
                     pane: None,

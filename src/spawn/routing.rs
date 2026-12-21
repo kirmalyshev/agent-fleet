@@ -1427,6 +1427,7 @@ profile = ["devin", "codex", "agy"]
                 },
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: format!("agent:h/s/{name}"),
                     ok: true,
                     pane: None,

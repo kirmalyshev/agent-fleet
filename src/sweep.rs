@@ -5448,6 +5448,7 @@ mod tests {
     ) -> crate::state::Spawn {
         sp.set_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: sp.request.agent.clone(),
                 ok: true,
                 pane: None,

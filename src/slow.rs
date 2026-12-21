@@ -2666,6 +2666,7 @@ mod tests {
             mins,
             "r",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok: false,
                 pane: None,

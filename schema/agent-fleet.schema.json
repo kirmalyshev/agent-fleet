@@ -2511,6 +2511,13 @@
             "agent": {
               "type": "string"
             },
+            "branch": {
+              "description": "The branch the spawn used, when the request's name was taken (`<branch>-2`). No writer\nsets it yet (#1219): readers ship first.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "error": {
               "type": [
                 "string",
@@ -8898,6 +8905,13 @@
           "properties": {
             "agent": {
               "type": "string"
+            },
+            "branch": {
+              "description": "The branch the spawn used, when the request's name was taken (`<branch>-2`). No writer\nsets it yet (#1219): readers ship first.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "error": {
               "type": [

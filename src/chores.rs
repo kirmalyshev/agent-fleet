@@ -1717,6 +1717,7 @@ mod tests {
             crate::state::Spawn::requested(req, String::new(), String::new(), t(since))
                 .with_answer_for_test(
                     result.map(|ok| crate::event::SpawnResult {
+                        branch: None,
                         agent: agent.into(),
                         ok,
                         pane: None,

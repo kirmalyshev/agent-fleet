@@ -455,6 +455,7 @@ pub(crate) mod tests {
         )
         .with_answer_for_test(
             Some(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok,
                 pane: Some("1:1".into()),

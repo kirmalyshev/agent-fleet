@@ -3278,6 +3278,7 @@ profile = "work"
             4,
             "host:h",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a-2".into(),
                 ok: false,
                 pane: None,
@@ -4747,6 +4748,7 @@ profile = "work"
             )
             .with_answer_for_test(
                 Some(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/dv-7".into(),
                     ok: true,
                     pane: Some("w:1".into()),
@@ -6051,6 +6053,7 @@ profile = "work"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/a".into(),
                     ok: true,
                     pane: Some("w:1".into()),
@@ -6248,6 +6251,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6331,6 +6335,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6373,6 +6378,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6469,6 +6475,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6726,6 +6733,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6800,6 +6808,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),

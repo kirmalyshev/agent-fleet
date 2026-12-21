@@ -3431,6 +3431,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/s-rv12-01234567".into(),
                 ok: true,
                 pane: None,
@@ -3699,6 +3700,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: id.into(),
                 ok: true,
                 pane: Some("p1".into()),
@@ -3857,6 +3859,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok: true,
                 pane: Some(pane.into()),
@@ -4425,6 +4428,7 @@ mod tests {
         let reviewer = crate::state::Spawn::requested(request, "host:h".into(), "r".into(), at)
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    branch: None,
                     agent: rv.into(),
                     ok: true,
                     pane: Some("pr".into()),
@@ -4553,6 +4557,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: x.into(),
                 ok: true,
                 pane: Some("px".into()),
@@ -4601,6 +4606,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: id.into(),
                 ok: true,
                 pane: Some("p1".into()),
@@ -6449,6 +6455,7 @@ profile = "p"
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    branch: None,
                     agent: id.into(),
                     ok: true,
                     pane: Some("p1".into()),
@@ -6533,6 +6540,7 @@ profile = "p"
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: id.into(),
                 ok: true,
                 pane: Some("p1".into()),
@@ -6701,6 +6709,7 @@ profile = "p"
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: id.into(),
                 ok: true,
                 pane: Some("p1".into()),
@@ -6872,6 +6881,7 @@ profile = "p"
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    branch: None,
                     agent,
                     ok: false,
                     pane: None,
@@ -6939,6 +6949,7 @@ profile = "p"
                 )
                 .with_answer_for_test(
                     Some(crate::event::SpawnResult {
+                        branch: None,
                         agent,
                         ok: false,
                         pane: None,
@@ -6999,6 +7010,7 @@ profile = "p"
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    branch: None,
                     agent,
                     ok: true,
                     pane: None,
@@ -7177,6 +7189,7 @@ profile = "p"
             .get_mut("e1")
             .unwrap()
             .set_result_for_test(Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-9".into(),
                 ok: true,
                 pane: Some("p".into()),
@@ -7194,6 +7207,7 @@ profile = "p"
             .get_mut("e1")
             .unwrap()
             .set_result_for_test(Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-9".into(),
                 ok: false,
                 pane: None,
@@ -7218,6 +7232,7 @@ profile = "p"
                 _ => (
                     None,
                     Some(crate::event::SpawnResult {
+                        branch: None,
                         agent: "agent:h/s/dv-9".into(),
                         ok: true,
                         pane: Some("p".into()),
@@ -8187,6 +8202,7 @@ profile = "p"
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/r-1".into(),
                     ok: true,
                     pane: None,

@@ -3525,6 +3525,7 @@ mod tests {
             },
             "p",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a-2".into(),
                 ok: true,
                 pane: None,

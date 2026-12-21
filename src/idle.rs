@@ -704,6 +704,7 @@ mod tests {
             ev(
                 "host:h",
                 Known::SpawnResult(crate::event::SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok: true,
                     pane: Some("w:1".into()),

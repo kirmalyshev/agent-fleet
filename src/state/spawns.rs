@@ -91,6 +91,13 @@ impl Spawn {
         }
     }
 
+    /// The branch this spawn's agent works on: the one its answer names, else the one asked.
+    pub fn branch(&self) -> &str {
+        self.result()
+            .and_then(|r| r.branch.as_deref())
+            .unwrap_or(&self.request.branch)
+    }
+
     /// Fixtures only: put the record on `Running`.
     #[cfg(test)]
     pub(crate) fn set_start_for_test(&mut self, run: &str, at: DateTime<Utc>) {
@@ -1339,6 +1346,7 @@ mod tests {
 
     fn spawn_ok(pane: &str) -> SpawnResult {
         SpawnResult {
+            branch: None,
             agent: "agent:h/s/dv-1".into(),
             ok: true,
             pane: Some(pane.into()),
@@ -1494,6 +1502,7 @@ mod tests {
     fn an_ok_after_the_spawn_expired_corrects_it_to_up() {
         let (req, re) = spawn_asked();
         let expired = SpawnResult {
+            branch: None,
             agent: "agent:h/s/dv-1".into(),
             ok: false,
             pane: None,
@@ -1516,6 +1525,7 @@ mod tests {
     fn held_early_answers_apply_in_time_order_so_a_later_ok_corrects_an_earlier_failure() {
         let (req, re) = spawn_asked();
         let failed = SpawnResult {
+            branch: None,
             agent: "agent:h/s/dv-1".into(),
             ok: false,
             pane: None,
@@ -1566,6 +1576,7 @@ mod tests {
         let mut res = ev(
             ActorKind::Host,
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: None,
@@ -1605,6 +1616,7 @@ mod tests {
         }))
         .unwrap();
         let res = |ok, wt: Option<&str>| SpawnResult {
+            branch: None,
             agent: "agent:h/s/a".into(),
             ok,
             pane: None,
@@ -1724,6 +1736,7 @@ mod tests {
             crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
                 .with_answer_for_test(
                     Some(SpawnResult {
+                        branch: None,
                         agent: "agent:h/s/a".into(),
                         ok: true,
                         pane: None,
@@ -1790,6 +1803,7 @@ mod tests {
             crate::state::MADE
         );
         let result = |agent: &str| SpawnResult {
+            branch: None,
             agent: agent.into(),
             ok: true,
             pane: None,
@@ -1824,6 +1838,7 @@ mod tests {
             crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
                 .with_answer_for_test(
                     Some(SpawnResult {
+                        branch: None,
                         agent,
                         ok: true,
                         pane: None,
@@ -1969,6 +1984,7 @@ mod tests {
             )
             .with_answer_for_test(
                 Some(SpawnResult {
+                    branch: None,
                     agent: a.clone(),
                     ok,
                     pane: None,
@@ -2013,6 +2029,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: Some("w:dv-1".into()),
@@ -2025,6 +2042,7 @@ mod tests {
         let wrong_host = from(
             "host:h2",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: false,
                 pane: None,
@@ -2368,6 +2386,7 @@ mod tests {
             crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
                 .with_answer_for_test(
                     Some(SpawnResult {
+                        branch: None,
                         agent,
                         ok: true,
                         pane: None,
@@ -2876,5 +2895,24 @@ mod tests {
         assert_eq!(s.seat_holders(later).len(), 1, "running");
         s.apply(&crate::state::tests::up_ev(a));
         assert_eq!(s.seat_holders(Utc::now()).len(), 1, "up and still starting");
+    }
+
+    /// #1219: readers take the branch a `spawn.result` names; one in the old shape names none,
+    /// and the request's stands.
+    #[test]
+    fn a_spawns_branch_is_the_one_its_answer_names_else_the_asked_one() {
+        let mut s = State::default();
+        s.apply(&crate::state::tests::spawn_req_ev("agent:h/s/a", None));
+        let sp = s.spawns.values_mut().next().unwrap();
+        let old: SpawnResult =
+            serde_json::from_value(serde_json::json!({"agent": "agent:h/s/a", "ok": true}))
+                .unwrap();
+        sp.set_result_for_test(Some(old.clone()));
+        assert_eq!(sp.branch(), "b");
+        sp.set_result_for_test(Some(SpawnResult {
+            branch: Some("b-2".into()),
+            ..old
+        }));
+        assert_eq!(sp.branch(), "b-2");
     }
 }
