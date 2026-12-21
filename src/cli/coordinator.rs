@@ -751,6 +751,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 Some((pane, &name)),
                 rotate::ROTATED_OPENING,
                 setup::coordinator_model(&dir)?.as_deref(),
+                &setup::lean_args(&dir)?,
             );
             Ok((name, argv))
         };
