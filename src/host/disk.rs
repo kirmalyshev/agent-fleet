@@ -974,6 +974,14 @@ impl Host {
                 &mut trep,
             )
             .await;
+            // What is left of a scratchpad once its clones are judged (#1179).
+            crate::sweep::sweep_scratchpads(
+                &crate::transcripts::scratch_root(),
+                probe,
+                crate::sweep::real_pr_head,
+                &mut trep,
+            )
+            .await;
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
             // grace waited for, until the disk is back above it.
             let floor = !job.floor_short.is_empty();

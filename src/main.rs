@@ -731,6 +731,14 @@ async fn main() -> Result<()> {
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
+            f.extend(
+                doctor::scratchpad_findings(
+                    &transcripts::scratch_root(),
+                    doctor::SCRATCHPAD_MIN,
+                    sweep::real_probe,
+                )
+                .await,
+            );
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance)
                 && let Ok(c) = setup::registered(&d)
             {
