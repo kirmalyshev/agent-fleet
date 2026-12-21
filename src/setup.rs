@@ -1089,6 +1089,7 @@ pub fn coordinator_argv(
             pane,
             COORDINATOR_OPENING,
             coordinator_model(cfg_dir)?.as_deref(),
+            &lean_args(cfg_dir)?,
         )),
         "omp" if pane.is_some() => {
             bail!("coordinator omp: --pane is not supported; run it in the current terminal")
@@ -1107,6 +1108,12 @@ pub fn coordinator_argv(
     }
 }
 
+/// The root's lean flags (#1162): the spawned agents' own (`spawn::lean_claude_args`), with the
+/// settings and MCP files in `<cfg_dir>/lean`.
+pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
+    crate::spawn::lean_claude_args(&cfg_dir.join("lean")).context("lean start")
+}
+
 /// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
 /// command into a shell, so `opening` must be one line.
 pub fn claude_argv(
@@ -1114,6 +1121,7 @@ pub fn claude_argv(
     pane: Option<(&str, &str)>,
     opening: &str,
     model: Option<&str>,
+    lean: &[String],
 ) -> Vec<String> {
     let file = prompt_file.to_string_lossy();
     // The session's display name (#466): every Claude coordinator session is `coordinator`.
@@ -1128,6 +1136,7 @@ pub fn claude_argv(
     if let Some(m) = model {
         args.extend(["--model".into(), m.into()]);
     }
+    args.extend(lean.iter().cloned());
     args.push(opening.into());
     let mut argv: Vec<String> = match pane {
         Some((p, name)) => [
@@ -1317,9 +1326,9 @@ mod tests {
         let model = coordinator_model(dir.path()).unwrap();
         assert_eq!(model.as_deref(), Some("opus"));
         let f = Path::new("/cfg/coordinator-prompt.md");
-        let a = claude_argv(f, Some(("p1", "c")), "GO", model.as_deref());
+        let a = claude_argv(f, Some(("p1", "c")), "GO", model.as_deref(), &[]);
         assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
-        let a = claude_argv(f, None, "GO", None);
+        let a = claude_argv(f, None, "GO", None, &[]);
         assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
     }
 
@@ -1862,9 +1871,46 @@ digest_sec = 0
     }
 
     #[test]
+    fn the_root_claude_starts_lean_with_the_fleet_hooks() {
+        let d = tempfile::tempdir().unwrap();
+        for a in [
+            coordinator_argv("claude", d.path(), "P".into(), None).unwrap(),
+            // A rotation builds its argv from the same lean flags.
+            claude_argv(
+                Path::new("/p.md"),
+                Some(("p1", "coordinator")),
+                "GO",
+                None,
+                &lean_args(d.path()).unwrap(),
+            ),
+        ] {
+            let at = |f: &str| {
+                a.iter()
+                    .position(|x| x == f)
+                    .unwrap_or_else(|| panic!("{f}: {a:?}"))
+            };
+            assert_eq!(a[at("--setting-sources") + 1], "project,local");
+            assert!(a.contains(&"--strict-mcp-config".to_string()));
+            assert!(a.contains(&"--no-chrome".to_string()));
+            let settings = &a[at("--settings") + 1];
+            assert!(settings.ends_with("lean/fleet-settings.json"), "{settings}");
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+            assert!(v["hooks"]["Stop"].is_array() && v["statusLine"].is_object());
+            let mcp = &a[at("--mcp-config") + 1];
+            assert_eq!(
+                std::fs::read_to_string(mcp).unwrap(),
+                r#"{"mcpServers":{}}"#
+            );
+            // The opening stays last.
+            assert!(a.last().unwrap().len() > 1 || a.last().unwrap() == "GO");
+        }
+    }
+
+    #[test]
     fn claude_takes_the_prompt_by_file_and_in_a_pane_through_herdr() {
         let f = Path::new("/cfg/coordinator-prompt.md");
-        let a = claude_argv(f, None, COORDINATOR_OPENING, None);
+        let a = claude_argv(f, None, COORDINATOR_OPENING, None, &[]);
         // Every coordinator session is named `coordinator` (#466): /resume and the app list it so.
         let file = [
             "--name",
@@ -1875,7 +1921,7 @@ digest_sec = 0
         assert_eq!(a[0], "claude");
         assert_eq!(a[1..5], file);
         assert_eq!(a[5], COORDINATOR_OPENING);
-        let a = claude_argv(f, Some(("p1", "coordinator")), "GO", None);
+        let a = claude_argv(f, Some(("p1", "coordinator")), "GO", None, &[]);
         let head = [
             "herdr",
             "agent",
@@ -1893,7 +1939,7 @@ digest_sec = 0
         // herdr 0.9.5 refuses an agent argument with a newline (#402); tried live, it takes
         // quotes, backticks, `;` and spaces. No argument may carry one.
         for opening in [COORDINATOR_OPENING, crate::rotate::ROTATED_OPENING] {
-            let a = claude_argv(f, Some(("p1", "c")), opening, None);
+            let a = claude_argv(f, Some(("p1", "c")), opening, None, &[]);
             assert!(a.iter().all(|x| !x.contains('\n')), "{a:?}");
         }
     }

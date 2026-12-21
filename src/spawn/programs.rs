@@ -443,6 +443,12 @@ pub(super) fn browser_launch(
     Ok((!prof.browser).then_some(BROWSER_OFF_NOTE))
 }
 
+/// Claude's lean flags with no browser, for a start that is not a spawn (the root, #1162).
+/// No worktree: only the user-scope MCP servers are read, and all are dropped.
+pub(super) fn lean_claude_args(config: &Path, scratch: &Path) -> Result<Vec<String>> {
+    browser_off_args("claude", config, "", scratch, false)
+}
+
 /// The arguments that start `kind` (claude or codex) without its browser tools, given the
 /// `config` file it reads its servers from; a missing file has none.
 /// claude: the servers of its user scope and of `wt`'s local scope (local wins a name), only the

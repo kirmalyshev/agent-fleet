@@ -218,10 +218,20 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
     assert_eq!(lines.next(), Some("--append-system-prompt-file"), "{argv}");
     let prompt = std::fs::read_to_string(lines.next().unwrap()).unwrap();
     assert!(prompt.contains("name: coordinator") && prompt.contains("root-coordinator"));
-    assert_eq!(
-        lines.count(),
-        1,
-        "one line of opening after the file: {argv}"
+    // Lean (#1162): the fleet's settings file, no user config, no MCP servers; opening last.
+    let rest: Vec<&str> = lines.collect();
+    for flag in [
+        "--setting-sources",
+        "--settings",
+        "--no-chrome",
+        "--strict-mcp-config",
+        "--mcp-config",
+    ] {
+        assert!(rest.contains(&flag), "{flag}: {argv}");
+    }
+    assert!(
+        rest.len() > 1 && !rest.last().unwrap().starts_with("--"),
+        "{argv}"
     );
     let out = go(&["coordinator", "codex"]);
     assert!(!out.status.success());
