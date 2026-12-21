@@ -3,6 +3,7 @@
 
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
+pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod merges;
 pub(crate) mod spawns;
@@ -129,9 +130,9 @@ pub(crate) enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Report a release gate run to the hub: `started`, one `lane` per lane, `finished` with the
-    /// verdict, so a release is a state the board shows. The hub reads these events already;
-    /// the command refuses to write until every hub and host does (a later release).
+    /// Report a release gate run to the hub: `started` (prints `gate.started <run>`), one `lane`
+    /// per lane, `finished` with the verdict, so a release is a state the board shows. A red
+    /// `finished` also opens one unowned root-cause task for the run.
     Gate {
         #[command(subcommand)]
         cmd: GateCmd,
@@ -777,7 +778,7 @@ pub(crate) enum CoordinatorCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum GateCmd {
-    /// A gate run begins; prints its run id once the command writes.
+    /// A gate run begins; prints `gate.started <run>`.
     Started {
         /// Which gate, e.g. `release`.
         gate: String,
