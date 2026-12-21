@@ -212,8 +212,8 @@ pub fn ps_in(
     roots: &[DetachedRoot],
 ) -> String {
     let mut out = format!(
-        "{:<44} {:<13} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
-        "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
+        "{:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
+        "AGENT", "STATE", "STUCK", "FOR", "RSS", "CPU", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
     );
     for (id, a) in &s.agents {
         let task = s
@@ -226,7 +226,7 @@ pub fn ps_in(
         let role = s.roles.get(id);
         let _ = writeln!(
             out,
-            "{id:<44} {:<13} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
+            "{id:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
             if a.state == crate::event::AgentState::Done && a.bg_job {
                 "done (bg job)".to_string()
             } else {
@@ -237,6 +237,15 @@ pub fn ps_in(
                 .map(|st| st.cause.kind().name())
                 .unwrap_or(""),
             ago(now, a.since),
+            // The whole process tree, as the host last sampled it; blank before a sample.
+            a.usage
+                .as_ref()
+                .and_then(|u| u.rss_kb)
+                .map_or(String::new(), |kb| format!("{:.1}G", kb as f64 / 1048576.0)),
+            a.usage
+                .as_ref()
+                .and_then(|u| u.cpu_pct)
+                .map_or(String::new(), |c| format!("{c}%")),
             kind_profile(s, id, a.kind.as_deref()),
             role.map(|r| r.level.short()).unwrap_or(""),
             role.and_then(|r| r.lead.as_deref())
@@ -853,6 +862,54 @@ mod tests {
         assert!(lines[1].ends_with("→ agent:h/s/b  unread 7m"), "{out}");
         assert!(lines[2].ends_with("→ agent:h/s/c  read"), "{out}");
         assert!(outbox(&s, "agent:h/s/x", now).starts_with("no tells"));
+    }
+
+    #[test]
+    fn ps_shows_each_agents_rss_and_cpu_once_sampled() {
+        use crate::event::AgentState;
+        use crate::state::Agent;
+        let now = Utc::now();
+        let mut s = State::default();
+        for (id, usage) in [
+            (
+                "agent:h/s/a",
+                Some(crate::state::Usage {
+                    rss_kb: Some(3 * 1048576 / 2),
+                    cpu_pct: Some(42),
+                    procs: Some(5),
+                    cwd: None,
+                    ts: now,
+                }),
+            ),
+            ("agent:h/s/b", None),
+        ] {
+            s.agents.insert(
+                id.into(),
+                Agent {
+                    bg_job: false,
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                    since: now,
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage,
+                },
+            );
+        }
+        let out = ps(&s, now, &Default::default());
+        let head = out.lines().next().unwrap();
+        assert!(head.contains("RSS") && head.contains("CPU"), "{head}");
+        let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
+        assert!(
+            row("agent:h/s/a").contains("1.5G   42%"),
+            "{}",
+            row("agent:h/s/a")
+        );
+        assert!(!row("agent:h/s/b").contains('G'), "no sample, empty cells");
     }
 
     #[test]
