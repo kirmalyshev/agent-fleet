@@ -2006,6 +2006,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         .await;
     }
     tell_orphans(host, now).await;
+    tell_seats(host, now).await;
     Ok(())
 }
 
@@ -2081,6 +2082,63 @@ pub(crate) async fn tell_orphans(host: &Host, now: DateTime<Utc>) {
     for m in orphan_tells(&view.state, &view.events, &host.cfg.host, now) {
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
+}
+
+/// Publishes `seat_tells` for this host's agents, for each repository its checkouts name whose
+/// fleet.toml reads (#1177).
+pub(crate) async fn tell_seats(host: &Host, now: DateTime<Utc>) {
+    let Ok(view) = host.view() else { return };
+    let Ok(checkouts) = host.cfg.checkouts_now() else {
+        return;
+    };
+    let cfgs: Vec<(String, crate::spawn::FleetConfig)> = checkouts
+        .iter()
+        .filter_map(|(repo, dir)| {
+            let (c, _) = crate::fleet_config::load_in(dir, host.cfg.config_dir.as_deref()).ok()?;
+            Some((repo.clone(), c))
+        })
+        .collect();
+    for m in seat_tells(&view.state, &view.events, &host.cfg.host, &cfgs, now) {
+        host.publish(host.presence(Known::MsgSent(m))).await;
+    }
+}
+
+/// #1177: one `INFO` to the coordinator per agent of `host` that `doctor::seat_idle` names, with
+/// the agent, what it waits on and the queued work. Told once per idle stretch (`Agent::since`).
+pub fn seat_tells(
+    s: &State,
+    events: &[Event],
+    host: &str,
+    cfgs: &[(String, crate::spawn::FleetConfig)],
+    now: DateTime<Utc>,
+) -> Vec<MsgSent> {
+    let mut out = Vec::new();
+    for (repo, cfg) in cfgs {
+        for x in crate::doctor::seat_idle(s, repo, cfg, now) {
+            if s.agents.get(&x.agent).is_none_or(|a| a.host != host) {
+                continue;
+            }
+            let key = format!("seat:{}", x.agent);
+            for to in untold(
+                events,
+                vec![crate::event::COORDINATOR.into()],
+                "INFO",
+                &key,
+                x.since,
+                None,
+            ) {
+                out.push(MsgSent {
+                    to,
+                    kind: "INFO".into(),
+                    reference: key.clone(),
+                    text: format!("seat: {}", x.text()),
+                    closes: Vec::new(),
+                    group: None,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// #455: one `ORPHAN` tell to the coordinator per worktree `doctor::orphan_asks` names on

@@ -1231,6 +1231,7 @@ how many worktrees may hold any of a set of resources at once.
 
 | Finding | When |
 |---|---|
+| `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and proposes `agent-fleet retire` only when it has no open task and nothing unpushed or dirty. The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
 | `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
@@ -1856,8 +1857,8 @@ first message as a positional argument, with no Claude settings; `--pane` is ref
 replaces a different program with Claude.
 
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
-to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (off
-unless set) and its snapshot is fresh (written in the last 10 minutes) and at or over the
+to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
+400000, #1168) and its snapshot is fresh (written in the last 10 minutes) and at or over the
 threshold, or (#458) when it was compacted automatically 3 times this incarnation (the #457 count,
 `State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator

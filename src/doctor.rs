@@ -56,6 +56,8 @@ pub const QUEUED: Duration = Duration::minutes(10);
 /// A `heavy` queue's seat takes this long to outlive: its waits are meant to be long, so only
 /// a half-hour wait is a finding at all.
 pub const HEAVY_WAIT: Duration = Duration::minutes(30);
+/// Idle, done or held this long while work queues for its profile's seat is a `seat` finding.
+pub const SEAT_IDLE: Duration = Duration::minutes(15);
 /// A tell still undelivered this long: its recipient is busy, blocked, or has no host ringing.
 pub const UNDELIVERED: Duration = Duration::minutes(10);
 /// A quota window this full with its reset still ahead: slow down or it will run out.
@@ -100,7 +102,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -331,6 +333,138 @@ pub fn review_capacity(
         format!("no reviewer candidate can start now: {}", why.join("; "))
     };
     Some(finding("review-capacity", repo, detail))
+}
+
+/// One agent holding a profile's seat while work waits for it (#1177).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeatIdle {
+    pub agent: String,
+    pub profile: String,
+    pub repo: String,
+    /// The agent's state, and what it waits on.
+    pub detail: String,
+    /// When it began sitting in that state.
+    pub since: DateTime<Utc>,
+    /// The work that waits for a seat: submitted tasks and queued spawns of the repository.
+    pub queued: Vec<String>,
+    /// Nothing is left to lose in it: no open task, no unpushed or dirty file. Only then is
+    /// `agent-fleet retire` proposed; the host retires nothing itself.
+    pub retirable: bool,
+}
+
+/// `seat` (#1177): the agents of a profile at its `cap` in `repo` that sit idle, done or held
+/// for `SEAT_IDLE` while work queues for a seat. A spawn for that profile is refused right now
+/// (`profile_load` at the cap), so each such agent is the seat the queued work lacks. The
+/// refusal itself is no event: the cap and the queue are what show it.
+pub fn seat_idle(
+    s: &State,
+    repo: &str,
+    cfg: &crate::spawn::FleetConfig,
+    now: DateTime<Utc>,
+) -> Vec<SeatIdle> {
+    let project = crate::spawn::task_project(repo);
+    let mut queued: Vec<String> = s
+        .tasks
+        .iter()
+        .filter(|(_, t)| t.project == project && t.state() == crate::event::TaskState::Submitted)
+        .map(|(id, t)| format!("{id} ({})", t.title))
+        .collect();
+    queued.extend(
+        s.queued
+            .iter()
+            .filter(|(_, q)| q.phase.open() && q.request.target.split('#').next() == Some(repo))
+            .map(|(id, q)| format!("spawn {} ({id})", q.request.target)),
+    );
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (profile, p) in &cfg.profiles {
+        let Some(cap) = p.cap else { continue };
+        if crate::spawn::profile_load(s, profile, repo) < cap as usize {
+            continue;
+        }
+        for (id, a) in &s.agents {
+            let Some(sp) = s.spawn_of(id) else { continue };
+            if sp.request.profile != *profile || sp.request.repo != repo {
+                continue;
+            }
+            let held_on = held(s, id);
+            if held_on.is_none() && !matches!(a.state, AgentState::Idle | AgentState::Done) {
+                continue;
+            }
+            if now - a.since < SEAT_IDLE {
+                continue;
+            }
+            let open_task = s
+                .tasks
+                .iter()
+                .any(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal());
+            let state = serde_json::to_value(a.state)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            let on = if let Some(h) = &held_on {
+                h.clone()
+            } else if let Some((r, _, _)) = resource_wait(s, a) {
+                r
+            } else if open_task {
+                "its open task".to_string()
+            } else {
+                "nothing: no open task".to_string()
+            };
+            let clean =
+                worktree_of(s, a).is_none_or(|(_, w)| w.state.unpushed == 0 && w.state.dirty == 0);
+            out.push(SeatIdle {
+                agent: id.clone(),
+                profile: profile.clone(),
+                repo: repo.into(),
+                detail: format!("{state} since {}, waits on {on}", ago(now, a.since)),
+                since: a.since,
+                queued: queued.clone(),
+                retirable: !open_task && held_on.is_none() && clean,
+            });
+        }
+    }
+    out
+}
+
+impl SeatIdle {
+    /// The one line a finding and the coordinator's tell share.
+    pub fn text(&self) -> String {
+        let mut q: Vec<&str> = self.queued.iter().take(3).map(String::as_str).collect();
+        if self.queued.len() > 3 {
+            q.push("…");
+        }
+        let mut t = format!(
+            "{} holds a {} seat ({} is at its cap) and is {}; waiting for a seat: {}",
+            self.agent,
+            self.profile,
+            self.repo,
+            self.detail,
+            q.join(", ")
+        );
+        if self.retirable {
+            t += &format!(
+                "; nothing is left in it: `agent-fleet retire {}` frees the seat",
+                self.agent
+            );
+        }
+        t
+    }
+}
+
+/// `seat_idle` as findings.
+pub fn seat_findings(
+    s: &State,
+    repo: &str,
+    cfg: &crate::spawn::FleetConfig,
+    now: DateTime<Utc>,
+) -> Vec<Finding> {
+    seat_idle(s, repo, cfg, now)
+        .into_iter()
+        .map(|x| finding("seat", &x.agent, x.text()))
+        .collect()
 }
 
 /// The attribution invariant's self-check (#449): a process a live agent's marker owns must
@@ -5810,6 +5944,88 @@ profile = "devin"
         assert!(d.contains("codex: codex quota exhausted on h"), "{d}");
         assert!(d.contains("sonnet: claude quota exhausted on h"), "{d}");
     }
+
+    #[test]
+    fn an_idle_agent_at_cap_while_work_queues_is_a_seat_finding() {
+        let now = Utc::now();
+        let cfg = crate::spawn::FleetConfig::parse(
+            r#"
+session = "s"
+brief = "b.md"
+[profiles.devin]
+kind = "devin"
+prefix = "dv-"
+cap = 1
+[[rules]]
+profile = "devin"
+"#,
+        )
+        .unwrap();
+        let id = "agent:h/s/dv-1";
+        let mut s = State::default();
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn::requested(
+                serde_json::from_value(serde_json::json!({
+                    "name": "dv-1", "agent": id, "host": "h", "session": "s", "repo": "o/r",
+                    "branch": "b", "profile": "devin", "brief": "x", "why": "t"
+                }))
+                .unwrap(),
+                "x".into(),
+                "p".into(),
+                now - Duration::hours(1),
+            ),
+        );
+        let ago = |m| now - Duration::minutes(m);
+        s.agents
+            .insert(id.into(), agent(AgentState::Idle, ago(20), "/w/a", 0, 0));
+        // No queued work: the idle seat blocks nobody.
+        assert!(seat_findings(&s, "o/r", &cfg, now).is_empty());
+        s.tasks.insert(
+            "task:r/9".into(),
+            crate::state::task_for_test(
+                "r",
+                "next thing",
+                crate::event::TaskState::Submitted,
+                None,
+                ago(30),
+            ),
+        );
+        let f = seat_findings(&s, "o/r", &cfg, now);
+        assert_eq!((f[0].kind, f[0].subject.as_str()), ("seat", id));
+        for want in [
+            "devin",
+            "waits on nothing",
+            "task:r/9",
+            "agent-fleet retire",
+        ] {
+            assert!(f[0].detail.contains(want), "{want}: {}", f[0].detail);
+        }
+        // Idle for less than SEAT_IDLE: not yet.
+        s.agents
+            .insert(id.into(), agent(AgentState::Idle, ago(5), "/w/a", 0, 0));
+        assert!(seat_findings(&s, "o/r", &cfg, now).is_empty());
+        // Working holds its seat rightly.
+        s.agents
+            .insert(id.into(), agent(AgentState::Working, ago(20), "/w/a", 0, 0));
+        assert!(seat_findings(&s, "o/r", &cfg, now).is_empty());
+        // Below the cap a spawn is not refused.
+        s.agents
+            .insert(id.into(), agent(AgentState::Idle, ago(20), "/w/a", 0, 0));
+        let roomy = crate::spawn::FleetConfig::parse(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\ncap = 2\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        assert!(seat_findings(&s, "o/r", &roomy, now).is_empty());
+        // The host's tell: once per idle stretch, to the coordinator.
+        let t = crate::watch::seat_tells(&s, &[], "h", &[("o/r".into(), cfg)], now);
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            (t[0].to.as_str(), t[0].reference.as_str()),
+            (crate::event::COORDINATOR, "seat:agent:h/s/dv-1")
+        );
+    }
+
     #[tokio::test]
     async fn a_big_scratchpad_is_listed_with_its_size_and_whether_its_owner_is_up() {
         let d = tempfile::tempdir().unwrap();
