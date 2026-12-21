@@ -41,6 +41,14 @@ pub struct ProjectFlow {
     pub lead_min: Dist,
     /// READYs after the first one of the same PR, summed over those merges (fix rounds).
     pub fix_rounds: u64,
+    /// The same lead time split by what happened to the author's seat between READY and the
+    /// merge (#568, `[review] release`): `released` when its agent went down in between (the
+    /// release at READY closes its pane and writes no event of its own), `kept` otherwise. A
+    /// crash in that gap counts as released: the log cannot tell the two apart.
+    #[serde(default)]
+    pub lead_released_min: Dist,
+    #[serde(default)]
+    pub lead_kept_min: Dist,
     /// Oldest first.
     pub waiting: Vec<Waiting>,
     /// Seconds agents of the project spent `done` or `idle` since UTC midnight.
@@ -86,8 +94,10 @@ pub fn compute(
     let from = now - Duration::days(LEAD_WINDOW_DAYS);
     let midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
     let mut out: BTreeMap<String, ProjectFlow> = BTreeMap::new();
-    // (repo, pr) -> (first READY, distinct READY shas)
-    let mut ready: HashMap<(String, u64), (DateTime<Utc>, Vec<String>)> = HashMap::new();
+    // (repo, pr) -> (first READY, distinct READY shas, author, author went down since)
+    type Open = (DateTime<Utc>, Vec<String>, String, bool);
+    let mut ready: HashMap<(String, u64), Open> = HashMap::new();
+    let mut split: BTreeMap<String, (Vec<u64>, Vec<u64>)> = BTreeMap::new();
     let mut repo_of: HashMap<&str, &str> = HashMap::new();
     let mut leads: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     // agent -> (since, state) while it holds a seat
@@ -105,7 +115,10 @@ pub fn compute(
                 let Some(pr) = crate::state::pr::pr_of(&m.reference, &m.text) else {
                     continue;
                 };
-                let entry = ready.entry(pr).or_insert((e.ts, Vec::new()));
+                let entry =
+                    ready
+                        .entry(pr)
+                        .or_insert((e.ts, Vec::new(), e.actor.id.clone(), false));
                 if let Some(sha) = crate::state::pr::sha_of(&m.text)
                     && !entry.1.contains(&sha)
                 {
@@ -113,11 +126,11 @@ pub fn compute(
                 }
             }
             Known::MergeDone(d) => {
-                if let Some((at, shas)) = ready.remove(&(d.repo.clone(), d.pr)) {
-                    leads
-                        .entry(d.repo.clone())
-                        .or_default()
-                        .push((e.ts - at).num_seconds().max(0) as u64 / 60);
+                if let Some((at, shas, _, released)) = ready.remove(&(d.repo.clone(), d.pr)) {
+                    let min = (e.ts - at).num_seconds().max(0) as u64 / 60;
+                    leads.entry(d.repo.clone()).or_default().push(min);
+                    let (rel, kept) = split.entry(d.repo.clone()).or_default();
+                    if released { rel } else { kept }.push(min);
                     out.entry(d.repo.clone()).or_default().fix_rounds +=
                         shas.len().saturating_sub(1) as u64;
                 }
@@ -152,6 +165,9 @@ pub fn compute(
                 }
             }
             Known::AgentDown(a) => {
+                for r in ready.values_mut().filter(|r| r.2 == a.agent) {
+                    r.3 = true;
+                }
                 if let Some((since, st)) = seat.remove(a.agent.as_str()) {
                     idle(
                         &mut idle_s,
@@ -176,6 +192,11 @@ pub fn compute(
     }
     for (repo, v) in leads {
         out.entry(repo).or_default().lead_min = Dist::of(v);
+    }
+    for (repo, (rel, kept)) in split {
+        let f = out.entry(repo).or_default();
+        f.lead_released_min = Dist::of(rel);
+        f.lead_kept_min = Dist::of(kept);
     }
     for (repo, w) in waiting(state, now) {
         out.entry(repo).or_default().waiting = w;
@@ -225,6 +246,18 @@ pub fn render(flow: &BTreeMap<String, ProjectFlow>) -> String {
                 "READY→merged ({LEAD_WINDOW_DAYS}d): p50 {}m  p90 {}m  n={}  fix rounds {}",
                 f.lead_min.p50, f.lead_min.p90, f.lead_min.n, f.fix_rounds
             );
+        }
+        for (name, d) in [
+            ("released", &f.lead_released_min),
+            ("kept", &f.lead_kept_min),
+        ] {
+            if d.n > 0 {
+                let _ = writeln!(
+                    o,
+                    "  author {name}: p50 {}m  p90 {}m  n={}",
+                    d.p50, d.p90, d.n
+                );
+            }
         }
         let _ = writeln!(
             o,
@@ -323,6 +356,29 @@ mod tests {
         assert_eq!((f.lead_min.n, f.lead_min.p50, f.lead_min.max), (2, 60, 60));
         assert_eq!(f.lead_min.p90, 60);
         assert_eq!(f.fix_rounds, 1);
+    }
+
+    #[test]
+    fn lead_time_splits_by_whether_the_author_went_down_before_the_merge() {
+        let down = ev(
+            "d",
+            10,
+            "host:h",
+            "agent.down",
+            json!({"agent": "agent:h/s/w"}),
+        );
+        let log = vec![
+            ready("1", 0, 5, SHA1),
+            down,
+            merged("3", 40, 5, SHA1),
+            // Merged with the author still up.
+            ready("4", 100, 6, SHA1),
+            merged("5", 120, 6, SHA1),
+        ];
+        let f = &compute(&log, &State::default(), at(200))["o/r"];
+        assert_eq!((f.lead_released_min.n, f.lead_released_min.p50), (1, 40));
+        assert_eq!((f.lead_kept_min.n, f.lead_kept_min.p50), (1, 20));
+        assert_eq!(f.lead_min.n, 2);
     }
 
     #[test]

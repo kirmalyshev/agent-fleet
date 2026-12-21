@@ -896,7 +896,7 @@ function flowTab() {
   const age = s => s < 3600 ? Math.floor(s / 60) + "m" : Math.floor(s / 3600) + "h " + String(Math.floor(s % 3600 / 60)).padStart(2, "0") + "m";
   if (!flow) return `<p class="dim">Reading the log…</p>`;
   return Object.entries(flow).filter(([p]) => match(p)).map(([p, f]) => `<h2>${esc(p)}</h2><div class="cards">
-    ${card(f.lead_min.n ? f.lead_min.p50 + " min" : "–", "READY → merged, median, 7 d")}${card(f.lead_min.n ? f.lead_min.p90 + " min" : "–", "p90 (" + plural(f.lead_min.n, "merge") + ", " + plural(f.fix_rounds, "fix round") + ")")}
+    ${card(f.lead_min.n ? f.lead_min.p50 + " min" : "–", "READY → merged, median, 7 d")}${card(f.lead_min.n ? f.lead_min.p90 + " min" : "–", "p90 (" + plural(f.lead_min.n, "merge") + ", " + plural(f.fix_rounds, "fix round") + ")")}${["released", "kept"].map(k => { const d = f["lead_" + k + "_min"]; return d && d.n ? card(d.p50 + " min", "median, author " + k + " (" + plural(d.n, "merge") + ")") : ""; }).join("")}
     ${card(f.waiting.length, "PRs waiting for review", f.waiting.length > 0)}${card((f.idle_seat_s / 3600).toFixed(1) + " h", "idle seat-hours today")}</div>` +
     table([["PR"], ["State"], ["Waiting", "r"], ["Why no reviewer"]], f.waiting.map(w =>
       `<tr><td class="mono">#${w.pr}</td><td>${esc(w.state)}</td><td class="r num">${age(w.age_s)}</td><td class="wrap">${esc(w.why || "")}</td></tr>`),
