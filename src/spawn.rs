@@ -30,7 +30,10 @@ mod programs;
 /// The lean-start flags for the root coordinator's claude (#1162), through the same
 /// `browser_off_args` every spawned claude uses: the fleet's hooks and status line in
 /// `<scratch>/fleet-settings.json`, no user plugins, skills, MCP servers, CLAUDE.md or browser server.
-pub(crate) fn lean_claude_args(scratch: &std::path::Path) -> anyhow::Result<Vec<String>> {
+pub(crate) fn lean_claude_args(
+    scratch: &std::path::Path,
+    keep: &programs::Root<'_>,
+) -> anyhow::Result<Vec<String>> {
     // A test never reads the operator's own configs.
     let home = if cfg!(test) {
         crate::tmpdir::base()
@@ -42,7 +45,7 @@ pub(crate) fn lean_claude_args(scratch: &std::path::Path) -> anyhow::Result<Vec<
         std::env::var_os(v).filter(|_| !cfg!(test))
     })
     .ok_or_else(|| anyhow::anyhow!("lean start: no claude config"))?;
-    programs::lean_claude_args(&config, scratch)
+    programs::lean_claude_args(&config, scratch, keep)
 }
 mod routing;
 pub(crate) use routing::HOST_DOWN_AFTER;

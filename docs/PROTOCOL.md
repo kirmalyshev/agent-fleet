@@ -1856,6 +1856,11 @@ first message as a positional argument, with no Claude settings; `--pane` is ref
 `coordinator rotate` requires the up role holder's reported kind to be `claude`: it never
 replaces a different program with Claude.
 
+Rollout of the machine fleet.toml keys `[coordinator] mcp`, `connectors` and `rules` (#1162):
+`CoordinatorConfig` refuses unknown keys, so a host rolled back to a binary without them fails to
+read a fleet.toml that sets them. Set them only once the new binary runs on every host that
+reads that file; absent, they change nothing.
+
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
 400000, #1168) and its snapshot is fresh (written in the last 10 minutes) and at or over the

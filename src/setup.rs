@@ -466,6 +466,17 @@ pub struct CoordinatorConfig {
     /// Absent: the program's own default, which the operator's settings may set to another.
     #[serde(default)]
     pub model: Option<String>,
+    /// User-scope MCP servers (from the claude config) the root keeps, by exact name; the lean
+    /// start drops all others. Only the root and a rotation, never a spawned agent (#1162).
+    #[serde(default)]
+    pub mcp: Vec<String>,
+    /// Keep the claude.ai account connectors and the built-in servers (`--strict-mcp-config`
+    /// is left off). Root and rotation only.
+    #[serde(default)]
+    pub connectors: bool,
+    /// A file name in the config dir whose text is appended to the root's prompt.
+    #[serde(default)]
+    pub rules: Option<String>,
 }
 
 impl CoordinatorConfig {
@@ -478,6 +489,14 @@ impl CoordinatorConfig {
             && (m.trim().is_empty() || m.chars().any(char::is_control))
         {
             bail!("coordinator.model must be a non-empty single line");
+        }
+        if let Some(n) = self.mcp.iter().find(|n| n.trim().is_empty()) {
+            bail!("coordinator.mcp: `{n}` is not a server name");
+        }
+        if let Some(r) = &self.rules
+            && (r.is_empty() || r == "." || r == ".." || r.contains(['/', '\\', '\0']))
+        {
+            bail!("coordinator.rules must be a file name in the config dir, not `{r}`");
         }
         Ok(())
     }
@@ -661,6 +680,25 @@ pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
 /// The machine's `[coordinator] model`, or none when unset or there is no fleet.toml.
 pub fn coordinator_model(dir: &Path) -> Result<Option<String>> {
     Ok(coordinator_config(dir)?.model)
+}
+
+/// The text of `[coordinator] rules`, to append to the root's prompt; a missing file is an error.
+pub fn coordinator_rules(dir: &Path) -> Result<Option<String>> {
+    let Some(name) = coordinator_config(dir)?.rules else {
+        return Ok(None);
+    };
+    let p = dir.join(&name);
+    std::fs::read_to_string(&p)
+        .map(Some)
+        .with_context(|| format!("coordinator.rules: read {}", p.display()))
+}
+
+/// `prompt` with the machine's rules file after it, when one is set.
+pub fn with_rules(dir: &Path, prompt: String) -> Result<String> {
+    Ok(match coordinator_rules(dir)? {
+        Some(r) => format!("{prompt}\n\n{r}"),
+        None => prompt,
+    })
 }
 
 fn coordinator_config(dir: &Path) -> Result<CoordinatorConfig> {
@@ -1085,7 +1123,7 @@ pub fn coordinator_argv(
 ) -> Result<Vec<String>> {
     match program {
         "claude" => Ok(claude_argv(
-            &write_prompt(cfg_dir, PROMPT_FILE, &prompt)?,
+            &write_prompt(cfg_dir, PROMPT_FILE, &with_rules(cfg_dir, prompt)?)?,
             pane,
             COORDINATOR_OPENING,
             coordinator_model(cfg_dir)?.as_deref(),
@@ -1111,7 +1149,12 @@ pub fn coordinator_argv(
 /// The root's lean flags (#1162): the spawned agents' own (`spawn::lean_claude_args`), with the
 /// settings and MCP files in `<cfg_dir>/lean`.
 pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
-    crate::spawn::lean_claude_args(&cfg_dir.join("lean")).context("lean start")
+    let c = coordinator_config(cfg_dir)?;
+    let keep = crate::spawn::Root {
+        mcp: &c.mcp,
+        connectors: c.connectors,
+    };
+    crate::spawn::lean_claude_args(&cfg_dir.join("lean"), &keep).context("lean start")
 }
 
 /// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
@@ -1852,6 +1895,65 @@ digest_sec = 0
             ],
             "project layout beyond the convention is not read"
         );
+    }
+
+    fn machine(d: &Path, toml: &str) {
+        std::fs::write(d.join("fleet.toml"), toml).unwrap();
+    }
+
+    #[test]
+    fn the_roots_keep_keys_default_to_the_lean_start() {
+        let d = tempfile::tempdir().unwrap();
+        let c = CoordinatorConfig::default();
+        assert!(c.mcp.is_empty() && !c.connectors && c.rules.is_none());
+        let a = coordinator_argv("claude", d.path(), "P".into(), None).unwrap();
+        assert!(a.contains(&"--strict-mcp-config".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(PROMPT_FILE)).unwrap(),
+            "P"
+        );
+    }
+
+    #[test]
+    fn coordinator_connectors_leaves_the_strict_flag_off_for_the_root() {
+        let d = tempfile::tempdir().unwrap();
+        machine(d.path(), "[coordinator]\nconnectors = true\n");
+        let a = lean_args(d.path()).unwrap();
+        assert!(!a.contains(&"--strict-mcp-config".to_string()), "{a:?}");
+        assert!(a.contains(&"--mcp-config".to_string()));
+    }
+
+    #[test]
+    fn coordinator_mcp_names_an_unknown_server_in_the_error() {
+        let d = tempfile::tempdir().unwrap();
+        machine(d.path(), "[coordinator]\nmcp = [\"no-such-server\"]\n");
+        let e = lean_args(d.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("no-such-server"), "{e:#}");
+        let e = coordinator_argv("claude", d.path(), "P".into(), None).unwrap_err();
+        assert!(format!("{e:#}").contains("no-such-server"), "{e:#}");
+    }
+
+    #[test]
+    fn coordinator_rules_are_appended_to_the_prompt_and_a_missing_file_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        machine(d.path(), "[coordinator]\nrules = \"root-rules.md\"\n");
+        let e = coordinator_argv("claude", d.path(), "P".into(), None).unwrap_err();
+        assert!(format!("{e:#}").contains("root-rules.md"), "{e:#}");
+        std::fs::write(d.path().join("root-rules.md"), "RULES").unwrap();
+        coordinator_argv("claude", d.path(), "P".into(), None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(PROMPT_FILE)).unwrap(),
+            "P\n\nRULES"
+        );
+        // A rotation's prompt takes the same text.
+        assert_eq!(with_rules(d.path(), "Q".into()).unwrap(), "Q\n\nRULES");
+        for bad in ["", "..", "a/b"] {
+            let c = CoordinatorConfig {
+                rules: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(c.check().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

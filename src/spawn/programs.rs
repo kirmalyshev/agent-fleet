@@ -445,8 +445,23 @@ pub(super) fn browser_launch(
 
 /// Claude's lean flags with no browser, for a start that is not a spawn (the root, #1162).
 /// No worktree: only the user-scope MCP servers are read, and all are dropped.
-pub(super) fn lean_claude_args(config: &Path, scratch: &Path) -> Result<Vec<String>> {
-    browser_off_args("claude", config, "", scratch, false)
+pub(super) fn lean_claude_args(
+    config: &Path,
+    scratch: &Path,
+    keep: &Root<'_>,
+) -> Result<Vec<String>> {
+    browser_off_args_for("claude", config, "", scratch, false, keep)
+}
+
+/// What the root keeps of the operator's setup (`[coordinator]` in fleet.toml, #1162).
+/// The default is the lean start: no user MCP server, no claude.ai connector.
+#[derive(Default)]
+pub(crate) struct Root<'a> {
+    /// User-scope MCP servers kept by exact name; one the config lacks is an error.
+    pub mcp: &'a [String],
+    /// Leave `--strict-mcp-config` off: it is what drops the account's claude.ai connectors,
+    /// and claude has no flag that keeps only those.
+    pub connectors: bool,
 }
 
 /// The arguments that start `kind` (claude or codex) without its browser tools, given the
@@ -466,6 +481,17 @@ fn browser_off_args(
     wt: &str,
     scratch: &Path,
     keep_browser: bool,
+) -> Result<Vec<String>> {
+    browser_off_args_for(kind, config, wt, scratch, keep_browser, &Root::default())
+}
+
+fn browser_off_args_for(
+    kind: &str,
+    config: &Path,
+    wt: &str,
+    scratch: &Path,
+    keep_browser: bool,
+    keep: &Root<'_>,
 ) -> Result<Vec<String>> {
     let text = match std::fs::read_to_string(config) {
         Ok(s) => Some(s),
@@ -495,11 +521,25 @@ fn browser_off_args(
             }
             let (browser, other): (Vec<_>, Vec<_>) =
                 all.into_iter().partition(|(n, v)| is_browser_server(n, v));
-            let (kept, dropped) = if keep_browser {
+            if let Some(n) = keep
+                .mcp
+                .iter()
+                .find(|n| !browser.iter().chain(&other).any(|(b, _)| b == *n))
+            {
+                bail!(
+                    "coordinator.mcp: no MCP server named `{n}` in {}",
+                    config.display()
+                );
+            }
+            let (mut kept, mut dropped) = if keep_browser {
                 (browser, other)
             } else {
                 (vec![], browser.into_iter().chain(other).collect())
             };
+            let (named, rest): (Vec<_>, Vec<_>) =
+                dropped.into_iter().partition(|(n, _)| keep.mcp.contains(n));
+            kept.extend(named);
+            dropped = rest;
             log(&dropped.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
             let kept: serde_json::Map<String, Value> = kept.into_iter().collect();
             std::fs::create_dir_all(scratch)
@@ -532,7 +572,10 @@ fn browser_off_args(
             if !keep_browser {
                 args.push("--no-chrome".into());
             }
-            args.extend(["--strict-mcp-config".into(), "--mcp-config".into()]);
+            if !keep.connectors {
+                args.push("--strict-mcp-config".into());
+            }
+            args.push("--mcp-config".into());
             args.push(file.to_string_lossy().into_owned());
             Ok(args)
         }
@@ -744,6 +787,42 @@ mod tests {
 
     fn codex_cfg(home: &tempfile::TempDir) -> PathBuf {
         agent_config("codex", &[], &BTreeMap::new(), home.path(), |_| None).unwrap()
+    }
+
+    #[test]
+    fn the_root_keeps_the_named_user_servers_and_may_keep_the_connectors() {
+        let home = browser_home();
+        let scratch = home.path().join("scratch");
+        let names = ["posthog".to_string(), "chrome-devtools".to_string()];
+        let keep = Root {
+            mcp: &names,
+            connectors: false,
+        };
+        let args = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap();
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        let kept: Value =
+            serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
+                .unwrap();
+        let mut got: Vec<_> = kept["mcpServers"].as_object().unwrap().keys().collect();
+        got.sort();
+        assert_eq!(got, ["chrome-devtools", "posthog"]);
+        // A local-scope server of some checkout is not a user server: the root has no checkout.
+        let keep = Root {
+            mcp: &["pdf".to_string()],
+            connectors: false,
+        };
+        let e = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap_err();
+        assert!(format!("{e:#}").contains("`pdf`"), "{e:#}");
+        // Connectors: the strict flag is the only difference.
+        let on = Root {
+            mcp: &[],
+            connectors: true,
+        };
+        let with = lean_claude_args(&claude_cfg(&home), &scratch, &on).unwrap();
+        let mut lean = lean_claude_args(&claude_cfg(&home), &scratch, &Root::default()).unwrap();
+        lean.retain(|a| a != "--strict-mcp-config");
+        assert_eq!(with, lean);
+        assert!(!with.contains(&"--strict-mcp-config".to_string()));
     }
 
     #[test]

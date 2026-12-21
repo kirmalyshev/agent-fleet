@@ -575,7 +575,15 @@ reported at once (a `BLOCKED` tell to the standing leads; the rotation is still 
 `rotate.failed`), and the swap waits up to 24 h more: when that session leaves, the new one
 starts, as rotate exists to make sure a coordinator runs. `[coordinator] model` in the machine's
 fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
-unset, claude's own default, which the operator's settings may point elsewhere. The role and the
+unset, claude's own default, which the operator's settings may point elsewhere. The root and a rotation start claude lean (#1162: no user MCP server, skill, plugin or CLAUDE.md);
+three optional keys in `[coordinator]` give some back, for those two starts only, never a spawned
+agent: `mcp = ["server-a"]` keeps those user-scope MCP servers of the claude config by exact name
+(an unknown name is an error naming it); `connectors = true` leaves `--strict-mcp-config` off, so
+the claude.ai account connectors and the built-in servers stay (claude has no flag to keep only
+those, so with it claude's other MCP configuration loads too); `rules = "root-rules.md"` appends
+that file of the config dir to the root's prompt (a missing file is an error). Keys absent: the
+lean start unchanged.
+The role and the
 unread tells belong to the name, so both carry over; the swap's progress goes to
 `coordinator-rotate.log` in the config dir. `coordinator-rotation.json` beside it is the rotation
 state machine: a second rotate is refused while its `Rotating` attempt's pinned finish process
