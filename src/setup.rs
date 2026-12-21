@@ -1180,7 +1180,9 @@ pub fn claude_argv(
         args.extend(["--model".into(), m.into()]);
     }
     args.extend(lean.iter().cloned());
-    args.push(opening.into());
+    // `--mcp-config` is variadic in claude's CLI: without `--` the opening is read as a second
+    // config path and the session dies at start (#1207).
+    args.extend(["--".into(), opening.into()]);
     let mut argv: Vec<String> = match pane {
         Some((p, name)) => [
             "herdr", "agent", "start", name, "--kind", "claude", "--pane", p, "--",
@@ -1370,7 +1372,7 @@ mod tests {
         assert_eq!(model.as_deref(), Some("opus"));
         let f = Path::new("/cfg/coordinator-prompt.md");
         let a = claude_argv(f, Some(("p1", "c")), "GO", model.as_deref(), &[]);
-        assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
+        assert_eq!(a[a.len() - 4..], ["--model", "opus", "--", "GO"]);
         let a = claude_argv(f, None, "GO", None, &[]);
         assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
     }
@@ -2004,8 +2006,11 @@ digest_sec = 0
                 std::fs::read_to_string(mcp).unwrap(),
                 r#"{"mcpServers":{}}"#
             );
-            // The opening stays last.
-            assert!(a.last().unwrap().len() > 1 || a.last().unwrap() == "GO");
+            // The opening stays last, after `--`: `--mcp-config` is variadic and would take it
+            // as another path (#1207).
+            let n = a.len();
+            assert_eq!(a[n - 2], "--", "{a:?}");
+            assert!(at("--mcp-config") + 1 < n - 2, "{a:?}");
         }
     }
 
@@ -2022,7 +2027,8 @@ digest_sec = 0
         ];
         assert_eq!(a[0], "claude");
         assert_eq!(a[1..5], file);
-        assert_eq!(a[5], COORDINATOR_OPENING);
+        assert_eq!(a[5], "--");
+        assert_eq!(a[6], COORDINATOR_OPENING);
         let a = claude_argv(f, Some(("p1", "coordinator")), "GO", None, &[]);
         let head = [
             "herdr",
@@ -2037,7 +2043,7 @@ digest_sec = 0
         ];
         assert_eq!(a[..9], head);
         assert_eq!(a[9..13], file);
-        assert_eq!(a[13..], ["GO"]);
+        assert_eq!(a[13..], ["--", "GO"]);
         // herdr 0.9.5 refuses an agent argument with a newline (#402); tried live, it takes
         // quotes, backticks, `;` and spaces. No argument may carry one.
         for opening in [COORDINATOR_OPENING, crate::rotate::ROTATED_OPENING] {
