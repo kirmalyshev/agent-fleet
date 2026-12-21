@@ -503,6 +503,69 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
     out
 }
 
+/// A scratchpad smaller than this is not listed.
+pub const SCRATCHPAD_MIN: u64 = 100 * 1024 * 1024;
+
+/// `scratchpad` (#1179): each Claude scratchpad (`<root>/s/<id>/scratchpad`, `root` being
+/// `transcripts::scratch_root`) of at least `min` bytes, with its size and its owner: the
+/// processes holding it open (`probe`), else "owner gone". The host sweep removes a gone one
+/// that holds nothing unpushed.
+pub async fn scratchpad_findings(
+    root: &std::path::Path,
+    min: u64,
+    probe: crate::sweep::Prober,
+    owner: fn(&str) -> Result<bool, String>,
+) -> Vec<Finding> {
+    let mut pads: Vec<_> = std::fs::read_dir(root.join("s"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("scratchpad"))
+        .filter(|p| p.is_dir())
+        .collect();
+    pads.sort();
+    let mut out = Vec::new();
+    for pad in pads {
+        let (b, exact) = crate::tmpdir::size_known(&pad);
+        if b < min {
+            continue;
+        }
+        let owner = match probe(&pad).await {
+            Ok(p) if p.holders.is_empty() => {
+                let id = pad
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match owner(&id) {
+                    Ok(false) => "owner gone".to_string(),
+                    Ok(true) => "owner up, its Claude session is live".to_string(),
+                    Err(e) => format!("owner unproven: {e}"),
+                }
+            }
+            Ok(p) => format!(
+                "owner up, held by pid {}",
+                p.holders
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Err(e) => format!("owner unproven: {e}"),
+        };
+        out.push(finding(
+            "scratchpad",
+            pad.display().to_string(),
+            format!(
+                "{}{}; {owner}",
+                if exact { "" } else { "at least " },
+                mb(b / 1024)
+            ),
+        ));
+    }
+    out
+}
+
 /// `fleet-toml`: a connected checkout whose `.agent-fleet/fleet.toml` has no local edit but
 /// differs from the default branch's (`origin/HEAD`, as of the last fetch): the host reads the
 /// working tree, so the change on the default branch does nothing until the checkout is pulled (#258).
@@ -5723,5 +5786,31 @@ profile = "devin"
         let d = review_capacity(&s, "o/r", &c, now).unwrap().detail;
         assert!(d.contains("codex: codex quota exhausted on h"), "{d}");
         assert!(d.contains("sonnet: claude quota exhausted on h"), "{d}");
+    }
+    #[tokio::test]
+    async fn a_big_scratchpad_is_listed_with_its_size_and_whether_its_owner_is_up() {
+        let d = tempfile::tempdir().unwrap();
+        let pad = d.path().join("s/abc/scratchpad");
+        std::fs::create_dir_all(&pad).unwrap();
+        std::fs::write(pad.join("photo"), vec![0u8; 3 << 20]).unwrap();
+        let small = d.path().join("s/def/scratchpad");
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::write(small.join("x"), "x").unwrap();
+        let idle: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(false)).await;
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].detail.contains("3 MB") && f[0].detail.contains("owner gone"));
+        let busy: crate::sweep::Prober = |_| {
+            Box::pin(async {
+                Ok(crate::scan::Probe {
+                    holders: vec![42],
+                    unseen: vec![],
+                })
+            })
+        };
+        let f = scratchpad_findings(d.path(), 1 << 20, busy, |_| Ok(false)).await;
+        assert!(f[0].detail.contains("owner up, held by pid 42"), "{f:?}");
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(true)).await;
+        assert!(f[0].detail.contains("session is live"), "{f:?}");
     }
 }
