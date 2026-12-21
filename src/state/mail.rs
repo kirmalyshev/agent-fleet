@@ -642,8 +642,7 @@ impl State {
                 continue;
             }
             // An agent that just turned idle or blocked has had no chance to read yet: give it
-            // `UNREAD_ESCALATE` from the delivery (which working<->idle flaps do not reset). A tell
-            // never delivered is still to be rung.
+            // `UNREAD_ESCALATE` from the delivery (which working<->idle flaps do not reset).
             let grace = delivered.is_some_and(|d| now - d >= UNREAD_ESCALATE);
             let why = match a.state {
                 AgentState::Working if now - a.since >= WORKING_HUNG => {
@@ -657,16 +656,22 @@ impl State {
                 // Mid-turn: it cannot take mail until the turn ends, and the tell is retransmitted.
                 AgentState::Working => continue,
                 AgentState::Blocked if grace => "blocked".into(),
-                // A dialog keeps the ring from ever being typed: measured from the later of the
-                // send and the block.
-                AgentState::Blocked
-                    if delivered.is_none() && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
-                {
-                    "blocked (ring not delivered)".into()
-                }
                 // Its screen is unreadable: it may be mid-turn, so keep retransmitting.
                 AgentState::Unknown => continue,
                 AgentState::Idle | AgentState::Done if grace => "idle".into(),
+                // Never delivered: a dialog keeps the ring from being typed, or it was typed and
+                // not seen on the screen, and is not typed again. Measured from the later of the
+                // send and the state, so an agent that just turned idle is rung first.
+                AgentState::Blocked | AgentState::Idle | AgentState::Done
+                    if delivered.is_none()
+                        && !m.silent()
+                        && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
+                {
+                    match a.state {
+                        AgentState::Blocked => "blocked (ring not delivered)".into(),
+                        _ => "idle (ring not delivered)".into(),
+                    }
+                }
                 AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
             };
             groups
@@ -690,6 +695,9 @@ impl State {
                         m.text
                     )
                 };
+                // The oldest that fit one written event; the rest go back on a later pass.
+                let lines: Vec<(&String, String)> = tells.iter().map(|t| (t.0, line(t))).collect();
+                tells.truncate(digest_fit(&lines).max(1));
                 let text = if let [(_, m)] = tells.as_slice() {
                     let age = now - m.since;
                     format!(
@@ -2491,12 +2499,21 @@ mod tests {
         let mut s = esc_state("idle", 0, now);
         esc_tell_delivered(&mut s, "t", now, 0);
         assert!(s.escalations("h", now).is_empty(), "just delivered");
-        // A tell never delivered to an idle agent is still to be rung, not bounced.
-        let mut s = esc_state("idle", 30, now);
-        esc_tell(&mut s, "t", now);
-        let msg = s.mail["t"].msg.clone();
-        s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
-        assert!(s.escalations("h", now).is_empty(), "never delivered");
+        // A tell never delivered to an idle agent is still to be rung for the first minutes,
+        // then goes back to its sender once (#1217).
+        for (mins, n) in [(2, 0), (10, 1), (30, 1)] {
+            let mut s = esc_state("idle", mins, now);
+            esc_tell(&mut s, "t", now);
+            let msg = s.mail["t"].msg.clone();
+            s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
+            let got = s.escalations("h", now);
+            assert_eq!(got.len(), n, "idle {mins} min");
+            if n == 1 {
+                assert!(got[0].1.text.contains("is idle (ring not delivered)"));
+                s.escalated.insert("t".into());
+                assert!(s.escalations("h", now).is_empty(), "once");
+            }
+        }
         // Blocked: the dialog keeps the ring out, so it bounces 10 min after the later of the
         // send and the block.
         for (mins, n) in [(10, 1), (2, 0)] {

@@ -757,7 +757,7 @@ once, never retransmitted. A calm kind (the digest's list below: a report, an `I
 is retransmitted once, in case its first ring was dropped from a queue, then rests unread: more
 rings would only repeat what the recipient most likely saw.
 A tell still unread 10 min after it was sent and 10 min after it was delivered (one never
-delivered is rung first, not bounced, unless the recipient is blocked: then 10 min after the later of the send and the block, `blocked (ring not delivered)`), while its recipient is idle, blocked or done (the letter
+delivered goes back 10 min after the later of the send and the recipient's blocked, idle or done state, as `blocked (ring not delivered)` or `idle (ring not delivered)` (#1217): a ring typed and not seen on the screen is not typed again, and the fold cannot tell it from one not yet typed), while its recipient is idle, blocked or done (the letter
 says `idle` for done), or has been `working` for over 60 min without a turn boundary (likely hung), goes
 back to its sender, if the sender is up and in the fleet tree (a pane outside it is never rung,
 even back). A recipient that is working for less than that is mid-turn and cannot read: no bounce,
@@ -765,7 +765,7 @@ the tell is retransmitted as usual. The recipient's host writes, once, a `msg.se
 with kind `UNREAD`, `re` = the tell, the tell's ref, and the text `[unread <age>: <recipient> is
 <idle|blocked|working with no turn boundary for <age>> and has not read it] <TYPE> <ref>: <text>`.
 Several such tells from one sender to one recipient go back as ONE letter, `re` = the oldest and
-`closes` = the others, with one line per tell in the text. The tell stays queued; that one event
+`closes` = the others, with one line per tell in the text. A letter takes the oldest tells that fit one event; the rest go back on a later pass. The tell stays queued; that one event
 only marks every tell it names (state `escalated`, dropped with the tell), and its id is derived
 from the tells' ids and `UNREAD`, so a retry of the same set is the same event, and a letter for tells already handed back is dropped. Status reports, informational tells (`ACK`, `INFO`, `FYI`) and the
 fleet's own `DEADLETTER` and `UNREAD` never go back. A `DONE`, `MERGED`, `READY` or `REPORT`
