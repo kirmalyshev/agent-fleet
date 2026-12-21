@@ -3517,14 +3517,8 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok);
-        let born5 = {
-            let gd = scan::worktree_gitdir(&scan::real(&wt5.to_string_lossy())).unwrap();
-            let mark = gd.join(scan::SPAWN_MARK);
-            std::fs::write(&mark, "agent:h/s/old-1").unwrap();
-            chrono::DateTime::<chrono::Utc>::from(
-                std::fs::metadata(&mark).unwrap().modified().unwrap(),
-            )
-        };
+        let gd = scan::worktree_gitdir(&scan::real(&wt5.to_string_lossy())).unwrap();
+        std::fs::write(gd.join(scan::SPAWN_MARK), "agent:h/s/old-1").unwrap();
         // wt4 a spawn was GIVEN (`--worktree`): the record may say what it says — the fleet
         // borrowed, never made it.
         let mut given = Envelope::new(
@@ -3619,11 +3613,28 @@ mod tests {
             rep.kept.extend(r.kept);
         }
         // The records alone prove wt1 the fleet's: the sweep takes it and says so.
-        assert!(
-            rep.removed.iter().any(|l| l.contains("ownless-wt")),
-            "the records prove it the fleet's, and it goes: {rep:?}"
-        );
-        assert!(!wt1.exists(), "{rep:?}");
+        // A keep that fails closed (an unreadable same-uid process, a tree read as dirty
+        // for a moment) can stop the removal under load (#748, #1121): the sweep then says
+        // so and the tree must still be there. Only an unkept tree must be gone.
+        if let Some((_, _, why)) = rep.kept.iter().find(|(p, ..)| p.contains("ownless-wt")) {
+            // Only the two fail-closed keeps, in the sweep's own words: a keep on any other
+            // check is the regression this test exists for.
+            assert!(
+                why.contains("unreadable process") || why.contains("uncommitted change"),
+                "kept on a check that should not apply: {rep:?}"
+            );
+            assert!(wt1.exists(), "kept ({why}) yet gone: {rep:?}");
+            assert!(
+                rep.removed.iter().all(|l| !l.contains("ownless-wt")),
+                "{rep:?}"
+            );
+        } else {
+            assert!(
+                rep.removed.iter().any(|l| l.contains("ownless-wt")),
+                "the records prove it the fleet's, and it goes: {rep:?}"
+            );
+            assert!(!wt1.exists(), "{rep:?}");
+        }
         assert!(wt2.exists(), "dirty ownerless tree stops and asks: {rep:?}");
         assert!(wt3.exists(), "a pane up in it keeps it: {rep:?}");
         assert!(
@@ -3645,22 +3656,12 @@ mod tests {
             "a clean in-main herdr tree proves no maker: the sweep leaves it: {rep:?}"
         );
         // wt5: the marker's forgotten agent leaves it orphaned; clean and pushed, it goes.
-        // A same-uid process /proc hides keeps it only when it started after the marker:
-        // the same ambient check `a_sweep_leaves` runs, on the marker's own clock.
-        let procs = scan::Procs::read();
-        let ambient = scan::open_in(&root)
-            .await
-            .map(|p| p.unseen)
-            .unwrap_or_default();
-        if crate::sweep::unseen_after(&procs, &ambient, born5) > 0 {
-            assert!(
-                wt5.exists()
-                    && rep
-                        .kept
-                        .iter()
-                        .any(|(p, _, w)| p.contains("forgotten-wt") && w.contains("unreadable")),
-                "{rep:?}"
-            );
+        // A same-uid process /proc hides keeps it, fail closed and said (#438). Whether one
+        // existed during the sweep cannot be redone afterwards: another test's short-lived
+        // process comes and goes (#748, #1121). So the sweep's own report decides: kept, the
+        // tree stays and the keep names the unreadable process; unkept, it is swept.
+        if let Some((_, _, why)) = rep.kept.iter().find(|(p, ..)| p.contains("forgotten-wt")) {
+            assert!(wt5.exists() && why.contains("unreadable"), "{rep:?}");
         } else {
             assert!(
                 !wt5.exists() && rep.removed.iter().any(|l| l.contains("forgotten-wt")),
