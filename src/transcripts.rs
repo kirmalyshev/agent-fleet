@@ -61,7 +61,7 @@ pub fn live_owner(config: &Path, id: &str) -> Result<bool, String> {
                 serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
             let pid = i32::try_from(v.get("pid")?.as_u64()?).ok()?;
             // SAFETY: signal 0 only probes the pid.
-            // lint-allow(proof): signal 0 sends nothing; it only asks whether the pid exists.
+            // lint-allow(proof): a probe of pid 0 sends nothing, it only asks if the pid exists.
             let up = unsafe { libc::kill(pid, 0) } == 0
                 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
             up.then(|| v.get("sessionId")?.as_str().map(str::to_string))?
