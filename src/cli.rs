@@ -624,7 +624,7 @@ pub(crate) enum Cmd {
         /// Window back from now: `90s`, `30m`, `24h`, `7d`. Default `14d` (`24h` with `--log`).
         #[arg(long, value_parser = parse_window)]
         since: Option<i64>,
-        /// One row per routing profile, or per agent program.
+        /// One row per routing profile, per agent program, or per agent (with what its process tree held).
         #[arg(long, value_enum, default_value = "profile")]
         by: scorecard::By,
         /// Fleet vitals instead of the scorecard.

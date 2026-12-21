@@ -609,11 +609,21 @@ async fn main() -> Result<()> {
                 }
             } else {
                 let window = chrono::Duration::seconds(since.unwrap_or(14 * 86400));
-                let card = scorecard::compute(&client.all_events().await?, now, window, *by);
+                let events = client.all_events().await?;
+                let card = scorecard::compute(&events, now, window, *by);
+                let res = (*by == scorecard::By::Agent)
+                    .then(|| scorecard::resources(&events, now, window));
                 if *json {
-                    println!("{}", serde_json::to_string_pretty(&card)?);
+                    let mut v = serde_json::to_value(&card)?;
+                    if let Some(r) = &res {
+                        v["resources"] = serde_json::to_value(r)?;
+                    }
+                    println!("{}", serde_json::to_string_pretty(&v)?);
                 } else {
                     print!("{}", scorecard::render(&card));
+                    if let Some(r) = &res {
+                        print!("{}", scorecard::render_resources(r));
+                    }
                 }
             }
         }

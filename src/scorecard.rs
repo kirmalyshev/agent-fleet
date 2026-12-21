@@ -13,6 +13,8 @@ use crate::stats::Dist;
 pub enum By {
     Profile,
     Kind,
+    /// One row per agent; `stats` adds what each one's process tree held (`resources`).
+    Agent,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize)]
@@ -318,6 +320,7 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
     for (i, r) in runs.iter().enumerate().filter(|(_, r)| r.spawned >= since) {
         let key = match by {
             By::Profile => r.profile.clone(),
+            By::Agent => r.agent.clone(),
             By::Kind => r
                 .kind
                 .clone()
@@ -401,10 +404,65 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
         by: match by {
             By::Profile => "profile",
             By::Kind => "kind",
+            By::Agent => "agent",
         }
         .into(),
         rows,
     }
+}
+
+/// What one agent's process tree held over the window, from its `agent.usage` samples.
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Resources {
+    pub agent: String,
+    pub samples: usize,
+    pub rss_mean_gb: f64,
+    pub rss_peak_gb: f64,
+    pub cpu_mean_pct: f64,
+    pub cpu_peak_pct: u32,
+}
+
+/// Per agent, the memory and CPU its host sampled in the window, largest peak first.
+pub fn resources(events: &[Event], now: DateTime<Utc>, window: Duration) -> Vec<Resources> {
+    let since = now - window;
+    let mut by: BTreeMap<&str, (Vec<u64>, Vec<u32>)> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.ts <= now && e.ts >= since) {
+        if let Body::Known(Known::AgentUsage(u)) = &e.body {
+            let (rss, cpu) = by.entry(u.agent.as_str()).or_default();
+            rss.extend(u.rss_kb);
+            cpu.extend(u.cpu_pct);
+        }
+    }
+    let gb = |kb: u64| kb as f64 / (1024.0 * 1024.0);
+    let mut out: Vec<Resources> = by
+        .into_iter()
+        .filter(|(_, (rss, cpu))| !rss.is_empty() || !cpu.is_empty())
+        .map(|(agent, (rss, cpu))| Resources {
+            agent: agent.into(),
+            samples: rss.len().max(cpu.len()),
+            rss_mean_gb: gb(rss.iter().sum::<u64>() / rss.len().max(1) as u64),
+            rss_peak_gb: gb(rss.iter().copied().max().unwrap_or(0)),
+            cpu_mean_pct: per_f(&cpu.iter().map(|c| *c as f64).collect::<Vec<_>>()),
+            cpu_peak_pct: cpu.iter().copied().max().unwrap_or(0),
+        })
+        .collect();
+    out.sort_by(|a, b| b.rss_peak_gb.total_cmp(&a.rss_peak_gb));
+    out
+}
+
+pub fn render_resources(r: &[Resources]) -> String {
+    let mut s = format!(
+        "
+{:<44} {:>7} {:>9} {:>9} {:>8} {:>8}\n",
+        "resources", "samples", "rss mean", "rss peak", "cpu mean", "cpu peak"
+    );
+    for x in r {
+        s += &format!(
+            "{:<44} {:>7} {:>6.1} GB {:>6.1} GB {:>7.0}% {:>7}%\n",
+            x.agent, x.samples, x.rss_mean_gb, x.rss_peak_gb, x.cpu_mean_pct, x.cpu_peak_pct
+        );
+    }
+    s
 }
 
 fn per_f(v: &[f64]) -> f64 {
@@ -576,6 +634,35 @@ mod tests {
     }
 
     /// Two sonnet spawns and one devin: the fixture every test reads.
+    #[test]
+    fn resources_sum_an_agents_usage_samples_in_the_window() {
+        let u = |id: &str, m, agent: &str, kb: u64, cpu: u32| {
+            ev(
+                id,
+                m,
+                "host:h",
+                "agent.usage",
+                json!({"agent": agent, "rss_kb": kb, "cpu_pct": cpu}),
+            )
+        };
+        let g = 1024 * 1024;
+        let log = vec![
+            u("01", 0, "agent:h/s/a", g, 10),
+            u("02", 10, "agent:h/s/a", 3 * g, 50),
+            u("03", 10, "agent:h/s/b", 6 * g, 5),
+            u("04", -100, "agent:h/s/a", 9 * g, 99), // before the window
+        ];
+        let r = resources(&log, at(20), Duration::minutes(30));
+        assert_eq!(
+            r.iter().map(|x| x.agent.as_str()).collect::<Vec<_>>(),
+            ["agent:h/s/b", "agent:h/s/a"]
+        );
+        let a = &r[1];
+        assert_eq!((a.samples, a.rss_mean_gb, a.rss_peak_gb), (2, 2.0, 3.0));
+        assert_eq!((a.cpu_mean_pct, a.cpu_peak_pct), (30.0, 50));
+        assert!(render_resources(&r).contains("3.0 GB"));
+    }
+
     fn fixture() -> Vec<Event> {
         let a = "agent:h/s/a";
         let b = "agent:h/s/b";
