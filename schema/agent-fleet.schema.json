@@ -10189,7 +10189,6 @@
           "additionalProperties": {
             "$ref": "#/$defs/GateRun"
           },
-          "default": {},
           "description": "Release gate runs (`gate.started`/`gate.lane`/`gate.finished`, #1167), keyed by the\n`gate.started` event id; `GateRun::next` is the only transition table. At most\n`MAX_GATES`, oldest first out.",
           "type": "object"
         },

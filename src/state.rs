@@ -218,7 +218,7 @@ pub struct State {
     /// Release gate runs (`gate.started`/`gate.lane`/`gate.finished`, #1167), keyed by the
     /// `gate.started` event id; `GateRun::next` is the only transition table. At most
     /// `MAX_GATES`, oldest first out.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, GateRun>,
     /// Each up agent's stall push/escalation ladder (`Classified -> Pushed -> Escalated`),
     /// keyed by full agent id and guarded by its `agent.up` session; absent is `Ladder::None`.
