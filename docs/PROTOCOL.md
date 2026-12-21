@@ -1584,7 +1584,8 @@ the host re-reads it each minute.
   A scratchpad (`/tmp/claude-<uid>/s/<id>/scratchpad`) that is no clone goes whole (#1179) when
   nothing in it was touched for 6 h, no process has it open (its owner is gone) and every git
   repository inside passes the clone proof (nothing unpushed; a linked worktree never does).
-  Whatever stays is told with its size. `doctor` lists each scratchpad of 100 MB or more as a
+  A live session idle for 6 h that holds nothing open reads as gone: accepted, the folder is
+  scratch. Whatever stays is told with its size. `doctor` lists each scratchpad of 100 MB or more as a
   `scratchpad` finding with its size and `owner gone` or the pids holding it.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, or (#903)

@@ -6178,19 +6178,16 @@ mod tests {
         let root = tmp("pads");
         let pad = |id: &str| root.join("s").join(id).join("scratchpad");
         let old = SystemTime::now() - Duration::from_secs(7 * 3600);
-        fn age_all(d: &Path, t: SystemTime) {
-            for e in std::fs::read_dir(d).unwrap().flatten() {
-                if e.file_type().unwrap().is_dir() {
-                    age_all(&e.path(), t);
-                } else {
-                    std::fs::File::open(e.path())
-                        .unwrap()
-                        .set_modified(t)
-                        .unwrap();
-                }
-            }
-            std::fs::File::open(d).unwrap().set_modified(t).unwrap();
-        }
+        // `touch` on every entry, directories included: no entry keeps a recent mtime.
+        let age_all = |d: &Path, _t: SystemTime| {
+            let ok = std::process::Command::new("find")
+                .arg(d)
+                .args(["-exec", "touch", "-h", "-t", "200001010000", "{}", "+"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        };
         let (gone, fresh, unpushed) = (pad("gone"), pad("fresh"), pad("unpushed"));
         for d in [&gone, &fresh, &unpushed] {
             std::fs::create_dir_all(d).unwrap();
@@ -6204,6 +6201,8 @@ mod tests {
         ] {
             let ok = std::process::Command::new("git")
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+                .args(["-c", "core.fsmonitor=false"])
                 .args(a)
                 .current_dir(&repo)
                 .status()
@@ -6213,6 +6212,7 @@ mod tests {
         }
         for d in [&gone, &unpushed] {
             age_all(d, old);
+            assert!(pad_touch(d).unwrap() < old, "{} still fresh", d.display());
         }
         for d in [&gone, &fresh, &unpushed] {
             std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
