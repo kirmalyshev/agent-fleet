@@ -210,6 +210,9 @@ fn bump(c: &AtomicU64) {
 const LIST_TTL: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 1_000 });
 const LOCKS_EVERY: Duration = Duration::from_secs(5);
 
+/// How long an orphan stays proven before the host stops it itself (`reap_orphans`).
+const REAP_AFTER: chrono::Duration = chrono::Duration::minutes(10);
+
 /// A hold or queue seat on the wire, pinned to its process attempt.
 fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     ResourceHold {
@@ -1068,6 +1071,7 @@ impl Host {
                 .await;
             }
         }
+        self.reap_orphans(state, &procs, &proved, now).await;
         self.publish_services(serviced, &procs, state).await;
         self.clear_ended(state, &procs, read_at).await;
         // #262: a pane herdr could not list is missing from `hog_owned`, so its own build would
@@ -1623,6 +1627,71 @@ impl Host {
             scan::ORPHAN_MIN,
         ) {
             proved.entry(pid).or_insert_with(|| why.to_string());
+        }
+    }
+
+    /// `scan_once`, in order: a proven orphan the fleet has held proven for `REAP_AFTER` is
+    /// stopped here, with `agent-fleet kill`'s safety: only what `doctor::killable` offers (a
+    /// live proof, no keep) that this scan still proves, never an agent, pane, multiplexer or
+    /// fleet daemon (`kill::never_killable`), by pid and start so a reused pid is no target.
+    async fn reap_orphans(
+        self: &Arc<Self>,
+        state: &State,
+        procs: &scan::Procs,
+        proved: &HashMap<u32, String>,
+        now: DateTime<Utc>,
+    ) {
+        let host = &self.cfg.host;
+        let offered = crate::doctor::killable(state, now, host);
+        let due: Vec<u32> = proved
+            .keys()
+            .copied()
+            .filter(|pid| offered.contains_key(pid))
+            .filter(|pid| {
+                let started = procs.0.get(pid).and_then(|p| p.started);
+                state
+                    .orphan(host, *pid)
+                    .is_some_and(|o| Some(o.started) == started && now - o.since >= REAP_AFTER)
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let Ok(table) = crate::kill::table() else {
+            return;
+        };
+        let targets: Vec<scan::Leftover> = due
+            .iter()
+            .filter(|pid| crate::kill::never_killable(&table, **pid).is_none())
+            .filter_map(|pid| {
+                procs
+                    .0
+                    .get(pid)
+                    .filter(|p| !p.zombie)
+                    .map(|p| scan::Leftover {
+                        pid: *pid,
+                        started: p.started,
+                        command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+                    })
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let protect = |table: &scan::Procs, pid: u32| {
+            scan::keep_covers_for_automation(state, table, host, pid, Utc::now())
+        };
+        let names: Vec<String> = targets.iter().map(|t| t.pid.to_string()).collect();
+        match scan::stop_identified_guarded(&targets, scan::GRACE, &protect).await {
+            Ok(how) => eprintln!(
+                "agent-fleet host: reaped orphans {} (proven over {} min): {how}",
+                names.join(" "),
+                REAP_AFTER.num_minutes()
+            ),
+            Err(err) => eprintln!(
+                "agent-fleet host: orphans {} not reaped: {err}",
+                names.join(" ")
+            ),
         }
     }
 
