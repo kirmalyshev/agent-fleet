@@ -31,6 +31,7 @@ mod proof;
 mod prs;
 mod queued;
 mod quota;
+mod recommend;
 mod replay;
 mod retire;
 mod retire_state;
@@ -767,6 +768,15 @@ async fn main() -> Result<()> {
                 temp_min,
                 &scan::Procs::read(),
             ));
+            f.extend(
+                doctor::scratchpad_findings(
+                    &transcripts::scratch_root(),
+                    doctor::SCRATCHPAD_MIN,
+                    sweep::real_probe,
+                    transcripts::live_owner_here,
+                )
+                .await,
+            );
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance)
                 && let Ok(c) = setup::registered(&d)
             {

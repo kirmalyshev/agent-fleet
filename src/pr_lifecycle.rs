@@ -394,6 +394,8 @@ pub enum PrEvent {
         verdict: crate::event::Verdict,
         by: String,
         refused: Option<String>,
+        /// The writer is the root or a reviewer made for the PR: its READY lifts a veto at its sha.
+        lifts_veto: bool,
         at: DateTime<Utc>,
         at_head: Option<bool>,
     },
@@ -576,6 +578,8 @@ struct Judged<'a> {
     by: &'a str,
     at: DateTime<Utc>,
     changes: bool,
+    /// The writer may lift a veto at this sha: the root, or a reviewer made for the PR.
+    lifts_veto: bool,
     /// The hub's observation: was `sha` the live head. `None`: it could not look.
     at_head: Option<bool>,
 }
@@ -589,7 +593,9 @@ fn verdict_replaces(kept: &Judged, new: &Judged, ready: Option<&Ready>) -> bool 
     let named_by_ready = |sha: &str| ready.is_some_and(|r| same_sha(sha, &r.sha));
     match (same_sha(kept.sha, new.sha), new.at_head) {
         // A veto at this sha falls only to its own writer.
-        (true, _) => !(kept.changes && !new.changes && kept.by != new.by),
+        // A veto at this sha falls to its own writer, to the root, or to a reviewer made for
+        // the PR (a later round); the CHANGES stays in the log.
+        (true, _) => !(kept.changes && !new.changes && kept.by != new.by && !new.lifts_veto),
         (false, Some(true)) => true,
         (false, Some(false)) => false,
         // Unobserved: it must not erase a verdict at the live head or at the newest READY's
@@ -900,6 +906,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             verdict,
             by,
             refused,
+            lifts_veto,
             at,
             at_head,
         } => {
@@ -938,6 +945,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                             by: kept_by,
                             at: *kept_at,
                             changes: matches!(open.verdict, VerdictState::Changes { .. }),
+                            lifts_veto: false,
                             at_head: *kept_head,
                         };
                         let new = Judged {
@@ -945,6 +953,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                             by,
                             at: *at,
                             changes: *verdict == crate::event::Verdict::Changes,
+                            lifts_veto: *lifts_veto,
                             at_head,
                         };
                         // An unobserved second verdict at the same sha keeps what was seen of
@@ -1266,6 +1275,7 @@ mod tests {
                 verdict: crate::event::Verdict::Changes,
                 by: "agent:h/s/lead".into(),
                 refused: None,
+                lifts_veto: false,
                 at: at(2),
                 at_head: None,
             },
@@ -1279,6 +1289,7 @@ mod tests {
                 verdict: crate::event::Verdict::Ready,
                 by: "agent:h/s/lead".into(),
                 refused: None,
+                lifts_veto: false,
                 at: at(3),
                 at_head: None,
             },
@@ -1312,6 +1323,7 @@ mod tests {
                 verdict: crate::event::Verdict::Changes,
                 by: "agent:h/s/lead".into(),
                 refused: None,
+                lifts_veto: false,
                 at: at(6),
                 at_head: None,
             },
@@ -1592,6 +1604,7 @@ mod tests {
             verdict,
             by: "agent:h/s/lead".into(),
             refused: None,
+            lifts_veto: false,
             at: at(seconds),
             at_head,
         };
@@ -1636,6 +1649,7 @@ mod tests {
             verdict,
             by: "agent:h/s/lead".into(),
             refused: None,
+            lifts_veto: false,
             at: at(seconds),
             at_head,
         };
@@ -1689,6 +1703,7 @@ mod tests {
             verdict: v,
             by: "agent:h/s/lead".into(),
             refused: None,
+            lifts_veto: false,
             at: at(seconds),
             at_head: head,
         };
@@ -1709,6 +1724,7 @@ mod tests {
             verdict,
             by: by.into(),
             refused: None,
+            lifts_veto: false,
             at: at(seconds),
             at_head,
         };
@@ -1730,6 +1746,47 @@ mod tests {
         assert_ne!(next("o/r#7", &veto, &lifted), veto);
     }
 
+    /// #1176: a veto at a sha falls to a READY at the same sha from its own writer, the root or
+    /// a reviewer made for the PR; the CHANGES stays in the log, and a READY older than it never
+    /// lifts it.
+    #[test]
+    fn a_ready_from_the_root_or_a_reviewer_lifts_a_veto_at_the_same_sha() {
+        use crate::event::Verdict::{Changes, Ready};
+        let verdict = |v, by: &str, seconds, lifts_veto| PrEvent::Verdict {
+            sha: SHA.into(),
+            verdict: v,
+            by: by.into(),
+            refused: None,
+            lifts_veto,
+            at: at(seconds),
+            at_head: Some(true),
+        };
+        let veto = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &verdict(Changes, "agent:h/s/rv1", 5, false),
+        );
+        let kept = |s: &PrLifecycle| match s {
+            PrLifecycle::Open(open) => matches!(open.verdict, VerdictState::Ready { .. }),
+            _ => panic!("open"),
+        };
+        assert!(kept(&next(
+            "o/r#7",
+            &veto,
+            &verdict(Ready, "agent:h/s/rv2", 6, true)
+        )));
+        assert!(!kept(&next(
+            "o/r#7",
+            &veto,
+            &verdict(Ready, "agent:h/s/rv2", 6, false)
+        )));
+        assert!(!kept(&next(
+            "o/r#7",
+            &veto,
+            &verdict(Ready, "agent:h/s/rv2", 4, true)
+        )));
+    }
+
     #[test]
     fn binding_the_writer_as_implementer_refines_an_earlier_refusals_why() {
         let mut s = PrLifecycle::default();
@@ -1741,6 +1798,7 @@ mod tests {
                 verdict: crate::event::Verdict::Ready,
                 by: "agent:h/s/dv".into(),
                 refused: Some("agent:h/s/dv is no reviewer, lead or root for o/r#7".into()),
+                lifts_veto: false,
                 at: at(1),
                 at_head: None,
             },
@@ -2247,6 +2305,7 @@ mod tests {
                 verdict: crate::event::Verdict::Ready,
                 by: "agent:h/s/dv".into(),
                 refused: None,
+                lifts_veto: false,
                 at: at(1),
                 at_head: None,
             },

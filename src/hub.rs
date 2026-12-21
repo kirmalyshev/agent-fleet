@@ -262,14 +262,17 @@ fn image_type(name: &str) -> &'static str {
 
 /// Whether the `ask.raised` `id`, just appended as `json`, waits in the Inbox: the asks the
 /// hub announces and may open the board for.
+///
+/// An implementer's ask waits in the Inbox too (#1181) but is not announced: the operator
+/// answers it when they look, and is not woken by it.
+fn is_announced(i: &crate::state::InboxItem) -> bool {
+    i.answer.is_none() && i.level >= event::Level::ImplementationLead
+}
+
 fn board_ask(state: &State, id: &str, json: &str) -> bool {
     let raised =
         serde_json::from_str::<Value>(json).is_ok_and(|v| v["type"].as_str() == Some("ask.raised"));
-    raised
-        && state
-            .inbox()
-            .iter()
-            .any(|i| i.id == id && i.answer.is_none())
+    raised && state.inbox().iter().any(|i| i.id == id && is_announced(i))
 }
 
 #[derive(Debug, PartialEq)]
@@ -424,8 +427,7 @@ impl Hub {
                 asker.id
             )));
         }
-        // Only the operator looks at pictures, and only in the Inbox: an implementer's ask
-        // goes to its lead, who reads text.
+        // Only the operator looks at pictures, and only in the Inbox.
         if !self.state.inbox().iter().any(|i| i.id == ask) {
             return Err(Reject::Forbidden(format!(
                 "{ask} is not in the board's Inbox; pictures go only on asks the operator answers"
@@ -627,13 +629,33 @@ impl Hub {
         };
         if !self.state.inbox().iter().any(|i| i.id == ask) {
             return Err(Reject::Forbidden(format!(
-                "{} is not a lead; its lead answers for it",
+                "{} has no declared role; its lead answers for it",
                 open.by
             )));
         }
         let answer = answer.trim();
         if answer.is_empty() {
             return Err(Reject::BadRequest("the answer is empty".into()));
+        }
+        // An implementer acts on the first answer (its lead may have answered it already, or
+        // the operator on another tab): a second one is refused, a repeat of it is a duplicate.
+        let implementer = self
+            .state
+            .roles
+            .get(&open.by)
+            .is_some_and(|r| r.level == event::Level::Implementer);
+        if let Some((held, held_approve, held_msg)) = &prior
+            && implementer
+        {
+            if answer == *held && approve == *held_approve {
+                return Ok(Accepted {
+                    id: held_msg.clone(),
+                    duplicate: true,
+                });
+            }
+            return Err(Reject::Conflict(format!(
+                "{ask} is already answered (\"{held}\"); an implementer's ask takes one answer"
+            )));
         }
         if let Some((held, held_approve, held_msg)) = &prior {
             if answer == *held && approve == *held_approve {
@@ -672,6 +694,27 @@ impl Hub {
                 group: None,
             }),
         );
+        // The implementer's lead hears what the operator told it.
+        let lead_msg = implementer
+            .then(|| self.state.roles.get(&open.by).and_then(|r| r.lead.clone()))
+            .flatten()
+            .map(|lead| {
+                event::Envelope::new(
+                    operator.clone(),
+                    open.project.clone(),
+                    Known::MsgSent(event::MsgSent {
+                        to: lead,
+                        kind: "FYI".into(),
+                        reference: ask.into(),
+                        text: format!(
+                            "the operator answered {}'s ask \"{}\": {answer}",
+                            open.by, open.question
+                        ),
+                        closes: Vec::new(),
+                        group: None,
+                    }),
+                )
+            });
         let mut answered = event::Envelope::new(
             operator,
             open.project.clone(),
@@ -685,11 +728,17 @@ impl Hub {
         .re(ask);
         answered.task = open.task.clone();
         // Through the same parser as every write, with the human channel open.
-        for e in [msg.clone(), answered.clone()] {
+        for e in [Some(msg.clone()), lead_msg.clone(), Some(answered.clone())]
+            .into_iter()
+            .flatten()
+        {
             let raw = serde_json::to_value(&e).map_err(|err| Reject::Internal(err.to_string()))?;
             event::parse_human(&raw)?;
         }
         self.append(msg.into_event())?;
+        if let Some(m) = lead_msg {
+            self.append(m.into_event())?;
+        }
         self.append(answered.into_event())
     }
 }
@@ -1355,7 +1404,7 @@ async fn announce_asks(hub: Shared, urls: Vec<String>, open: Option<String>) {
                 state
                     .inbox()
                     .into_iter()
-                    .filter(|i| i.answer.is_none())
+                    .filter(is_announced)
                     .map(|i| i.id)
                     .collect()
             }
@@ -4330,6 +4379,42 @@ console.log("ok");
         }
     }
 
+    /// #1181: every open ask is one "Waiting on you" card, an idle agent that asked nothing is
+    /// not, and the card opens to the ask's full text with live links.
+    #[test]
+    fn the_board_lists_every_open_ask_and_no_idle_agent_for_you() {
+        let start = super::BOARD.find("function kanbanCards(").unwrap();
+        let end = start + super::BOARD[start..].find("\n}\n").unwrap() + 2;
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const TERMINAL = ["completed"], FOR_YOU = ["question", "permission"];
+const taskState = t => t?.state, taskOwner = t => t?.owner, taskPrevOwner = () => null, taskOwnerOrFinisher = () => null;
+const indexes = () => ({ blockers: {} });
+const url = "http://h:1/product/design/very/long";
+const s = {
+  tasks: { "task:r/1": { state: "working", owner: "a1", since: "2026-01-01T00:00:00Z", blocked_by: [] } },
+  agents: { a1: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" }, a2: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" }, a3: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" } },
+  episodes: { a2: { cause: "waiting", detail: "idle, nothing blocking on screen", since: "2026-01-01T00:00:00Z" } },
+  asks: {
+    x1: { task: "task:r/1", by: "a1", question: "see " + url, options: [], since: "2026-01-01T00:00:00Z" },
+    x2: { task: "task:r/1", by: "a1", question: "second", options: [], since: "2026-01-02T00:00:00Z" },
+    x3: { task: null, by: "a3", question: "no task", options: [], since: "2026-01-03T00:00:00Z" },
+  },
+};
+const cards = kanbanCards(s);
+const you = cards.filter(c => c.col === "you");
+assert(you.length === 3, "one card per open ask: " + you.length);
+assert(you[0].ask.question.includes(url), "the full ask rides on the card");
+assert(!cards.some(c => c.who === "a2" && c.col === "you"), "an idle agent that asked nothing is not waiting on you");
+assert(!cards.some(c => c.col !== "you" && (c.id === "task:r/1" || c.agent === "a3")), "an asked task or agent has no second card");
+console.log("ok");
+"#;
+        let script = format!("{}\n{}", &super::BOARD[start..end], harness);
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
     /// #856: a task's `url` becomes an href only for http(s); anything else renders as text.
     #[test]
     fn the_board_links_only_http_task_urls() {
@@ -4856,15 +4941,67 @@ console.log("ok");
     }
 
     #[test]
-    fn the_board_does_not_answer_for_implementers() {
+    fn the_operator_answers_an_implementer_once_and_its_lead_is_told() {
         let mut h = hub();
+        let lead = "agent:h/s/lead";
         let ask = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
+        // The role as `lead_asks` declared it has no lead; give it one.
+        let role = Envelope::new(
+            agent("agent:h/s/impl"),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/impl".into(),
+                level: Some(Level::Implementer),
+                lead: Some(lead.into()),
+                domain: None,
+            }),
+        );
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        assert_eq!(h.state.inbox().len(), 1);
+        h.answer(&ask, "a", false, None).unwrap();
+        let sent: Vec<_> = h
+            .state
+            .msgs()
+            .values()
+            .map(|m| (m.to.clone(), m.kind.clone()))
+            .collect();
+        assert!(
+            sent.contains(&("agent:h/s/impl".into(), "ANSWER".into())),
+            "{sent:?}"
+        );
+        assert!(sent.contains(&(lead.into(), "FYI".into())), "{sent:?}");
+        // A repeat is a duplicate; a different second answer is refused, even naming the held one.
+        assert!(h.answer(&ask, "a", false, None).unwrap().duplicate);
         assert!(matches!(
-            h.answer(&ask, "a", false, None),
+            h.answer(&ask, "b", false, Some("a")),
+            Err(Reject::Conflict(_))
+        ));
+        assert_eq!(h.state.msgs().len(), 2);
+
+        // No declared role: still its lead's.
+        let ghost = Envelope::new(
+            agent("agent:h/s/ghost"),
+            "p",
+            Known::AskRaised(AskRaised {
+                question: "q".into(),
+                options: vec![],
+                recommendation: None,
+                context: None,
+                cause: None,
+            }),
+        )
+        .task("task:p/2");
+        let gid = ghost.id.clone();
+        h.submit(&serde_json::to_value(ghost).unwrap()).unwrap();
+        assert!(matches!(
+            h.answer(&gid, "a", false, None),
             Err(Reject::Forbidden(_))
         ));
-        assert!(h.state.msgs().is_empty() && h.state.asks[&ask].answered().is_none());
+    }
 
+    #[test]
+    fn a_leads_ask_still_takes_a_re_answer() {
+        let mut h = hub();
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::ImplementationLead);
         assert!(matches!(
             h.answer(&ask, "  ", false, None),
@@ -5381,13 +5518,26 @@ console.log("ok");
         ));
         assert_eq!(h.attach_image(&by_host, PNG, &own).unwrap(), "1.png");
 
-        // An ask outside the Inbox (an implementer's, which its lead answers) takes none.
-        let implementer = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
+        // An ask outside the Inbox (an agent with no declared role) takes none.
+        let ghost = Envelope::new(
+            agent("agent:h/s/ghost"),
+            "p",
+            Known::AskRaised(AskRaised {
+                question: "q".into(),
+                options: vec![],
+                recommendation: None,
+                context: None,
+                cause: None,
+            }),
+        )
+        .task("task:p/2");
+        let ghost_id = ghost.id.clone();
+        h.submit(&serde_json::to_value(ghost).unwrap()).unwrap();
         assert!(matches!(
-            h.attach_image(&implementer, PNG, &own),
+            h.attach_image(&ghost_id, PNG, &own),
             Err(Reject::Forbidden(_))
         ));
-        assert!(h.images_of(&implementer).is_empty());
+        assert!(h.images_of(&ghost_id).is_empty());
 
         // A file the hub did not write is never listed or served, whatever its name says.
         let dir = dir.path().join("ask-images").join(&by_host);
@@ -5479,7 +5629,16 @@ console.log("ok");
         let implementer = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
         let raised = |id: &str| json!({"id": id, "type": "ask.raised"}).to_string();
         assert!(board_ask(&h.state, &lead, &raised(&lead)));
+        // An implementer's ask is in the Inbox too (#1181) but never announced.
+        assert_eq!(h.state.inbox().len(), 2);
         assert!(!board_ask(&h.state, &implementer, &raised(&implementer)));
+        assert!(
+            !h.state
+                .inbox()
+                .iter()
+                .filter(|i| is_announced(i))
+                .any(|i| i.id == implementer)
+        );
         let other = json!({"id": lead, "type": "msg.sent"}).to_string();
         assert!(!board_ask(&h.state, &lead, &other));
         h.answer(&lead, "a", false, None).unwrap();

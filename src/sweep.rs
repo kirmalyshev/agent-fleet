@@ -1962,6 +1962,117 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
     }
 }
 
+/// The git repositories under a scratchpad `dir` (`.git` directory or linked-worktree file),
+/// as the repo roots, down to `SCRATCH_DEPTH`; a repo is not descended into, nor are symlinks.
+fn scratchpad_repos(dir: &Path, level: usize, out: &mut Vec<(PathBuf, bool)>) {
+    if let Ok(m) = std::fs::symlink_metadata(dir.join(".git")) {
+        out.push((dir.to_path_buf(), m.is_dir()));
+        return;
+    }
+    if level >= SCRATCH_DEPTH {
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            scratchpad_repos(&e.path(), level + 1, out);
+        }
+    }
+}
+
+/// The newest mtime of anything under `dir` (symlinks not followed).
+fn pad_touch(dir: &Path) -> Option<SystemTime> {
+    let mut best = std::fs::symlink_metadata(dir).ok()?.modified().ok();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let t = match e.file_type() {
+            Ok(t) if t.is_dir() => pad_touch(&e.path()),
+            Ok(_) => e.metadata().ok().and_then(|m| m.modified().ok()),
+            Err(_) => None,
+        };
+        best = best.max(t);
+    }
+    best
+}
+
+/// #1179: a Claude scratchpad (`<root>/s/<id>/scratchpad`) that is not a clone: review copies of
+/// PRs, exported data. Its owner is the Claude session of `<id>`; the proof it is gone is that
+/// nothing was touched in it for `TREE_IDLE` and no process has it open (`probe`), and the proof
+/// it holds nothing unpushed is that every git repository in it passes `judge_clone` (a linked
+/// worktree, whose commits live in another repo, never does). Not gated on free disk. Each keep
+/// carries the size, so a floor ask names it.
+pub async fn sweep_scratchpads(
+    root: &Path,
+    probe: Prober,
+    pr_head: PrHead,
+    owner: fn(&str) -> Result<bool, String>,
+    rep: &mut Report,
+) {
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| private_dir(&m)) {
+        return;
+    }
+    let mut pads: Vec<PathBuf> = std::fs::read_dir(root.join("s"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("scratchpad"))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| private_dir(&m)))
+        .collect();
+    pads.sort();
+    for pad in pads {
+        let path = pad.display().to_string();
+        let walk = pad.clone();
+        let (touched, repos) = tokio::task::spawn_blocking(move || {
+            let mut repos = Vec::new();
+            scratchpad_repos(&walk, 0, &mut repos);
+            (pad_touch(&walk), repos)
+        })
+        .await
+        .unwrap_or_default();
+        let Some(touched) = touched else {
+            rep.kept
+                .push((path, measured_size(&pad).await, "unproven: no mtime".into()));
+            continue;
+        };
+        if touched.elapsed().unwrap_or_default() < TREE_IDLE {
+            continue;
+        }
+        let verdict = match probe(&pad).await {
+            Err(e) => Err(format!("unproven: {e}")),
+            Ok(p) if !p.holders.is_empty() => Err("in use (owner up)".into()),
+            Ok(_) => {
+                let id = pad
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut v = match owner(&id) {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err("its Claude session is still live".to_string()),
+                    Err(e) => Err(format!("unproven: {e}")),
+                };
+                for (r, is_clone) in &repos {
+                    if v.is_err() {
+                        break;
+                    }
+                    if !is_clone {
+                        v = Err(format!("{} is a linked worktree", r.display()));
+                    } else if let Err(e) = judge_clone(r, pr_head).await {
+                        v = Err(format!("{}: {e}", r.display()));
+                    }
+                    if v.is_err() {
+                        break;
+                    }
+                }
+                v
+            }
+        };
+        if let Err(why) = verdict {
+            rep.kept.push((path, measured_size(&pad).await, why));
+            continue;
+        }
+        reap_target(&pad, probe, None, rep).await;
+    }
+}
+
 /// A connected repo's own cleanup, `[sweep] clean` in its committed `.agent-fleet/fleet.toml`
 /// (#430): the disk sweep runs it in the checkout, at most once a pressure interval.
 const REPO_CLEAN_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -6076,5 +6187,71 @@ mod tests {
         assert!(!short_here(roomy, p));
         assert!(!short_here(small, p), "no sweep could lift it");
         assert!(!short_here(unread, p), "unproven is not short");
+    }
+    /// #1179: a scratchpad that is not a clone goes when idle, owner gone and no repo in it holds
+    /// unpushed work; a busy one, a fresh one and one with an unpushed repo stay, sized.
+    #[tokio::test]
+    async fn an_idle_unowned_scratchpad_without_unpushed_work_goes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("pads");
+        let pad = |id: &str| root.join("s").join(id).join("scratchpad");
+        let old = SystemTime::now() - Duration::from_secs(7 * 3600);
+        // `touch` on every entry, directories included: no entry keeps a recent mtime.
+        let age_all = |d: &Path, _t: SystemTime| {
+            let ok = std::process::Command::new("find")
+                .arg(d)
+                .args(["-exec", "touch", "-h", "-t", "200001010000", "{}", "+"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        };
+        let (gone, fresh, unpushed, live) =
+            (pad("gone"), pad("fresh"), pad("unpushed"), pad("live"));
+        for d in [&gone, &fresh, &unpushed, &live] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("photo"), [0u8; 4096]).unwrap();
+        }
+        let repo = unpushed.join("r");
+        std::fs::create_dir(&repo).unwrap();
+        for a in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "x"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+                .args(["-c", "core.fsmonitor=false"])
+                .args(a)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        for d in [&gone, &unpushed, &live] {
+            age_all(d, old);
+            assert!(pad_touch(d).unwrap() < old, "{} still fresh", d.display());
+        }
+        for d in [&gone, &fresh, &unpushed, &live] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut rep = Report::default();
+        sweep_scratchpads(&root, busy_probe(), no_pr, |_| Ok(false), &mut rep).await;
+        assert!(gone.exists(), "owner up keeps it: {rep:?}");
+        sweep_scratchpads(&root, idle_probe(), no_pr, |id| Ok(id == "live"), &mut rep).await;
+        assert!(!gone.exists(), "{rep:?}");
+        assert!(fresh.exists(), "touched within the idle window");
+        assert!(live.exists(), "its Claude session is live: {rep:?}");
+        assert!(unpushed.exists(), "{rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(p, b, w)| p.ends_with("unpushed/scratchpad")
+                    && *b > 0
+                    && w.contains("unpushed")),
+            "{rep:?}"
+        );
     }
 }

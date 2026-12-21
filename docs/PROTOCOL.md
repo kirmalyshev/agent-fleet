@@ -161,8 +161,11 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 asker's doorbell, so an answer is never recorded without its message. `msg` names that send, and
 the host's `msg.delivered` for it is the ack: the Inbox item reads *sent*, then *acked*. `approve`
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
-question text it applies to. Only asks from a `root-coordinator`, `domain-lead` or
-`implementation-lead` are in the Inbox and answerable; an implementer's lead answers for it.
+question text it applies to. Every ask from an agent with a declared role is in the Inbox and
+answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
+tells its lead (`msg.sent`, kind `FYI`, `ref` = the ask). An implementer's ask takes one answer:
+a second, different one is `409`; a repeat of it is a duplicate. An agent with no declared role
+is not in the Inbox.
 
 Answering an already-answered ask is a re-answer: the fold replaces the answer, its `msg` and
 its time, and the ack restarts on the new tell (a late `msg.delivered` of the replaced tell
@@ -375,7 +378,7 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `msg.sent.to` only, the role name `coordinator`. A malformed or oversized event is `400`; a forbidden actor (any `human`,
   any `hub`, or a kind not in the table) is `403`. The board's `POST /board/answer`
   (`{ask, answer, approve?, replaces?}`) is `400` for an unknown ask or an empty answer, `403` for
-  an ask outside the Inbox; on one already answered a post that repeats the held answer and
+  an ask outside the Inbox (an asker with no declared role); on one already answered a post that repeats the held answer and
   `approve` is a duplicate (the held tell's id back, nothing appended), a differing answer is a
   re-answer only when `replaces` names the held one (`409` otherwise, so a stale tab cannot
   silently replace a newer answer). Clients apply the same rules before sending,
@@ -1228,6 +1231,7 @@ how many worktrees may hold any of a set of resources at once.
 
 | Finding | When |
 |---|---|
+| `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
 | `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
@@ -1589,6 +1593,13 @@ the host re-reads it each minute.
   included, so no other user can swap a part of a path between the walk and the removal. cargo
   tags a target only when it creates the directory: a `CARGO_TARGET_DIR` made beforehand has
   no tag and is never taken.
+  A scratchpad (`/tmp/claude-<uid>/s/<id>/scratchpad`) that is no clone goes whole (#1179) when
+  nothing in it was touched for 6 h, no process has it open (its owner is gone) and every git
+  repository inside passes the clone proof (nothing unpushed; a linked worktree never does).
+  A pad whose Claude session is live stays: a live `sessions/<pid>.json` in the config dir
+  (`CLAUDE_CONFIG_DIR`, `~/.claude`) whose transcript names the pad's id owns it; a transcript
+  that cannot be read leaves the pad as unproven. Whatever stays is told with its size. `doctor` lists each scratchpad of 100 MB or more as a
+  `scratchpad` finding with its size and `owner gone` or the pids holding it.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, or (#903)
   a `worktree.state` record on this host, under herdr's worktree dir and not the main
@@ -2680,7 +2691,8 @@ load per online core of its last `host.health` at or below fleet.toml `max_load_
 memory available at or above `min_memory_free_gb` (default 2), and — only when fleet.toml sets
 `max_swap_used_gb` — swap in use at or below it (off by default: cold swap says nothing about
 thrashing). The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
-default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`, and `temp_min_mb` (default 500) the smallest temp folder it lists as a `temp` finding (#1179); `FleetConfig`
+default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`, `temp_min_mb` (default 500) the smallest temp folder it lists as a `temp` finding (#1179), and its
+`swap_used_gb` (off unless set) the swap in use past which it reports a host (`swap`); `FleetConfig`
 denies unknown fields, so an older build refuses a machine file that carries `[doctor]`: set it only
 after the hub and every host run a build that knows it. A
 host whose heartbeat omits machine numbers is not condemned for load; its disk numbers are part of

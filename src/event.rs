@@ -849,7 +849,8 @@ pub struct HostStats {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentUsage {
     pub agent: String,
-    /// Memory, CPU and process count are measured on Linux only; elsewhere just `cwd` is sent.
+    /// Memory, CPU and process count, from `/proc` on Linux and one `ps` call on macOS; absent
+    /// when the pane has no process tree, and then just `cwd` is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rss_kb: Option<u64>,
     /// CPU since the previous sample, in percent of one core.

@@ -45,6 +45,83 @@ pub fn scratch_root() -> PathBuf {
     PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }))
 }
 
+/// Whether a live Claude session of `config` (its `sessions/<pid>.json` names a running pid and
+/// a session id) owns the scratch dir `<scratch>/s/<id>`: that session's transcript
+/// (`projects/*/<session id>.jsonl`) names the id. Claude keeps no process-visible link to its
+/// scratchpad, so the transcript is the only one. `Err` when a live session's transcript could
+/// not be read: its ownership is unproven (#1179).
+pub fn live_owner(config: &Path, id: &str) -> Result<bool, String> {
+    use std::io::Read;
+    let live: Vec<String> = std::fs::read_dir(config.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+            let pid = i32::try_from(v.get("pid")?.as_u64()?).ok()?;
+            // SAFETY: signal 0 only probes the pid.
+            // lint-allow(proof): a probe of pid 0 sends nothing, it only asks if the pid exists.
+            let up = unsafe { libc::kill(pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            up.then(|| v.get("sessionId")?.as_str().map(str::to_string))?
+        })
+        .collect();
+    let projects: Vec<PathBuf> = std::fs::read_dir(config.join("projects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    let needle = id.as_bytes();
+    for sid in live {
+        let Some(file) = projects
+            .iter()
+            .map(|p| p.join(format!("{sid}.jsonl")))
+            .find(|f| f.is_file())
+        else {
+            // A session that has said nothing yet has no transcript and no scratchpad of use.
+            continue;
+        };
+        let mut f = std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let (mut buf, mut carry) = (vec![0u8; 1 << 20], Vec::<u8>::new());
+        loop {
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            if n == 0 {
+                break;
+            }
+            carry.extend_from_slice(&buf[..n]);
+            if carry.windows(needle.len()).any(|w| w == needle) {
+                return Ok(true);
+            }
+            let keep = carry.len().min(needle.len());
+            carry.drain(..carry.len() - keep);
+        }
+    }
+    Ok(false)
+}
+
+/// `live_owner` over the config dirs this user's Claude sessions may use: `CLAUDE_CONFIG_DIR`
+/// and `~/.claude`.
+pub fn live_owner_here(id: &str) -> Result<bool, String> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if let Some(h) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(h).join(".claude"));
+    }
+    for d in dirs {
+        if live_owner(&d, id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The encodings a directory entry named `name` could have produced: the per-char one claude
 /// documents, and for a non-ASCII name also the per-UTF-8-byte one — an accented byte-pair
 /// gives `--`, so both spellings must be tried before a decoding is called absent.
@@ -563,5 +640,32 @@ profile = "sonnet"
             Swept::default()
         );
         assert!(f2.is_dir());
+    }
+    #[test]
+    fn a_live_session_whose_transcript_names_the_scratch_id_owns_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (me, dead) = (std::process::id(), 2_000_000_000u32);
+        std::fs::create_dir_all(d.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(d.path().join("projects/p")).unwrap();
+        for (pid, sid) in [(me, "live"), (dead, "dead")] {
+            std::fs::write(
+                d.path().join(format!("sessions/{pid}.json")),
+                format!(r#"{{"pid":{pid},"sessionId":"{sid}"}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                d.path().join(format!("projects/p/{sid}.jsonl")),
+                "x /tmp/claude-1/s/777/scratchpad y",
+            )
+            .unwrap();
+        }
+        assert_eq!(live_owner(d.path(), "777"), Ok(true));
+        assert_eq!(live_owner(d.path(), "888"), Ok(false));
+        std::fs::remove_file(d.path().join("projects/p/live.jsonl")).unwrap();
+        assert_eq!(
+            live_owner(d.path(), "777"),
+            Ok(false),
+            "a dead session owns nothing"
+        );
     }
 }
