@@ -1849,8 +1849,8 @@ first message as a positional argument, with no Claude settings; `--pane` is ref
 replaces a different program with Claude.
 
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
-to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (off
-unless set) and its snapshot is fresh (written in the last 10 minutes) and at or over the
+to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
+150000, #1168) and its snapshot is fresh (written in the last 10 minutes) and at or over the
 threshold, or (#458) when it was compacted automatically 3 times this incarnation (the #457 count,
 `State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
