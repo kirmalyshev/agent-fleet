@@ -1226,6 +1226,46 @@ pub fn resource_wait(s: &State, a: &Agent) -> Option<(String, DateTime<Utc>, Opt
     None
 }
 
+/// #1177: why an agent holds its seat without working, as `ps` shows it: `held` when a task of
+/// it is held on a blocker or a dependency, else the resource it queues for. A resource it only
+/// holds while it runs is not parked.
+pub fn parked(s: &State, id: &str, a: &Agent) -> Option<String> {
+    if held(s, id).is_some() {
+        return Some("held".into());
+    }
+    let (what, _, _) = resource_wait(s, a)?;
+    let r = what.strip_prefix("waiting for ")?;
+    Some(
+        r.split(" behind")
+            .next()
+            .unwrap_or(r)
+            .split(',')
+            .next()
+            .unwrap_or(r)
+            .to_string(),
+    )
+}
+
+/// #1177: per profile and repository, the seats `ps` counts: busy (working, not parked), parked
+/// (see `parked`) and idle (up and neither). Only agents with a spawn record have a profile.
+pub fn seat_counts(s: &State) -> BTreeMap<(String, String), [usize; 3]> {
+    let mut out: BTreeMap<(String, String), [usize; 3]> = BTreeMap::new();
+    for (id, a) in &s.agents {
+        let Some(sp) = s.spawn_of(id) else { continue };
+        let n = out
+            .entry((sp.request.profile.clone(), sp.request.repo.clone()))
+            .or_default();
+        if parked(s, id, a).is_some() {
+            n[1] += 1;
+        } else if a.state == AgentState::Working {
+            n[0] += 1;
+        } else {
+            n[2] += 1;
+        }
+    }
+    out
+}
+
 /// `stalled`: idle or blocked at least `min` since it last worked — but never parked: an
 /// agent that reached `done` and has not worked since awaits its next assignment, and an
 /// idle stretch there is the `stale` finding's to name, not a stall's. The host's push uses
@@ -6051,5 +6091,74 @@ profile = "devin"
         assert!(f[0].detail.contains("owner up, held by pid 42"), "{f:?}");
         let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(true)).await;
         assert!(f[0].detail.contains("session is live"), "{f:?}");
+    }
+
+    #[test]
+    fn a_held_agent_is_parked_and_the_seat_counts_split_busy_parked_idle() {
+        let now = Utc::now();
+        let h = now - Duration::hours(1);
+        let mut s = State::default();
+        for (n, st) in [
+            ("held", AgentState::Idle),
+            ("busy", AgentState::Working),
+            ("idle", AgentState::Idle),
+        ] {
+            let id = format!("agent:h/s/{n}");
+            s.agents.insert(id.clone(), agent(st, h, "/w/x", 0, 0));
+            s.spawns.insert(
+                n.into(),
+                crate::state::Spawn::requested(
+                    serde_json::from_value(serde_json::json!({
+                        "name": n, "agent": id, "host": "h", "session": "s", "repo": "o/r",
+                        "branch": "b", "profile": "devin", "brief": "x", "why": "t"
+                    }))
+                    .unwrap(),
+                    "x".into(),
+                    "p".into(),
+                    h,
+                ),
+            );
+        }
+        s.tasks.insert(
+            "task:r/1".into(),
+            crate::state::task_for_test(
+                "r",
+                "t",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/held".into()),
+                h,
+            ),
+        );
+        s.blockers.insert(
+            "b1".into(),
+            crate::state::Blocker {
+                task: Some("task:r/1".into()),
+                what: "waits for the sim".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+                by: "agent:h/s/x".into(),
+                since: h,
+            },
+        );
+        let a = |n: &str| s.agents[&format!("agent:h/s/{n}")].clone();
+        assert_eq!(
+            parked(&s, "agent:h/s/held", &a("held")).as_deref(),
+            Some("held")
+        );
+        assert_eq!(parked(&s, "agent:h/s/idle", &a("idle")), None);
+        assert_eq!(
+            seat_counts(&s)[&("devin".to_string(), "o/r".to_string())],
+            [1, 1, 1]
+        );
+        let ps = crate::ui::ps(&s, now, &Default::default());
+        assert!(ps.contains("SEATS") && ps.contains("PARKED"), "{ps}");
+        let row = ps
+            .lines()
+            .find(|l| l.starts_with("agent:h/s/held"))
+            .unwrap();
+        assert!(row.contains(" held "), "{row}");
     }
 }
