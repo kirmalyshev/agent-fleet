@@ -162,6 +162,7 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
         let how = if hook(&r.repo).is_some() {
             "the repository's own retire hook"
         } else {
+            // lint-allow(proof): the question's wording; `retire` removes, after the check above.
             "git worktree remove"
         };
         let mut ask = format!("remove {} through {how}?", home(&r.path));
