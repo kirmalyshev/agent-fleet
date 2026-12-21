@@ -380,6 +380,7 @@ fn tree_kept(host: &Host, path: &str, own: &str) -> Option<String> {
             s.spawns.remove(own);
         } else {
             let failed = host.presence(Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent,
                 ok: false,
                 pane: None,
@@ -11142,6 +11143,7 @@ profile = "devin"
             let id = asked(&host, &req(None));
             if let Some(ok) = answered {
                 let answer = host.presence(Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: req(None).agent,
                     ok,
                     pane: None,
