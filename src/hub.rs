@@ -4330,6 +4330,42 @@ console.log("ok");
         }
     }
 
+    /// #1181: every open ask is one "Waiting on you" card, an idle agent that asked nothing is
+    /// not, and the card opens to the ask's full text with live links.
+    #[test]
+    fn the_board_lists_every_open_ask_and_no_idle_agent_for_you() {
+        let start = super::BOARD.find("function kanbanCards(").unwrap();
+        let end = start + super::BOARD[start..].find("\n}\n").unwrap() + 2;
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const TERMINAL = ["completed"], FOR_YOU = ["question", "permission"];
+const taskState = t => t?.state, taskOwner = t => t?.owner, taskPrevOwner = () => null, taskOwnerOrFinisher = () => null;
+const indexes = () => ({ blockers: {} });
+const url = "http://h:1/product/design/very/long";
+const s = {
+  tasks: { "task:r/1": { state: "working", owner: "a1", since: "2026-01-01T00:00:00Z", blocked_by: [] } },
+  agents: { a1: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" }, a2: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" }, a3: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" } },
+  episodes: { a2: { cause: "waiting", detail: "idle, nothing blocking on screen", since: "2026-01-01T00:00:00Z" } },
+  asks: {
+    x1: { task: "task:r/1", by: "a1", question: "see " + url, options: [], since: "2026-01-01T00:00:00Z" },
+    x2: { task: "task:r/1", by: "a1", question: "second", options: [], since: "2026-01-02T00:00:00Z" },
+    x3: { task: null, by: "a3", question: "no task", options: [], since: "2026-01-03T00:00:00Z" },
+  },
+};
+const cards = kanbanCards(s);
+const you = cards.filter(c => c.col === "you");
+assert(you.length === 3, "one card per open ask: " + you.length);
+assert(you[0].ask.question.includes(url), "the full ask rides on the card");
+assert(!cards.some(c => c.who === "a2" && c.col === "you"), "an idle agent that asked nothing is not waiting on you");
+assert(!cards.some(c => c.col !== "you" && (c.id === "task:r/1" || c.agent === "a3")), "an asked task or agent has no second card");
+console.log("ok");
+"#;
+        let script = format!("{}\n{}", &super::BOARD[start..end], harness);
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
     /// #856: a task's `url` becomes an href only for http(s); anything else renders as text.
     #[test]
     fn the_board_links_only_http_task_urls() {
