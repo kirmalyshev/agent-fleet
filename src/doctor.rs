@@ -347,7 +347,7 @@ pub struct SeatIdle {
     pub since: DateTime<Utc>,
     /// The work that waits for a seat: submitted tasks and queued spawns of the repository.
     pub queued: Vec<String>,
-    /// Nothing is left to lose in it: no open task, no unpushed or dirty file. Only then is
+    /// Nothing is left to lose in it (`recommend::keeps`) and no hold is on it. Only then is
     /// `agent-fleet retire` proposed; the host retires nothing itself.
     pub retirable: bool,
 }
@@ -400,6 +400,7 @@ pub fn seat_idle(
                 .tasks
                 .iter()
                 .any(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal());
+            let keeps = crate::recommend::keeps(s, id, a, now);
             let state = serde_json::to_value(a.state)
                 .ok()
                 .and_then(|v| v.as_str().map(String::from))
@@ -413,8 +414,6 @@ pub fn seat_idle(
             } else {
                 "nothing: no open task".to_string()
             };
-            let clean =
-                worktree_of(s, a).is_none_or(|(_, w)| w.state.unpushed == 0 && w.state.dirty == 0);
             out.push(SeatIdle {
                 agent: id.clone(),
                 profile: profile.clone(),
@@ -422,7 +421,8 @@ pub fn seat_idle(
                 detail: format!("{state} since {}, waits on {on}", ago(now, a.since)),
                 since: a.since,
                 queued: queued.clone(),
-                retirable: !open_task && held_on.is_none() && clean,
+                // A hold is the one thing only this rule reads: `keeps` has no blockers.
+                retirable: keeps.is_empty() && held_on.is_none(),
             });
         }
     }

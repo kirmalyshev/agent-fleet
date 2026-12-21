@@ -208,7 +208,10 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     // waiting work for it (#913); the other rules keep the tell unbounded.
     let waiting = up.is_some_and(|a| {
         if ended_rule {
-            crate::idle::waiting_ended(state, agent, a, chrono::Utc::now())
+            // `Working` is judged below, as new work.
+            crate::idle::ended_keeps(state, agent, a, chrono::Utc::now())
+                .iter()
+                .any(|k| *k != crate::recommend::Keep::Working)
         } else {
             crate::idle::waiting_work(state, agent, a)
         }

@@ -9,7 +9,7 @@
 
 use chrono::{DateTime, Utc};
 
-use crate::event::AgentState;
+use crate::event::{AgentState, Level};
 use crate::state::State;
 use crate::state::worktree_of;
 
@@ -50,12 +50,47 @@ fn seat_wanted(s: &State, profile: &str) -> bool {
         .any(|q| q.phase.open() && q.request.reason.contains(&needle))
 }
 
-/// The recommendation for `id`; `None` when it is not an agent.
-pub fn recommend(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rec> {
-    let a = s.agents.get(id)?;
-    let mut keep: Vec<String> = Vec::new();
+/// One thing that still needs an agent, so it may not be retired.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Keep {
+    Working,
+    OpenTasks(usize),
+    OpenPr(String),
+    BgJob,
+    Unpushed(u32),
+    Dirty(u32),
+    UnansweredTell,
+    OpenAsk,
+    KeptProcess,
+    Resource(String),
+    /// A standing lead, or anyone who leads an agent that is up (#201, #288).
+    Lead,
+}
+
+impl std::fmt::Display for Keep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Working => write!(f, "working"),
+            Self::OpenTasks(n) => write!(f, "{n} open task(s)"),
+            Self::OpenPr(k) => write!(f, "its PR {k} is open"),
+            Self::BgJob => write!(f, "its background job runs"),
+            Self::Unpushed(n) => write!(f, "{n} unpushed commit(s)"),
+            Self::Dirty(n) => write!(f, "{n} uncommitted file(s)"),
+            Self::UnansweredTell => write!(f, "its lead told it something it has not answered"),
+            Self::OpenAsk => write!(f, "an ask of its is open"),
+            Self::KeptProcess => write!(f, "it owns a kept process"),
+            Self::Resource(r) => write!(f, "holds or queues for {r}"),
+            Self::Lead => write!(f, "it is a lead"),
+        }
+    }
+}
+
+/// Everything that keeps `id` from being retired: the one list `recommend`, the `seat` finding
+/// and the idle retire rules read. A rule that leaves an entry out says why where it does.
+pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -> Vec<Keep> {
+    let mut keep = Vec::new();
     if a.state == AgentState::Working {
-        keep.push("working".into());
+        keep.push(Keep::Working);
     }
     let open_tasks = s
         .tasks
@@ -63,36 +98,34 @@ pub fn recommend(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rec> {
         .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
         .count();
     if open_tasks > 0 {
-        keep.push(format!("{open_tasks} open task(s)"));
+        keep.push(Keep::OpenTasks(open_tasks));
     }
-    let prs: Vec<(&String, &crate::pr_lifecycle::PrLifecycle)> = s
-        .prs
-        .iter()
-        .filter(|(_, p)| match p {
-            crate::pr_lifecycle::PrLifecycle::Open(o) => o.implementer.as_deref() == Some(id),
-            crate::pr_lifecycle::PrLifecycle::Ended(_) => false,
-        })
-        .collect();
-    if let Some((k, _)) = prs.first() {
-        keep.push(format!("its PR {k} is open"));
+    let pr = s.prs.iter().find(|(_, p)| {
+        matches!(p, crate::pr_lifecycle::PrLifecycle::Open(o) if o.implementer.as_deref() == Some(id))
+    });
+    if let Some((k, _)) = pr {
+        keep.push(Keep::OpenPr(k.clone()));
+    }
+    if a.bg_job {
+        keep.push(Keep::BgJob);
     }
     let tree = worktree_of(s, a).map(|(_, w)| &w.state);
     if let Some(t) = tree {
         if t.unpushed > 0 {
-            keep.push(format!("{} unpushed commit(s)", t.unpushed));
+            keep.push(Keep::Unpushed(t.unpushed));
         }
         if t.dirty > 0 {
-            keep.push(format!("{} uncommitted file(s)", t.dirty));
+            keep.push(Keep::Dirty(t.dirty));
         }
     }
     if crate::idle::waiting_ended(s, id, a, now) {
-        keep.push("its lead told it something it has not answered".into());
+        keep.push(Keep::UnansweredTell);
     }
     if s.asks.values().filter_map(|k| k.open()).any(|k| k.by == id) {
-        keep.push("an ask of its is open".into());
+        keep.push(Keep::OpenAsk);
     }
     if s.kepts().any(|k| k.agent == id) {
-        keep.push("it owns a kept process".into());
+        keep.push(Keep::KeptProcess);
     }
     if let Some(t) = tree {
         for r in s.resources.values().filter(|r| r.host == a.host) {
@@ -102,10 +135,24 @@ pub fn recommend(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rec> {
                     .is_some_and(|c| c == t.path || c.starts_with(&format!("{}/", t.path)))
             };
             if r.holder.iter().chain(r.waiting.iter()).any(in_tree) {
-                keep.push(format!("holds or queues for {}", r.resource));
+                keep.push(Keep::Resource(r.resource.clone()));
             }
         }
     }
+    let level = s.roles.get(id).map(|r| r.level);
+    if matches!(level, Some(Level::DomainLead | Level::RootCoordinator))
+        || !s.reports(id).is_empty()
+    {
+        keep.push(Keep::Lead);
+    }
+    keep
+}
+
+/// The recommendation for `id`; `None` when it is not an agent.
+pub fn recommend(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rec> {
+    let a = s.agents.get(id)?;
+    let keep: Vec<String> = keeps(s, id, a, now).iter().map(Keep::to_string).collect();
+    let tree = worktree_of(s, a).map(|(_, w)| &w.state);
     let seat = crate::spawn::find_spawn(s, id)
         .map(|sp| sp.request.profile.clone())
         .filter(|p| seat_wanted(s, p));
@@ -279,5 +326,27 @@ mod tests {
         let r = recommend(&s, ID, Utc::now()).unwrap();
         assert_eq!(r.seat.as_deref(), Some("devin"));
         assert!(r.text().contains("holds a devin seat"), "{}", r.text());
+    }
+
+    /// #1221: a background job, and the lead role, keep an agent in every reader of `keeps`.
+    #[test]
+    fn a_background_job_or_a_lead_role_keeps_the_agent() {
+        let now = Utc::now();
+        let mut s = state(AgentState::Done, 0, 0, true);
+        assert_eq!(recommend(&s, ID, now).unwrap().verdict, Verdict::Retire);
+        let mut a = s.agents[ID].clone();
+        a.bg_job = true;
+        s.agents.insert(ID.into(), a.clone());
+        assert_eq!(keeps(&s, ID, &a, now), [Keep::BgJob]);
+        assert_eq!(crate::idle::ended_keeps(&s, ID, &a, now), [Keep::BgJob]);
+        a.bg_job = false;
+        s.roles.insert(
+            ID.into(),
+            serde_json::from_value(serde_json::json!({
+                "level": "domain-lead", "by": ID, "since": now
+            }))
+            .unwrap(),
+        );
+        assert_eq!(keeps(&s, ID, &a, now), [Keep::Lead]);
     }
 }

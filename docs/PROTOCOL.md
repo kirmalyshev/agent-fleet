@@ -1402,6 +1402,15 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 
 ## Idle agents
 
+What keeps an agent from being retired is one list (`recommend::keeps`, #1221): it works; an
+open task or an open PR it implements; a background job its screen shows; unpushed or
+uncommitted work in its tree; a lead's tell it has not answered; an open ask, a kept process or a
+held resource of its; or it is a lead. `doctor`'s `stale` recommendation reads the whole list, and
+so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
+counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
+open tasks (the review task closes after the post), and takes any unanswered tell. A handoff of a
+worn-out implementer or of a lead past its context size waits for a running background job.
+
 A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default
 `false`): `true` opts the repo's agents in to the `task.ended` retire (#903). Off, an agent is
 retired only on a person's or its lead's say. A spawn repo whose fleet.toml does not load gets the
@@ -1438,7 +1447,7 @@ spawn, or a spawn nobody answered or that never booted for an hour. A lead with 
 requested or booting, or one the log knows nothing of, is still addressed. An agent that reported
 `MERGED` after it last worked (or every task it owns ended) has a task that ended: with
 `auto_retire = true` the host asks the ordinary `retire.requested` itself (`rule: idle.task_ended`,
-#903), once per idle stretch and only after the agent sat idle `stale_min` (never at the start of
+#903), once per idle stretch, only while nothing keeps it (below) and only after the agent sat idle `stale_min` (never at the start of
 the stretch, so a pane someone just talked in is not taken) — only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
 does (#913) — the same locked retire, which stops on uncommitted work and rings the lead, and once it
@@ -1895,7 +1904,7 @@ session (`ref` `rotate:<session>`, again after 6 h) telling it to write its hand
 `agent-fleet handoff <name> --note '<handover>'`. Its host hands it over itself (`Why::Worn`, the
 handoff an implementer worn out by compactions gets) once it is `idle` or `done` and either at twice
 the threshold or idle 4 h past it; without `--stuck-act` its lead gets the `HANDOFF?` suggestion
-instead. A lead whose handoff is open or replaced, failed less than 6 h ago, or that a rate limit
+instead. A running background job postpones either handoff (#1221). A lead whose handoff is open or replaced, failed less than 6 h ago, or that a rate limit
 holds is left alone. A lead's sub-agents are repointed by the handoff; one still naming the old id
 reaches the replacement through `escalate`.
 

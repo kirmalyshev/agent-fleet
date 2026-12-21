@@ -1711,10 +1711,11 @@ pub fn lead_rotations(
         {
             continue;
         }
+        // A handoff closes the pane: a running background job waits it out.
         let idle = matches!(
             a.state,
             crate::event::AgentState::Idle | crate::event::AgentState::Done
-        );
+        ) && !a.bg_job;
         let idle_for = now - a.since;
         if idle && (c.tokens >= 2 * threshold || idle_for >= LEAD_IDLE) {
             let why = if c.tokens >= 2 * threshold {
@@ -3680,6 +3681,17 @@ mod tests {
         assert!(
             matches!(&run(&idle, &log, 300_000, 2)[..], [LeadRotation::HandOff { why, .. }] if why.contains("twice")),
             "idle at twice the threshold"
+        );
+        let mut job = idle.clone();
+        let mut running = job.agents[lead].clone();
+        running.bg_job = true;
+        job.agents.insert(lead.into(), running);
+        assert!(
+            matches!(
+                &run(&job, &[], 300_000, 2)[..],
+                [LeadRotation::Nudge { .. }]
+            ),
+            "a handoff waits for the job"
         );
         let working = up(AgentState::Working, Level::DomainLead);
         assert!(

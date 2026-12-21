@@ -2102,7 +2102,10 @@ pub fn worn_out<'a>(
             c.count >= COMPACTIONS
                 && id.starts_with(prefix)
                 && s.agents.get(id).is_some_and(|a| {
-                    a.host == host && matches!(a.state, AgentState::Idle | AgentState::Done)
+                    a.host == host
+                        && matches!(a.state, AgentState::Idle | AgentState::Done)
+                        // A handoff closes the pane, and its running job with it.
+                        && !a.bg_job
                 })
                 && s.roles
                     .get(*id)
@@ -3105,6 +3108,12 @@ profile = "work"
         assert!(worn(&log).is_empty(), "mid-turn: no work in flight is cut");
         log.push(state(4, a, AgentState::Done));
         assert_eq!(worn(&log), [a]);
+        // #1221: a running background job is work in flight too.
+        let mut busy = State::fold(&log);
+        let mut running = busy.agents[a].clone();
+        running.bg_job = true;
+        busy.agents.insert(a.into(), running);
+        assert!(worn_out(&busy, &log, "h", "agent:h/s/", Utc::now()).is_empty());
         // #651: devin's `PreCompact` fires for every background attempt, retries under a
         // rate limit included; only its `PostCompaction` is a compaction.
         let devin = |mins, signal: &str| {

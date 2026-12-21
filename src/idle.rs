@@ -121,6 +121,20 @@ pub(crate) fn waiting_ended(
     (told_unanswered(s, id, a) && !stale_tell) || assigned_in_stretch(s, id, a)
 }
 
+/// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, as the
+/// host's retire reads the tree live and refuses on work left behind.
+pub(crate) fn ended_keeps(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    now: DateTime<Utc>,
+) -> Vec<crate::recommend::Keep> {
+    use crate::recommend::Keep;
+    let mut keeps = crate::recommend::keeps(s, id, a, now);
+    keeps.retain(|k| !matches!(k, Keep::Unpushed(_) | Keep::Dirty(_)));
+    keeps
+}
+
 /// What this host owes now, as `(agent, act)`. `cfg` gives an agent's config (its repo's
 /// `[idle]`, else the default).
 pub fn due(
@@ -166,7 +180,19 @@ pub fn due(
             // reviewer may be asked again after that work ends.
             let since = recorded.unwrap_or_else(|| a.stretch()).max(a.stretch());
             let asked = asks.iter().any(|r| r.since >= since);
-            let waiting = waiting_work(s, id, a);
+            // Its own review task closes after the post, the reviewer implements no PR, and
+            // the retire itself checks its tree.
+            let waiting = waiting_work(s, id, a)
+                || crate::recommend::keeps(s, id, a, now).iter().any(|k| {
+                    use crate::recommend::Keep;
+                    !matches!(
+                        k,
+                        Keep::OpenTasks(_)
+                            | Keep::Unpushed(_)
+                            | Keep::Dirty(_)
+                            | Keep::UnansweredTell
+                    )
+                });
             if !waiting && !open && !asked {
                 out.push((id.clone(), Act::RetireReviewed));
             }
@@ -227,7 +253,7 @@ pub fn due(
             && pane_idle
             && c.auto_retire
             && idle >= stale
-            && !waiting_ended(s, id, a, now)
+            && ended_keeps(s, id, a, now).is_empty()
         {
             let asks: Vec<_> = s.retires_of(id).collect();
             // #913: only this rule's own asks count — a manual `retire` refused in the same
