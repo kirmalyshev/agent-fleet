@@ -212,8 +212,19 @@ pub fn ps_in(
     roots: &[DetachedRoot],
 ) -> String {
     let mut out = format!(
-        "{:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
-        "AGENT", "STATE", "STUCK", "FOR", "RSS", "CPU", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
+        "{:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {:<10} TASK\n",
+        "AGENT",
+        "STATE",
+        "STUCK",
+        "FOR",
+        "RSS",
+        "CPU",
+        "KIND",
+        "ROLE",
+        "LEAD",
+        "PENDING",
+        "REPO",
+        "PARKED"
     );
     for (id, a) in &s.agents {
         let task = s
@@ -226,7 +237,7 @@ pub fn ps_in(
         let role = s.roles.get(id);
         let _ = writeln!(
             out,
-            "{id:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
+            "{id:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {:<10} {}",
             if a.state == crate::event::AgentState::Done && a.bg_job {
                 "done (bg job)".to_string()
             } else {
@@ -256,11 +267,27 @@ pub fn ps_in(
                 (n, old) => format!("{n} ({})", old.map_or(String::new(), |o| ago(now, o))),
             },
             crate::broadcast::repo_of(s, id, checkouts).unwrap_or_else(|| "none".into()),
+            crate::doctor::parked(s, id, a).unwrap_or_default(),
             if task.is_empty() { "-" } else { &task }
         );
     }
     if s.agents.is_empty() {
         out.push_str("(no agents up)\n");
+    }
+    // Seats per profile: busy, parked on an external wait, idle (#1177).
+    let seats = crate::doctor::seat_counts(s);
+    if !seats.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<14} {:<28} {:>5} {:>7} {:>5}",
+            "SEATS", "REPO", "BUSY", "PARKED", "IDLE"
+        );
+        for ((profile, repo), [busy, parked, idle]) in seats {
+            let _ = writeln!(
+                out,
+                "{profile:<14} {repo:<28} {busy:>5} {parked:>7} {idle:>5}"
+            );
+        }
     }
     if !s.hosts.is_empty() {
         let _ = write!(
