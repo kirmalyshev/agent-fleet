@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::{FleetConfig, REQUEST_MAX_AGE, quota_kind};
+use super::{FleetConfig, quota_kind};
 use crate::event::*;
 use crate::state::State;
 pub(crate) use crate::state::quota_block_reason;
@@ -416,26 +416,14 @@ fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<St
     })
 }
 
-/// Agents of `profile` in `repo` that are up, plus its spawn requests still pending, on every
-/// host: what its `cap` counts.
+/// The seats of `profile` in `repo` that are held (`State::seat_holders`): what its `cap`
+/// counts.
 pub(crate) fn profile_load(state: &State, profile: &str, repo: &str) -> usize {
-    let live = state
-        .agents
-        .keys()
-        .filter_map(|a| state.spawn_of(a))
+    state
+        .seat_holders(Utc::now())
+        .iter()
         .filter(|s| s.request.profile == profile && s.request.repo == repo)
-        .count();
-    let pending = state
-        .spawns
-        .values()
-        .filter(|s| {
-            s.result().is_none()
-                && s.request.profile == profile
-                && s.request.repo == repo
-                && Utc::now() - s.since <= REQUEST_MAX_AGE
-        })
-        .count();
-    live + pending
+        .count()
 }
 
 /// Pick the rule (or the `--profile` override), then walk fallbacks past a profile out of

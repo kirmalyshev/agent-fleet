@@ -1238,7 +1238,7 @@ how many worktrees may hold any of a set of resources at once.
 
 | Finding | When |
 |---|---|
-| `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and proposes `agent-fleet retire` only when it has no open task and nothing unpushed or dirty. The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
+| `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and proposes `agent-fleet retire` only when nothing keeps it (`recommend::keeps`) and no hold is on it. The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
 | `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
@@ -2750,7 +2750,7 @@ the shape `spawn` writes — `--instance`/`--project` with values, then `spawn <
 entry's target, no `--as` or `--queued` — in a directory that exists; anything else is `failed`
 and told,
 never run. A profile at `cap`
-(live agents of the profile for this repo plus pending requests) has no seat: the spawn is
+(the seats held for this repo: one per agent among the profile's up agents and pending spawns; a spawn is pending while its host runs it, however long, or, not yet begun, for 15 min; a host answers each start it began, and one that never returns holds it until the record is pruned after a day, #1218) has no seat: the spawn is
 refused, never moved to another profile. A profile whose kind's quota on the target host is
 exhausted — while a 100% window's reset is still ahead or the `exhausted` read is under 30 min
 old, or a devin profile on a host where a devin's recorded `rate_limit` reset is still ahead —

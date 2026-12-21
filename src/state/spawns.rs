@@ -436,6 +436,35 @@ impl State {
         self.spawn_entry_of(agent).map(|(_, s)| s)
     }
 
+    /// Whether `sp` still waits for its answer: its host runs it, however long that takes, or
+    /// has not begun it and still may. A host answers every start it began, at the latest after
+    /// a restart; one that never returns holds it until the record is pruned (`SPAWN_KEPT`).
+    pub fn spawn_pending(&self, sp: &Spawn, now: DateTime<Utc>) -> bool {
+        match sp.phase {
+            SpawnPhase::Running { .. } => true,
+            SpawnPhase::Requested => now - sp.since <= crate::spawn::REQUEST_MAX_AGE,
+            SpawnPhase::Up { .. } | SpawnPhase::Failed { .. } | SpawnPhase::Expired { .. } => false,
+        }
+    }
+
+    /// The spawns that hold a seat, one per agent, fleet-wide: those of up agents on any host,
+    /// and the pending ones. What a profile's `cap` counts.
+    pub fn seat_holders(&self, now: DateTime<Utc>) -> Vec<&Spawn> {
+        let mut out: Vec<&Spawn> = self
+            .agents
+            .keys()
+            .filter_map(|id| self.spawn_of(id))
+            .collect();
+        for sp in self.spawns.values() {
+            if self.spawn_pending(sp, now)
+                && !out.iter().any(|o| o.request.agent == sp.request.agent)
+            {
+                out.push(sp);
+            }
+        }
+        out
+    }
+
     /// The spawn a handoff's `replaces` names. Since #640 that is the replaced incarnation's
     /// spawn request id; events written before it name the agent id, and resolve to its latest
     /// spawn.
@@ -677,9 +706,8 @@ impl State {
                     let dead = match self.spawns.get(spawn) {
                         None => true,
                         Some(r) => {
-                            r.start().is_none()
-                                && r.result().is_none()
-                                && now - r.since > crate::spawn::REQUEST_MAX_AGE
+                            r.result().is_none()
+                                && !self.spawn_pending(r, now)
                                 && !self.agents.contains_key(&r.request.agent)
                         }
                     };
@@ -2832,5 +2860,21 @@ mod tests {
             ),
             "an open entry is never pruned"
         );
+    }
+
+    /// #1218: a spawn its host runs stays pending past the request's age, and a starting agent
+    /// that is already up holds one seat.
+    #[test]
+    fn a_long_running_spawn_is_pending_and_a_starting_agent_holds_one_seat() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(&crate::state::tests::spawn_req_ev(a, None));
+        let later = Utc::now() + crate::spawn::REQUEST_MAX_AGE * 2;
+        assert!(s.seat_holders(later).is_empty(), "never started: expired");
+        let sp = s.spawns.values_mut().next().unwrap();
+        sp.set_start_for_test("run", Utc::now());
+        assert_eq!(s.seat_holders(later).len(), 1, "running");
+        s.apply(&crate::state::tests::up_ev(a));
+        assert_eq!(s.seat_holders(Utc::now()).len(), 1, "up and still starting");
     }
 }
