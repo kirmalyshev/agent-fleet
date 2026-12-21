@@ -906,6 +906,8 @@ pub struct Plan<'a> {
     /// The agent's own extra linked worktrees (`extras`), taken after the tree with the same
     /// guards: dirt stops the retire in `assess`; a holder or unpushed commits keep that one.
     pub extra: &'a [PathBuf],
+    /// `Extras::kept`: named in the answer beside the extra trees that stayed.
+    pub unproven: &'a [String],
     /// Whether a commit is the head of a merged PR: commits on no remote keep an extra tree
     /// unless its HEAD is one.
     pub merged: &'a (dyn Fn(&str) -> bool + Sync),
@@ -944,14 +946,24 @@ pub(crate) fn protect_for<'a>(
     })
 }
 
+/// What `extras` found under an agent's name.
+#[derive(Debug, Default)]
+pub struct Extras {
+    /// Proven the fleet's: each goes under `take_extra`'s guards.
+    pub take: Vec<PathBuf>,
+    /// Unproven: each stays, as `<path> (<why>)` for the answer.
+    pub kept: Vec<String>,
+}
+
 /// The agent's own extra linked worktrees, beside the tree its spawn made (`own`): each linked
 /// worktree of any of `clones` (every clone of the repository the host knows, `clones`) whose
 /// directory name `cache::tree_owner` gives to `agent` (`<name>-check`, `<cache>/<name>-gates`,
 /// `<repo>-check-<name>`, `/tmp/<compact name>-check-<sha>`), that no spawn records as an agent's
-/// tree. Nothing while a respawn under the id is in flight.
-pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &str) -> Vec<PathBuf> {
+/// tree and that is proven the fleet's (`sweep::fleet_made`): the name alone is not. Nothing while a respawn under the id is in flight.
+pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &str) -> Extras {
+    let mut out = Extras::default();
     if crate::cache::name_of(agent).is_none() || crate::cache::respawning(s, agent) {
-        return Vec::new();
+        return out;
     }
     let own = crate::scan::real(own);
     let recorded: std::collections::HashSet<String> = s
@@ -964,7 +976,8 @@ pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &st
         .iter()
         .map(|c| crate::scan::real(&c.to_string_lossy()))
         .collect();
-    let mut out: Vec<PathBuf> = Vec::new();
+    let now = chrono::Utc::now();
+    let mut seen = std::collections::HashSet::new();
     for c in clones {
         let Some(list) = git(c, &["worktree", "list", "--porcelain"]) else {
             continue;
@@ -974,20 +987,23 @@ pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &st
             if r == own || mains.contains(&r) || recorded.contains(&r) {
                 continue;
             }
-            // The marker a spawn left names the agent the tree was made for.
-            if crate::scan::marked_agent(&p).is_some_and(|m| m != agent) {
-                continue;
-            }
             let mine = Path::new(&p)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|d| crate::cache::tree_owner(s, d).as_deref() == Some(agent));
-            if mine
-                && !out
-                    .iter()
-                    .any(|o| crate::scan::real(&o.to_string_lossy()) == r)
+            // Another agent's marked tree is that agent's to name, and a gone one is nothing.
+            if !mine
+                || crate::scan::marked_agent(&p).is_some_and(|m| m != agent)
+                || !Path::new(&r).exists()
+                || !seen.insert(r.clone())
             {
-                out.push(PathBuf::from(p));
+                continue;
+            }
+            if crate::sweep::fleet_made(s, agent, &r, now) {
+                out.take.push(PathBuf::from(p));
+            } else {
+                let why = crate::sweep::unproven_why(Path::new(&r));
+                out.kept.push(format!("{p} ({why})"));
             }
         }
     }
@@ -1044,7 +1060,7 @@ pub async fn sweep(
     } else {
         format!("; not looked at: {}", blind.join(", "))
     };
-    if found.is_empty() {
+    if found.take.is_empty() && found.kept.is_empty() {
         return (ok, format!("none of its trees here{unread}"));
     }
     let patches = PathBuf::new(); // unused: no decision is made here
@@ -1055,7 +1071,8 @@ pub async fn sweep(
         patches: &patches,
         decide_cmd: "",
         cache: &[],
-        extra: &found,
+        extra: &found.take,
+        unproven: &found.kept,
         merged,
         reviewer: false,
         transcripts: &[],
@@ -1063,7 +1080,7 @@ pub async fn sweep(
         agent: Some(agent),
     };
     let mut clean = Clean::default();
-    for x in &found {
+    for x in &found.take {
         match take_extra(&plan, x, None).await {
             Ok((bytes, _)) => {
                 clean.extra_freed += bytes;
@@ -1072,6 +1089,7 @@ pub async fn sweep(
             Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
         }
     }
+    clean.extra_left.extend(found.kept.iter().cloned());
     (ok, format!("{}{unread}", clean.text()))
 }
 
@@ -1465,6 +1483,7 @@ pub async fn finish(
             Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
         }
     }
+    clean.extra_left.extend_from_slice(plan.unproven);
     // A cache dir that is one of the extra trees went (or stayed) with them, never bare.
     for dir in plan
         .cache
@@ -1756,6 +1775,7 @@ pub async fn hold(
         decide_cmd: "agent-fleet retire --worktree <path>",
         cache: &[],
         extra: &[],
+        unproven: &[],
         merged: &none_merged,
         reviewer: false,
         transcripts: &[],
@@ -2333,7 +2353,8 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         patches: &patches,
         decide_cmd: &cmd,
         cache: &cache,
-        extra: &extra,
+        extra: &extra.take,
+        unproven: &extra.kept,
         merged: &merged,
         reviewer: crate::review::made(sp),
         transcripts: &transcripts,
@@ -3297,7 +3318,8 @@ async fn try_path(
         patches: &patches,
         decide_cmd: &cmd,
         cache: &cache,
-        extra: &extra,
+        extra: &extra.take,
+        unproven: &extra.kept,
         merged: &merged,
         reviewer,
         transcripts: &transcripts,
@@ -3654,6 +3676,7 @@ mod tests {
                 decide_cmd: "agent-fleet retire dv-1",
                 cache: &[],
                 extra: &[],
+                unproven: &[],
                 merged: &none_merged,
                 reviewer: false,
                 transcripts: &[],
@@ -5356,6 +5379,9 @@ profile = "p"
         );
         p
     }
+    fn mark(tree: &Path, agent: &str) {
+        crate::sweep::mark(tree.to_str().unwrap(), agent);
+    }
     fn listed(f: &Fx, p: &Path) -> bool {
         git(&f.co, &["worktree", "list", "--porcelain"])
             .unwrap()
@@ -5366,8 +5392,12 @@ profile = "p"
     fn extras_are_the_agents_named_linked_trees_and_not_another_up_agents() {
         let f = fx();
         let mine = ["dv-1-check", "cache/dv-1-gates", "co-check-dv-1"].map(|r| extra_tree(&f, r));
+        // Every tree carries dv-1's marker, so only the name and the records decide here.
+        for t in &mine {
+            mark(t, "agent:h/s/dv-1");
+        }
         for r in ["dv-10-check", "dv-1-x-check", "dv-1-x"] {
-            extra_tree(&f, r);
+            mark(&extra_tree(&f, r), "agent:h/s/dv-1");
         }
         let mut s = crate::state::State::default();
         s.spawned.insert("agent:h/s/dv-1".into());
@@ -5388,7 +5418,7 @@ profile = "p"
                 usage: None,
             },
         );
-        let mut got = extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1");
+        let mut got = extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1").take;
         got.sort();
         let mut want = mine.to_vec();
         want.sort();
@@ -5574,6 +5604,8 @@ profile = "p"
         let f = fx();
         let check = extra_tree(&f, "dv-1-check");
         let other = extra_tree(&f, "x-dv-1");
+        mark(&check, "agent:h/s/dv-1");
+        mark(&other, "agent:h/s/dv-1");
         let mut s = crate::state::State::default();
         s.spawned.insert("agent:h/s/dv-1".into());
         let mut sp: crate::state::Spawn = serde_json::from_value(serde_json::json!({
@@ -5587,7 +5619,7 @@ profile = "p"
         .unwrap();
         s.spawns.insert("a".into(), sp.clone());
         assert_eq!(
-            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1"),
+            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1").take,
             std::slice::from_ref(&check),
             "another agent's recorded tree is never an extra"
         );
@@ -5598,18 +5630,18 @@ profile = "p"
                 check.to_str().unwrap(),
                 "agent:h/s/dv-1"
             )
+            .take
             .is_empty(),
             "the agent's own tree is not an extra of itself"
         );
         // A tree a spawn marker gives to another agent, and one a down agent's longer name
         // (`dv-1-shots`, known only by its compact spawn proof) claims too.
         let marked = extra_tree(&f, "dv-1-marked");
-        let gd = crate::scan::worktree_gitdir(marked.to_str().unwrap()).unwrap();
-        std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/zz-9").unwrap();
-        extra_tree(&f, "dv-1-shots-check");
+        mark(&marked, "agent:h/s/zz-9");
+        mark(&extra_tree(&f, "dv-1-shots-check"), "agent:h/s/dv-1");
         s.spawned.insert("agent:h/s/dv-1-shots".into());
         assert_eq!(
-            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1"),
+            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1").take,
             std::slice::from_ref(&check),
             "another agent's marked tree, or one a down agent's name claims too"
         );
@@ -5617,8 +5649,89 @@ profile = "p"
         sp.set_result_for_test(None);
         s.spawns.insert("b".into(), sp);
         assert!(
-            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1").is_empty(),
+            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1")
+                .take
+                .is_empty(),
             "a respawn in flight reuses them"
+        );
+    }
+
+    /// #1210: a name is no proof. A hand-made `acme-dv-12` with no marker stays, with its
+    /// ignored files; the marked one beside it goes.
+    #[tokio::test]
+    async fn a_name_alone_never_takes_an_extra_tree() {
+        let f = fx();
+        with_origin(&f);
+        std::fs::write(f.co.join(".git/info/exclude"), ".env\n").unwrap();
+        let hand = extra_tree(&f, "acme-dv-12");
+        std::fs::write(hand.join(".env"), "k=v\n").unwrap();
+        std::fs::write(hand.join("wip.txt"), "wip\n").unwrap();
+        let marked = extra_tree(&f, "dv-12-check");
+        mark(&marked, "agent:h/s/dv-12");
+        let s = knows("agent:h/s/dv-12");
+        let clones = std::slice::from_ref(&f.co);
+        assert_eq!(
+            extras(&s, clones, "", "agent:h/s/dv-12").take,
+            std::slice::from_ref(&marked)
+        );
+        let (ok, text) = sweep(&s, clones, "agent:h/s/dv-12", &none_merged).await;
+        assert!(ok, "{text}");
+        assert!(!marked.exists(), "{text}");
+        assert!(hand.join(".env").exists() && hand.join("wip.txt").exists());
+        let named = format!("{} (unproven: unmarked", hand.display());
+        assert!(text.contains(&named), "the kept one is named: {text}");
+        // A retire of the agent's own tree names it too.
+        let found = extras(&s, clones, f.wt(), "agent:h/s/dv-12");
+        let mut plan = no_hook(&f);
+        plan.extra = &found.take;
+        plan.unproven = &found.kept;
+        let (_, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert!(clean.text().contains(&named), "{}", clean.text());
+    }
+
+    /// The unmarked proof covers the agent's whole life, not its current state: a tree made
+    /// while it worked goes though it is idle now; one from before its spawn stays.
+    #[test]
+    fn an_up_agents_unmarked_extra_is_proven_from_its_spawns_landing() {
+        let f = fx();
+        let agent = "agent:h/s/dv-1";
+        let tick = || std::thread::sleep(Duration::from_millis(50));
+        let before = extra_tree(&f, "dv-1-before");
+        tick();
+        let landed = chrono::Utc::now();
+        tick();
+        let during = extra_tree(&f, "dv-1-during");
+        tick();
+        let mut s = knows(agent);
+        let sp: crate::state::Spawn = serde_json::from_value(serde_json::json!({
+            "request": {"name": "dv-1", "agent": agent, "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "t"},
+            "by": "x", "project": "p", "since": landed,
+            "result": {"agent": agent, "ok": true, "worktree": f.wt()}
+        }))
+        .unwrap();
+        s.spawns.insert("a".into(), sp);
+        s.agents.insert(
+            agent.into(),
+            crate::state::Agent {
+                bg_job: false,
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Idle,
+                since: chrono::Utc::now(),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        let got = extras(&s, std::slice::from_ref(&f.co), f.wt(), agent);
+        assert_eq!(got.take, std::slice::from_ref(&during), "{got:?}");
+        assert!(
+            got.kept.len() == 1 && got.kept[0].starts_with(before.to_str().unwrap()),
+            "{got:?}"
         );
     }
 
@@ -7447,6 +7560,9 @@ profile = "p"
         let gone = tree_of(&co2, "tmp/dv1050-check-1a2b3c4d");
         let held = tree_of(&co2, "tmp/dv-1050-held");
         let stranger = tree_of(&co2, "tmp/dv1051-check");
+        for t in [&gone, &held, &stranger] {
+            mark(t, "agent:a/s/dv-1050");
+        }
         let mut sleeper = Command::new("sleep")
             .arg("30")
             .current_dir(&held)
@@ -7508,6 +7624,7 @@ profile = "p"
                 t.file_name().unwrap().to_str().unwrap()
             );
             sh(&t, &["push", "-q", "origin", &b]);
+            mark(&t, "agent:a/s/dv-1050");
             t
         });
         let sub = work.join("s");
