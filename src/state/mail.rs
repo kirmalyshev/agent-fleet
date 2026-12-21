@@ -215,6 +215,24 @@ pub struct TellDigestPlan {
     pub digest: Option<(Vec<String>, MsgSent)>,
 }
 
+/// The part of `MAX_EVENT_BYTES` a tell digest leaves for what is not its lines: the
+/// envelope (id, time, actor) and the digest's other fields.
+const DIGEST_ENVELOPE: usize = 4 * 1024;
+
+/// How many of `lines` (event id and text line, oldest first) one digest event holds, counted
+/// as written: each line JSON-escaped, plus its id in `closes`.
+fn digest_fit(lines: &[(&String, String)]) -> usize {
+    let mut left = crate::event::MAX_EVENT_BYTES - DIGEST_ENVELOPE;
+    lines
+        .iter()
+        .take_while(|(id, line)| {
+            // Two quotes on the line stand in for the id's quotes and comma.
+            let size = serde_json::Value::from(line.as_str()).to_string().len() + id.len() + 3;
+            left.checked_sub(size).map(|rest| left = rest).is_some()
+        })
+        .count()
+}
+
 /// The kind of the tell that tells a sender its tell to a working agent is still unread.
 pub const UNREAD: &str = "UNREAD";
 
@@ -810,15 +828,34 @@ impl State {
             plan.held.clear();
             return plan;
         }
-        let n = batch.len();
-        let mut text = format!("{n} relayed tell{}:", if n == 1 { "" } else { "s" });
-        for (id, m) in &batch {
-            text.push_str(&format!(
-                "\n- {} {} {}: {} (event {})",
-                m.from, m.kind, m.reference, m.text, id
-            ));
+        // The oldest tells that fit one written event; the rest wait for the next digest. A
+        // tell that leaves no room for a second goes direct, so there is always progress.
+        let lines: Vec<(&String, String)> = batch
+            .iter()
+            .map(|(id, m)| {
+                let line = format!(
+                    "\n- {} {} {}: {} (event {})",
+                    m.from, m.kind, m.reference, m.text, id
+                );
+                (*id, line)
+            })
+            .collect();
+        let mut from = 0;
+        let fit = loop {
+            let fit = digest_fit(&lines[from..]);
+            if fit > 1 || from == lines.len() {
+                break fit;
+            }
+            plan.held.remove(lines[from].0);
+            from += 1;
+        };
+        if fit == 0 {
+            return plan;
         }
-        let ids: Vec<String> = batch.iter().map(|(id, _)| (*id).clone()).collect();
+        let taken = &lines[from..from + fit];
+        let mut text = format!("{fit} relayed tells:");
+        taken.iter().for_each(|(_, line)| text.push_str(line));
+        let ids: Vec<String> = taken.iter().map(|(id, _)| (*id).clone()).collect();
         plan.digest = Some((
             ids.clone(),
             MsgSent {
@@ -3684,6 +3721,40 @@ mod tests {
         // The window is up and it is still alone: it rings as itself, never wrapped (#456).
         let plan = s.tell_digest("h", now + chrono::Duration::seconds(111), window);
         assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn a_digest_takes_only_the_oldest_tells_that_fit_one_event() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let add = |s: &mut State, id: &str, age: i64, len: usize| {
+            // Newlines and quotes double when written.
+            let text = "\"\n".repeat(len / 2);
+            let at = now - chrono::Duration::seconds(age);
+            let (id, m) = relay(id, "agent:h/s/worker", "DONE", &text, at);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        };
+        add(&mut s, "a", 500, 40 * 1024);
+        add(&mut s, "b", 400, 12_000);
+        add(&mut s, "c", 300, 12_000);
+        add(&mut s, "d", 200, 12_000);
+        let window = chrono::Duration::seconds(120);
+        let plan = s.tell_digest("h", now, window);
+        // "a" leaves no room beside it: it goes direct, the oldest of the rest digest.
+        assert!(!plan.held.contains("a"), "{:?}", plan.held);
+        assert_eq!(plan.held.len(), 3);
+        let (ids, digest) = plan.digest.unwrap();
+        assert_eq!(ids, ["b", "c"]);
+        assert_eq!(digest.closes, ids);
+        let written = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "session",
+            Known::MsgSent(digest),
+        );
+        parse_strict(&serde_json::to_value(written).unwrap()).unwrap();
     }
 
     /// After a quiet spell a lone tell does not ring at once: the window runs from the later

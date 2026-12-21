@@ -791,6 +791,9 @@ from its own send. The host writes one `msg.sent` to `coordinator` with
 kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:` and one line each, `- <sender>
 <TYPE> <ref>: <text> (event <id>)`, oldest first. A batch that is still one tell when it
 would flush is never wrapped: that tell rings as itself (#456). A digest never nests.
+A digest takes the oldest tells that fit one event of 64 KiB (#1220), counted as written (JSON
+escaping and the `closes` ids, 4 KiB left for the envelope); the rest wait for the next digest.
+A tell that leaves no room for a second in a digest goes direct.
 The digest's `closes` lists every tell it represents; the fold moves those tells to `digested`,
 only the digest is rung, and the coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
 set like a hand-over's, so a retry or second writer is the same event.
