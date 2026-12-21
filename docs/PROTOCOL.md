@@ -82,7 +82,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 
 | Family | Type | `data` | Envelope needs | Written by |
 |---|---|---|---|---|
-| presence | `agent.up` | agent, host, kind?, state, pane? — the agent is born: its event id opens the agent's session; one older than the session the agent is up in, or was last in before its down, changes nothing | | host |
+| presence | `agent.up` | agent, host, kind?, state, pane? — the agent is born: its event id opens the agent's session; one older than the session the agent is up in, or was last in before its down, changes nothing. In another pane or program it is a new life, and with no `agent.down` before it, it ends the old one as a down would: what that life was asked, told and delivered, its last report, first cwd, job sessions and rings go; its tasks stay (#1216) | | host |
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`), session? (the `agent.up` id it belongs to) — one naming another session changes nothing; one naming none is folded (older writers), bg_job? (its own background shell runs; kept on the agent record, restated by every move; `ps` shows `done (bg job)`; the host sets it on a `done` whose screen shows the shell, #853) | | host |
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down, but a scoped token's is refused (#574); one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
@@ -640,7 +640,7 @@ A tell's state, with the only moves the fold makes (any other event leaves it as
 | `sent` | any other `msg.delivered` | `dropped` |
 | `delivered` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`rings` + 1; 1 if rung to another agent) |
 | `delivered` | `msg.delivered` with `attempts` 0 and no `ack`, from the recipient's host of an `FYI` or of a quiet tell that is dead — expired, or tied by its ref to a terminal task (an expired quiet one also from the coordinator's host) | `dropped` |
-| `delivered` | the `agent.down` of the agent rung (not `gone from herdr`), or its `agent.cleared` | `delivered` (`rings` 0: no recipient has had one) |
+| `delivered` | the `agent.down` of the agent rung (not `gone from herdr`), an `agent.up` of a new life of it, or its `agent.cleared` | `delivered` (`rings` 0: no recipient has had one) |
 | `sent`, `delivered` | a `TELL-DIGEST` naming it | `digested` (`digest`) |
 | `sent`, `delivered`, `digested` | the recipient's `msg.read`, of it or of its digest | `read` (`by`, `at`) |
 | `sent`, `delivered`, `digested` | a `DEADLETTER` naming it or its digest | `dead-lettered` (`letter`, `at`) |
@@ -1339,7 +1339,7 @@ pass:
   acted on at once, without the grace, and handed off whatever reset is known, since it holds
   the agent past any reset; without a fallback the lead is told once. The host never answers the picker.
 - Worn out by its context (#457): an `implementer` whose context was compacted automatically 3
-  times this incarnation (`State.compactions`, cleared on its `agent.down`; counted from
+  times this incarnation (`State.compactions`, cleared when its life ends; counted from
   `agent.signal` `compacting`, and for Devin CLI only from `compacted`: its `PreCompact` fires for
   every background attempt, rate-limited retries included, so the reducer ignores Devin's
   `compacting`) goes to a fresh session of its own profile once its turn is over
