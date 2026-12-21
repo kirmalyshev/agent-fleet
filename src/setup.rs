@@ -1329,7 +1329,7 @@ mod tests {
         assert_eq!(model.as_deref(), Some("opus"));
         let f = Path::new("/cfg/coordinator-prompt.md");
         let a = claude_argv(f, Some(("p1", "c")), "GO", model.as_deref(), &[]);
-        assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
+        assert_eq!(a[a.len() - 4..], ["--model", "opus", "--", "GO"]);
         let a = claude_argv(f, None, "GO", None, &[]);
         assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
     }
