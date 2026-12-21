@@ -2176,8 +2176,16 @@ fn flow(app: &App) -> View<'_> {
                     f.lead_min.p50, f.lead_min.p90, f.lead_min.n, f.fix_rounds
                 )
             };
+            let split = [
+                ("released", &f.lead_released_min),
+                ("kept", &f.lead_kept_min),
+            ]
+            .iter()
+            .filter(|(_, d)| d.n > 0)
+            .map(|(n, d)| format!(" · author {n} p50 {}m n={}", d.p50, d.n))
+            .collect::<String>();
             Line::raw(format!(
-                "{p}: READY→merged 7d {lead} · idle seat-hours today {:.1}",
+                "{p}: READY→merged 7d {lead}{split} · idle seat-hours today {:.1}",
                 f.idle_seat_s as f64 / 3600.0
             ))
         })
