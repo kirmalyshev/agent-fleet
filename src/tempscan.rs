@@ -44,25 +44,23 @@ pub enum Owner {
 /// fleet's own per-agent dir (`own`) and Claude's per-uid scratch root excluded: scratchpads
 /// are `doctor`'s `scratchpad` finding (#1180), not repeated here.
 pub fn candidates(roots: &[PathBuf], scratch: &Path, own: Option<&Path>) -> Vec<PathBuf> {
-    let dirs = |d: &Path| -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(d)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.path())
-            .collect();
-        v.sort();
-        v
-    };
-    let mut out: Vec<PathBuf> = Vec::new();
+    // Roots may be symlinks (macOS `/tmp` is `/private/tmp`, and both may be listed): every
+    // path is compared and kept by its real spelling.
+    let real = |p: &Path| PathBuf::from(crate::scan::real(&p.to_string_lossy()));
+    let (scratch, own) = (real(scratch), own.map(real));
+    let mut out: std::collections::BTreeSet<PathBuf> = Default::default();
     for r in roots {
-        out.extend(dirs(r).into_iter().filter(|d| {
-            d != scratch && Some(d.as_path()) != own && !own.is_some_and(|o| o.starts_with(d))
-        }));
+        for e in std::fs::read_dir(r).into_iter().flatten().flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let d = real(&e.path());
+            if d != scratch && !own.as_ref().is_some_and(|o| o.starts_with(&d)) {
+                out.insert(d);
+            }
+        }
     }
-    out.dedup();
-    out
+    out.into_iter().collect()
 }
 
 /// The directories among `cands` over `min` bytes, largest first, each with its owner proof.
@@ -174,8 +172,21 @@ mod tests {
         fill(&tmp.join("wt"), 1);
         fill(&own, 1);
         std::fs::write(tmp.join("file"), "x").unwrap();
+        let want = [PathBuf::from(crate::scan::real(
+            &tmp.join("wt").to_string_lossy(),
+        ))];
         let got = candidates(std::slice::from_ref(&tmp), &scratch, Some(&own));
-        assert_eq!(got, [tmp.join("wt")]);
+        assert_eq!(got, want);
+        // A symlinked spelling of the root (macOS `/tmp`) lists nothing twice and still
+        // excludes the scratch root and the fleet's own dir.
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&tmp, &link).unwrap();
+        let got = candidates(
+            &[tmp.clone(), link.clone()],
+            &link.join("claude-1"),
+            Some(&link.join("own")),
+        );
+        assert_eq!(got, want);
     }
 
     #[test]
