@@ -348,6 +348,8 @@ pub enum Known {
     SweepRequested(SweepRequested),
     #[serde(rename = "sweep.result")]
     SweepResult(SweepResult),
+    #[serde(rename = "sweep.kept")]
+    SweepKept(SweepKept),
     #[serde(rename = "rotate.nudged")]
     RotateNudged(RotateNudged),
     #[serde(rename = "rotate.started")]
@@ -1946,6 +1948,25 @@ pub struct SweepResult {
     pub report: String,
 }
 
+/// One item a host's disk sweep kept instead of removing: a clone or a tree, with why. One
+/// event per kept item, so "what did the sweep keep, and was it only regenerable data" is a
+/// query on the log. Only the host it names writes it; nothing writes it yet (readers first).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SweepKept {
+    pub host: String,
+    /// The kept clone or tree.
+    pub path: String,
+    /// A short code for why it was kept (`agent_up`, `down_too_short`, `cache_timeout`, ...).
+    pub reason: String,
+    /// Its size in bytes, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Of `bytes`, what is ignored or regenerable (build output, caches), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regenerable: Option<u64>,
+}
+
 /// One host's answer to the `update.requested` named by `re`.
 ///
 /// Written as `{host, outcome}` since every hub and host reads it; a legacy
@@ -2152,6 +2173,7 @@ impl Known {
             Self::UpdateResult(_) => "update.result",
             Self::SweepRequested(_) => "sweep.requested",
             Self::SweepResult(_) => "sweep.result",
+            Self::SweepKept(_) => "sweep.kept",
             Self::RotateNudged(_) => "rotate.nudged",
             Self::RotateStarted(_) => "rotate.started",
             Self::RotateFailed(_) => "rotate.failed",
@@ -2198,7 +2220,8 @@ impl Known {
             | Self::MergeResult(_)
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_)
-            | Self::SweepResult(_) => &[Host],
+            | Self::SweepResult(_)
+            | Self::SweepKept(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
             Self::Handoff(_)
             | Self::MsgRead(_)

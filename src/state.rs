@@ -29,6 +29,7 @@ pub(crate) mod pr;
 mod proofs;
 mod retire;
 mod spawns;
+mod sweeps;
 mod tasks;
 pub(crate) use asks::*;
 pub(crate) use episodes::*;
@@ -176,6 +177,9 @@ pub struct State {
     /// Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.
     #[serde(default)]
     pub disk_sweeps: BTreeMap<String, DiskSweep>,
+    /// The newest items disk sweeps kept (`sweep.kept`), oldest first, capped at `SWEEP_KEPT_CAP`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sweep_kept: Vec<sweeps::KeptItem>,
     /// Agent programs outside herdr on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
@@ -2357,6 +2361,7 @@ impl State {
                     },
                 );
             }
+            Known::SweepKept(_) => self.fold_sweeps(e, k),
             Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
                 self.fold_proofs(e, k)
             }
@@ -7057,6 +7062,7 @@ mod tests {
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
             include_str!("state/spawns.rs"),
+            include_str!("state/sweeps.rs"),
             include_str!("state/tasks.rs"),
         ];
         assert_eq!(
