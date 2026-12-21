@@ -220,7 +220,7 @@ mod tests {
             7,
             crate::scan::Proc {
                 name: "node".into(),
-                cwd: Some(format!("{}/sub", big.display())),
+                cwd: Some(format!("{}/sub", crate::scan::real(&big.to_string_lossy()))),
                 ..Default::default()
             },
         );
