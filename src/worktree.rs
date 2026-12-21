@@ -52,13 +52,22 @@ pub fn stale(
     }
 }
 
-/// The fleet state a removal is judged on, with `Fleet::snapshot`'s note. An unreadable one is an
-/// error, never an empty fleet: only proof that there was never a fleet reads as no agents.
-pub(crate) async fn ownership(fleet: &impl Fleet) -> Result<(State, Option<String>)> {
-    match fleet.snapshot().await {
-        Err(_) if fleet.never_had_fleet() => Ok((State::default(), None)),
-        read => read,
-    }
+/// What a removal is judged on: this fleet's state, and the other instances' on this machine.
+pub(crate) struct Ownership {
+    pub state: State,
+    /// Each other instance that has a fleet, by name; an `Err` could not be read.
+    others: Result<Vec<(String, Result<State>)>>,
+}
+
+/// Reads it, with `Fleet::snapshot`'s note. An unreadable state of this fleet is an error, never
+/// an empty fleet: only proof that there was never a fleet reads as no agents.
+pub(crate) async fn ownership(fleet: &impl Fleet) -> Result<(Ownership, Option<String>)> {
+    let (state, note) = match fleet.snapshot().await {
+        Err(_) if fleet.never_had_fleet() => (State::default(), None),
+        read => read?,
+    };
+    let others = fleet.other_states().await;
+    Ok((Ownership { state, others }, note))
 }
 
 /// Whether none of `dirs` holds any file a hub, a host or a join leaves. A stat error is no proof.
@@ -153,6 +162,43 @@ fn blocked(
     } else {
         None
     }
+}
+
+/// Past `SPAWN_KEPT`, how much older a marker must be before the state's silence about its agent
+/// means anything.
+const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
+
+/// Why the marker of `agent`, which this fleet's state does not know, still keeps the tree at
+/// `path`; `None` once the agent is proven gone: the marker is older than the state remembers a
+/// spawn, and no instance on this machine knows the agent (an up agent is never forgotten).
+fn marker_holds(own: &Ownership, path: &str, agent: &str) -> Option<String> {
+    let name = crate::host::short(agent);
+    let written = crate::scan::worktree_gitdir(path)
+        .and_then(|d| std::fs::metadata(d.join(crate::scan::SPAWN_MARK)).ok())
+        .and_then(|m| m.modified().ok());
+    let age = written.map(|t| chrono::Utc::now() - chrono::DateTime::<chrono::Utc>::from(t));
+    if age.is_none_or(|age| age <= crate::state::SPAWN_KEPT + MARK_MARGIN) {
+        return Some(format!(
+            "marked for {name}, which the fleet state does not know, too recently to be gone"
+        ));
+    }
+    let others = match &own.others {
+        Ok(others) => others,
+        Err(e) => {
+            return Some(format!(
+                "marked for {name}, and the other instances cannot be listed: {e:#}"
+            ));
+        }
+    };
+    others.iter().find_map(|(instance, state)| match state {
+        Ok(s) if knows(s, agent) => Some(format!(
+            "marked for {name}, an agent of instance {instance}"
+        )),
+        Ok(_) => None,
+        Err(e) => Some(format!(
+            "marked for {name}, and instance {instance} cannot be read: {e:#}"
+        )),
+    })
 }
 
 const UNPROVEN: &str = "its owner is not proven dead";
@@ -321,12 +367,12 @@ struct Judged {
 }
 
 /// Reads the marker and the status of the tree at `path`; `list` is `git worktree list
-/// --porcelain` of its repository. `s`: `None` when the fleet state could not be read.
+/// --porcelain` of its repository. `own`: `None` when the fleet state could not be read.
 fn judge(
     repo: &Path,
     list: &str,
     path: &str,
-    s: Option<&State>,
+    own: Option<&Ownership>,
     host: &str,
     here: &Path,
     procs: Option<&Procs>,
@@ -346,21 +392,24 @@ fn judge(
     // An unreadable status (a timeout too) is not a clean tree (#902).
     let status = git(Path::new(path), &["status", "--porcelain"]);
     let dirty = status.as_deref().map_or(0, |o| o.lines().count());
-    let (tree, unknown) = match s {
+    let (tree, unknown) = match own {
         None => (crate::tree::Tree::Foreign, Some("agents unknown".into())),
-        Some(s) => {
+        Some(own) => {
+            let s = &own.state;
             let agents = crate::doctor::workers(s)
                 .remove(&worktree_key(host, path))
                 .unwrap_or_default();
-            let marked = crate::scan::marked_agent(path);
+            let mut marked = crate::scan::marked_agent(path);
+            let mut unknown = None;
+            if let Some(a) = marked.as_deref().filter(|a| !knows(s, a)) {
+                unknown = marker_holds(own, path, a);
+                // Proven gone: the marker names nobody any more.
+                if unknown.is_none() {
+                    marked = None;
+                }
+            }
             let tree = tree_at(s, host, path, &agents, chrono::Utc::now(), &|_| {
                 marked.clone()
-            });
-            let unknown = marked.filter(|a| !knows(s, a)).map(|a| {
-                format!(
-                    "marked for {}, which the fleet state does not know",
-                    crate::host::short(&a)
-                )
             });
             (tree, unknown)
         }
@@ -387,26 +436,27 @@ fn judge(
     }
 }
 
-/// Whether the state remembers `agent`: up, gone down, or spawned.
+/// Whether the state remembers `agent`: up, gone down, spawned, or renamed to one of those.
 fn knows(s: &State, agent: &str) -> bool {
     s.agents.contains_key(agent)
         || s.agents.away_since(agent).is_some()
+        || s.renamed.contains_key(agent)
         || crate::spawn::find_spawn_entry(s, agent).is_some()
 }
 
 /// Whether the worktree at `path` of the checkout `repo` may be removed, read now: the leftovers
-/// to stop first, or why it stays. `s` is from `ownership`, read just before; `here` is the
+/// to stop first, or why it stays. `own` is from `ownership`, read just before; `here` is the
 /// caller's directory. It says nothing about whether the branch is finished.
 pub(crate) fn removable(
     repo: &Path,
     path: &str,
-    s: &State,
+    own: &Ownership,
     host: &str,
     here: &Path,
 ) -> Result<Vec<crate::scan::Leftover>, String> {
     let list = git(repo, &["worktree", "list", "--porcelain"]).ok_or("worktrees unreadable")?;
     let procs = crate::scan::table();
-    let j = judge(repo, &list, path, Some(s), host, here, procs.as_ref());
+    let j = judge(repo, &list, path, Some(own), host, here, procs.as_ref());
     j.block.map_or(Ok(j.stops), Err)
 }
 
@@ -418,10 +468,10 @@ async fn recheck(
     (branch, tip): (Option<&str>, &str),
     here: &Path,
 ) -> Result<(State, Vec<crate::scan::Leftover>), String> {
-    let (s, _) = ownership(fleet)
+    let (own, _) = ownership(fleet)
         .await
         .map_err(|e| format!("fleet state unreadable: {e:#}"))?;
-    let stops = removable(repo, path, &s, &fleet.host(), here)?;
+    let stops = removable(repo, path, &own, &fleet.host(), here)?;
     let list = git(repo, &["worktree", "list", "--porcelain"]).ok_or("worktrees unreadable")?;
     let same = crate::scan::parse_worktrees(&list)
         .iter()
@@ -429,7 +479,7 @@ async fn recheck(
     if !same {
         return Err("it moved since it was checked".into());
     }
-    Ok((s, stops))
+    Ok((own.state, stops))
 }
 
 /// The worktree that has `branch` out: on its HEAD, or in a rebase or a bisect.
@@ -552,7 +602,7 @@ struct Scan {
 fn scan(
     slug: &str,
     dir: &Path,
-    s: Option<&State>,
+    own: Option<&Ownership>,
     host: &str,
     here: &Path,
     procs: Option<&Procs>,
@@ -584,7 +634,7 @@ fn scan(
             dirty,
             block,
             stops,
-        } = judge(dir, &list, &path, s, host, here, procs);
+        } = judge(dir, &list, &path, own, host, here, procs);
         let reason = branch.as_deref().and_then(|b| why(b, &tip));
         let verdict = verdict(reason, block, stops);
         let pr = branch
@@ -642,7 +692,7 @@ fn scan(
 pub async fn run(
     fleet: &impl Fleet,
     repos: &[(String, PathBuf)],
-    s: Option<&State>,
+    own: Option<&Ownership>,
     clean: bool,
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
@@ -668,7 +718,7 @@ pub async fn run(
     };
     for (slug, dir) in repos {
         out += &format!("{slug} {}\n", dir.display());
-        let sc = match scan(slug, dir, s, &host, &here, procs.as_ref(), &groups) {
+        let sc = match scan(slug, dir, own, &host, &here, procs.as_ref(), &groups) {
             Ok(sc) => sc,
             Err(e) => {
                 out += &format!("  skipped: {e:#}\n");
@@ -1422,6 +1472,13 @@ mod tests {
 
     struct Stub(std::sync::Mutex<Option<State>>, bool);
 
+    fn alone(state: State) -> Ownership {
+        Ownership {
+            state,
+            others: Ok(vec![]),
+        }
+    }
+
     impl Fleet for Stub {
         async fn snapshot(&self) -> Result<(State, Option<String>)> {
             let s = self.0.lock().unwrap().clone();
@@ -1478,7 +1535,15 @@ mod tests {
     async fn an_unreadable_state_is_no_empty_fleet_unless_there_never_was_one() {
         let down = |never| Stub(std::sync::Mutex::new(None), never);
         assert!(ownership(&down(false)).await.is_err());
-        assert!(ownership(&down(true)).await.unwrap().0.agents.is_empty());
+        assert!(
+            ownership(&down(true))
+                .await
+                .unwrap()
+                .0
+                .state
+                .agents
+                .is_empty()
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let dirs = [dir.path().to_path_buf()];
@@ -1498,21 +1563,55 @@ mod tests {
     }
 
     #[test]
-    fn a_marker_of_an_agent_the_state_does_not_know_keeps_the_tree() {
+    fn a_marker_keeps_the_tree_until_its_agent_is_proven_gone() {
         let (_dir, repo, tree, _) = checkout();
-        let s = State::default();
-        let mark = |_: &str| Some("agent:h/s/gone".to_string());
+        let gone = "agent:h/s/gone";
+        let judged = |own: &Ownership| removable(&repo, &tree, own, "h", &repo);
+        assert_eq!(judged(&alone(State::default())), Ok(vec![]), "unmarked");
+        let mark = crate::scan::worktree_gitdir(&tree)
+            .unwrap()
+            .join(crate::scan::SPAWN_MARK);
+        std::fs::write(&mark, gone).unwrap();
         assert!(matches!(
-            tree_at(&s, "h", &tree, &[], Utc::now(), &mark),
+            tree_at(&State::default(), "h", &tree, &[], Utc::now(), &|_| Some(
+                gone.into()
+            )),
             crate::tree::Tree::Foreign
         ));
-        assert_eq!(removable(&repo, &tree, &s, "h", &repo), Ok(vec![]));
-        let gitdir = crate::scan::worktree_gitdir(&tree).unwrap();
-        std::fs::write(gitdir.join(crate::scan::SPAWN_MARK), "agent:h/s/gone").unwrap();
+        // Young: a booting agent, or one the state has not heard of yet.
         assert_eq!(
-            removable(&repo, &tree, &s, "h", &repo).unwrap_err(),
-            "marked for gone, which the fleet state does not know"
+            judged(&alone(State::default())).unwrap_err(),
+            "marked for gone, which the fleet state does not know, too recently to be gone"
         );
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(26 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&mark)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(judged(&alone(State::default())), Ok(vec![]), "forgotten");
+        // Another instance on this machine knows it, or may.
+        let other = |state: Result<State>| Ownership {
+            state: State::default(),
+            others: Ok(vec![("two".into(), state)]),
+        };
+        let mut up = state_with("/w/x", "/w/x");
+        let agent = up.agents.get("agent:h/s/c-1").unwrap().clone();
+        up.agents.insert(gone.into(), agent);
+        assert_eq!(
+            judged(&other(Ok(up))).unwrap_err(),
+            "marked for gone, an agent of instance two"
+        );
+        assert_eq!(judged(&other(Ok(State::default()))), Ok(vec![]));
+        assert_eq!(
+            judged(&other(Err(anyhow::anyhow!("401")))).unwrap_err(),
+            "marked for gone, and instance two cannot be read: 401"
+        );
+        // Renamed: up under another id, so the old one is no proof.
+        let mut renamed = State::default();
+        renamed.renamed.insert(gone.into(), "agent:h/s/new".into());
+        assert!(judged(&alone(renamed)).is_err());
     }
 
     #[tokio::test]

@@ -3281,7 +3281,10 @@ fleet state cannot be read (no hub and no replica, or a hub that answers an erro
 and `ls` says that agents are unknown. It reads as "no agents" only on a machine that never had a
 fleet: no `--hub`, `--token-file` or `--as` (or their variables), and no token, hub file, hub
 database, replica or spool in any instance's data dir. A worktree whose spawn marker names an agent
-the state does not know is kept; the state forgets a gone agent and its spawn after about a day.
+the state does not know is kept until that agent is proven gone, since the state forgets a gone
+agent and its spawn after about a day: the marker is over 25 h old, and no instance on this machine
+knows the agent, up, down, spawned or renamed (each read as `snapshot` reads it, from its replica
+when its hub is unreachable). An instance that cannot be read keeps the tree, and is named.
 Ownership, processes and the branch tip are read again right before each removal, and a branch is
 deleted only at the tip that was checked (`git update-ref -d`), never while a worktree has it out. `ls` shows each worktree's `dev` slot (`docs/DEV.md`), its
 ports and running services; `clean` runs a worktree's `dev down --release` (its

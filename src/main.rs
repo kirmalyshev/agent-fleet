@@ -432,11 +432,11 @@ async fn main() -> Result<()> {
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
         Cmd::Dev { cmd } => {
             let read = match worktree::ownership(&ctx).await {
-                Ok((s, note)) => {
+                Ok((own, note)) => {
                     if let Some(note) = note {
                         eprintln!("agent-fleet: {note}");
                     }
-                    Some(s)
+                    Some(own)
                 }
                 Err(e) if matches!(cmd, dev::Cmd::Clean { .. }) => bail!(
                     "cannot read the fleet state, nothing cleaned \
@@ -447,7 +447,7 @@ async fn main() -> Result<()> {
                     None
                 }
             };
-            let s = read.clone().unwrap_or_default();
+            let s = read.as_ref().map(|o| o.state.clone()).unwrap_or_default();
             let registered = match spawn::machine_dir(&ctx.cli.instance) {
                 Some(d) => setup::registered(&d)?,
                 None => Default::default(),

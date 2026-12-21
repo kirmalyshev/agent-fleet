@@ -43,6 +43,10 @@ pub trait Fleet {
     fn instance(&self) -> &str;
     fn hub(&self) -> String;
     fn host(&self) -> String;
+    /// The state of each other instance on this machine that has a fleet, by name.
+    async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
+        Ok(Vec::new())
+    }
     /// Positive proof this machine never had a fleet, so an unreadable state hides no agent.
     fn never_had_fleet(&self) -> bool {
         false
