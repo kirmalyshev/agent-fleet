@@ -460,6 +460,8 @@ struct SweepDone {
     /// The asks it answers and their answer: the report and the free space per filesystem.
     asked: Vec<String>,
     answer: String,
+    /// What the due sweep kept (`(path, bytes, why)`): one `sweep.kept` event each (#619).
+    kept: Vec<(String, u64, String)>,
 }
 
 /// What a repo-clean task found, applied by the next scan.
@@ -527,6 +529,23 @@ impl Host {
         if let Some(res) = sw.job.take_finished().await {
             match res {
                 Ok(mut done) => {
+                    // One event per kept item, as measured by the sweep: no new walk. A lost
+                    // one is not resent; the report in sweep-last.json still names it.
+                    for (path, bytes, why) in std::mem::take(&mut done.kept)
+                        .into_iter()
+                        .take(crate::sweep::KEPT_EVENTS_MAX)
+                    {
+                        let body = Known::SweepKept(crate::event::SweepKept {
+                            host: self.cfg.host.clone(),
+                            reason: crate::sweep::kept_code(&path, &why),
+                            path,
+                            bytes: Some(bytes),
+                            regenerable: None,
+                        });
+                        if !self.publish(self.presence(body)).await {
+                            eprintln!("agent-fleet host: sweep.kept: not published");
+                        }
+                    }
                     for id in std::mem::take(&mut done.asked) {
                         let body = Known::SweepResult(crate::event::SweepResult {
                             host: self.cfg.host.clone(),
@@ -1121,6 +1140,7 @@ impl Host {
                 }
             }
             done.report = Some(full.text(why));
+            done.kept = full.kept.clone();
             let sent = crate::sweep::send_selected(&rep, why, &run_told, |kind, text| {
                 let host = self;
                 async move {
@@ -1632,6 +1652,48 @@ mod tests {
             .await;
         assert!(!sw.job.running() && !sw.clean_job.running());
         assert!(!dir.path().join("sweep-last.json").exists(), "no claim");
+    }
+
+    /// #619: each item the due sweep kept is one `sweep.kept` event, with the sweep's own
+    /// bytes and a reason code, and no more than the cap.
+    #[tokio::test]
+    async fn a_finished_sweep_publishes_one_kept_event_per_kept_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        std::fs::write(
+            dir.path().join("sweep-last.json"),
+            json!({ "daily": Utc::now().timestamp() }).to_string(),
+        )
+        .unwrap();
+        let mut sw = Sweeps::load(dir.path());
+        sw.job.start(async {
+            SweepDone {
+                kept: vec![
+                    ("/t/a".into(), 7, "in use by pid 42".into()),
+                    ("/t/b".into(), 9, "agent:h/s/a is up in it".into()),
+                ],
+                ..SweepDone::default()
+            }
+        });
+        for _ in 0..6000 {
+            if sw.job.finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let state = crate::state::State::default();
+        host.sweep_once(&mut sw, &BTreeMap::new(), &[], &BTreeMap::new(), &state)
+            .await;
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let kept: Vec<&str> = spool.lines().filter(|l| l.contains("sweep.kept")).collect();
+        assert_eq!(kept.len(), 2, "{spool}");
+        assert!(kept[0].contains("\"path\":\"/t/a\"") && kept[0].contains("\"bytes\":7"));
+        assert!(
+            kept[0].contains("\"reason\":\"in_use_by_pid\""),
+            "{}",
+            kept[0]
+        );
+        assert!(!kept[0].contains("regenerable"));
     }
 
     #[tokio::test]

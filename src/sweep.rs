@@ -700,6 +700,30 @@ fn stable_reason(path: &str, why: &str) -> String {
     core.into()
 }
 
+/// The most `sweep.kept` events one sweep writes: a flood of kept items is one report's worth.
+pub const KEPT_EVENTS_MAX: usize = 200;
+
+/// A short stable code for why a path was kept (the `sweep.kept` reason): the stable reason
+/// of the dedupe key, lower-cased to `[a-z0-9_]`, at most 48 characters.
+pub fn kept_code(path: &str, why: &str) -> String {
+    let code: String = stable_reason(path, why)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let code = code
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    code.chars().take(48).collect()
+}
+
 fn kept_key(path: &str, why: &str) -> String {
     let reason = unreadable_detail(why).map_or_else(|| stable_reason(path, why), str::to_string);
     format!("kept {path} {reason}")
@@ -2679,6 +2703,16 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, String)]) -> Option<St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_kept_code_is_the_stable_reason_as_a_short_slug() {
+        assert_eq!(kept_code("/t/a", "in use by pid 42"), "in_use_by_pid");
+        assert_eq!(
+            kept_code("/t/a", "pid 7 sh in it is no idle shell"),
+            "pid_pid_sh_in_it_is_no_idle_shell"
+        );
+        assert!(kept_code("/t", &"x ".repeat(100)).len() <= 48);
+    }
+
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
