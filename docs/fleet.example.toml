@@ -90,6 +90,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # where `doctor` calls an agent or a stray process group `heavy`
 # heavy_rss_gb = 4               # resident memory of the agent's whole process tree
 # heavy_cpu_pct = 200            # CPU, 100 = one core
+# swap_used_gb = 2               # report a host with more swap in use, naming the top 3 holders; off when absent
 
 # [coordinator_tick]             # the scheduler-run probe that wakes the coordinator only on change
 # prs = true                     # include open PR state for every connected repository

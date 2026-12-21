@@ -492,6 +492,9 @@ pub struct DoctorConfig {
     pub heavy_rss_gb: Option<f64>,
     #[serde(default)]
     pub heavy_cpu_pct: Option<u32>,
+    /// Swap in use, in GB, past which `doctor` reports the host (`swap`). Off when absent.
+    #[serde(default)]
+    pub swap_used_gb: Option<f64>,
 }
 
 impl DoctorConfig {
@@ -500,6 +503,11 @@ impl DoctorConfig {
             && !(g.is_finite() && g > 0.0)
         {
             bail!("doctor.heavy_rss_gb must be positive");
+        }
+        if let Some(g) = self.swap_used_gb
+            && !(g.is_finite() && g >= 0.0)
+        {
+            bail!("doctor.swap_used_gb cannot be negative");
         }
         if self.heavy_cpu_pct == Some(0) {
             bail!("doctor.heavy_cpu_pct must be positive");
@@ -673,6 +681,7 @@ pub fn heavy_limits(dir: &Path) -> Result<crate::doctor::HeavyLimits> {
             .heavy_rss_gb
             .map_or(d.rss_kb, |g| (g * 1024.0 * 1024.0) as u64),
         cpu_pct: m.doctor.heavy_cpu_pct.unwrap_or(d.cpu_pct),
+        swap_used: m.doctor.swap_used_gb.map(crate::spawn::disk_floor_bytes),
     })
 }
 
@@ -1298,6 +1307,14 @@ mod tests {
         assert_eq!((l.rss_kb, l.cpu_pct), (2 * 1024 * 1024, d.cpu_pct));
         w("[doctor]\nheavy_cpu_pct = 300\n");
         assert_eq!(heavy_limits(dir.path()).unwrap().cpu_pct, 300);
+        assert_eq!(heavy_limits(dir.path()).unwrap().swap_used, None);
+        w("[doctor]\nswap_used_gb = 2\n");
+        assert_eq!(
+            heavy_limits(dir.path()).unwrap().swap_used,
+            Some(2_000_000_000)
+        );
+        w("[doctor]\nswap_used_gb = -1\n");
+        assert!(heavy_limits(dir.path()).is_err());
         for bad in ["heavy_rss_gb = 0", "heavy_rss_gb = -1", "heavy_cpu_pct = 0"] {
             w(&format!("[doctor]\n{bad}\n"));
             assert!(heavy_limits(dir.path()).is_err(), "{bad}");

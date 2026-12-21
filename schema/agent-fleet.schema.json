@@ -443,7 +443,7 @@
               ]
             },
             "rss_kb": {
-              "description": "Memory, CPU and process count are measured on Linux only; elsewhere just `cwd` is sent.",
+              "description": "Memory, CPU and process count, from `/proc` on Linux and one `ps` call on macOS; absent\nwhen the pane has no process tree, and then just `cwd` is sent.",
               "format": "uint64",
               "minimum": 0,
               "type": [
