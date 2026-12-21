@@ -495,6 +495,23 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with_all = ["worktree", "decide", "replace_lead"])]
         pane_only: bool,
     },
+    /// Restart an agent's program (to apply an update) and resume the same session in the same
+    /// pane, with the arguments it ran with; the pane's shell keeps its environment. The
+    /// agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never
+    /// interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known
+    /// session, a running background shell or a program other than claude and codex, on herdr
+    /// only. An agent that does not come back: its lead gets the command that recovers it.
+    /// The agent itself, its lead chain, the root coordinator or a person at a shell may.
+    /// Restarting yourself returns at once and happens when your turn ends.
+    Restart {
+        /// The agent: a name or full id.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        agent: Option<String>,
+        /// This host's agents, one at a time, without the caller: a refused one is skipped and
+        /// listed at the end; the first that does not come back stops the run.
+        #[arg(long)]
+        all: bool,
+    },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
     /// agent holds and a name already up in another pane.

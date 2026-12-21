@@ -33,6 +33,7 @@ mod queued;
 mod quota;
 mod recommend;
 mod replay;
+mod restart;
 mod retire;
 mod retire_state;
 mod review;
@@ -1195,6 +1196,7 @@ async fn main() -> Result<()> {
         Cmd::Unqueue { .. } => return cli::spawns::unqueue(&ctx).await,
         Cmd::Handoff { .. } => return cli::spawns::handoff(&ctx).await,
         Cmd::Retire { .. } => return cli::teardown::retire(&ctx).await,
+        Cmd::Restart { .. } => return cli::teardown::restart(&ctx).await,
         Cmd::Verdict { .. } => return cli::merges::verdict(&ctx).await,
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,

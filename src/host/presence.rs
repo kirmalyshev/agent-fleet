@@ -496,7 +496,7 @@ impl Host {
     /// Who hears that `agent` is at its shell: every up domain lead for the root coordinator,
     /// else its lead (its role's, else its spawn's, else the coordinator). None without a view:
     /// the coordinator may be the very agent at its shell.
-    fn at_shell_leads(&self, agent: &str) -> Vec<String> {
+    pub(super) fn at_shell_leads(&self, agent: &str) -> Vec<String> {
         let v = match self.view() {
             Ok(v) => v,
             Err(e) => {
@@ -718,6 +718,10 @@ impl Host {
         }
         let ran = write.running(pane);
         let left = reason == "agent left the pane";
+        // A restart emptied it and fills it again.
+        if left && self.restart_holds(pane) {
+            return;
+        }
         let moved = if left {
             let generation = epoch.or(ran.as_ref().map(|l| l.epoch));
             generation.is_some_and(|epoch| {
@@ -848,6 +852,7 @@ impl Host {
             .iter()
             .filter(|a| a["agent"].is_null())
             .filter_map(|a| a["pane_id"].as_str())
+            .filter(|p| !self.restart_holds(p))
             .collect();
 
         // The whole reconciliation is one ordered report: absence, detections, downs and shell
@@ -855,7 +860,7 @@ impl Host {
         let mut write = self.panes.write().await;
         let mut gone: Vec<(String, Local)> = Vec::new();
         for pane in write.ids() {
-            if running.contains(pane.as_str()) {
+            if running.contains(pane.as_str()) || self.restart_holds(&pane) {
                 continue;
             }
             let ran = write.running(&pane);
@@ -919,7 +924,8 @@ impl Host {
                 .as_deref()
                 .and_then(|p| write.running(p))
                 .is_some_and(|l| !a.session.is_empty() && l.session == a.session && l.agent != *id);
-            if id.starts_with(&prefix) && !live.contains(id) && !renamed {
+            let held = a.pane.as_deref().is_some_and(|p| self.restart_holds(p));
+            if id.starts_with(&prefix) && !live.contains(id) && !renamed && !held {
                 down.entry(id.clone())
                     .or_insert_with(|| (!a.session.is_empty()).then(|| a.session.clone()));
             }
@@ -942,6 +948,9 @@ impl Host {
         let was_up: HashSet<String> = known.agents.keys().cloned().collect();
         for a in entries.iter().filter(|a| a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default();
+            if self.restart_holds(pane) {
+                continue;
+            }
             self.at_shell_ordered(pane, a, &was_up, report, &mut write)
                 .await;
         }
@@ -975,7 +984,7 @@ impl Host {
         let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
         let info = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await?;
-        if running_agent(&info).is_none() {
+        if running_agent(&info).is_none() && !self.restart_holds(pane) {
             self.agent_down_of(pane, Some(epoch), "agent left the pane")
                 .await;
             return Ok(());
@@ -994,6 +1003,9 @@ impl Host {
                 continue;
             }
             if ev["data"]["agent"].is_null() {
+                if self.restart_holds(pane) {
+                    continue;
+                }
                 self.agent_down_of(pane, Some(epoch), "agent left the pane")
                     .await;
                 return Ok(());

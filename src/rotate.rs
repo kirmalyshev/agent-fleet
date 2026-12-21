@@ -1391,7 +1391,7 @@ async fn swap(
 /// Wait up to `wait` for `pane`'s shell to be its foreground process group, as herdr requires
 /// of a pane it starts an agent in. Past the wait, or when herdr cannot say, the start is tried
 /// anyway and reports what herdr answers.
-async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
+pub(crate) async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         match herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await {
@@ -1471,7 +1471,7 @@ pub(crate) fn sh_quote(a: &str) -> String {
 /// while a scheduled task or a background job lives. Its own lines, not the words in prose, and
 /// at the bottom of the screen: a copy quoted above the prompt (a tell, this issue) is not it.
 /// The footer's case changes between claude versions.
-fn exit_dialog(screen: &str) -> bool {
+pub(crate) fn exit_dialog(screen: &str) -> bool {
     let bottom = screen
         .lines()
         .rev()

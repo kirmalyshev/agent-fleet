@@ -850,7 +850,7 @@ pub(crate) async fn nudge(
         {
             continue;
         }
-        let Some(pane) = host.pane_of(id) else {
+        let Some(pane) = host.pane_of(id).filter(|p| !host.restart_holds(p)) else {
             continue;
         };
         let Some(screen) = crate::stuck::screen_of(host, &pane).await else {

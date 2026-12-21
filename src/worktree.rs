@@ -460,8 +460,9 @@ pub(crate) fn removable(
     j.block.map_or(Ok(j.stops), Err)
 }
 
-/// `removable` on a state read now, for a tree checked earlier with `branch` at `tip`.
-async fn recheck(
+/// `removable` on a state read now, for a tree checked earlier with `branch` at `tip`. Its git
+/// and process reads run on a blocking thread: the TUI polls this between keys.
+pub(crate) async fn recheck(
     fleet: &impl Fleet,
     repo: &Path,
     path: &str,
@@ -471,15 +472,28 @@ async fn recheck(
     let (own, _) = ownership(fleet)
         .await
         .map_err(|e| format!("fleet state unreadable: {e:#}"))?;
-    let stops = removable(repo, path, &own, &fleet.host(), here)?;
+    let (repo, path, here) = (repo.to_owned(), path.to_owned(), here.to_owned());
+    let (host, tip) = (fleet.host(), tip.to_owned());
+    let branch = branch.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let stops = removable(&repo, &path, &own, &host, &here)?;
+        if head(&repo, &path)? != (branch, tip) {
+            return Err("it moved since it was checked".into());
+        }
+        Ok((own.state, stops))
+    })
+    .await
+    .map_err(|e| format!("the check failed: {e}"))?
+}
+
+/// The branch and tip of the worktree at `path`, as `repo` lists it now.
+pub(crate) fn head(repo: &Path, path: &str) -> Result<(Option<String>, String), String> {
     let list = git(repo, &["worktree", "list", "--porcelain"]).ok_or("worktrees unreadable")?;
-    let same = crate::scan::parse_worktrees(&list)
-        .iter()
-        .any(|(p, t, b)| p == path && t == tip && b.as_deref() == branch);
-    if !same {
-        return Err("it moved since it was checked".into());
-    }
-    Ok((own.state, stops))
+    crate::scan::parse_worktrees(&list)
+        .into_iter()
+        .find(|(p, ..)| p == path)
+        .map(|(_, tip, branch)| (branch, tip))
+        .ok_or_else(|| "not a listed worktree".into())
 }
 
 /// The worktree that has `branch` out: on its HEAD, or in a rebase or a bisect.
