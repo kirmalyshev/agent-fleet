@@ -56,3 +56,9 @@ The attempt is the sha. A READY at a new sha starts the next attempt from any st
 a spawn result, a post or a verdict names its sha (or spawn id), and the table compares it with
 the state's. The reducer only counts; asks and tells that follow from the count or the state
 (the ask after round 3, the host's CHANGES tell) are written by the host after the fold.
+
+The kept verdict (`VerdictState`, table `verdict_replaces`) has one more move. A CHANGES at a sha
+falls to a READY at the same sha from its own writer, or from the root or a reviewer made for
+that PR (`State::lifts_veto` decides, the table only reads it). It is for a fix outside the
+code, such as the PR body, where the head never moves. A READY from another agent, or one older
+than the CHANGES, leaves it. Both verdicts stay in the log.
