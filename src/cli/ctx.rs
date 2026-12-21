@@ -83,6 +83,42 @@ impl tui::Fleet for Ctx {
     fn host(&self) -> String {
         self.host_name()
     }
+
+    async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
+        let all = Paths::instance_dirs().context("the instances cannot be listed")?;
+        // Under `--hub` or `--token-file` the dir's own hub is another one than the one read.
+        let own = (self.cli.hub.is_none() && self.cli.token_file.is_none())
+            .then(|| scan::real(&self.paths.dir.to_string_lossy()));
+        let mut out = Vec::new();
+        for (name, dir) in all {
+            if own.as_ref() == Some(&dir) || worktree::no_fleet_files(&[dir.clone().into()]) {
+                continue;
+            }
+            let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
+            (cli.instance, cli.hub, cli.token_file) = (name.clone(), None, None);
+            let ctx = Ctx {
+                cli,
+                paths: Paths { dir: dir.into() },
+            };
+            out.push((name, ctx.snapshot_state().await.map(|(s, _)| s)));
+        }
+        Ok(out)
+    }
+
+    fn never_had_fleet(&self) -> bool {
+        let c = &self.cli;
+        // Nothing names a hub, and no instance on this machine has a fleet's file.
+        c.hub.is_none()
+            && c.token_file.is_none()
+            && c.me.is_none()
+            && crate::hostseal::held().is_none()
+            && Paths::instance_dirs().is_some_and(|all| {
+                let mut dirs: Vec<std::path::PathBuf> =
+                    all.into_iter().map(|(_, d)| d.into()).collect();
+                dirs.push(self.paths.dir.clone());
+                worktree::no_fleet_files(&dirs)
+            })
+    }
 }
 
 pub(crate) fn read_token(ctx: &Ctx) -> Result<String> {

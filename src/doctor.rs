@@ -2010,9 +2010,15 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             break;
         }
     }
+    // A keep newer than the report: no kill line until the host's next tick clears it. Without
+    // a process table only the kept pid itself is known here.
     for (key, h) in &s.hung {
+        if kept_pid(s, &h.host, h.pid, now) {
+            continue;
+        }
         let pids: Vec<String> = std::iter::once(h.pid)
             .chain(h.pids.iter().copied().filter(|&p| p != h.pid))
+            .filter(|&p| !kept_pid(s, &h.host, p, now))
             .map(|p| p.to_string())
             .collect();
         let up = h
@@ -4330,6 +4336,48 @@ mod tests {
             vec!["agent:h/s/root"],
             "an orphan nobody claims"
         );
+    }
+
+    #[test]
+    fn a_kept_process_gets_no_hung_kill_line() {
+        let now = Utc::now();
+        let with = |pid: u32| {
+            let mut s = State::default();
+            s.hung.insert(
+                "h:30".into(),
+                crate::event::ProcessHung {
+                    host: "h".into(),
+                    pid: 30,
+                    pids: vec![30, 31],
+                    agent: None,
+                    command: None,
+                    started: None,
+                    evidence: None,
+                    since: None,
+                    checked: Some(now),
+                    notice: None,
+                },
+            );
+            s.insert_test_keep(crate::state::Kept {
+                start: None,
+                host: "h".into(),
+                pid,
+                agent: "agent:h/s/o-1".into(),
+                by: "agent:h/s/o-1".into(),
+                why: "long run".into(),
+                until: Some(now + Duration::hours(1)),
+                started: now,
+                cwd: None,
+                since: now,
+            });
+            findings(&s, now)
+                .into_iter()
+                .filter(|f| f.kind == "hung")
+                .map(|f| f.detail)
+                .collect::<Vec<_>>()
+        };
+        assert!(with(30).is_empty());
+        assert!(with(31)[0].ends_with("agent-fleet kill 30"));
     }
 
     #[test]
