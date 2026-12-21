@@ -89,7 +89,9 @@ pub enum Cmd {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// What clean would do (a dry run). A branch is finished when its tip is the head of one of
+    /// Retire the finished worktrees and delete their branches: stop the leftover processes
+    /// (TERM, then KILL after 5 s), retire each worktree (`.agent-fleet/hook retire`, else
+    /// `git worktree remove`) and delete the branches. A branch is finished when its tip is the head of one of
     /// your merged or closed PRs, is in the default branch, or is in `origin/<branch>`; one with
     /// an open PR or local-only commits never is. Only a finished PR retires a worktree, and
     /// never the main checkout, a locked one, the one you are in, one an agent works in, or one
@@ -99,10 +101,6 @@ pub enum Cmd {
         /// Only this `owner/repo`.
         #[arg(long)]
         repo: Option<String>,
-        /// Stop the leftover processes (TERM, then KILL after 5 s), retire the worktrees
-        /// (`.agent-fleet/hook retire`, else `git worktree remove`) and delete the branches.
-        #[arg(long, visible_alias = "yes")]
-        execute: bool,
     },
 }
 

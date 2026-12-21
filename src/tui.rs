@@ -610,7 +610,7 @@ fn plan(args: Vec<String>) -> Result<Plan, String> {
         "task" if matches!(w(1), "ls" | "show") => Plan::Read(args),
         "ask" if w(1) == "ls" => Plan::Read(args),
         "repo" if w(1) == "ls" => Plan::Read(args),
-        "dev" if matches!(w(1), "ls" | "clean") && !has("--execute") => Plan::Read(args),
+        "dev" if w(1) == "ls" => Plan::Read(args),
         "role" if args.len() == 2 => Plan::Read(args),
         _ => Plan::Write(args),
     })
@@ -2938,16 +2938,12 @@ mod tests {
             plan(w("spawn o/r#5")),
             Ok(Plan::DryRun(w("spawn o/r#5 --dry-run"), w("spawn o/r#5")))
         );
-        assert_eq!(
-            plan(w("dev clean --execute")),
-            Ok(Plan::Write(w("dev clean --execute")))
-        );
+        assert_eq!(plan(w("dev clean")), Ok(Plan::Write(w("dev clean"))));
         for read in [
             "help",
             "api schema",
             "task add --help",
             "block -h",
-            "dev clean",
             "dev ls",
             "ask ls",
         ] {

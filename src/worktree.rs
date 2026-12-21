@@ -481,13 +481,12 @@ fn scan(
     })
 }
 
-/// `dev ls` (`clean` false) or `dev clean [--execute]`, over `repos`; the report.
+/// `dev ls` (`clean` false) or `dev clean`, over `repos`; the report.
 pub async fn run(
     fleet: &impl Fleet,
     repos: &[(String, PathBuf)],
     s: &State,
     clean: bool,
-    execute: bool,
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
     let host = fleet.host();
@@ -570,7 +569,7 @@ pub async fn run(
             sc.delete.len(),
             sc.kept
         );
-        if !execute {
+        if !clean {
             continue;
         }
         let repo = dir.to_string_lossy();
@@ -625,9 +624,6 @@ pub async fn run(
                 None => out += &format!("  could not delete {b}\n"),
             }
         }
-    }
-    if clean && !execute {
-        out += "dry run; the same command with --execute does it\n";
     }
     out
 }

@@ -454,12 +454,9 @@ async fn main() -> Result<()> {
             let colour = std::io::stdout().is_terminal();
             match cmd {
                 dev::Cmd::Ls { repo } | dev::Cmd::Clean { repo, .. } => {
-                    let (clean, execute) = match cmd {
-                        dev::Cmd::Clean { execute, .. } => (true, *execute),
-                        _ => (false, false),
-                    };
+                    let clean = matches!(cmd, dev::Cmd::Clean { .. });
                     let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
-                    print!("{}", worktree::run(&ctx, &repos, &s, clean, execute).await);
+                    print!("{}", worktree::run(&ctx, &repos, &s, clean).await);
                 }
                 dev::Cmd::Agents => {
                     let Some(repo) = here else {

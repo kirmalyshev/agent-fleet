@@ -218,15 +218,9 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         )),
         "{ls}"
     );
-    let dry = fleet(&["dev", "clean"]);
-    assert!(dry.contains("dry run"), "{dry}");
-    assert!(dry.contains("dev down --release: slot 1 (served)"), "{dry}");
-    assert!(t.join("merged").exists(), "a dry run removes nothing");
-    let only_b = fleet(&["dev", "clean", "--repo", "owner/b"]);
-    assert!(!only_b.contains("owner/a"), "{only_b}");
-
-    assert!(dry.contains(&format!("stop {sleeper} sleep 60")), "{dry}");
-    let out = fleet(&["dev", "clean", "--execute"]);
+    let out = fleet(&["dev", "clean"]);
+    assert!(out.contains("dev down --release: slot 1 (served)"), "{out}");
+    assert!(out.contains(&format!("stop {sleeper} sleep 60")), "{out}");
     assert!(out.contains(&format!("stopped {sleeper} TERM")), "{out}");
     let alive = Command::new("kill")
         .args(["-0", &sleeper])

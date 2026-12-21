@@ -1096,16 +1096,11 @@ mod tests {
     }
 
     #[test]
-    fn dev_clean_yes_is_execute() {
-        let exec = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
-            Cmd::Dev {
-                cmd: dev::Cmd::Clean { execute, .. },
-            } => execute,
-            _ => panic!("not dev clean"),
-        };
-        assert!(!exec(&["agent-fleet", "dev", "clean"]));
-        assert!(exec(&["agent-fleet", "dev", "clean", "--execute"]));
-        assert!(exec(&["agent-fleet", "dev", "clean", "--yes"]));
+    fn dev_clean_has_no_execute_flag() {
+        assert!(Cli::try_parse_from(["agent-fleet", "dev", "clean"]).is_ok());
+        for flag in ["--execute", "--yes", "--dry-run"] {
+            assert!(Cli::try_parse_from(["agent-fleet", "dev", "clean", flag]).is_err());
+        }
     }
 
     #[test]
