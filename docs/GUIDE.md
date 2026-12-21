@@ -752,6 +752,30 @@ instance), and its fleet identity is in its brief. One project is one repository
 another repository is refused by T3 Code. The token's access is `approval-required`, so an agent
 asks before it acts. `pane.read` is the transcript, and there is no pid, key or screen.
 
+`npm install` puts `t3` in the npm prefix's `bin` directory (`npm config get prefix`, then `bin/`),
+which a user prefix does not put on `PATH`: run it by that path or add the directory to `PATH`.
+
+To try it on a throwaway hub first, give it its own port, data dir and T3 Code `--base-dir`, and
+never reuse the live hub's. Besides the `mux` and `[t3code]` lines above, its `fleet.toml` needs:
+
+```toml
+[repos]
+"<owner/repo>" = "<path of the checkout added as the T3 Code project>"
+
+[profiles.<name>]
+kind = "claude"
+prefix = "t-"
+
+[[rules]]
+profile = "<name>"
+```
+
+Start the hub with `agent-fleet hub --listen 127.0.0.1:<port>` and the host with
+`agent-fleet host --session <name> --repo <owner/repo>=<checkout>`; both need `AGENT_FLEET_HOME`,
+`AGENT_FLEET_CONFIG_DIR` and `AGENT_FLEET_INSTANCE` set to the test's own. A command typed outside
+an agent pane also needs to say who is writing: `AGENT_FLEET_AGENT=agent:<host>/<session>/<name>`
+or `--as` on each command, or it stops with `who is writing?`.
+
 ### Run on tmux
 
 To run a machine's agents in tmux, set `mux = "tmux"` at the top of the machine's `fleet.toml`
