@@ -2656,6 +2656,47 @@
             }
           ]
         },
+        "SweepKept": {
+          "additionalProperties": false,
+          "description": "One item a host's disk sweep kept instead of removing: a clone or a tree, with why. One\nevent per kept item, so \"what did the sweep keep, and was it only regenerable data\" is a\nquery on the log. Only the host it names writes it; nothing writes it yet (readers first).",
+          "properties": {
+            "bytes": {
+              "description": "Its size in bytes, when measured.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "description": "The kept clone or tree.",
+              "type": "string"
+            },
+            "reason": {
+              "description": "A short code for why it was kept (`agent_up`, `down_too_short`, `cache_timeout`, ...).",
+              "type": "string"
+            },
+            "regenerable": {
+              "description": "Of `bytes`, what is ignored or regenerable (build output, caches), when known.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "host",
+            "path",
+            "reason"
+          ],
+          "type": "object"
+        },
         "SweepRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet sweep` asks a host (or every host) to run its disk sweep now (#226): the same\nproofs as its own, with no pressure threshold. Only a host acts on it, for itself.",
@@ -4416,6 +4457,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/SweepKept"
+            },
+            "type": {
+              "const": "sweep.kept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/RotateNudged"
             },
             "type": {
@@ -5759,6 +5816,47 @@
             "why",
             "started",
             "since"
+          ],
+          "type": "object"
+        },
+        "KeptItem": {
+          "description": "One item a host's sweep kept.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "regenerable": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "host",
+            "path",
+            "reason"
           ],
           "type": "object"
         },
@@ -10547,6 +10645,13 @@
           "default": {},
           "description": "`episodes` in the shape served before it, so an older `ps`, `tui` or board still reads\nthis hub. Written by `episode_move` only; nothing here reads them.",
           "type": "object"
+        },
+        "sweep_kept": {
+          "description": "The newest items disk sweeps kept (`sweep.kept`), oldest first, capped at `SWEEP_KEPT_CAP`.",
+          "items": {
+            "$ref": "#/$defs/KeptItem"
+          },
+          "type": "array"
         },
         "sweeps": {
           "additionalProperties": {
