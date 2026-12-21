@@ -469,8 +469,13 @@ impl Host {
         }
         self.restart_move(id, Move::Exit);
         let params = json!({ "target": pane, "text": "/exit" });
-        if let Err(e) = herdr_call(&self.cfg.mux, "agent.prompt", params).await {
-            return refuse(format!("herdr did not take /exit: {e:#}"));
+        match herdr_call(&self.cfg.mux, "agent.prompt", params).await {
+            Ok(_) => {}
+            Err(e) if e.downcast_ref::<NotTaken>().is_some() => {
+                return refuse(format!("herdr did not take /exit: {e:#}"));
+            }
+            // It may have been typed: the wait for the program to leave finds out.
+            Err(e) => eprintln!("agent-fleet host: restart {id}: /exit: {e:#}"),
         }
         Ok(())
     }
@@ -606,6 +611,10 @@ mod tests {
         stays: bool,
         dialog: bool,
         start_fails: bool,
+        /// `/exit` is acted on, and its answer never comes.
+        exit_unanswered: bool,
+        /// herdr refuses `/exit`.
+        exit_refused: bool,
         comes_back_as: Option<String>,
         start_ms: u64,
         prompts: Vec<String>,
@@ -653,6 +662,7 @@ mod tests {
                     json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg,
                         "foreground_processes": procs } })
                 }
+                "agent.prompt" if self.exit_refused => return Err("agent_blocked"),
                 "agent.prompt" => {
                     let text = p["text"].as_str().unwrap().to_string();
                     if text == "/exit" && !self.stays {
@@ -731,6 +741,9 @@ mod tests {
                         let _ = s.lock().await.write_all(format!("{ev}\n").as_bytes()).await;
                     }
                 }
+                if method == "agent.prompt" && fake.lock().unwrap().exit_unanswered {
+                    return;
+                }
                 wr.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
             });
         }
@@ -753,6 +766,8 @@ mod tests {
             stays: false,
             dialog: false,
             start_fails: false,
+            exit_unanswered: false,
+            exit_refused: false,
             comes_back_as: None,
             start_ms: 0,
             prompts: Vec::new(),
@@ -920,6 +935,20 @@ mod tests {
             let fake = f.fake.lock().unwrap();
             assert!(fake.prompts.is_empty() && fake.starts.is_empty(), "{why}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_an_exit_herdr_did_not_take_refuses() {
+        let f = fx(|f| f.exit_unanswered = true).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
+
+        let f = fx(|f| f.exit_refused = true).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("did not take /exit"), "{}", r.text);
+        assert!(f.fake.lock().unwrap().starts.is_empty());
     }
 
     #[tokio::test]
