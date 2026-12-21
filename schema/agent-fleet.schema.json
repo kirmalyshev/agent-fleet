@@ -738,6 +738,70 @@
             }
           ]
         },
+        "GateFinished": {
+          "additionalProperties": false,
+          "description": "A gate run ended at `sha` with `verdict` (`re` = its `gate.started`). The first\n`gate.finished` of a run is final.",
+          "properties": {
+            "sha": {
+              "description": "The commit the gate ran against.",
+              "type": "string"
+            },
+            "verdict": {
+              "$ref": "#/$defs/GateVerdict"
+            }
+          },
+          "required": [
+            "sha",
+            "verdict"
+          ],
+          "type": "object"
+        },
+        "GateLane": {
+          "additionalProperties": false,
+          "description": "One lane of a gate run finished (`re` = its `gate.started`). A later report of the same\nlane name replaces the earlier one.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/LaneResult"
+            },
+            "secs": {
+              "description": "How long the lane ran, in seconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "result",
+            "secs"
+          ],
+          "type": "object"
+        },
+        "GateStarted": {
+          "additionalProperties": false,
+          "description": "A release gate run began (#1167). Its event id names the run: every `gate.lane` and the\n`gate.finished` of that run carry it as `re`.",
+          "properties": {
+            "gate": {
+              "description": "Which gate, e.g. `release`; a project may have more than one.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "gate"
+          ],
+          "type": "object"
+        },
+        "GateVerdict": {
+          "description": "A gate run's verdict.",
+          "enum": [
+            "green",
+            "red"
+          ],
+          "type": "string"
+        },
         "Handoff": {
           "additionalProperties": false,
           "properties": {
@@ -1045,6 +1109,23 @@
             "started"
           ],
           "type": "object"
+        },
+        "LaneResult": {
+          "description": "How one lane of a gate ended.",
+          "oneOf": [
+            {
+              "enum": [
+                "green",
+                "red"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "waived",
+              "description": "Skipped on purpose; counts as no failure.",
+              "type": "string"
+            }
+          ]
         },
         "Level": {
           "description": "An agent's declared level of responsibility, low to high.",
@@ -4395,6 +4476,54 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GateStarted"
+            },
+            "type": {
+              "const": "gate.started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GateLane"
+            },
+            "type": {
+              "const": "gate.lane",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GateFinished"
+            },
+            "type": {
+              "const": "gate.finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -5123,6 +5252,106 @@
             }
           ]
         },
+        "GateRun": {
+          "description": "A gate run, keyed in `State.gates` by its `gate.started` event id.",
+          "oneOf": [
+            {
+              "description": "Started; lanes report as they end.",
+              "properties": {
+                "by": {
+                  "type": "string"
+                },
+                "gate": {
+                  "type": "string"
+                },
+                "lanes": {
+                  "additionalProperties": {
+                    "$ref": "#/$defs/Lane"
+                  },
+                  "type": "object"
+                },
+                "project": {
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "running",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "gate",
+                "project",
+                "by",
+                "since",
+                "lanes"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Ended with a verdict at a commit; final, takes no more lanes.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "by": {
+                  "type": "string"
+                },
+                "gate": {
+                  "type": "string"
+                },
+                "lanes": {
+                  "additionalProperties": {
+                    "$ref": "#/$defs/Lane"
+                  },
+                  "type": "object"
+                },
+                "project": {
+                  "type": "string"
+                },
+                "sha": {
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "finished",
+                  "type": "string"
+                },
+                "verdict": {
+                  "$ref": "#/$defs/GateVerdict"
+                }
+              },
+              "required": [
+                "state",
+                "gate",
+                "project",
+                "by",
+                "since",
+                "lanes",
+                "sha",
+                "verdict",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "GateVerdict": {
+          "description": "A gate run's verdict.",
+          "enum": [
+            "green",
+            "red"
+          ],
+          "type": "string"
+        },
         "Handoff": {
           "description": "Where replacing this spawn's agent stands.",
           "oneOf": [
@@ -5707,6 +5936,41 @@
                 "msg_id"
               ],
               "type": "object"
+            }
+          ]
+        },
+        "Lane": {
+          "description": "One lane of a run: how it ended and how long it took.",
+          "properties": {
+            "result": {
+              "$ref": "#/$defs/LaneResult"
+            },
+            "secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "result",
+            "secs"
+          ],
+          "type": "object"
+        },
+        "LaneResult": {
+          "description": "How one lane of a gate ended.",
+          "oneOf": [
+            {
+              "enum": [
+                "green",
+                "red"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "waived",
+              "description": "Skipped on purpose; counts as no failure.",
+              "type": "string"
             }
           ]
         },
@@ -9919,6 +10183,13 @@
           },
           "default": {},
           "description": "The cwd an agent's own host first reported for its pane (`agent.usage`), by agent id; fixed\nuntil `agent.down`, so a later `cd` does not move it. The root of an agent nobody spawned.",
+          "type": "object"
+        },
+        "gates": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GateRun"
+          },
+          "description": "Release gate runs (`gate.started`/`gate.lane`/`gate.finished`, #1167), keyed by the\n`gate.started` event id; `GateRun::next` is the only transition table. At most\n`MAX_GATES`, oldest first out.",
           "type": "object"
         },
         "given": {

@@ -360,6 +360,60 @@ pub enum Known {
     RotateFailed(RotateFailed),
     #[serde(rename = "pr.state")]
     PrState(PrState),
+    #[serde(rename = "gate.started")]
+    GateStarted(GateStarted),
+    #[serde(rename = "gate.lane")]
+    GateLane(GateLane),
+    #[serde(rename = "gate.finished")]
+    GateFinished(GateFinished),
+}
+
+/// A release gate run began (#1167). Its event id names the run: every `gate.lane` and the
+/// `gate.finished` of that run carry it as `re`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateStarted {
+    /// Which gate, e.g. `release`; a project may have more than one.
+    pub gate: String,
+}
+
+/// How one lane of a gate ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LaneResult {
+    Green,
+    Red,
+    /// Skipped on purpose; counts as no failure.
+    Waived,
+}
+
+/// One lane of a gate run finished (`re` = its `gate.started`). A later report of the same
+/// lane name replaces the earlier one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateLane {
+    pub name: String,
+    pub result: LaneResult,
+    /// How long the lane ran, in seconds.
+    pub secs: u64,
+}
+
+/// A gate run's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GateVerdict {
+    Green,
+    Red,
+}
+
+/// A gate run ended at `sha` with `verdict` (`re` = its `gate.started`). The first
+/// `gate.finished` of a run is final.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateFinished {
+    /// The commit the gate ran against.
+    pub sha: String,
+    pub verdict: GateVerdict,
 }
 
 /// #456 point 8: the tell kinds the fleet writes or classifies, in one list. `msg.sent` `kind`
@@ -2201,6 +2255,9 @@ impl Known {
             Self::RotateNudged(_) => "rotate.nudged",
             Self::RotateStarted(_) => "rotate.started",
             Self::RotateFailed(_) => "rotate.failed",
+            Self::GateStarted(_) => "gate.started",
+            Self::GateLane(_) => "gate.lane",
+            Self::GateFinished(_) => "gate.finished",
             Self::PrState(_) => "pr.state",
         }
     }
@@ -2256,6 +2313,7 @@ impl Known {
             | Self::ReviewPosted(_)
             | Self::RotateStarted(_) => &[Agent],
             Self::RotateNudged(_) => &[Host],
+            Self::GateStarted(_) | Self::GateLane(_) | Self::GateFinished(_) => &[Agent],
             // The rotating session reports its own failures; its host may report the one
             // failure the session cannot — the detached finish process is already gone.
             Self::RotateFailed(_) => &[Agent, Host],
@@ -2303,6 +2361,8 @@ impl Known {
                 | Self::MergeResult(_)
                 | Self::UpdateResult(_)
                 | Self::SweepResult(_)
+                | Self::GateLane(_)
+                | Self::GateFinished(_)
         )
     }
 }
@@ -2447,6 +2507,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::ReviewVerdict(v) => Some((e.body.type_name(), v.sha.as_str())),
         Known::ReviewPosted(r) => Some((e.body.type_name(), r.sha.as_str())),
         Known::ReviewHandoff(r) => Some((e.body.type_name(), r.sha.as_str())),
+        Known::GateFinished(g) => Some((e.body.type_name(), g.sha.as_str())),
         _ => None,
     };
     if let Some((kind, sha)) = evidence_sha
