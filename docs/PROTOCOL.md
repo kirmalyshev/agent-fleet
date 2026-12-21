@@ -1231,6 +1231,7 @@ how many worktrees may hold any of a set of resources at once.
 
 | Finding | When |
 |---|---|
+| `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
 | `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
@@ -2683,7 +2684,8 @@ load per online core of its last `host.health` at or below fleet.toml `max_load_
 memory available at or above `min_memory_free_gb` (default 2), and — only when fleet.toml sets
 `max_swap_used_gb` — swap in use at or below it (off by default: cold swap says nothing about
 thrashing). The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
-default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`; `FleetConfig`
+default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`, and its
+`swap_used_gb` (off unless set) the swap in use past which it reports a host (`swap`); `FleetConfig`
 denies unknown fields, so an older build refuses a machine file that carries `[doctor]`: set it only
 after the hub and every host run a build that knows it. A
 host whose heartbeat omits machine numbers is not condemned for load; its disk numbers are part of

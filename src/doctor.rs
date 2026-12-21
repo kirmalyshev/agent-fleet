@@ -27,6 +27,8 @@ pub const HEAVY_CPU_PCT: u32 = 200;
 pub struct HeavyLimits {
     pub rss_kb: u64,
     pub cpu_pct: u32,
+    /// Swap in use past which a host is a `swap` finding; off unless the machine sets it.
+    pub swap_used: Option<u64>,
 }
 
 impl Default for HeavyLimits {
@@ -34,6 +36,7 @@ impl Default for HeavyLimits {
         Self {
             rss_kb: HEAVY_RSS_KB,
             cpu_pct: HEAVY_CPU_PCT,
+            swap_used: None,
         }
     }
 }
@@ -1340,6 +1343,21 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     for (name, h) in &s.hosts {
         if now - h.ts > HOST_LIVE {
             continue;
+        }
+        if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
+            && m.swap_used > limit
+        {
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            out.push(finding(
+                "swap",
+                name,
+                format!(
+                    "{:.1} GB of swap in use, over {:.1} GB; top holders: {}",
+                    gb(m.swap_used),
+                    gb(limit),
+                    top_holders(s, name, 3)
+                ),
+            ));
         }
         let pressure = h.pressure(&crate::state::Limits::default());
         if !pressure.is_empty() {
@@ -3415,12 +3433,55 @@ mod tests {
 
         assert!(!heavy(HeavyLimits {
             rss_kb: 6 * 1024 * 1024,
-            cpu_pct: 300
+            cpu_pct: 300,
+            ..HeavyLimits::default()
         }));
         assert!(heavy(HeavyLimits {
             rss_kb: 6 * 1024 * 1024,
-            cpu_pct: 250
+            cpu_pct: 250,
+            ..HeavyLimits::default()
         }));
+    }
+
+    #[test]
+    fn a_host_over_the_swap_limit_is_a_finding_naming_the_top_holders() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let mut x = agent(AgentState::Working, now, "/w/x", 0, 3 * 1024 * 1024);
+        x.host = "h".into();
+        s.agents.insert("agent:h/s/x".into(), x);
+        s.hosts.insert(
+            "h".into(),
+            serde_json::from_value(serde_json::json!({
+                "disk_free": 0, "disk_total": 0, "agents": 1, "ts": now,
+                "machine": {"load1": 0.0, "load5": 0.0, "load15": 0.0, "cores": 1,
+                    "memory_used": 0, "memory_total": 0,
+                    "swap_used": 3_000_000_000u64, "swap_total": 8_000_000_000u64},
+            }))
+            .unwrap(),
+        );
+        let swap = |l| {
+            findings_with(&s, now, l)
+                .into_iter()
+                .find(|f| f.kind == "swap")
+        };
+        assert!(swap(HeavyLimits::default()).is_none(), "off unless set");
+        let over = HeavyLimits {
+            swap_used: Some(2_000_000_000),
+            ..HeavyLimits::default()
+        };
+        let f = swap(over).unwrap();
+        assert_eq!(f.subject, "h");
+        assert!(
+            f.detail.ends_with("top holders: agent:h/s/x 3.0 GB"),
+            "{}",
+            f.detail
+        );
+        let under = HeavyLimits {
+            swap_used: Some(4_000_000_000),
+            ..HeavyLimits::default()
+        };
+        assert!(swap(under).is_none());
     }
 
     #[test]
