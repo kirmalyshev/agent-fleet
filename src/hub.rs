@@ -5583,6 +5583,15 @@ console.log("ok");
     /// `Recommended:` line only when the recommendation is no option), and `Approve…` is
     /// the quiet secondary act its hint explains.
     #[test]
+    fn the_waiting_column_has_a_card_per_open_ask_and_none_for_an_idle_agent() {
+        // One card per ask, opening to the full text; an idle "waiting" stop is not for you.
+        assert!(super::BOARD.contains("cards.push({ col: \"you\", askId"));
+        assert!(super::BOARD.contains("function askCard"));
+        assert!(super::BOARD.contains("const FOR_YOU = [\"question\", \"permission\"]"));
+        assert!(super::BOARD.contains("stuck.cause !== \"waiting\""));
+    }
+
+    #[test]
     fn the_ask_card_links_context_and_marks_the_recommended_option() {
         for needle in [
             "linkify(a.question)",
