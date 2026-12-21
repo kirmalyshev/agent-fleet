@@ -10197,7 +10197,7 @@
             "$ref": "#/$defs/Compactions"
           },
           "default": {},
-          "description": "`compacting`): how many, and when the latest began. Gone when the agent goes down.",
+          "description": "`compacting`): how many, and when the latest began. Gone when its life ends.",
           "title": "457: each up agent's automatic context compactions this incarnation (`agent.signal`",
           "type": "object"
         },
@@ -10221,7 +10221,7 @@
             "$ref": "#/$defs/Delivered"
           },
           "default": {},
-          "description": "The first `READY` each up agent sent in this incarnation: what it delivered. One\nimplementer, one PR: the hub assigns an implementer that delivered no other task (#457).\nGone when the agent goes down.",
+          "description": "The first `READY` each up agent sent in this incarnation: what it delivered. One\nimplementer, one PR: the hub assigns an implementer that delivered no other task (#457).\nGone when its life ends.",
           "type": "object"
         },
         "detached": {
@@ -10677,7 +10677,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "When anyone but a host last told each agent anything: new work after a `MERGED`, so\n`auto_retire` waits for a fresh report. Gone when the agent goes down.",
+          "description": "When anyone but a host last told each agent anything: new work after a `MERGED`, so\n`auto_retire` waits for a fresh report. Gone when its life ends.",
           "type": "object"
         },
         "tree_claims": {
