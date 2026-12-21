@@ -244,6 +244,12 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    // Phase 1 of #1167 (the wire rule): the hub and hosts learn `gate.*` before anything writes it.
+    if let Cmd::Gate { .. } = &cli.cmd {
+        anyhow::bail!(
+            "agent-fleet gate: not writing yet; the hub reads gate.* events first, the writer ships after every hub and host runs that"
+        );
+    }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli.cmd, &cli.instance);
     }
@@ -279,6 +285,7 @@ async fn main() -> Result<()> {
     let now = Utc::now();
     match &ctx.cli.cmd {
         Cmd::Api { .. }
+        | Cmd::Gate { .. }
         | Cmd::Init
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {

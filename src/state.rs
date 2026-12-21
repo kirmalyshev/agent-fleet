@@ -20,9 +20,11 @@ use crate::event::{
 };
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
+pub use gates::GateRun;
 
 mod asks;
 mod episodes;
+mod gates;
 mod mail;
 mod org;
 pub(crate) mod pr;
@@ -213,6 +215,11 @@ pub struct State {
     /// `agent.down` or another incarnation ends the episode.
     #[serde(default)]
     pub episodes: BTreeMap<String, Stop>,
+    /// Release gate runs (`gate.started`/`gate.lane`/`gate.finished`, #1167), keyed by the
+    /// `gate.started` event id; `GateRun::next` is the only transition table. At most
+    /// `MAX_GATES`, oldest first out.
+    #[serde(default)]
+    pub gates: BTreeMap<String, GateRun>,
     /// Each up agent's stall push/escalation ladder (`Classified -> Pushed -> Escalated`),
     /// keyed by full agent id and guarded by its `agent.up` session; absent is `Ladder::None`.
     /// `crate::stall::next_ladder` is its only transition table (#659).
@@ -1982,6 +1989,9 @@ impl State {
             | Known::RotateNudged(_)
             | Known::RotateStarted(_)
             | Known::RotateFailed(_) => self.fold_episodes(e, k),
+            Known::GateStarted(_) | Known::GateLane(_) | Known::GateFinished(_) => {
+                self.fold_gates(e, k)
+            }
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
                 if let Some(q) = Quota::next(self.quotas.get(&key), d, ts) {
@@ -7297,6 +7307,7 @@ mod tests {
         let files = [
             include_str!("state/asks.rs"),
             include_str!("state/episodes.rs"),
+            include_str!("state/gates.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
             include_str!("state/retire.rs"),

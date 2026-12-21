@@ -129,6 +129,13 @@ pub(crate) enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Report a release gate run to the hub: `started`, one `lane` per lane, `finished` with the
+    /// verdict, so a release is a state the board shows. The hub reads these events already;
+    /// the command refuses to write until every hub and host does (a later release).
+    Gate {
+        #[command(subcommand)]
+        cmd: GateCmd,
+    },
     /// Protocol metadata.
     Api {
         #[command(subcommand)]
@@ -765,6 +772,34 @@ pub(crate) enum CoordinatorCmd {
         /// Store this snapshot as the baseline without waking the coordinator.
         #[arg(long, conflicts_with = "dry_run")]
         baseline: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GateCmd {
+    /// A gate run begins; prints its run id once the command writes.
+    Started {
+        /// Which gate, e.g. `release`.
+        gate: String,
+    },
+    /// One lane of a run ended.
+    Lane {
+        /// The run id `started` printed.
+        run: String,
+        name: String,
+        #[arg(value_parser = ["green", "red", "waived"])]
+        result: String,
+        /// How long the lane ran, in seconds.
+        secs: u64,
+    },
+    /// The run ended at a commit with a verdict.
+    Finished {
+        /// The run id `started` printed.
+        run: String,
+        /// The commit the gate ran against.
+        sha: String,
+        #[arg(value_parser = ["green", "red"])]
+        verdict: String,
     },
 }
 
