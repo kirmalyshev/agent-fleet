@@ -670,7 +670,7 @@ function askCard(c) {
 function inboxTab() {
   const { live, sent } = inboxItems();
   live.sort((x, y) => Date.parse(x.ask.since) - Date.parse(y.ask.since));
-  if (!live.length && !sent.length) return empty("Nothing is waiting for you", "Questions from domain leads, implementation leads and the root coordinator (agent-fleet ask) show up here. Implementers go through their lead.");
+  if (!live.length && !sent.length) return empty("Nothing is waiting for you", "Questions from agents and the root coordinator (agent-fleet ask) show up here.");
   return `<div class="inbox">${live.map(inboxCard).join("")}${sent.length ? `<div class="kc-meta">Answered</div>${sent.map(inboxCard).join("")}` : ""}</div>`;
 }
 // `opt` is the option's own text when a button sends, null for a typed reply or an approval:
