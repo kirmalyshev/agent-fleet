@@ -101,7 +101,6 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             })
             .collect()
     };
-    let hung_ok = |pid: u32| matches!(checked.get(&pid), Some(None));
     // The caller's worktree is the one the fleet assigned at spawn (`spawn.result`), or, for
     // a hand-started agent, where its host first saw it; never its pane's live cwd, which
     // follows a `cd`; and never a main checkout. No record fails closed.
@@ -222,6 +221,16 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         }
         _ => Default::default(),
     };
+    // A keep may be newer than the report, so it is read here, against the live table. Its
+    // owner keeps every way to stop its process that it had; anyone else loses the hung one.
+    let caller = ctx.me().await.ok().map(|a| a.id);
+    let kept_by_another = |pid: u32| {
+        state
+            .as_ref()
+            .and_then(|s| keep_of_another(s, &live, &host, pid, now, caller.as_deref()))
+    };
+    let hung_ok =
+        |pid: u32| matches!(checked.get(&pid), Some(None)) && kept_by_another(pid).is_none();
     // A provable test daemon — an `agent-fleet hub`/`host` whose instance and data
     // dir no registered instance owns, AND whose data dir sits under a temp root or
     // a tree the caller holds — loses the daemon refusal; the judge's worktree and
@@ -288,12 +297,17 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 &test_daemon,
             )
             .err()
-            .map(|why| match checked.get(&pid) {
-                Some(Some(no)) => (
-                    pid,
-                    format!("{why}; the hung report is not confirmed: {no}"),
-                ),
-                _ => (pid, why),
+            .map(|mut why| {
+                if let Some(Some(no)) = checked.get(&pid) {
+                    why = format!("{why}; the hung report is not confirmed: {no}");
+                }
+                if let Some(k) = kept_by_another(pid) {
+                    why = format!(
+                        "{why}; {} keeps it (pid {}: {}), so no hung report counts",
+                        k.agent, k.pid, k.why
+                    );
+                }
+                (pid, why)
             })
         })
         .collect();
@@ -428,6 +442,18 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// The live keep covering `pid` whose owner is not `caller`: no hung report counts against it.
+fn keep_of_another<'a>(
+    state: &'a state::State,
+    live: &scan::Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+    caller: Option<&str>,
+) -> Option<&'a state::Kept> {
+    scan::covering_keep(state, live, host, pid, now).filter(|k| Some(k.agent.as_str()) != caller)
+}
+
 /// `kill(2)` with its result checked. ESRCH is not a failure: the process is already gone.
 fn send(pid: u32, sig: i32) -> Option<String> {
     // SAFETY: kill only sends a signal.
@@ -450,5 +476,54 @@ mod tests {
         assert_eq!(send(pid, libc::SIGTERM), None, "ESRCH: already gone");
         assert!(send(std::process::id(), 9999).unwrap().contains("failed"));
         assert_eq!(send(std::process::id(), 0), None);
+    }
+
+    #[test]
+    fn a_keep_stands_against_everyone_but_its_owner() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let proc = |ppid| scan::Proc {
+            start: None,
+            ppid,
+            cpu_ms: 0,
+            rss_kb: 1,
+            name: "server".into(),
+            cwd: None,
+            deleted: false,
+            args: None,
+            started: Some(started),
+            pgid: None,
+            sid: None,
+            zombie: false,
+            service: None,
+        };
+        let live = scan::Procs([(60, proc(1)), (61, proc(60)), (70, proc(1))].into());
+        let mut s = state::State::default();
+        s.insert_test_keep(state::Kept {
+            start: None,
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/owner".into(),
+            by: "agent:h/s/owner".into(),
+            why: "review server".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: None,
+            since: started,
+        });
+        let by = |pid, caller, at| {
+            keep_of_another(&s, &live, "h", pid, at, caller).map(|k| k.agent.as_str())
+        };
+        for pid in [60, 61] {
+            assert_eq!(
+                by(pid, Some("agent:h/s/other"), now),
+                Some("agent:h/s/owner"),
+                "{pid}"
+            );
+            assert_eq!(by(pid, None, now), Some("agent:h/s/owner"), "{pid}");
+            assert_eq!(by(pid, Some("agent:h/s/owner"), now), None, "{pid}");
+        }
+        assert_eq!(by(70, None, now), None, "not covered");
+        assert_eq!(by(60, None, now + chrono::Duration::hours(2)), None, "over");
     }
 }

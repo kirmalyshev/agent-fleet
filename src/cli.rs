@@ -251,9 +251,10 @@ pub(crate) enum Cmd {
     /// Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's
     /// daemons and anything above them, your own ancestors and other agents' processes; kills
     /// only your own processes, orphans `doctor` proved, and processes the watch reported hung
-    /// that a 5 s sample finds idle — a provable test daemon (a hub/host whose instance and
-    /// data dir no registered instance owns, the dir under a temp root or your tree) counts
-    /// as your own like anything else. A refusal kills nothing and is logged.
+    /// that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a
+    /// hub/host whose instance and data dir no registered instance owns, the dir under a temp
+    /// root or your tree) counts as your own like anything else. A refusal kills nothing and
+    /// is logged.
     Kill {
         #[arg(required = true)]
         pids: Vec<u32>,
