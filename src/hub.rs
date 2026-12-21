@@ -262,14 +262,17 @@ fn image_type(name: &str) -> &'static str {
 
 /// Whether the `ask.raised` `id`, just appended as `json`, waits in the Inbox: the asks the
 /// hub announces and may open the board for.
+///
+/// An implementer's ask waits in the Inbox too (#1181) but is not announced: the operator
+/// answers it when they look, and is not woken by it.
+fn is_announced(i: &crate::state::InboxItem) -> bool {
+    i.answer.is_none() && i.level >= event::Level::ImplementationLead
+}
+
 fn board_ask(state: &State, id: &str, json: &str) -> bool {
     let raised =
         serde_json::from_str::<Value>(json).is_ok_and(|v| v["type"].as_str() == Some("ask.raised"));
-    raised
-        && state
-            .inbox()
-            .iter()
-            .any(|i| i.id == id && i.answer.is_none())
+    raised && state.inbox().iter().any(|i| i.id == id && is_announced(i))
 }
 
 #[derive(Debug, PartialEq)]
@@ -1401,7 +1404,7 @@ async fn announce_asks(hub: Shared, urls: Vec<String>, open: Option<String>) {
                 state
                     .inbox()
                     .into_iter()
-                    .filter(|i| i.answer.is_none())
+                    .filter(is_announced)
                     .map(|i| i.id)
                     .collect()
             }
@@ -5626,8 +5629,16 @@ console.log("ok");
         let implementer = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
         let raised = |id: &str| json!({"id": id, "type": "ask.raised"}).to_string();
         assert!(board_ask(&h.state, &lead, &raised(&lead)));
-        // An implementer's ask is in the Inbox too (#1181).
-        assert!(board_ask(&h.state, &implementer, &raised(&implementer)));
+        // An implementer's ask is in the Inbox too (#1181) but never announced.
+        assert_eq!(h.state.inbox().len(), 2);
+        assert!(!board_ask(&h.state, &implementer, &raised(&implementer)));
+        assert!(
+            !h.state
+                .inbox()
+                .iter()
+                .filter(|i| is_announced(i))
+                .any(|i| i.id == implementer)
+        );
         let other = json!({"id": lead, "type": "msg.sent"}).to_string();
         assert!(!board_ask(&h.state, &lead, &other));
         h.answer(&lead, "a", false, None).unwrap();
