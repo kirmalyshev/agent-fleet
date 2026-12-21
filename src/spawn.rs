@@ -1123,7 +1123,7 @@ async fn run_spawn(
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
-    match crate::tmpdir::dir(&r.agent).filter(|_| shell) {
+    match crate::tmpdir::dir(&r.agent) {
         _ if !shell => {}
         Some(d) => {
             if let Err(e) = pane_run_confirmed(
@@ -1204,17 +1204,20 @@ async fn run_spawn(
         Some(n) => format!("{}\n\n{n}", r.brief),
         None => r.brief.clone(),
     };
-    let brief = if shell || identity.is_empty() {
+    let brief = if shell {
         brief
     } else {
-        let vars = identity
+        // The repo's project too: a bare `task add` would land in `default` (#456).
+        let mut vars: Vec<(String, String)> = identity
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!(
-            "{brief}\n\nYour fleet identity (this pane has no shell to export it from): put {vars} in the environment of every agent-fleet command you run."
-        )
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        vars.extend(
+            prof.env
+                .get("AGENT_FLEET_PROJECT")
+                .map(|p| ("AGENT_FLEET_PROJECT".to_string(), p.clone())),
+        );
+        shellless_brief(&brief, &vars)
     };
     let mut tries = 0;
     let sent = loop {
@@ -2932,8 +2935,36 @@ pub async fn spawn_loop(host: Arc<Host>) {
     }
 }
 
+/// The brief of an agent whose pane has no shell to export its identity from: the variables are
+/// named in the brief, for the agent to put in front of each fleet command.
+fn shellless_brief(brief: &str, vars: &[(String, String)]) -> String {
+    if vars.is_empty() {
+        return brief.to_string();
+    }
+    let vars = vars
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{brief}\n\nYour fleet identity (this pane has no shell to export it from): put {vars} in the environment of every agent-fleet command you run."
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_pane_without_a_shell_gets_its_identity_and_project_in_the_brief() {
+        let vars = vec![
+            ("AGENT_FLEET_AGENT".to_string(), "w-1".to_string()),
+            ("AGENT_FLEET_PROJECT".to_string(), "proj".to_string()),
+        ];
+        let b = super::shellless_brief("do it", &vars);
+        assert!(b.starts_with("do it\n\n"));
+        assert!(b.contains("AGENT_FLEET_AGENT=w-1 AGENT_FLEET_PROJECT=proj"));
+        assert_eq!(super::shellless_brief("do it", &[]), "do it");
+    }
+
     #[test]
     fn a_cross_repository_fetch_uses_the_transport_of_origin() {
         use super::fetch_remote;

@@ -49,7 +49,7 @@ impl std::error::Error for NotTaken {}
 
 impl NotTaken {
     /// The refusal's own code, never one quoted in its message. Shapes: herdr's
-    /// `herdr <method>: {"code":..,"message":..}`; `orca|tmux <what>: <code>: ..`; bare `<code>: ..`.
+    /// `herdr <method>: {"code":..,"message":..}`; `orca|tmux|t3code <what>: <code>: ..`; bare `<code>: ..`.
     fn code(&self) -> Option<String> {
         let s = self.0.as_str();
         if s.starts_with("herdr ") {
@@ -57,7 +57,7 @@ impl NotTaken {
             let v: Value = serde_json::from_str(err).ok()?;
             return v["code"].as_str().map(str::to_string);
         }
-        let rest = if s.starts_with("orca ") || s.starts_with("tmux ") {
+        let rest = if s.starts_with("orca ") || s.starts_with("tmux ") || s.starts_with("t3code ") {
             s.split_once(": ")?.1
         } else {
             s
@@ -174,6 +174,10 @@ mod tests {
             &herdr("pane_wedged", "pane_not_found"),
             &["pane_not_found"]
         ));
+        let t3 = anyhow::Error::from(NotTaken(
+            "t3code t3_thread_interrupt: pane_not_found: gone".into(),
+        ));
+        assert!(mux_gone(&t3, &["pane_not_found"]));
         let tmux = anyhow::Error::from(NotTaken("tmux kill-pane: pane_not_found: gone".into()));
         assert!(mux_gone(&tmux, &["pane_not_found"]));
         let quoted = anyhow::Error::from(NotTaken("orca x: pane_refused: pane_not_found".into()));

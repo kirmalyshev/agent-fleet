@@ -56,7 +56,7 @@ impl Life {
     /// (a `Closed` entry made `Open` again) is one of them.
     fn can_become(&self, to: &Life) -> bool {
         match (self, to) {
-            (Life::Reserved, Life::Open { .. } | Life::Closed) => true,
+            (Life::Reserved, Life::Open { .. } | Life::Closing { .. } | Life::Closed) => true,
             (Life::Open { thread: a }, Life::Closing { thread: b }) => a == b,
             (Life::Open { .. } | Life::Closing { .. }, Life::Closed) => true,
             _ => false,
@@ -88,6 +88,11 @@ pub(crate) struct Entry {
     /// may remove.
     #[serde(default)]
     tree: Option<String>,
+    /// The `t3_thread_launch` arguments, stored before the call: T3 answers a repeated launch of
+    /// one `clientRequestId` with the same thread, so a launch whose answer was lost is found again
+    /// by sending these once more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<Value>,
     life: Life,
 }
 
@@ -128,7 +133,14 @@ impl Ledger {
         let body = serde_json::to_vec_pretty(&LedgerFile {
             entries: entries.to_vec(),
         })?;
-        std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+        {
+            use std::io::Write;
+            let mut f =
+                std::fs::File::create(&tmp).with_context(|| format!("write {}", tmp.display()))?;
+            f.write_all(&body)
+                .and_then(|()| f.sync_all())
+                .with_context(|| format!("write {}", tmp.display()))?;
+        }
         std::fs::rename(&tmp, &self.path).with_context(|| format!("write {}", self.path.display()))
     }
 
@@ -197,7 +209,8 @@ fn status_of(status: &str, waiting_for_input: bool) -> &'static str {
 }
 
 /// The panes of the ledger's open entries, from `t3_thread_list`'s threads. A thread the list does
-/// not hold (archived, deleted) is no pane. Only ledger entries are ever read.
+/// not hold is left out here: `T3Code::poll` reads it before calling it gone. Only ledger entries
+/// are ever read.
 pub(crate) fn panes_from(entries: &[Entry], threads: &[Value]) -> Panes {
     let mut out = Panes::new();
     for e in entries {
@@ -207,21 +220,22 @@ pub(crate) fn panes_from(entries: &[Entry], threads: &[Value]) -> Panes {
         let Some(t) = threads.iter().find(|t| t["threadId"] == json!(thread)) else {
             continue;
         };
-        out.insert(
-            e.key.clone(),
-            Pane {
-                name: e.name.clone(),
-                cwd: e.cwd.clone(),
-                kind: e.kind.clone(),
-                status: status_of(
-                    t["status"].as_str().unwrap_or_default(),
-                    t["waitingForInput"] == json!(true),
-                ),
-                server: 0,
-            },
-        );
+        out.insert(e.key.clone(), pane_of(e, t));
     }
     out
+}
+
+fn pane_of(e: &Entry, t: &Value) -> Pane {
+    Pane {
+        name: e.name.clone(),
+        cwd: e.cwd.clone(),
+        kind: e.kind.clone(),
+        status: status_of(
+            t["status"].as_str().unwrap_or_default(),
+            t["waitingForInput"] == json!(true) || t["pendingRequestCount"].as_u64() > Some(0),
+        ),
+        server: 0,
+    }
 }
 
 /// A thread's items as the plain text `pane.read` answers: oldest first, one block each.
@@ -433,7 +447,8 @@ impl T3Code {
         }
     }
 
-    /// Every thread the server lists, all projects, newest first.
+    /// Every thread of the fleet's project, newest first. An answer this reader cannot decode is
+    /// an error, never a shorter list: a thread missing from the list is read as gone.
     async fn threads(&self) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         let mut cursor = 0;
@@ -441,19 +456,61 @@ impl T3Code {
             let page = self
                 .tool(
                     "t3_thread_list",
-                    json!({"allProjects": true, "includeSubagents": false, "limit": 100, "cursor": cursor}),
+                    json!({"projectId": self.settings.project, "includeSubagents": false, "limit": 100, "cursor": cursor}),
                 )
                 .await?;
-            out.extend(page["threads"].as_array().cloned().unwrap_or_default());
-            match page["nextCursor"].as_u64() {
-                Some(c) => cursor = c,
-                None => return Ok(out),
+            let Some(items) = page["threads"].as_array() else {
+                return Err(anyhow::anyhow!(
+                    "t3_thread_list: no threads array in the answer"
+                ));
+            };
+            out.extend(items.iter().cloned());
+            match &page["nextCursor"] {
+                Value::Null => return Ok(out),
+                c => {
+                    cursor = c.as_u64().with_context(|| {
+                        format!("t3_thread_list: nextCursor {c} is not a number")
+                    })?;
+                }
             }
         }
     }
 
+    /// The thread of an entry as the server holds it now: from the list when listed, else from
+    /// `t3_thread_read`. `None` only on proof it is gone: archived, or not found (#902). A list
+    /// that does not hold it proves nothing, and a read that fails any other way fails the call.
+    async fn thread_now(&self, thread: &str, listed: &[Value]) -> Result<Option<Value>> {
+        if let Some(t) = listed.iter().find(|t| t["threadId"] == json!(thread)) {
+            return Ok(Some(t.clone()));
+        }
+        match self
+            .tool("t3_thread_read", json!({"threadId": thread, "limit": 1}))
+            .await
+        {
+            Ok(r) if r["thread"]["archived"] == json!(true) => Ok(None),
+            Ok(r) if r["thread"].is_object() => Ok(Some(r["thread"].clone())),
+            Ok(_) => Err(anyhow::anyhow!("t3_thread_read: no thread in the answer")),
+            Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn poll(&self) -> Result<Panes> {
-        Ok(panes_from(&self.ledger.snapshot(), &self.threads().await?))
+        let entries = self.ledger.snapshot();
+        let listed = self.threads().await?;
+        let mut panes = panes_from(&entries, &listed);
+        for e in &entries {
+            let (Life::Open { thread } | Life::Closing { thread }) = &e.life else {
+                continue;
+            };
+            if panes.contains_key(&e.key) {
+                continue;
+            }
+            if let Some(t) = self.thread_now(thread, &listed).await? {
+                panes.insert(e.key.clone(), pane_of(e, &t));
+            }
+        }
+        Ok(panes)
     }
 
     /// The open entry `target` names, with its thread.
@@ -471,17 +528,12 @@ impl T3Code {
     }
 
     async fn state_of(&self, key: &str) -> Result<&'static str> {
-        let (_, thread) = self.open(key)?;
+        let (e, thread) = self.open(key)?;
         let t = self
-            .threads()
+            .thread_now(&thread, &self.threads().await?)
             .await?
-            .into_iter()
-            .find(|t| t["threadId"] == json!(thread))
-            .ok_or_else(|| NotTaken(format!("pane_not_found: thread {thread} is not listed")))?;
-        Ok(status_of(
-            t["status"].as_str().unwrap_or_default(),
-            t["waitingForInput"] == json!(true),
-        ))
+            .ok_or_else(|| NotTaken(format!("pane_not_found: thread {thread} is gone")))?;
+        Ok(pane_of(&e, &t).status)
     }
 
     async fn wait_state(&self, target: &str, until: &Value, ms: u64) -> Result<()> {
@@ -537,7 +589,7 @@ impl T3Code {
             Life::Closed => {
                 return Err(NotTaken(format!("pane_not_found: {key} is closed")).into());
             }
-            Life::Reserved => return self.ledger.advance(key, Life::Closed),
+            Life::Reserved => return self.close_reserved(&e).await,
             Life::Open { thread } => {
                 self.ledger.advance(
                     key,
@@ -549,25 +601,65 @@ impl T3Code {
             }
             Life::Closing { thread } => thread.clone(),
         };
-        // Stored as closing: from here a failure is not `NotTaken`.
-        for (tool, args) in [
-            (
+        self.stop_and_archive(&thread).await?;
+        self.ledger.advance(key, Life::Closed)
+    }
+
+    /// Interrupt with stop, then archive. Stored as closing: from here a failure is not `NotTaken`.
+    /// A thread with no run to stop (`no_active_run`, the normal case for a finished agent) is
+    /// archived all the same; one gone already is as good.
+    async fn stop_and_archive(&self, thread: &str) -> Result<()> {
+        match self
+            .tool(
                 "t3_thread_interrupt",
                 json!({"threadId": thread, "stop": true}),
-            ),
-            (
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if crate::mux::mux_gone(&e, &["no_active_run"]) => {}
+            Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => return Ok(()),
+            Err(e) => return Err(acted(e)),
+        }
+        match self
+            .tool(
                 "t3_thread_organize",
                 json!({"threadId": thread, "action": "archive"}),
-            ),
-        ] {
-            match self.tool(tool, args).await {
-                Ok(_) => {}
-                // Gone already is as good.
-                Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => break,
-                Err(e) => return Err(acted(e)),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => Ok(()),
+            Err(e) => Err(acted(e)),
+        }
+    }
+
+    /// A reserved entry whose launch was tried may have a thread the host never saw (it stopped
+    /// before it stored the answer). Sending the stored launch again returns that thread, or makes
+    /// none when the server refuses it; the thread found is stopped and archived.
+    async fn close_reserved(&self, e: &Entry) -> Result<()> {
+        if let Some(args) = &e.launch {
+            match self.tool("t3_thread_launch", args.clone()).await {
+                Ok(r) => {
+                    let thread = r["threadId"]
+                        .as_str()
+                        .context("t3_thread_launch: no threadId")
+                        .map_err(acted)?
+                        .to_string();
+                    self.ledger.advance(
+                        &e.key,
+                        Life::Closing {
+                            thread: thread.clone(),
+                        },
+                    )?;
+                    self.stop_and_archive(&thread).await?;
+                }
+                // Refused: no thread exists to leave behind.
+                Err(err) if err.downcast_ref::<NotTaken>().is_some() => {}
+                Err(err) => return Err(acted(err)),
             }
         }
-        self.ledger.advance(key, Life::Closed)
+        self.ledger.advance(&e.key, Life::Closed)
     }
 
     /// herdr's agent record of a pane.
@@ -599,6 +691,7 @@ impl T3Code {
             kind: None,
             cwd: cwd.to_string(),
             tree: tree.map(str::to_string),
+            launch: None,
             life: Life::Reserved,
         })?;
         Ok(key)
@@ -764,18 +857,18 @@ impl T3Code {
                         e.kind = Some(kind.clone());
                     })
                     .map_err(acted)?;
-                let launched = self
-                    .tool(
-                        "t3_thread_launch",
-                        json!({
-                            "projectId": self.settings.project,
-                            "title": format!("{TITLE_PREFIX}{name}"),
-                            "clientRequestId": key,
-                            "modelSelection": { "instanceId": instance, "model": model },
-                            "workspaceStrategy": { "type": "existing_worktree", "worktreePath": e.cwd },
-                        }),
-                    )
-                    .await?;
+                let launch = json!({
+                    "projectId": self.settings.project,
+                    "title": format!("{TITLE_PREFIX}{name}"),
+                    "clientRequestId": key,
+                    "modelSelection": { "instanceId": instance, "model": model },
+                    "workspaceStrategy": { "type": "existing_worktree", "worktreePath": e.cwd },
+                });
+                // Stored before the call, so a launch whose answer is lost can be found again.
+                self.ledger
+                    .edit(&key, |e| e.launch = Some(launch.clone()))
+                    .map_err(acted)?;
+                let launched = self.tool("t3_thread_launch", launch).await?;
                 // Launched: from here a failure is not `NotTaken`.
                 let thread = launched["threadId"]
                     .as_str()
@@ -945,6 +1038,7 @@ mod tests {
             kind: Some("claude".into()),
             cwd: "/trees/w-1".into(),
             tree: None,
+            launch: None,
             life,
         }
     }
@@ -1254,6 +1348,158 @@ mod tests {
             .await
             .unwrap_err();
         assert!(crate::mux::mux_gone(&e, &["pane_not_found"]));
+    }
+
+    fn fail(code: &str) -> Value {
+        json!({"isError": true, "content": [{"type": "text",
+            "text": json!({"code": code, "message": "m"}).to_string()}]})
+    }
+
+    fn opened(m: &T3Code, key: &str, thread: &str) {
+        m.ledger.add(entry(key, Life::Reserved)).unwrap();
+        m.ledger
+            .advance(
+                key,
+                Life::Open {
+                    thread: thread.into(),
+                },
+            )
+            .unwrap();
+    }
+
+    fn empty_list() -> Value {
+        json!({"nextCursor": null, "threads": []})
+    }
+
+    #[test]
+    fn a_t3code_refusal_has_its_code_parsed() {
+        let e = refused("t3_thread_read", "thread_not_found", "gone");
+        assert!(crate::mux::mux_gone(&e, &["pane_not_found"]));
+        let e = refused("t3_thread_interrupt", "no_active_run", "idle");
+        assert!(crate::mux::mux_gone(&e, &["no_active_run"]));
+        assert!(!crate::mux::mux_gone(&e, &["pane_not_found"]));
+    }
+
+    #[tokio::test]
+    async fn an_idle_thread_with_no_run_is_still_archived_on_close() {
+        let d = tempfile::tempdir().unwrap();
+        let (url, seen) = stub(vec![
+            ("t3_thread_interrupt", fail("no_active_run")),
+            ("t3_thread_organize", json!({"sequence": 4})),
+        ])
+        .await;
+        let m = t3(d.path(), &url);
+        opened(&m, "k", "mcp:launch:aaa");
+        m.call("pane.close", json!({"pane_id": "k"})).await.unwrap();
+        let names: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        assert_eq!(names, ["t3_thread_interrupt", "t3_thread_organize"]);
+        assert_eq!(m.ledger.snapshot()[0].life, Life::Closed);
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_thread_is_gone_only_on_proof() {
+        let read = |archived: bool| json!({"thread": {"threadId": "mcp:launch:aaa", "status": "completed", "archived": archived}, "items": []});
+        // Not listed, but read and not archived (the operator's page, a cursor): the pane stays.
+        let d = tempfile::tempdir().unwrap();
+        let (url, _) = stub(vec![
+            ("t3_thread_list", empty_list()),
+            ("t3_thread_read", read(false)),
+        ])
+        .await;
+        let m = t3(d.path(), &url);
+        opened(&m, "k", "mcp:launch:aaa");
+        let got = m.call("agent.list", json!({})).await.unwrap();
+        assert_eq!(got["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(got["agents"][0]["agent_status"], "done");
+        // Archived: gone.
+        let d = tempfile::tempdir().unwrap();
+        let (url, _) = stub(vec![
+            ("t3_thread_list", empty_list()),
+            ("t3_thread_read", read(true)),
+        ])
+        .await;
+        let m = t3(d.path(), &url);
+        opened(&m, "k", "mcp:launch:aaa");
+        let got = m.call("agent.list", json!({})).await.unwrap();
+        assert!(got["agents"].as_array().unwrap().is_empty());
+        // Not found: gone.
+        let d = tempfile::tempdir().unwrap();
+        let (url, _) = stub(vec![
+            ("t3_thread_list", empty_list()),
+            ("t3_thread_read", fail("thread_not_found")),
+        ])
+        .await;
+        let m = t3(d.path(), &url);
+        opened(&m, "k", "mcp:launch:aaa");
+        let got = m.call("agent.list", json!({})).await.unwrap();
+        assert!(got["agents"].as_array().unwrap().is_empty());
+        // The read fails some other way: no proof, the poll fails and the entry is kept.
+        let d = tempfile::tempdir().unwrap();
+        let (url, _) = stub(vec![
+            ("t3_thread_list", empty_list()),
+            ("t3_thread_read", fail("internal")),
+        ])
+        .await;
+        let m = t3(d.path(), &url);
+        opened(&m, "k", "mcp:launch:aaa");
+        assert!(m.call("agent.list", json!({})).await.is_err());
+        assert!(matches!(m.ledger.snapshot()[0].life, Life::Open { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_list_this_reader_cannot_decode_is_an_error_not_an_empty_list() {
+        for bad in [
+            json!({"nextCursor": null}),
+            json!({"threads": [], "nextCursor": "abc"}),
+            json!({"threads": [], "nextCursor": 1.5}),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let (url, _) = stub(vec![("t3_thread_list", bad)]).await;
+            let m = t3(d.path(), &url);
+            opened(&m, "k", "mcp:launch:aaa");
+            assert!(m.call("agent.list", json!({})).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_launch_is_found_again_and_archived_on_close() {
+        let d = tempfile::tempdir().unwrap();
+        let (url, seen) = stub(vec![
+            ("t3_thread_launch", json!({"threadId": "mcp:launch:zzz"})),
+            ("t3_thread_interrupt", fail("no_active_run")),
+            ("t3_thread_organize", json!({"sequence": 1})),
+        ])
+        .await;
+        let m = t3(d.path(), &url);
+        let mut e = entry("k", Life::Reserved);
+        e.launch = Some(json!({"clientRequestId": "k"}));
+        m.ledger.add(e).unwrap();
+        m.call("pane.close", json!({"pane_id": "k"})).await.unwrap();
+        let first = seen.lock().unwrap().clone();
+        let seen = first;
+        let names: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "t3_thread_launch",
+                "t3_thread_interrupt",
+                "t3_thread_organize"
+            ]
+        );
+        assert_eq!(seen[2].1["threadId"], "mcp:launch:zzz");
+        assert_eq!(m.ledger.snapshot()[0].life, Life::Closed);
+        // Never launched: nothing is sent.
+        let d = tempfile::tempdir().unwrap();
+        let (url, seen) = stub(vec![]).await;
+        let m = t3(d.path(), &url);
+        m.ledger.add(entry("k", Life::Reserved)).unwrap();
+        m.call("pane.close", json!({"pane_id": "k"})).await.unwrap();
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

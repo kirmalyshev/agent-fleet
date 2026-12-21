@@ -140,7 +140,7 @@ The method list is `Orca::call` (`src/mux/orca.rs`, 349-576); tmux answers the s
 | Port method | T3 Code | Notes |
 | --- | --- | --- |
 | `ping` | `tools/list`, or `t3_environment_read` (`environment/tools.ts:68`) | ready = answers with a valid session |
-| `agent.list`, `agent.get` | `t3_thread_list` (`allProjects`, cursor, limit 100) + the ledger | see section 5; page until `nextCursor` is null |
+| `agent.list`, `agent.get` | `t3_thread_list` (`projectId`, cursor, limit 100) + the ledger | see section 5; page until `nextCursor` is null |
 | `agent.rename` | `t3_thread_update` `action:'rename'` (`orchestrator/tools.ts:274`) | the title carries the fleet name |
 | `workspace.create` | `t3_thread_launch` with no `message` (idle thread) | root pane = the thread |
 | `worktree.create` / `.remove` | fleet makes the tree with plain `git`, as tmux does (`Tmux::worktree_create_in`), then `existing_worktree` | do not let T3 own the tree: retire's proof (#902) stays the fleet's |
@@ -284,6 +284,29 @@ what follows is observed on 0.1.17.
 3. **Close = interrupt with `stop`, then archive.** The GUIDE says the thread's history stays in
    T3 Code.
 4. **Mark = title prefix `fleet:<name>` only.** No thread groups.
+5. **Identity in the brief, through `--as`.** A T3 thread has no shell and no per-thread
+   environment, so the brief names `AGENT_FLEET_AGENT`, `AGENT_FLEET_INSTANCE` and the repo's
+   `AGENT_FLEET_PROJECT` for the agent to put in front of each fleet command.
+6. **Full access by OAuth.** The writer's session runs `full-access` once the operator has
+   approved it by OAuth, one time. The headless token stays `approval-required`; a fleet agent
+   on it asks before it acts. The first version runs on the token and does not need the OAuth
+   session to work.
+
+## As built (first version)
+
+- **Status map.** `idle` is `idle`; `preparing`, `queued`, `starting`, `running` are `working`;
+  `waiting`, `waitingForInput` true or a pending request are `blocked`; a finished run
+  (`completed`, `interrupted`, `failed`, `cancelled`, `rolled_back`) is `done`.
+- **Reader.** `t3_thread_list` is asked for the fleet's project only (`projectId`), so the
+  operator's other threads are not read every two seconds. An answer with no `threads` array or
+  a cursor that is not a number is an error, never a shorter list. A ledger thread the list
+  does not hold is read with `t3_thread_read`; it is gone only when the read says
+  `archived: true` or `thread_not_found`. Any other failure fails the poll and keeps the pane.
+- **Close.** Interrupt with `stop`, then archive. `no_active_run` on the interrupt (an idle or
+  finished thread, the normal case) is not a failure; the archive still goes out.
+- **A lost launch.** The launch arguments are stored in the ledger before the call. T3 answers a
+  repeated launch of one `clientRequestId` with the same thread (observed on 0.1.17), so closing
+  a `reserved` entry sends them once more and archives the thread it gets back.
 
 ## Still open
 
