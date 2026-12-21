@@ -1430,9 +1430,11 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "stale",
                 id,
                 format!(
-                    "{} for {}: give it work or retire it",
+                    "{} for {}: {}",
                     state.as_str().unwrap_or("?"),
-                    ago(now, a.since)
+                    ago(now, a.since),
+                    crate::recommend::recommend(s, id, now)
+                        .map_or_else(|| "give it work or retire it".into(), |r| r.text())
                 ),
             ));
         }
