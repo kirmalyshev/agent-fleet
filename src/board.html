@@ -483,18 +483,22 @@ function treeTab(s) {
 
 /* ---------- kanban ---------- */
 const COLS = [["you", "Waiting on you"], ["blocked", "Blocked"], ["review", "In review"], ["working", "Working"], ["queued", "Queued"], ["done", "Done, 24 h"]];
-const FOR_YOU = ["question", "permission", "waiting"];
+// "waiting" is an idle agent with nothing on screen: it asked nothing, so it is not for you (#1181).
+const FOR_YOU = ["question", "permission"];
 // One card per open task, one per agent without a task, one per queued spawn, and the tasks
 // finished in the last day. The first rule that matches picks the column: [column, why, in it
 // since]. "owner" is not a column: every open task with no live owner collapses into the
 // "Needs an owner" group (#785).
 function kanbanCards(s) {
-  const ix = indexes(s), asks = {}, cards = [], tasked = new Set();
-  for (const a of Object.values(s.asks || {})) asks[a.task || a.by] ??= a;
+  const ix = indexes(s), cards = [], tasked = new Set(), askTask = new Set(), askBy = new Set();
+  // Every open ask is its own card, whoever asked and however many a task has (#1181).
+  for (const [id, a] of Object.entries(s.asks || {})) {
+    if (a.task) askTask.add(a.task);
+    askBy.add(a.by);
+    cards.push({ col: "you", ask: a, askId: id, who: a.by, since: a.since });
+  }
   const why = (id, task) => {
     const a = id && s.agents[id], stuck = id && s.episodes?.[id], t = task?.[1];
-    const ask = (task && asks[task[0]]) || (id && asks[id]);
-    if (ask) return ["you", ask.question, ask.since];
     if (stuck?.program?.cause === "question") return ["you", stuck.program.detail || "asks a question", stuck.program.since];
     if (taskState(t) === "input-required") return ["you", "input required", t.since];
     if (stuck && FOR_YOU.includes(stuck.cause)) return ["you", stuck.cause + (stuck.detail ? ": " + stuck.detail : ""), stuck.since];
@@ -504,7 +508,7 @@ function kanbanCards(s) {
     if (bs.length) return ["blocked", bs[0].what, bs[0].since];
     const deps = t ? t.blocked_by.filter(d => s.tasks[d] && !TERMINAL.includes(taskState(s.tasks[d]))) : [];
     if (deps.length) return ["blocked", "waits on " + deps.map(d => d.replace(/^task:/, "")).join(", "), t.since];
-    if (stuck) return ["blocked", stuck.cause + (stuck.detail ? ": " + stuck.detail : ""), stuck.since];
+    if (stuck && stuck.cause !== "waiting") return ["blocked", stuck.cause + (stuck.detail ? ": " + stuck.detail : ""), stuck.since];
     if (a?.state === "blocked") return ["blocked", "blocked", a.since];
     if (/\/pull\/\d+/.test(t?.url || "")) return ["review", "", t.since];
     if (a?.state === "working") return ["working", "", a.since];
@@ -519,6 +523,7 @@ function kanbanCards(s) {
     }
     const owner = s.agents[taskOwner(t)] ? taskOwner(t) : null;
     if (owner) tasked.add(owner);
+    if (askTask.has(id)) continue;
     const [col, reason, since] = why(owner, [id, t]);
     cards.push({ col, id, t, who: taskOwner(t) || taskPrevOwner(t), reason, since });
   }
@@ -526,7 +531,7 @@ function kanbanCards(s) {
     if (q.phase?.phase === "left") continue;
     cards.push({ col: "queued", id, q, who: q.by, reason: q.request.reason, since: q.since });
   }
-  for (const id of Object.keys(s.agents)) if (!tasked.has(id)) {
+  for (const id of Object.keys(s.agents)) if (!tasked.has(id) && !askBy.has(id)) {
     const [col, reason, since] = why(id, null);
     cards.push({ col, agent: id, who: id, reason, since });
   }
@@ -534,6 +539,7 @@ function kanbanCards(s) {
 }
 
 function kanbanCard(c) {
+  if (c.ask) return askCard(c);
   const s = data.state;
   if (c.q) {
     const r = c.q.request, tries = c.q.phase?.tries || c.q.phase?.attempt;
@@ -651,6 +657,16 @@ function inboxCard(i) {
     <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note with your pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send</button>${posting}</div>
     <div class="ic-approve">${approve}</div>${err1}</article>`;
 }
+// An open ask opens to its full text with live links; when the Inbox holds it too, with the
+// answer buttons (an implementer's ask is answered by its lead: no buttons here).
+function askCard(c) {
+  const a = c.ask, item = (data.inbox || []).find(i => i.id === c.askId && !i.answer);
+  const body = item ? inboxCard(item) : `<div class="ic-q">${linkify(a.question)}</div>${a.context ? `<div class="kc-meta ic-ctx">${linkify(a.context)}</div>` : ""}
+    ${(a.options || []).length ? `<ul class="kc-meta">${a.options.map(o => `<li>${linkify(o)}</li>`).join("")}</ul>` : ""}${a.recommendation ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : ""}`;
+  return `<details class="kcard kask" ${det("ask:" + c.askId, false)}><summary><div class="kc-top"><span class="mono" title="${esc(a.by)}">${esc(short(a.by))}</span>${a.task ? `<span class="mono dim">${esc(a.task.replace(/^task:/, ""))}</span>` : ""}<span class="meta num" title="asked">${ago(a.since)}</span></div>
+    <div class="kwhy">${esc(a.question)}</div></summary>${body}</details>`;
+}
+
 function inboxTab() {
   const { live, sent } = inboxItems();
   live.sort((x, y) => Date.parse(x.ask.since) - Date.parse(y.ask.since));
@@ -710,7 +726,7 @@ function bindInbox(app) {
 // A column paints its oldest KCAP cards; Queued runs to hundreds and a full build costs the first paint (#774).
 const KCAP = 50;
 function kanbanTab(s) {
-  const all = kanbanCards(s).filter(c => match(c.id, c.t?.title, c.who, c.reason, c.q?.request.target, c.q?.request.host, s.agents[c.who]?.host));
+  const all = kanbanCards(s).filter(c => match(c.id, c.t?.title, c.who, c.reason, c.ask?.question, c.q?.request.target, c.q?.request.host, s.agents[c.who]?.host));
   const by = col => all.filter(c => c.col === col).sort((x, y) => Date.parse(x.since) - Date.parse(y.since));
   const cols = COLS.map(([col, label]) => {
     const cs = col === "done" ? by(col).reverse() : by(col);
