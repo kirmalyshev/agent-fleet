@@ -1581,13 +1581,9 @@ the host re-reads it each minute.
   included, so no other user can swap a part of a path between the walk and the removal. cargo
   tags a target only when it creates the directory: a `CARGO_TARGET_DIR` made beforehand has
   no tag and is never taken.
-  A scratchpad (`/tmp/claude-<uid>/s/<id>/scratchpad`) that is no clone goes whole (#1179) when
-  nothing in it was touched for 6 h, no process has it open (its owner is gone) and every git
-  repository inside passes the clone proof (nothing unpushed; a linked worktree never does).
-  A pad whose Claude session is live stays: a live `sessions/<pid>.json` in the config dir
-  (`CLAUDE_CONFIG_DIR`, `~/.claude`) whose transcript names the pad's id owns it; a transcript
-  that cannot be read leaves the pad as unproven. Whatever stays is told with its size. `doctor` lists each scratchpad of 100 MB or more as a
-  `scratchpad` finding with its size and `owner gone` or the pids holding it.
+  A kept clone is told with its size. `doctor` lists each scratchpad
+  (`/tmp/claude-<uid>/s/<id>/scratchpad`) of 100 MB or more as a `scratchpad` finding with its
+  size and the pids holding it open; nothing removes a scratchpad that is no clone (#1179).
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, or (#903)
   a `worktree.state` record on this host, under herdr's worktree dir and not the main

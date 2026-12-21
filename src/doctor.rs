@@ -504,14 +504,13 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
 pub const SCRATCHPAD_MIN: u64 = 100 * 1024 * 1024;
 
 /// `scratchpad` (#1179): each Claude scratchpad (`<root>/s/<id>/scratchpad`, `root` being
-/// `transcripts::scratch_root`) of at least `min` bytes, with its size and its owner: the
-/// processes holding it open (`probe`), else "owner gone". The host sweep removes a gone one
-/// that holds nothing unpushed.
+/// `transcripts::scratch_root`) of at least `min` bytes, with its size and the
+/// processes holding it open (`probe`). Report only: Claude keeps no process in its scratchpad, so
+/// an unheld one is not proven abandoned and nothing here removes it.
 pub async fn scratchpad_findings(
     root: &std::path::Path,
     min: u64,
     probe: crate::sweep::Prober,
-    owner: fn(&str) -> Result<bool, String>,
 ) -> Vec<Finding> {
     let mut pads: Vec<_> = std::fs::read_dir(root.join("s"))
         .into_iter()
@@ -528,27 +527,16 @@ pub async fn scratchpad_findings(
             continue;
         }
         let owner = match probe(&pad).await {
-            Ok(p) if p.holders.is_empty() => {
-                let id = pad
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                match owner(&id) {
-                    Ok(false) => "owner gone".to_string(),
-                    Ok(true) => "owner up, its Claude session is live".to_string(),
-                    Err(e) => format!("owner unproven: {e}"),
-                }
-            }
+            Ok(p) if p.holders.is_empty() => "no process holds it open".to_string(),
             Ok(p) => format!(
-                "owner up, held by pid {}",
+                "held open by pid {}",
                 p.holders
                     .iter()
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Err(e) => format!("owner unproven: {e}"),
+            Err(e) => format!("holders unproven: {e}"),
         };
         out.push(finding(
             "scratchpad",
@@ -5734,9 +5722,9 @@ profile = "devin"
         std::fs::create_dir_all(&small).unwrap();
         std::fs::write(small.join("x"), "x").unwrap();
         let idle: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
-        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(false)).await;
+        let f = scratchpad_findings(d.path(), 1 << 20, idle).await;
         assert_eq!(f.len(), 1, "{f:?}");
-        assert!(f[0].detail.contains("3 MB") && f[0].detail.contains("owner gone"));
+        assert!(f[0].detail.contains("3 MB") && f[0].detail.contains("no process holds it open"));
         let busy: crate::sweep::Prober = |_| {
             Box::pin(async {
                 Ok(crate::scan::Probe {
@@ -5745,9 +5733,7 @@ profile = "devin"
                 })
             })
         };
-        let f = scratchpad_findings(d.path(), 1 << 20, busy, |_| Ok(false)).await;
-        assert!(f[0].detail.contains("owner up, held by pid 42"), "{f:?}");
-        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(true)).await;
-        assert!(f[0].detail.contains("session is live"), "{f:?}");
+        let f = scratchpad_findings(d.path(), 1 << 20, busy).await;
+        assert!(f[0].detail.contains("held open by pid 42"), "{f:?}");
     }
 }
