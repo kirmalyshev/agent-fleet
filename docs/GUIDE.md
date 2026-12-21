@@ -191,6 +191,10 @@ agent-fleet dev prune                     # free the slots of deleted worktrees
 
 ![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](images/cleanup.gif)
 
+`clean` refuses when the fleet state cannot be read. A worktree whose spawn marker names an agent the
+state does not know is kept until the marker is over 25 h old and no instance on this machine knows
+the agent; an instance that cannot be read keeps it, and is named.
+
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
