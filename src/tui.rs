@@ -87,11 +87,7 @@ const TABS: [(Tab, &str); 9] = [
 /// An action waiting for `y`.
 enum Pending {
     Kill(Vec<u32>, String, Option<chrono::DateTime<Utc>>),
-    Remove {
-        repo: String,
-        path: String,
-        branch: Option<String>,
-    },
+    Remove(Removal),
     /// The task, the write, its verb and the attempt the screen showed when it was asked.
     Task(String, Box<Known>, &'static str, Option<String>),
     /// A CLI command, run in the background.
@@ -101,6 +97,137 @@ enum Pending {
         text: String,
         approve: bool,
     },
+}
+
+/// The `x` of one worktree, run between keys: the check before the question, then, after `y`,
+/// the check again and the removal.
+#[derive(Clone)]
+struct Removal {
+    /// The instance it runs on: an index into the fleets.
+    at: usize,
+    repo: String,
+    path: String,
+    step: Step,
+}
+
+#[derive(Clone)]
+enum Step {
+    Check,
+    /// The branch and tip the question was asked about.
+    Remove(Option<String>, String),
+}
+
+impl Removal {
+    fn label(&self) -> String {
+        format!("remove {}", home(&self.path))
+    }
+}
+
+/// What a step of a removal ended in.
+enum Stepped {
+    /// Nothing stands against it: ask.
+    Ask(String, Removal),
+    /// The outcome line: removed, or why it stays.
+    Done(String),
+}
+
+async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
+    let kept = |why: String| {
+        Stepped::Done(format!(
+            "kept {}: {why}; press x again once that is cleared",
+            home(&r.path)
+        ))
+    };
+    let (repo, path) = (r.repo.clone(), r.path.clone());
+    let (branch, tip) = match &r.step {
+        Step::Remove(branch, tip) => (branch.clone(), tip.clone()),
+        Step::Check => {
+            let read = move || crate::worktree::head(Path::new(&repo), &path);
+            match tokio::task::spawn_blocking(read).await {
+                Ok(Ok(head)) => head,
+                Ok(Err(why)) => return kept(why),
+                Err(e) => return kept(format!("the check failed: {e}")),
+            }
+        }
+    };
+    // The same check as `dev clean` (`worktree::removable`), on a state read now.
+    let here = std::env::current_dir().unwrap_or_default();
+    let was = (branch.as_deref(), tip.as_str());
+    let checked = crate::worktree::recheck(fleet, Path::new(&r.repo), &r.path, was, &here).await;
+    let procs = match checked {
+        Ok((_, procs)) => procs,
+        Err(why) => return kept(why),
+    };
+    if matches!(r.step, Step::Check) {
+        let how = if hook(&r.repo).is_some() {
+            "the repository's own retire hook"
+        } else {
+            "git worktree remove"
+        };
+        let mut ask = format!("remove {} through {how}?", home(&r.path));
+        if !procs.is_empty() {
+            let pids: Vec<String> = procs.iter().map(|p| p.pid.to_string()).collect();
+            ask += &format!(
+                " (processes {} run in it and are left running: K kills them after)",
+                pids.join(" ")
+            );
+        }
+        r.step = Step::Remove(branch, tip);
+        return Stepped::Ask(ask, r);
+    }
+    // `retire` reads git as it locks: off the screen's thread too.
+    let (repo, path) = (r.repo.clone(), r.path.clone());
+    let rt = tokio::runtime::Handle::current();
+    let removed = tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path))).await;
+    match removed {
+        Ok(Ok(())) => {
+            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            Stepped::Done(removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await)
+        }
+        Ok(Err(e)) => Stepped::Done(e),
+        Err(e) => Stepped::Done(format!("the removal failed: {e}")),
+    }
+}
+
+/// A step ended. A question is asked only over the instance's own screen with nothing else open.
+fn stepped(app: &mut App, got: Stepped) {
+    let Some(r) = app.removal.take() else {
+        return;
+    };
+    let label = format!("{}{}", app.label_at(r.at), r.label());
+    if let Some(i) = app.jobs.iter().position(|j| *j == label) {
+        app.jobs.remove(i);
+    }
+    match got {
+        Stepped::Ask(ask, next) if next.at == app.on && matches!(app.mode, Mode::Normal) => {
+            app.note = None;
+            app.mode = Mode::Confirm(ask, Pending::Remove(next));
+        }
+        Stepped::Ask(..) => app.say(format!("{label}: not asked, press x there again")),
+        Stepped::Done(line) => {
+            app.say(format!("{}{line}", app.label_at(r.at)));
+            app.loaded = None;
+        }
+    }
+}
+
+/// Hands `r` to the main loop, which runs it.
+fn begin(app: &mut App, r: Removal) {
+    let label = format!("{}{}", app.label_at(r.at), r.label());
+    app.say(match r.step {
+        Step::Check => format!("checking {label}"),
+        Step::Remove(..) => format!("running {label}"),
+    });
+    app.jobs.push(label);
+    app.removal = Some(r);
+}
+
+/// Whether an agent that is up works in the tree, on the screen's instance or another.
+fn agent_in(app: &App, host: &str, path: &str) -> bool {
+    let key = worktree_key(host, path);
+    (app.instances.iter()).any(|i| i.busy.iter().any(|(h, p)| h == host && p == path))
+        || (app.state.agents.values())
+            .any(|a| worktree_of(&app.state, a).is_some_and(|(k, _)| *k == key))
 }
 
 /// What a line of text is typed for.
@@ -212,6 +339,8 @@ struct App {
     /// The instance on screen's per-project flow (#568), read when the Flow tab is shown, at most every `FLOW_REFRESH`: it folds
     /// the log, so it is not read with the state.
     flow: BTreeMap<String, ProjectFlow>,
+    /// The removal running; one at a time.
+    removal: Option<Removal>,
 }
 
 /// The home directory as `~`, also inside `<host>:<path>` keys.
@@ -273,6 +402,7 @@ impl App {
             on: 0,
             instances: Vec::new(),
             flow: BTreeMap::new(),
+            removal: None,
         }
     }
 
@@ -289,6 +419,12 @@ impl App {
         } else {
             String::new()
         }
+    }
+
+    fn label_at(&self, at: usize) -> String {
+        self.instances
+            .get(at)
+            .map_or_else(String::new, |i| self.label(&i.name))
     }
 
     /// Puts the next (or previous) instance on screen. Its rows replace the last one's only once
@@ -395,6 +531,7 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
     // is slow to answer holds up neither the keys nor the other instances.
     let mut reading: Vec<_> = fleets.iter().map(|_| None).collect();
     let mut flowing = None;
+    let mut removing = None;
     let mut flow_at: Option<(usize, Instant)> = None;
     loop {
         if flowing.is_none()
@@ -417,6 +554,17 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
         }
         while let Ok(done) = app.rx.try_recv() {
             finished(&mut app, done);
+        }
+        if removing.is_none()
+            && let Some(r) = app.removal.clone()
+        {
+            // Unconstrained: this loop never yields, so tokio's budget would never refill.
+            let run = step(&fleets[r.at], r);
+            removing = Some(Box::pin(tokio::task::unconstrained(run)));
+        }
+        if let Some(got) = removing.as_mut().and_then(|f| f.now_or_never()) {
+            removing = None;
+            stepped(&mut app, got);
         }
         if app.loaded.is_none_or(|t| t.elapsed() >= REFRESH) {
             app.loaded = Some(Instant::now());
@@ -511,6 +659,14 @@ async fn press<F: Fleet>(app: &mut App, fleets: &[F], code: KeyCode) -> bool {
         Mode::Confirm(_, Pending::Run(args)) if code == KeyCode::Char('y') => {
             start(app, fleet, args, None)
         }
+        Mode::Confirm(_, Pending::Remove(r)) if code == KeyCode::Char('y') => {
+            // An agent may have come up there while the question was open.
+            if agent_in(app, &fleet.host(), &r.path) {
+                app.say("an agent works there now: nothing removed");
+            } else {
+                begin(app, r);
+            }
+        }
         Mode::Confirm(_, pending) if code == KeyCode::Char('y') => {
             let msg = act(fleet, pending).await;
             app.say(format!("{}{msg}", app.label(fleet.instance())));
@@ -551,6 +707,19 @@ async fn press<F: Fleet>(app: &mut App, fleets: &[F], code: KeyCode) -> bool {
         },
         Mode::Normal if app.multi() && matches!(code, KeyCode::Char('[' | ']')) => {
             app.switch(code == KeyCode::Char(']'))
+        }
+        // Quitting would drop the locks of a removal under way (ctrl-c still quits).
+        Mode::Normal
+            if code == KeyCode::Char('q')
+                && matches!(
+                    &app.removal,
+                    Some(Removal {
+                        step: Step::Remove(..),
+                        ..
+                    })
+                ) =>
+        {
+            app.say("a removal is running: q again once it ends")
         }
         Mode::Normal => return key(app, code, fleet).await,
     }
@@ -1008,30 +1177,20 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             if st.path == st.repo {
                 return app.say("a main checkout is never removed");
             }
-            let elsewhere = (app.instances.iter())
-                .any(|i| i.busy.iter().any(|(h, p)| *h == st.host && *p == st.path));
-            if elsewhere
-                || app
-                    .state
-                    .agents
-                    .values()
-                    .any(|a| worktree_of(&app.state, a).is_some_and(|(k, _)| *k == key))
-            {
+            if agent_in(app, &st.host, &st.path) {
                 return app.say("an agent works there");
             }
-            let how = if hook(&st.repo).is_some() {
-                "the repository's own retire hook"
-            } else {
-                "git worktree remove"
+            if let Some(r) = &app.removal {
+                let busy = format!("still busy: {}", r.label());
+                return app.say(busy);
+            }
+            let r = Removal {
+                at: app.on,
+                repo: st.repo.clone(),
+                path: st.path.clone(),
+                step: Step::Check,
             };
-            app.mode = Mode::Confirm(
-                format!("remove {} through {how}?", home(&st.path)),
-                Pending::Remove {
-                    repo: st.repo.clone(),
-                    path: st.path.clone(),
-                    branch: st.branch.clone(),
-                },
-            );
+            begin(app, r);
         }
         (_, ':') => command(app, ""),
         (_, 'S') => command(app, "spawn "),
@@ -1138,13 +1297,7 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             }
             out.join(", ")
         }
-        Pending::Remove { repo, path, branch } => match retire(&repo, &path).await {
-            Ok(()) => {
-                let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-                removed_line(fleet, &gh, &repo, &path, branch.as_deref()).await
-            }
-            Err(e) => e,
-        },
+        Pending::Remove(_) => unreachable!("runs between keys"),
     }
 }
 
@@ -2315,7 +2468,9 @@ fn help(f: &mut Frame) {
         Line::raw(
             "Agents        t tell · f focus its herdr pane · R role · H handoff --to <profile>",
         ),
-        Line::raw("Worktrees     x remove one no agent works in (.agent-fleet/hook retire, else"),
+        Line::raw(
+            "Worktrees     x remove one no agent or spawn holds (.agent-fleet/hook retire, else",
+        ),
         Line::raw("                git worktree remove) · K kill the processes left in it"),
         Line::raw("Tasks         n new (task add) · a assign · d done · u release · x cancel"),
         Line::raw("              b block · B unblock · p dep add · P dep rm"),
@@ -2463,6 +2618,91 @@ mod tests {
         std::fs::remove_file(wt.join("work.txt")).unwrap();
         retire(r, w).await.unwrap();
         assert!(!wt.exists());
+    }
+
+    /// Runs the removal step under way, as the main loop does between keys.
+    async fn settle<F: Fleet>(app: &mut App, fleets: &[F]) {
+        let r = app.removal.clone().expect("a removal under way");
+        let got = step(&fleets[r.at], r).await;
+        stepped(app, got);
+    }
+
+    #[tokio::test]
+    async fn x_checks_ownership_before_it_asks_and_again_after_the_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (repo, wt) = (root.join("repo"), root.join("wt"));
+        let (r, w) = (repo.to_str().unwrap(), wt.to_str().unwrap());
+        let g = |d: &str, a: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let args = [&id[..], &["-c", "commit.gpgsign=false"], a].concat();
+            crate::worktree::git(Path::new(d), &args).unwrap_or_else(|| panic!("{a:?}"));
+        };
+        std::fs::create_dir(&repo).unwrap();
+        g(r, &["init", "-q", "-b", "main"]);
+        g(r, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        g(r, &["worktree", "add", "-q", "-b", "w", w]);
+        let tree: crate::state::Worktree = serde_json::from_value(serde_json::json!({
+            "state": {
+                "host": "h", "path": w, "repo": r, "head": "abc",
+                "unpushed": 0, "dirty": 0, "files": [], "last_commit": Utc::now(),
+            },
+            "since": Utc::now(),
+        }))
+        .unwrap();
+        let mut state = State::default();
+        state.worktrees.insert(worktree_key("h", w), tree);
+        let fleets = [Inst::new("alpha", Some(state), None)];
+        let mut app = App {
+            tab: Tab::Worktrees,
+            ..App::new()
+        };
+        refresh(&mut app, &fleets).await;
+        let note = |app: &App| app.note.as_ref().unwrap().0.clone();
+        let mark = crate::scan::worktree_gitdir(w)
+            .unwrap()
+            .join(crate::scan::SPAWN_MARK);
+
+        // A booting spawn: its marker is in the tree, no agent is up, the state has not heard.
+        std::fs::write(&mark, "agent:h/s/new").unwrap();
+        press(&mut app, &fleets, KeyCode::Char('x')).await;
+        settle(&mut app, &fleets).await;
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(note(&app).contains("marked for new"), "{}", note(&app));
+        std::fs::remove_file(&mark).unwrap();
+
+        // The tree changes while the question is open: a spawn moves in, a file, a commit.
+        type Change<'a> = (&'a dyn Fn(), &'a str);
+        let spawn = || std::fs::write(&mark, "agent:h/s/new").unwrap();
+        let file = || std::fs::write(wt.join("work.txt"), "x").unwrap();
+        let commit = || g(w, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let changes: [Change; 3] = [
+            (&spawn, "marked for new"),
+            (&file, "1 uncommitted files"),
+            (&commit, "it moved since it was checked"),
+        ];
+        for (change, why) in changes {
+            press(&mut app, &fleets, KeyCode::Char('x')).await;
+            settle(&mut app, &fleets).await;
+            assert!(matches!(app.mode, Mode::Confirm(..)), "{}", note(&app));
+            change();
+            press(&mut app, &fleets, KeyCode::Char('y')).await;
+            // No quitting over a removal under way.
+            assert!(press(&mut app, &fleets, KeyCode::Char('q')).await);
+            settle(&mut app, &fleets).await;
+            assert!(note(&app).contains(why) && wt.exists(), "{}", note(&app));
+            assert!(app.jobs.is_empty() && app.removal.is_none());
+            let _ = std::fs::remove_file(&mark);
+            let _ = std::fs::remove_file(wt.join("work.txt"));
+        }
+
+        // Nothing stands against it: asked, then removed.
+        press(&mut app, &fleets, KeyCode::Char('x')).await;
+        settle(&mut app, &fleets).await;
+        press(&mut app, &fleets, KeyCode::Char('y')).await;
+        settle(&mut app, &fleets).await;
+        assert!(!wt.exists(), "{}", note(&app));
+        assert!(note(&app).starts_with("removed "), "{}", note(&app));
     }
 
     #[tokio::test]
