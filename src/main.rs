@@ -51,6 +51,7 @@ mod store;
 mod stuck;
 mod sweep;
 mod tell;
+mod tempscan;
 mod tick;
 mod tmpdir;
 mod top;
@@ -758,6 +759,15 @@ async fn main() -> Result<()> {
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
+            let temp_min = spawn::machine_dir(&ctx.cli.instance)
+                .and_then(|d| setup::temp_min_bytes(&d).ok())
+                .unwrap_or(tempscan::TEMP_MIN);
+            f.extend(doctor::temp_findings(
+                &state,
+                &ctx.host_name(),
+                temp_min,
+                &scan::Procs::read(),
+            ));
             f.extend(
                 doctor::scratchpad_findings(
                     &transcripts::scratch_root(),

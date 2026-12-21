@@ -2692,7 +2692,7 @@ load per online core of its last `host.health` at or below fleet.toml `max_load_
 memory available at or above `min_memory_free_gb` (default 2), and — only when fleet.toml sets
 `max_swap_used_gb` — swap in use at or below it (off by default: cold swap says nothing about
 thrashing). The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
-default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`, and its
+default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`, `temp_min_mb` (default 500) the smallest temp folder it lists as a `temp` finding (#1179), and its
 `swap_used_gb` (off unless set) the swap in use past which it reports a host (`swap`); `FleetConfig`
 denies unknown fields, so an older build refuses a machine file that carries `[doctor]`: set it only
 after the hub and every host run a build that knows it. A

@@ -102,7 +102,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -635,6 +635,29 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
         }
     }
     out
+}
+
+/// `temp` (#1179): each folder in the machine's temp roots over `min` bytes (Claude scratchpads,
+/// stray worktrees), with its size, owner by positive proof or unknown, and whether the owner is
+/// up. Report only.
+pub fn temp_findings(s: &State, host: &str, min: u64, procs: &crate::scan::Procs) -> Vec<Finding> {
+    let mut roots = vec![std::path::PathBuf::from("/tmp")];
+    if cfg!(target_os = "macos") {
+        roots.push(std::path::PathBuf::from("/private/tmp"));
+    }
+    let own = crate::tmpdir::cache_base();
+    let cands =
+        crate::tempscan::candidates(&roots, &crate::transcripts::scratch_root(), own.as_deref());
+    crate::tempscan::report(s, host, &cands, min, procs)
+        .iter()
+        .map(|t| {
+            finding(
+                "temp",
+                t.path.display().to_string(),
+                crate::tempscan::describe(t),
+            )
+        })
+        .collect()
 }
 
 /// A scratchpad smaller than this is not listed.
