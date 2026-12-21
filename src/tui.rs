@@ -61,9 +61,10 @@ enum Tab {
     Asks,
     Hosts,
     Flow,
+    Usage,
 }
 
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Agents, "1 Agents"),
     (Tab::Worktrees, "2 Worktrees"),
     (Tab::Tasks, "3 Tasks"),
@@ -72,6 +73,7 @@ const TABS: [(Tab, &str); 8] = [
     (Tab::Asks, "6 Asks"),
     (Tab::Hosts, "7 Hosts"),
     (Tab::Flow, "8 Flow"),
+    (Tab::Usage, "9 Usage"),
 ];
 
 /// An action waiting for `y`.
@@ -183,7 +185,7 @@ fn summary(name: String, got: &Result<(State, Option<String>)>, now: DateTime<Ut
 
 struct App {
     tab: Tab,
-    tables: [TableState; 8],
+    tables: [TableState; 9],
     state: State,
     found: Vec<Finding>,
     warn: Option<String>,
@@ -319,6 +321,7 @@ impl App {
             Tab::Asks => self.state.inbox().len(),
             Tab::Hosts => self.state.hosts.len(),
             Tab::Flow => self.flow.values().map(|f| f.waiting.len()).sum(),
+            Tab::Usage => usage_agents(&self.state).len(),
         }
     }
 
@@ -792,7 +795,7 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
             app.tab = TABS[(app.tab as usize + TABS.len() - 1) % TABS.len()].0
         }
-        KeyCode::Char(c @ '1'..='8') => app.tab = TABS[(c as u8 - b'1') as usize].0,
+        KeyCode::Char(c @ '1'..='9') => app.tab = TABS[(c as u8 - b'1') as usize].0,
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
         KeyCode::Char(c) => action(app, c, fleet).await,
         _ => {}
@@ -1337,6 +1340,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         Tab::Asks => asks(app, now),
         Tab::Hosts => hosts(app, now),
         Tab::Flow => flow(app),
+        Tab::Usage => usage(app, now),
     };
     let rows: Vec<Row> = rows
         .into_iter()
@@ -1416,7 +1420,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
                 Tab::Findings => "Enter Go to · K Kill · ",
                 Tab::Resources => "L Limit · U Unlimit · ",
                 Tab::Asks => "a Answer · A Approve · ",
-                Tab::Hosts | Tab::Flow => "",
+                Tab::Hosts | Tab::Flow | Tab::Usage => "",
             };
             let switch = if app.multi() { "[ ] Instance · " } else { "" };
             Line::from(vec![
@@ -2192,6 +2196,86 @@ fn flow(app: &App) -> View<'_> {
     )
 }
 
+/// The agents with a usage sample, the heaviest resident memory first: the Usage tab's rows.
+fn usage_agents(s: &State) -> Vec<(&String, &crate::state::Agent)> {
+    let mut v: Vec<_> = s.agents.iter().filter(|(_, a)| a.usage.is_some()).collect();
+    v.sort_by_key(|(_, a)| std::cmp::Reverse(a.usage.as_ref().and_then(|u| u.rss_kb)));
+    v
+}
+
+/// What each agent's process tree holds (#245), the heaviest first; the detail line is its host's
+/// totals and disk share. `agent-fleet top` has the per-kind breakdown, which needs the live
+/// process table.
+fn usage(app: &App, now: DateTime<Utc>) -> View<'_> {
+    let s = &app.state;
+    let rows = usage_agents(s)
+        .into_iter()
+        .filter_map(|(id, a)| {
+            let u = a.usage.as_ref()?;
+            let heavy = u.rss_kb.is_some_and(|r| r >= crate::doctor::HEAVY_RSS_KB);
+            Some(Row::new(vec![
+                Cell::from(short(id).to_string()),
+                Cell::from(a.host.clone()),
+                Cell::from(u.rss_kb.map(mb).unwrap_or_default()).fg(if heavy {
+                    Color::Red
+                } else {
+                    Color::Reset
+                }),
+                Cell::from(u.cpu_pct.map(|c| format!("{c}%")).unwrap_or_default()),
+                Cell::from(u.procs.map(|p| p.to_string()).unwrap_or_default()),
+                Cell::from(ago(now, u.ts)),
+            ]))
+        })
+        .collect();
+    let about = usage_agents(s).get(app.at()).map_or(vec![], |(id, a)| {
+        let mut l = vec![Line::from(Span::styled((*id).clone(), Style::new().bold()))];
+        if let Some(h) = s.hosts.get(&a.host) {
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            if let Some(m) = &h.machine {
+                l.push(Line::raw(format!(
+                    "{}: load {:.1} {:.1} {:.1} · memory {:.1}/{:.1} GB · swap {:.1}/{:.1} GB",
+                    a.host,
+                    m.load1,
+                    m.load5,
+                    m.load15,
+                    gb(m.memory_used),
+                    gb(m.memory_total),
+                    gb(m.swap_used),
+                    gb(m.swap_total)
+                )));
+            }
+            if h.disk_total > 0 {
+                l.push(Line::raw(format!(
+                    "disk {:.1}/{:.1} GB free",
+                    gb(h.disk_free),
+                    gb(h.disk_total)
+                )));
+            }
+            if let Some(d) = crate::top::disk_by_agent(s, &a.host).get(*id) {
+                l.push(Line::raw(format!(
+                    "this agent's disk: {:.1} GB ({:.1}%)",
+                    *d as f64 / (1u64 << 30) as f64,
+                    *d as f64 * 100.0 / h.disk_total.max(1) as f64
+                )));
+            }
+        }
+        l
+    });
+    (
+        vec!["AGENT", "HOST", "RSS", "CPU", "PROCS", "SAMPLED"],
+        vec![
+            Constraint::Length(30),
+            Constraint::Length(16),
+            Constraint::Length(8),
+            Constraint::Length(7),
+            Constraint::Length(7),
+            Constraint::Min(8),
+        ],
+        rows,
+        about,
+    )
+}
+
 fn finding_lines<'a>(app: &'a App, subject: &str) -> Vec<Line<'a>> {
     app.findings_for(subject)
         .into_iter()
@@ -2539,7 +2623,7 @@ mod tests {
         .map(ev)
         .collect();
         let state = State::fold(&events);
-        let mut tables: [TableState; 8] = Default::default();
+        let mut tables: [TableState; 9] = Default::default();
         tables[Tab::Resources as usize].select(Some(1));
         let mut app = App {
             tab: Tab::Resources,
@@ -2987,6 +3071,40 @@ mod tests {
             },
         );
         s
+    }
+
+    #[test]
+    fn the_usage_tab_lists_sampled_agents_heaviest_first() {
+        let mut state = one_agent();
+        let base = state.agents["agent:h/s/builder"].clone();
+        for (id, kb) in [("small", 1024u64), ("big", 6 * 1024 * 1024)] {
+            let mut a = base.clone();
+            a.usage = Some(crate::state::Usage {
+                rss_kb: Some(kb),
+                cpu_pct: Some(7),
+                procs: Some(3),
+                cwd: None,
+                ts: Utc::now(),
+            });
+            state.agents.insert(format!("agent:h/s/{id}"), a);
+        }
+        let order: Vec<_> = usage_agents(&state)
+            .iter()
+            .map(|(i, _)| i.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            ["agent:h/s/big", "agent:h/s/small"],
+            "builder has no sample"
+        );
+        let app = App {
+            tab: Tab::Usage,
+            state,
+            ..App::new()
+        };
+        assert_eq!(app.rows(), 2);
+        let out = screen(&app, &[Inst::new("a", Some(app.state.clone()), None)]);
+        assert!(out.contains("9 Usage") && out.contains("6.0G"), "{out}");
     }
 
     fn screen<F: Fleet>(app: &App, fleets: &[F]) -> String {
