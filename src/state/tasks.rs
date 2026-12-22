@@ -1077,6 +1077,10 @@ impl State {
                                 t.since = ts;
                             }
                         }
+                        // #1222: a task that has ended waits on nothing.
+                        if t.state().is_terminal() {
+                            self.blockers.retain(|_, b| b.task.as_deref() != Some(id));
+                        }
                     }
                 }
             }
@@ -2397,6 +2401,48 @@ mod tests {
         let second = assign_ev(b, b).into_event();
         let s = State::fold(&[first, second]);
         assert_eq!(s.owner_of("task:p/1"), Some(a));
+    }
+
+    /// #1222: `task done` (and a cancel or fail) resolves the task's blockers, on a replay of an
+    /// old log too; another task's blocker stays.
+    #[test]
+    fn a_task_that_ends_resolves_its_blockers() {
+        let owner = "agent:h/s/a";
+        let blocker = |task: &str| {
+            agent_ev(Known::BlockerRaised(BlockerRaised {
+                what: "wait".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        for state in [TaskState::Completed, TaskState::Canceled, TaskState::Failed] {
+            let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }))
+            .task("task:p/1")
+            .into_event();
+            let ended = agent_ev(Known::TaskState(TaskStateChanged { state }))
+                .task("task:p/1")
+                .re(&assigned.id)
+                .into_event();
+            let s = State::fold(&[
+                up_ev(owner),
+                assigned,
+                blocker("task:p/1"),
+                blocker("task:p/2"),
+                ended,
+            ]);
+            assert!(s.tasks["task:p/1"].state().is_terminal(), "{state:?}");
+            let left: Vec<_> = s.blockers.values().map(|b| b.task.as_deref()).collect();
+            assert_eq!(left, [Some("task:p/2")], "{state:?}");
+        }
     }
 
     #[test]
