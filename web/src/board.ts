@@ -1,0 +1,49 @@
+import type {Tab} from './address.ts';
+
+/** The parts of the hub's `/board` answer the page reads. */
+export type Task = {phase?: {kind: string; outcome?: string; sub?: string}; state?: string};
+export type Board = {
+  state: {
+    agents: Record<string, unknown>;
+    tasks: Record<string, Task>;
+    worktrees: Record<string, {state: {host: string; repo: string}}>;
+    resources: Record<string, {holder?: unknown}>;
+    mail: Record<string, {mail: {state: string}}>;
+    hosts: Record<string, unknown>;
+  };
+  findings: unknown[];
+  inbox?: {answer?: unknown}[];
+};
+
+const TERMINAL = ['completed', 'failed', 'canceled'];
+
+/** Task ownership is one nested phase; a state written by an older hub has a flat `state`. */
+export function taskState({phase, state}: Task): string | undefined {
+  if (!phase) return state;
+  if (phase.kind === 'queued') return 'submitted';
+  return phase.kind === 'finished' ? phase.outcome : phase.sub;
+}
+
+/** The number beside each tab. A tab without one has nothing to count. */
+export function tabCounts({state: s, findings, inbox}: Board): Partial<Record<Tab, number>> {
+  const count = <T>(of: Record<string, T>, keep: (item: T) => unknown) => Object.values(of).filter(keep).length;
+  return {
+    inbox: (inbox ?? []).filter(item => !item.answer).length,
+    tree: new Set(Object.values(s.worktrees).map(w => `${w.state.host}:${w.state.repo}`)).size,
+    agents: Object.keys(s.agents).length,
+    worktrees: Object.keys(s.worktrees).length,
+    tasks: count(s.tasks, task => !TERMINAL.includes(taskState(task) ?? '')),
+    resources: count(s.resources, resource => resource.holder),
+    findings: findings.length,
+    doorbells: count(s.mail, tell => tell.mail.state === 'sent'),
+    hosts: Object.keys(s.hosts).length,
+  };
+}
+
+export function age(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
+  return `${Math.floor(s / 86400)}d`;
+}

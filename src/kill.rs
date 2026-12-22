@@ -347,7 +347,7 @@ fn is_agent(t: &Table, pid: u32) -> bool {
 }
 
 /// The agent whose process tree holds `pid`: its nearest agent ancestor.
-fn agent_of(t: &Table, pid: u32) -> Option<u32> {
+pub(crate) fn agent_of(t: &Table, pid: u32) -> Option<u32> {
     ancestors(t, pid).into_iter().find(|&a| is_agent(t, a))
 }
 
@@ -357,6 +357,37 @@ pub fn command_of(t: &Table, pid: u32) -> Option<u32> {
     std::iter::once(pid)
         .chain(ancestors(t, pid))
         .find(|&p| parent(t, p).is_some_and(|a| is_agent(t, a)))
+}
+
+/// Whether `pid` was started from the caller's own pane (#1241): its environment carries the
+/// pane pair (`HERDR_SESSION` + `HERDR_PANE_ID`) that the caller's agent process `agent` was
+/// launched with, and it started after that agent did, so an earlier incarnation's leftovers in
+/// the same pane are not the caller's. The pair is read from the agent process, never from the
+/// caller's own environment, which a `kill` call could set. An unreadable environment or start
+/// proves nothing. Wherever its cwd: the session scratch, a clone in a cache dir, a test's
+/// temp dir.
+pub(crate) fn from_own_pane(
+    pid: u32,
+    agent: u32,
+    marks: &dyn Fn(u32) -> Option<crate::scan::Marks>,
+    started: &dyn Fn(u32) -> Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    let Some(pane) = marks(agent).and_then(|m| m.pane) else {
+        return false;
+    };
+    marks(pid).and_then(|m| m.pane).as_ref() == Some(&pane)
+        && matches!((started(pid), started(agent)), (Some(p), Some(a)) if p >= a)
+}
+
+/// Whether `p` is an `agent-fleet` command, not a daemon (#1241): its argv reads and names a
+/// subcommand other than `hub` or `host` (a test's `dev clean`, a `tell`). An unread argv
+/// proves nothing.
+pub fn fleet_cli(p: &Proc) -> bool {
+    p.name == "agent-fleet"
+        && p.args
+            .as_deref()
+            .and_then(fleet_subcommand)
+            .is_some_and(|c| c != "hub" && c != "host")
 }
 
 /// Why no caller may ever signal `pid`: an agent, a pane, a multiplexer or daemon, or anything
@@ -942,6 +973,64 @@ mod tests {
     use super::hook::agent_start;
     use super::*;
     use crate::event::Level;
+
+    /// #1241: what the caller's pane started after its agent is the caller's, wherever its cwd;
+    /// another pane's, an earlier incarnation's and an unreadable one are not.
+    #[test]
+    fn a_process_from_the_callers_own_pane_is_its_own() {
+        use chrono::{TimeZone, Utc};
+        let pane = |p: &str| crate::scan::Marks {
+            agent: None,
+            pane: Some(("eait".into(), p.into())),
+        };
+        let marks = |pid: u32| match pid {
+            10 => Some(pane("w1:p1")),                 // the caller's agent
+            20 | 21 => Some(pane("w1:p1")),            // started from its pane
+            30 => Some(pane("w2:p1")),                 // another pane
+            40 => Some(crate::scan::Marks::default()), // no pane mark
+            _ => None,                                 // unreadable
+        };
+        let at = |m: u32| Some(Utc.timestamp_opt(1_000 + i64::from(m), 0).unwrap());
+        let started = |pid: u32| match pid {
+            10 => at(10),
+            20 => at(20),
+            21 => at(5), // before the agent: an earlier incarnation's
+            30 | 40 | 50 => at(30),
+            _ => None,
+        };
+        assert!(from_own_pane(20, 10, &marks, &started));
+        assert!(
+            !from_own_pane(21, 10, &marks, &started),
+            "older than the agent"
+        );
+        assert!(!from_own_pane(30, 10, &marks, &started), "another pane");
+        assert!(!from_own_pane(40, 10, &marks, &started), "no mark");
+        assert!(!from_own_pane(50, 10, &marks, &started), "unreadable");
+        assert!(
+            !from_own_pane(20, 50, &marks, &started),
+            "caller's pane unknown"
+        );
+    }
+
+    /// #1241: a test's `agent-fleet … dev clean` child is a command, not a daemon; `hub`,
+    /// `host` and an unread argv stay daemons.
+    #[test]
+    fn an_agent_fleet_command_is_no_daemon_but_hub_and_host_are() {
+        let p = |args: Option<&str>| Proc {
+            ppid: 1,
+            name: "agent-fleet".into(),
+            args: args.map(str::to_string),
+            service: None,
+        };
+        assert!(fleet_cli(&p(Some(
+            "target/debug/agent-fleet --hub http://127.0.0.1:1 --host-name h dev clean"
+        ))));
+        assert!(!fleet_cli(&p(Some(
+            "agent-fleet --instance x host --stuck-act"
+        ))));
+        assert!(!fleet_cli(&p(Some("agent-fleet hub"))));
+        assert!(!fleet_cli(&p(None)));
+    }
 
     #[test]
     fn an_ssh_control_master_and_its_proxy_are_never_killable() {
