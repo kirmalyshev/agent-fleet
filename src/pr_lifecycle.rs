@@ -556,6 +556,33 @@ pub(crate) fn naming_hint(
     }
 }
 
+/// Whose review a verdict at `sha` by `writer` rests on when it is not the writer's own: the newest
+/// one logged there by an agent that is not the PR's author, and its findings (#1268).
+pub(crate) fn carried_review<'a>(
+    open: &'a OpenPr,
+    sha: &str,
+    writer: &str,
+) -> Option<(&'a str, u64)> {
+    let reviewed = match &open.review {
+        ReviewState::Reviewed {
+            sha: at_sha,
+            findings,
+            by,
+            at,
+        } if same_sha(at_sha, sha) => Some((by.as_str(), *findings, *at)),
+        _ => None,
+    };
+    let (by, findings, _) = open
+        .review_posts
+        .iter()
+        .filter(|p| same_sha(&p.sha, sha))
+        .map(|p| (p.by.as_str(), p.findings, p.at))
+        .chain(reviewed)
+        .filter(|(by, ..)| naming_refused(open, by, "").is_none())
+        .max_by_key(|(_, _, at)| *at)?;
+    (by != writer).then_some((by, findings))
+}
+
 /// A post of the named reviewer at the due sha, written after the READY that made it due,
 /// settles the review whatever the host spawned (#1265). The naming is checked again here: the
 /// implementer may have been bound after it.
@@ -691,7 +718,8 @@ struct Judged<'a> {
     by: &'a str,
     at: DateTime<Utc>,
     changes: bool,
-    /// The writer may lift a veto at this sha: the root, or a reviewer made for the PR.
+    /// The writer may lift a veto at this sha: the root, or a reviewer made or named for the
+    /// PR.
     lifts_veto: bool,
     /// The hub's observation: was `sha` the live head. `None`: it could not look.
     at_head: Option<bool>,
@@ -705,9 +733,8 @@ fn verdict_replaces(kept: &Judged, new: &Judged, ready: Option<&Ready>) -> bool 
     }
     let named_by_ready = |sha: &str| ready.is_some_and(|r| same_sha(sha, &r.sha));
     match (same_sha(kept.sha, new.sha), new.at_head) {
-        // A veto at this sha falls only to its own writer.
-        // A veto at this sha falls to its own writer, to the root, or to a reviewer made for
-        // the PR (a later round); the CHANGES stays in the log.
+        // A veto at this sha falls to its own writer, to the root, or to a reviewer made or named
+        // for the PR (a later round); the CHANGES stays in the log.
         (true, _) => !(kept.changes && !new.changes && kept.by != new.by && !new.lifts_veto),
         (false, Some(true)) => true,
         (false, Some(false)) => false,
@@ -2112,6 +2139,46 @@ mod tests {
     /// #1176: a veto at a sha falls to a READY at the same sha from its own writer, the root or
     /// a reviewer made for the PR; the CHANGES stays in the log, and a READY older than it never
     /// lifts it.
+    /// #1268: a verdict on another agent's review names it: the newest at that sha, never the
+    /// author's, and none when the writer reviewed it itself.
+    #[test]
+    fn a_verdict_carries_the_newest_independent_review_at_its_sha() {
+        let mut s = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &ready("agent:h/s/dv", SHA, 1, true),
+        );
+        let carried = |s: &PrLifecycle, sha: &str, writer: &str| match s {
+            PrLifecycle::Open(o) => {
+                carried_review(o, sha, writer).map(|(by, n)| (by.to_string(), n))
+            }
+            _ => panic!("open"),
+        };
+        assert_eq!(carried(&s, SHA, "agent:h/s/lead"), None);
+        for (by, findings, seconds) in [
+            ("agent:h/s/one", 3, 2),
+            ("agent:h/s/two", 0, 3),
+            ("agent:h/s/dv", 0, 4),
+        ] {
+            s = next(
+                "o/r#7",
+                &s,
+                &PrEvent::ReviewPosted {
+                    sha: SHA.into(),
+                    findings,
+                    by: by.into(),
+                    at: at(seconds),
+                },
+            );
+        }
+        assert_eq!(
+            carried(&s, SHA, "agent:h/s/lead"),
+            Some(("agent:h/s/two".into(), 0))
+        );
+        assert_eq!(carried(&s, SHA, "agent:h/s/two"), None);
+        assert_eq!(carried(&s, OTHER, "agent:h/s/lead"), None);
+    }
+
     #[test]
     fn a_ready_from_the_root_or_a_reviewer_lifts_a_veto_at_the_same_sha() {
         use crate::event::Verdict::{Changes, Ready};
