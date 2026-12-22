@@ -557,6 +557,15 @@ pub(crate) enum Cmd {
         /// The reviewed head's full sha (40 hex digits).
         sha: String,
     },
+    /// Name the reviewer of a PR (`review.named`, #1265): a lead or the root only, never the PR's
+    /// author or yourself. It holds for every later head of the PR until it ends: that agent's
+    /// `review-posted` settles the review owed and its verdict counts. A later naming replaces it.
+    Reviewer {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// The reviewer: its short name while it is up, or its full agent id.
+        agent: String,
+    },
     /// Record the independent reviewer's posted review: the durable `review.posted` evidence
     /// `merge` reads. The reviewer still posts its findings on the PR as the human-readable
     /// trail; this event is what the fold keeps. Only the reviewer the lifecycle names for the

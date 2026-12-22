@@ -954,6 +954,10 @@ branch, so a PR cannot change the rules that route it).
    (or another reviewer profile). Any other reviewer started by hand with `agent-fleet spawn`
    is an ordinary implementer, and its review and verdict do not count. Without the event,
    or if the head has moved, `merge` refuses; the PR's own implementer cannot give it.
+   A lead or the root can name the reviewer itself with `agent-fleet reviewer
+   <owner/repo>#<pr> <agent>`: logged, never the PR's author or the one naming, and it holds
+   for every later head of that PR. That agent's `review-posted` settles the review owed and
+   its verdict counts.
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
    step 3.

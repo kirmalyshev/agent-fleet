@@ -220,6 +220,44 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
+    let Cmd::Reviewer { target, agent } = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+        bail!("not <owner/repo>#<pr>: {target}");
+    };
+    let reviewer = ctx.role_agent(agent).await?;
+    let me = ctx.me().await?;
+    ctx.write(Envelope::new(
+        me.clone(),
+        &ctx.cli.project,
+        Known::ReviewerNamed(event::ReviewerNamed {
+            repo: repo.clone(),
+            pr,
+            reviewer: reviewer.clone(),
+        }),
+    ))
+    .await?;
+    let s = ctx.state().await.with_context(|| {
+        format!("wrote the naming but cannot confirm the fold keeps it: {repo}#{pr}")
+    })?;
+    let open = s.open_pr(&repo, pr);
+    if open
+        .and_then(|o| o.named_reviewer.as_ref())
+        .is_some_and(|n| n.reviewer == reviewer && n.by == me.id)
+    {
+        eprintln!("{repo}#{pr}: {reviewer} reviews it, at this head and every later one");
+        return Ok(());
+    }
+    let why = match open.and_then(|o| crate::pr_lifecycle::naming_refused(o, &reviewer, &me.id)) {
+        Some(why) => why,
+        None if reviewer == me.id => format!("{} cannot name itself the reviewer", me.id),
+        None => format!("{} is no lead or root", me.id),
+    };
+    bail!("{repo}#{pr}: the naming does not count: {why}")
+}
+
 pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
     let Cmd::ReviewPosted {
         target,
