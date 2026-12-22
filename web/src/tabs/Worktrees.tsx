@@ -10,9 +10,10 @@ import {Text} from '@astryxdesign/core/Text';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {opened} from '../opened.ts';
+import {Page} from '../Page.tsx';
 import {worktreeRows, type Row} from '../worktrees.ts';
 import {Flags, Hint, Path} from './marks.tsx';
-import {Page, useFilter} from './Page.tsx';
+import type {TabProps} from './tab.ts';
 
 type Cells = Row & Record<string, unknown>;
 
@@ -81,12 +82,12 @@ function Quiet({rows}: {rows: Row[]}) {
   );
 }
 
-export function WorktreesTab({fleet}: {fleet: Fleet}) {
-  const filter = useFilter();
+export function WorktreesTab({title, board, filter, onFilter}: TabProps) {
+  const fleet = board as Fleet;
   const {shown, quiet} = worktreeRows(fleet, filter);
   const isFiltered = !!filter.trim();
   return (
-    <Page title="Worktrees" description="Every git worktree the hosts report: unsaved work, what runs in it, what needs a look.">
+    <Page title={title} summary="Every git worktree the hosts report: unsaved work, what runs in it, what needs a look." filter={filter} onFilter={onFilter}>
       <VStack gap={4}>
         {shown.length ? (
           <Rows rows={shown} />

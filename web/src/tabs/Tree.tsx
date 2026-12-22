@@ -5,10 +5,12 @@ import {Text} from '@astryxdesign/core/Text';
 import {TreeList, type TreeListItemData} from '@astryxdesign/core/TreeList';
 import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {webUrl} from '../inbox.ts';
+import {Name} from '../Name.tsx';
 import {opened} from '../opened.ts';
+import {Page} from '../Page.tsx';
 import {treeRows, type AgentRow, type RepoRow, type TaskRow, type WorktreeRow} from '../tree.ts';
 import {Flags, Hint, Path, State} from './marks.tsx';
-import {Page, useFilter} from './Page.tsx';
+import type {TabProps} from './tab.ts';
 
 /** A row: its marks on one line that wraps, its facts under it. `id` names it for `opened`. */
 function Row({id, children, facts}: {id: string; children: ReactNode; facts?: ReactNode}) {
@@ -19,10 +21,6 @@ function Row({id, children, facts}: {id: string; children: ReactNode; facts?: Re
     </VStack>
   );
 }
-
-const Name = ({children, isStrong}: {children: string; isStrong?: boolean}) => (
-  <Text type={isStrong ? 'body' : 'code'} weight={isStrong ? 'semibold' : undefined} wordBreak="break-all">{children}</Text>
-);
 
 /** `node` is one branch of the tree; `open` says how it starts until a person says otherwise. */
 type Make = (id: string, open: boolean, label: ReactNode, children: () => TreeListItemData[]) => TreeListItemData;
@@ -36,7 +34,7 @@ function taskItem(under: string, task: TaskRow): TreeListItemData {
     label: (
       <Row id={`${under} ${task.id}`} facts={task.title}>
         <State state={task.state} />
-        <Name>{task.name}</Name>
+        <Name color="primary">{task.name}</Name>
         {task.blockers.map((b, i) => (
           <Hint key={i} color="orange" label="blocked" detail={b.what + (b.unblocks_when ? ` · until ${b.unblocks_when}` : '')} />
         ))}
@@ -53,7 +51,7 @@ function agentItem(make: Make, under: string, agent: AgentRow): TreeListItemData
   const label = (
     <Row id={id} facts={facts}>
       <State state={agent.state} />
-      <Name>{agent.name}</Name>
+      <Name color="primary">{agent.name}</Name>
       {agent.stuck?.cause && <Hint color="orange" label={agent.stuck.cause} detail={agent.stuck.detail} />}
       <Flags flags={agent.flags} />
     </Row>
@@ -67,7 +65,7 @@ function worktreeItem(make: Make, row: WorktreeRow): TreeListItemData {
   const label = (
     <VStack gap={0.5} data-node={id}>
       <HStack gap={2} vAlign="center" wrap="wrap">
-        <Name>{row.branch}</Name>
+        <Name color="primary">{row.branch}</Name>
         {row.isMain && <Hint label="main" />}
         {worktree.in_main && <Hint label="in main" detail="Everything this branch changed is already in the default branch." />}
         {!!worktree.unpushed && <Hint color="orange" label={`${worktree.unpushed} unpushed`} />}
@@ -91,7 +89,7 @@ function repoItem(make: Make, repo: RepoRow): TreeListItemData {
   const quiet = `q:${repo.key}`;
   const label = (
     <Row id={id} facts={`${repo.host} · ${plural(repo.worktrees, 'worktree')} · ${plural(repo.agents, 'agent')}`}>
-      <Name isStrong>{repo.name}</Name>
+      <Text weight="semibold" wordBreak="break-word">{repo.name}</Text>
       {!!repo.working && <Hint color="green" label={`${repo.working} working`} />}
       {!!repo.unsaved && <Hint color="orange" label={`${repo.unsaved} unsaved`} />}
       {!!repo.findings && <Hint label={plural(repo.findings, 'finding')} />}
@@ -135,8 +133,8 @@ function useKeepOpened(given: Map<string, boolean>) {
   return root;
 }
 
-export function TreeTab({fleet}: {fleet: Fleet}) {
-  const filter = useFilter();
+export function TreeTab({title, board, filter, onFilter}: TabProps) {
+  const fleet = board as Fleet;
   const {repos, loose, unowned} = treeRows(fleet, filter);
   const given = new Map<string, boolean>();
   const make: Make = (id, open, label, children) => {
@@ -163,7 +161,7 @@ export function TreeTab({fleet}: {fleet: Fleet}) {
   ];
   const root = useKeepOpened(given);
   return (
-    <Page title="Tree" description="Each repository, its worktrees, who works in them and on what.">
+    <Page title={title} summary="Each repository, its worktrees, who works in them and on what." filter={filter} onFilter={onFilter}>
       <VStack ref={root}>
         {items.length ? (
           <TreeList density="compact" items={items} />

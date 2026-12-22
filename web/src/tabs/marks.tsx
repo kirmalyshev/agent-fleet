@@ -4,10 +4,8 @@ import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {home, type Flag} from '../fleet.ts';
-
-/** Red is for what a person must act on now (#1239); the fleet handles every other kind itself. */
-const FOR_A_PERSON = ['bug', 'rotate'];
+import {findingPlain, home} from '../findings.ts';
+import type {Flag} from '../fleet.ts';
 
 const DOTS: Record<string, 'success' | 'warning' | 'neutral'> = {
   working: 'success',
@@ -36,7 +34,7 @@ export function Flags({flags}: {flags: Flag[]}) {
   return (
     <>
       {flags.map(flag => (
-        <Hint key={flag.kind} label={flag.label} detail={flag.detail} color={FOR_A_PERSON.includes(flag.kind) ? 'red' : undefined} />
+        <Hint key={flag.kind} label={flag.label} detail={flag.detail} color={findingPlain(flag.kind).you ? 'red' : undefined} />
       ))}
     </>
   );

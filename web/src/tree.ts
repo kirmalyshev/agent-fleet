@@ -1,9 +1,7 @@
 // The Tree tab's rows: repository, worktree, agent, task. Ported from the old board's `treeTab`.
+import {matches, shortId} from './findings.ts';
 import {taskState} from './board.ts';
-import {
-  branchName, indexes, isOpenTask, matches, short, taskOwner,
-  type Blocker, type Flag, type Fleet, type FleetTask, type Indexes, type Procs, type Usage, type Worktree,
-} from './fleet.ts';
+import {branchName, indexes, isOpenTask, taskOwner, type Blocker, type Flag, type Fleet, type FleetTask, type Indexes, type Procs, type Usage, type Worktree} from './fleet.ts';
 
 export type TaskRow = {id: string; name: string; state: string; title: string; url?: string | null; since?: string; blockers: Blocker[]};
 export type AgentRow = {
@@ -32,7 +30,7 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
   const agentRow = (id: string): AgentRow => {
     const agent = state.agents[id];
     return {
-      id, name: short(id), state: agent?.state ?? 'unknown', host: agent?.host ?? '', since: agent?.since, usage: agent?.usage,
+      id, name: shortId(id), state: agent?.state ?? 'unknown', host: agent?.host ?? '', since: agent?.since, usage: agent?.usage,
       stuck: state.episodes?.[id], flags: ix.flags(id), tasks: (ix.tasksOf.get(id) ?? []).map(entry => taskRow(ix, entry)),
     };
   };

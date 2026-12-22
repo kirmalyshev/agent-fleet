@@ -1,5 +1,6 @@
 // The Worktrees tab's rows. Ported from the old board's `worktreesTab`.
-import {branchName, indexes, matches, short, type Flag, type Fleet, type Procs, type Worktree} from './fleet.ts';
+import {matches, shortId} from './findings.ts';
+import {branchName, indexes, type Flag, type Fleet, type Procs, type Worktree} from './fleet.ts';
 
 export type Row = {
   key: string;
@@ -27,7 +28,7 @@ export function worktreeRows(fleet: Fleet, filter: string): {shown: Row[]; quiet
     const agents = ix.inWorktree.get(key) ?? [];
     if (!matches(filter, key, worktree?.branch, agents.join(' '))) continue;
     const row: Row = {
-      key, worktree, branch: worktree ? branchName(worktree) : 'worktree deleted', agents: agents.map(short),
+      key, worktree, branch: worktree ? branchName(worktree) : 'worktree deleted', agents: agents.map(shortId),
       host: worktree?.host ?? running?.host ?? '', path: worktree?.path ?? running?.path ?? '', procs: running, flags: ix.flags(key),
     };
     const isQuiet = worktree && worktree.in_main && !worktree.unpushed && !worktree.dirty
