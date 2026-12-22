@@ -49,6 +49,7 @@ button { font: inherit; color: inherit; }
 .stat:hover { background: var(--hover); color: var(--text); }
 .stat b { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; font-size: var(--fs-ui); }
 .stat.ok b { color: var(--ok); } .stat.warn b { color: var(--warn); } .stat.bad b { color: var(--bad); }
+.stat.quiet, .stat.quiet b { color: var(--text-3); font-weight: 500; }
 .live { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--text-3); font-size: var(--fs-meta); white-space: nowrap; }
 .live i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
 .live.stale i { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
@@ -99,7 +100,9 @@ td.dim, .dim { color: var(--text-3); }
 .st.idle, .st.done, .st.completed, .st.canceled, .st.submitted { color: var(--idle); }
 .st.working-task { color: var(--ok); }
 .badge { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 4px; font-size: var(--fs-meta); font-weight: 600; white-space: nowrap; }
-.k-hung, .k-orphan, .k-duplicate, .k-breach, .b-bad { background: var(--bad-soft); color: var(--bad); }
+/* #1239: red only for what a person must act on now; the fleet's own findings are not red. */
+.k-host, .k-bug, .b-bad { background: var(--bad-soft); color: var(--bad); }
+.k-hung, .k-orphan, .k-duplicate, .k-breach { background: var(--surface-2); color: var(--text-2); box-shadow: inset 0 0 0 1px var(--line); }
 .k-heavy, .k-unpushed, .k-forgotten, .k-queued, .k-refused, .k-quota, .b-warn { background: var(--warn-soft); color: var(--warn); }
 .k-stale, .b-dim { background: var(--surface-2); color: var(--text-3); box-shadow: inset 0 0 0 1px var(--line); }
 .b-ok { background: var(--ok-soft); color: var(--ok); }
@@ -159,6 +162,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .ic-who { color: var(--text-3); font-size: var(--fs-meta); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .ic-ctx { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--fs-body); line-height: 1.5; display: grid; gap: 8px; }
 .ic-ctx p { margin: 0; }
+.ic-blocks { color: var(--bad); font-weight: 600; }
 .ic-note { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--accent); border-radius: var(--r); }
 .ic-note b { font-weight: 600; }
 .ic-note textarea { min-height: 72px; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
@@ -327,6 +331,64 @@ const waitsFor = (s, by, r = s.roles?.[by], up = id => id && s.agents?.[id],
   root = Object.keys(s.roles || {}).find(id => s.roles[id].level === "root-coordinator" && up(id))) =>
   !by || by.startsWith("host:") || (r && r.level !== "implementer") ? "the principal"
     : short(up(r?.lead) ? r.lead : root || "the coordinator");
+// A finding in plain words (#1239): who handles it and what happens next, each sentence as the
+// code that acts on the kind does it (doctor.rs, the host's watch, GUIDE.md). `you` only where a
+// person must act now; the fleet's own findings are not red. A test fails while a kind
+// `doctor` emits has no row here.
+const FINDING_PLAIN = {
+  // Agents
+  stale: ["the agent's lead", "Idle, done or blocked this long; the detail says what to do with it: give it work or retire it."],
+  stalled: ["the agent's lead", "Its host read why it stopped and told its lead (see the detail); the lead answers or reassigns it."],
+  held: ["the agent's lead", "It waits on something outside the fleet; its lead follows it up and asks you only if a person is needed."],
+  heavy: ["the agent's lead", "Over the memory or CPU limit; reported, nothing is stopped."],
+  context: ["the agent's lead", "Past the context limit; the detail has the handoff, or it rotates."],
+  duplicate: ["the agents' leads", "Two agents in one worktree, or changing the same files; their leads decide who goes on. Nothing is stopped."],
+  role: ["the coordinator", "A role that does not hold (its lead is down, or ranks below it, or two roots are up); the coordinator sets the roles again."],
+  unmanaged: ["the coordinator", "Started by hand, outside spawn: nothing retires or caps it. Reported only."],
+  "unknown-pane": ["the coordinator", "An agent the hub does not know; the detail has the `agent-fleet adopt` that brings it in."],
+  name: ["the coordinator", "herdr names the pane differently from the fleet; the detail has the rename, or why it is refused."],
+  seat: ["the agent's lead", "It holds a profile's seat while work waits for one; its lead frees the seat."],
+  "review-capacity": ["the coordinator", "No reviewer can start now; the detail says why."],
+  // Processes
+  hung: ["the agent or its lead", "The host sent HUNG with an `agent-fleet kill` command; the agent or its lead runs it after a look. The host restarts nothing."],
+  orphan: ["the host", "Its agent or worktree is gone. The host stops a proven orphan after a grace period; one in a live agent's tree is reported only."],
+  hog: ["the host", "A process group over 50% CPU for 15 min that no agent owns. The host stops it only when every member is a proven orphan; otherwise it is reported only."],
+  foreign: ["nobody in the fleet", "Another user's or the system's process; reported only."],
+  kept: ["the agent that kept it", "Declared intentional with `agent-fleet keep`; nothing stops it while the keep holds."],
+  refused: ["the agent named", "agent-fleet refused its kill or its typing into a pane; the detail says what and why. Reported only."],
+  browser: ["the agent's host", "A browser tab or renderer outlived its agent; the detail has the command that closes it."],
+  // Work and messages
+  queued: ["the fleet", "Waiting in a resource's queue; it goes on when the holder lets go."],
+  waiting: ["the fleet", "Waiting in the heavy queue; it starts when a seat frees."],
+  breach: ["the resource's holders", "More holders than a capacity rule allows; reported, nothing is stopped."],
+  undelivered: ["the recipient's host", "Tells wait while the recipient is busy; its host types them in when it is free."],
+  unanswered: ["the one it waits on", "It waits for a reply to the message named; its host rang the recipient again. If none comes, its lead follows it up."],
+  spawn: ["the requester", "A spawn no host picked up, or one that failed; its requester retries or picks another host."],
+  quota: ["the fleet", "Out of quota, or close to it; new spawns take a profile with quota left until it resets."],
+  "orphan-pr": ["the repository's lead", "An open pull request no agent works on; its lead takes it over or closes it."],
+  // Worktrees and disk
+  forgotten: ["the repository's lead", "A worktree no agent holds. A clean one goes with `dev clean` or the host's sweep; one with unsaved work waits for its lead."],
+  unpushed: ["the branch's agent or lead", "Commits on no remote; reported until they are pushed."],
+  tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
+  temp: ["the host's sweep", "A large folder in a temp root, with its owner if proven; reported only."],
+  scratchpad: ["the host's sweep", "An agent's scratch folder, with its size and owner; reported only."],
+  cache: ["the host", "A down agent's cache; `doctor --apply` removes it once nothing has it open."],
+  target: ["the worktree's agent", "A large build folder; the detail has the `cargo clean` that shrinks it."],
+  // Hosts and the fleet itself
+  host: ["the fleet", "The machine is over a limit (disk, memory or load): new spawns go to other hosts until it is back under, and under the disk floor the host deletes regenerable data itself."],
+  swap: ["the host", "Swap in use over its limit; the detail names the largest holders. Reported only."],
+  build: ["the coordinator", "Hosts run different or old builds; a self-update brings them level."],
+  update: ["the coordinator", "A self-update failed or got no answer; the coordinator looks and asks again."],
+  watch: ["the host's owner", "One of the host's checks failed; the detail says which. Reported only."],
+  path: ["the host's owner", "The `agent-fleet` on this host's PATH is not the one it runs; the detail says which."],
+  "fleet-toml": ["the repository's lead", "This checkout's fleet.toml lags the default branch, and the host reads the checkout: pull it."],
+  hooks: ["the machine's owner", "A hook agent-fleet needs is missing; the detail names the file and the line to add."],
+  rotate: ["the coordinator, then you", "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.", true],
+  bug: ["you", "agent-fleet caught a bug in itself: please file an issue with this line.", true],
+};
+// The plain words' `code` as code, after escaping.
+const plainHtml = t => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>");
+const findingPlain = kind => { const p = FINDING_PLAIN[kind]; return p ? { who: p[0], next: p[1], you: !!p[2] } : { who: "—", next: "No rule for this kind yet; see the detail.", you: false }; };
 // The bars above a tab (#1239). The Inbox holds only what the operator decides: no bars there.
 // Elsewhere: what waits for a person (an agent stopped on a question; an ask with no Inbox card,
 // since a card already asks it) first, then up to three findings of the kinds that break work.
@@ -338,7 +400,8 @@ function boardAlerts(s, tab, findings, inboxIds) {
     ...Object.entries(s.asks || {}).filter(([id]) => !inboxIds.has(id))
       .map(([id, a]) => ({ wait: true, who: a.by || id, since: a.since, text: a.question, by: a.by })),
   ];
-  const found = (findings || []).filter(f => ["orphan", "hung", "duplicate", "breach"].includes(f.kind)).slice(0, 3);
+  // A finding is a bar only when a person must act on it now (#1239); the rest stay in Findings.
+  const found = (findings || []).filter(f => findingPlain(f.kind).you).slice(0, 3);
   return [...waits.reverse(), ...found];
 }
 const boardAllTasksClickTarget = dataPath => dataPath !== "/board?all=1";
@@ -599,10 +662,11 @@ let focusNote = null;
 // these", "other") needs a note: it is never sent bare. Askers mark one by ending its label
 // with "…" (or, once every host reads it, `note_options`); until they all do, its wording marks
 // it. Each stem starts a word, so "отправка" and "справка" are not "правки".
-const NOTE_WORDS = /(?<!\p{L})(?:заметк|правк|переделат|доработ|изменени[яй]|напиш|впиш|допиш|другое(?!\p{L})|иначе(?!\p{L})|свой вариант|свою версию|свои слова)|^\s*other(?!\p{L})|(?<!\p{L})(?:changes? (?:requested|needed)|request(?:ing)? changes|needs? changes|something else|write (?:it|them|your)|your own|in the note|with a note|add a note)/iu;
+const NOTE_WORDS = /(?<!\p{L})(?:заметк|правк|поправк|другой вариант|переделат|доработ|изменени[яй]|напиш|впиш|допиш|другое(?!\p{L})|иначе(?!\p{L})|свой вариант|свою версию|свои слова)|^\s*(?:other|changes|edit first)(?!\p{L})|(?<!\p{L})(?:edits? (?:first|needed|requested)|edit it)(?!\p{L})|(?<!\p{L})(?:changes? (?:requested|needed)|request(?:ing)? changes|needs? changes|something else|write (?:it|them|your)|your own|in the note|with a note|add a note)/iu;
 // "Оставить без изменений" keeps what is there: no note.
 const NO_NOTE = /(?<!\p{L})без изменени/iu;
-const needsNote = o => { const l = optParts(String(o)).label.trim(); return /(…|\.\.\.)$/.test(l) || (NOTE_WORDS.test(String(o)) && !NO_NOTE.test(String(o))); };
+// `ask.note_options`, once askers write it, names them exactly.
+const needsNote = (o, ask) => { if ((ask?.note_options || []).includes(o)) return true; const l = optParts(String(o)).label.trim(); return /(…|\.\.\.)$/.test(l) || (NOTE_WORDS.test(String(o)) && !NO_NOTE.test(String(o))); };
 // An ask's pictures, fetched with the token (an <img src> cannot send one): `ask/name` → blob URL.
 const pics = {};
 const OPEN_ACKED_MS = 10 * 60 * 1000;
@@ -666,7 +730,7 @@ function inboxItems() {
 function inboxCard(i) {
   const a = i.ask, id = esc(i.id);
   const head = `<div class="ic-q">${linkify(a.question)}</div>
-    <div class="ic-who" title="${esc(a.by)} · ${esc(i.level)}${a.task ? " · " + esc(a.task.replace(/^task:/, "")) : ""}">${esc(short(a.by))} · ${ago(a.since)} ago</div>
+    <div class="ic-who" title="${esc(a.by)} · ${esc(i.level)}${a.task ? " · " + esc(a.task.replace(/^task:/, "")) : ""}">${esc(short(a.by))} · ${ago(a.since)} ago${i.blocks && !i.answer ? ` · <span class="ic-blocks">blocks work</span>` : ""}</div>
     ${a.context ? `<div class="ic-ctx">${paras(a.context)}</div>` : ""}`;
   const st = sending[i.id];
   const err1 = sendErr[i.id] ? `<div class="ic-err">${esc(sendErr[i.id])}</div>` : "";
@@ -695,7 +759,7 @@ function inboxCard(i) {
     const links = (String(o).match(URLS) || []).map(u => link(u.replace(TRAIL, ""), null, "opt-url")).join("");
     const picked = st?.opt === o ? ` ${badge(st.sent ? "b-ok" : "b-warn", st.sent ? "sent" : "sending…")}` : "";
     const held = i === curIdx ? ` <span class="rec-tag">current</span>` : "";
-    const note = needsNote(o) ? ` <span class="note-tag" title="opens a text field: this option is sent with what you write">✎ write a note</span>` : "";
+    const note = needsNote(o, a) ? ` <span class="note-tag" title="opens a text field: this option is sent with what you write">✎ write a note</span>` : "";
     return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="the asker recommends this option"' : ""}><span>${esc(label)}</span>${r ? `<span class="rec-tag">Recommended</span>` : ""}${picked}${held}${note}${detail ? `<span class="opt-detail">${esc(detail)}</span>` : ""}</button>${links}</div>`;
   }).join("");
   const rec = a.recommendation && recIdx < 0 ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
@@ -733,11 +797,18 @@ function askCard(c) {
     <div class="kwhy">${esc(a.question)}</div></summary>${body}</details>`;
 }
 
+// The order a person answers in (#1239), as `State::inbox_ordered`: what blocks work, then
+// oldest; the asks marked not urgent under their own heading.
+function inboxOrder(live) {
+  const by = (x, y) => (y.blocks === true) - (x.blocks === true) || Date.parse(x.ask.since) - Date.parse(y.ask.since);
+  return { now: live.filter(i => !i.ask.not_urgent).sort(by), later: live.filter(i => i.ask.not_urgent).sort(by) };
+}
 function inboxTab() {
   const { live, sent } = inboxItems();
-  live.sort((x, y) => Date.parse(x.ask.since) - Date.parse(y.ask.since));
+  const { now, later } = inboxOrder(live);
   if (!live.length && !sent.length) return empty("Nothing is waiting for you", "Questions from agents and the root coordinator (agent-fleet ask) show up here.");
-  return `<div class="inbox">${live.map(inboxCard).join("")}${sent.length ? `<div class="kc-meta ic-section">Answered</div>${sent.map(inboxCard).join("")}` : ""}</div>`;
+  const section = (title, items) => items.length ? `<div class="kc-meta ic-section">${title}</div>${items.map(inboxCard).join("")}` : "";
+  return `<div class="inbox">${now.map(inboxCard).join("")}${section("Not urgent", later)}${section("Answered", sent)}</div>`;
 }
 // Every answer waits UNDO_MS on its card with an Undo button before it is sent (#1239). A page
 // closed inside the window sends nothing; the card is still open on the next visit.
@@ -788,7 +859,7 @@ function bindInbox(app) {
   on("[data-opt]", b => {
     const ask = b.dataset.opt, pick = b.dataset.ans, note = (drafts[ask] || "").trim();
     // An option that needs a note and has none opens the field instead of sending (#1239).
-    if (needsNote(pick) && !note) { noteFor[ask] = pick; focusNote = ask; render(); return; }
+    if (needsNote(pick, (data.inbox || []).find(i => i.id === ask)?.ask) && !note) { noteFor[ask] = pick; focusNote = ask; render(); return; }
     hold(ask, note ? `${pick} — ${note}` : pick, false, pick);
   });
   on("[data-send]", b => { const t = (drafts[b.dataset.send] || "").trim(); if (t) hold(b.dataset.send, t, false, null); });
@@ -963,9 +1034,12 @@ function resourcesTab(s) {
 }
 
 function findingsTab() {
-  const rows = data.findings.filter(f => match(f.kind, f.subject, f.detail));
-  return table([["Kind"], ["About"], ["What"]], rows.map(f =>
-    `<tr><td>${badge("k-" + f.kind, f.kind)}</td><td class="mono path" title="${esc(f.subject)}">${esc(home(f.subject))}</td><td class="wrap">${esc(f.detail)}</td></tr>`),
+  const rows = data.findings.filter(f => match(f.kind, f.subject, f.detail))
+    .sort((x, y) => (findingPlain(y.kind).you === true) - (findingPlain(x.kind).you === true));
+  return table([["Kind"], ["About"], ["What"], ["Who handles it"], ["What happens next"]], rows.map(f => {
+    const p = findingPlain(f.kind);
+    return `<tr><td>${badge(p.you ? "b-bad" : "b-dim", f.kind)}</td><td class="mono path" title="${esc(f.subject)}">${esc(home(f.subject))}</td><td class="wrap">${esc(f.detail)}</td><td>${esc(p.who)}</td><td class="wrap">${plainHtml(p.next)}</td></tr>`;
+  }),
     ["Nothing needs a look", "Stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits and orphans show up here."]);
 }
 
@@ -1080,19 +1154,20 @@ function render() {
     worktrees: Object.keys(s.worktrees).length, tasks: open, resources: Object.values(s.resources).filter(r => r.holder).length, findings: data.findings.length, doorbells: undelivered, hosts: Object.keys(s.hosts).length,
   };
   const statsBar = [
+    // Only "to answer" asks for the person; every other count is muted (#1239).
     inboxItems().live.length ? ["inbox", `<b>${inboxItems().live.length}</b> to answer`, "warn"] : null,
-    ["agents", `<b>${a.length}</b> agents`, ""],
-    ["agents", `<b>${count("working")}</b> working`, count("working") ? "ok" : ""],
-    ["agents", `<b>${count("idle") + count("done")}</b> idle`, ""],
-    count("blocked") ? ["agents", `<b>${count("blocked")}</b> blocked`, "bad"] : null,
-    ["tasks", `<b>${open}</b> open tasks`, ""],
-    ["findings", `<b>${data.findings.length}</b> findings`, data.findings.length ? "warn" : ""],
-    undelivered ? ["doorbells", `<b>${undelivered}</b> undelivered`, "warn"] : null,
-    deadLetters ? ["doorbells", `<b>${deadLetters}</b> dead letter${deadLetters === 1 ? "" : "s"}`, "warn"] : null,
+    ["agents", `<b>${a.length}</b> agents`, "quiet"],
+    ["agents", `<b>${count("working")}</b> working`, "quiet"],
+    ["agents", `<b>${count("idle") + count("done")}</b> idle`, "quiet"],
+    count("blocked") ? ["agents", `<b>${count("blocked")}</b> blocked`, "quiet"] : null,
+    ["tasks", `<b>${open}</b> open tasks`, "quiet"],
+    ["findings", `<b>${data.findings.length}</b> findings`, "quiet"],
+    undelivered ? ["doorbells", `<b>${undelivered}</b> undelivered`, "quiet"] : null,
+    deadLetters ? ["doorbells", `<b>${deadLetters}</b> dead letter${deadLetters === 1 ? "" : "s"}`, "quiet"] : null,
   ].filter(Boolean).map(([t, html, cls]) => `<button class="stat ${cls}" data-tab="${t}">${html}</button>`).join("");
   const alerts = boardAlerts(s, tab, data.findings, new Set((data.inbox || []).map(i => i.id))).map(b => b.wait
     ? `<div class="banner warn">${ICON.alert}<div><b>waiting for ${esc(waitsFor(s, b.by))}</b> · <span class="mono">${esc(short(b.who))}</span>, ${ago(b.since)}<div class="sub">${esc(b.text)}</div></div></div>`
-    : `<div class="banner">${ICON.alert}<div><b>${esc(b.kind)}</b> · <span class="mono">${esc(home(b.subject))}</span><div class="sub">${esc(b.detail)}</div></div></div>`);
+    : `<div class="banner">${ICON.alert}<div><b>${esc(b.kind)}</b> · <span class="mono">${esc(home(b.subject))}</span><div class="sub">${esc(b.detail)}</div><div class="sub">${plainHtml(findingPlain(b.kind).next)}</div></div></div>`);
   if (err) alerts.unshift(`<div class="banner warn">${ICON.alert}<div><b>Showing data from ${ago(new Date(loadedAt).toISOString())} ago.</b><div class="sub">${esc(err)} Retrying every 3 seconds.</div></div></div>`);
   const body = { inbox: inboxTab, kanban: kanbanTab, tree: treeTab, agents: agentsTab, worktrees: worktreesTab, tasks: tasksTab, resources: resourcesTab, findings: findingsTab, flow: flowTab, doorbells: doorbellsTab, hosts: hostsTab }[tab](s);
   app.innerHTML = shell(n, statsBar, body, alerts);

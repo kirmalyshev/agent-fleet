@@ -1225,6 +1225,8 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 ..
             } => {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+                    note_options: vec![],
+                    not_urgent: false,
                     question,
                     options: Vec::new(),
                     recommendation: Some(action),
@@ -2114,6 +2116,8 @@ mod tests {
             mins,
             "r",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "ship it?".into(),
                 options: Vec::new(),
                 recommendation: None,
@@ -2705,6 +2709,8 @@ mod tests {
             mins,
             "s",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: question.clone(),
                 options: Vec::new(),
                 recommendation: Some(action.clone()),
@@ -3060,6 +3066,8 @@ mod tests {
             actor(),
             "s",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "q".into(),
                 options: Vec::new(),
                 recommendation: None,

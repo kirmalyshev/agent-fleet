@@ -511,6 +511,17 @@
                 "null"
               ]
             },
+            "not_urgent": {
+              "description": "The asker's mark that the answer can wait (#1239): the card sits under \"Not urgent\".\nRead now, written once every host reads it.",
+              "type": "boolean"
+            },
+            "note_options": {
+              "description": "The options that are sent only with the operator's note (#1239): the board opens a text\nfield for one and never sends it bare. Read now, written once every host reads it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "options": {
               "items": {
                 "type": "string"
@@ -4904,6 +4915,17 @@
                 "string",
                 "null"
               ]
+            },
+            "not_urgent": {
+              "description": "`ask.raised`'s `not_urgent` (#1239).",
+              "type": "boolean"
+            },
+            "note_options": {
+              "description": "`ask.raised`'s `note_options` (#1239).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "options": {
               "items": {

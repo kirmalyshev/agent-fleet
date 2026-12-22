@@ -15,6 +15,12 @@ pub struct Ask {
     /// A host's escalation (#567): `<cause>@<host>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// `ask.raised`'s `note_options` (#1239).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_options: Vec<String>,
+    /// `ask.raised`'s `not_urgent` (#1239).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_urgent: bool,
     pub since: DateTime<Utc>,
 }
 
@@ -219,6 +225,10 @@ pub struct InboxItem {
     pub level: Level,
     pub ask: Ask,
     pub answer: Option<Answered>,
+    /// Whether answering it unblocks work (#1239): a host's escalation, or an ask on a task that
+    /// another open task waits on. Such cards come first.
+    #[serde(default)]
+    pub blocks: bool,
 }
 
 impl State {
@@ -257,16 +267,46 @@ impl State {
                     level: level(&ask.by)?,
                     ask: ask.clone(),
                     answer: None,
+                    blocks: self.ask_blocks(ask),
                 }),
                 AskState::Answered(a) => Some(InboxItem {
                     id: id.clone(),
                     level: level(&a.ask.by)?,
                     ask: a.ask.clone(),
                     answer: Some(a.clone()),
+                    blocks: false,
                 }),
                 AskState::Withdrawn(_) => None,
             })
             .collect()
+    }
+
+    /// Whether answering `ask` unblocks work: a host's escalation (a stall only a person can
+    /// clear), or its task is in the `blocked_by` of another task that is still open.
+    pub fn ask_blocks(&self, ask: &Ask) -> bool {
+        ask.cause.is_some()
+            || ask.task.as_ref().is_some_and(|t| {
+                self.tasks.values().any(|o| {
+                    o.blocked_by.contains(t) && !matches!(o.phase, TaskPhase::Finished { .. })
+                })
+            })
+    }
+
+    /// The Inbox in the order a person answers it (#1239): open asks that block work, then the
+    /// other open ones, each oldest first, then the asks marked not urgent, then the answered
+    /// ones, newest answer first. The board sorts its cards the same way.
+    pub fn inbox_ordered(&self) -> Vec<InboxItem> {
+        let mut items = self.inbox();
+        items.sort_by_key(|i| match &i.answer {
+            None => (
+                0,
+                i.ask.not_urgent,
+                !i.blocks,
+                i.ask.since.timestamp_millis(),
+            ),
+            Some(a) => (1, false, false, -a.at.timestamp_millis()),
+        });
+        items
     }
 }
 
@@ -289,6 +329,8 @@ impl State {
                         recommendation: d.recommendation.clone(),
                         context: d.context.clone(),
                         cause: d.cause.clone(),
+                        note_options: d.note_options.clone(),
+                        not_urgent: d.not_urgent,
                         since: ts,
                     }),
                 );
@@ -324,6 +366,89 @@ mod tests {
     use crate::event::*;
     use crate::state::tests::{agent_ev, ev, role, role_led};
 
+    fn raised(question: &str) -> AskRaised {
+        AskRaised {
+            note_options: vec![],
+            not_urgent: false,
+            question: question.into(),
+            options: vec![],
+            recommendation: None,
+            context: None,
+            cause: None,
+        }
+    }
+
+    /// #1239, wire rule step 1: an `ask.raised` without the new fields reads, a writer of today
+    /// writes none of them, and a newer writer's `note_options` and `not_urgent` reach the Inbox.
+    #[test]
+    fn an_old_ask_raised_reads_and_the_new_fields_reach_the_inbox() {
+        let old: AskRaised = serde_json::from_str(r#"{"question":"q","options":["a"]}"#).unwrap();
+        assert!(old.note_options.is_empty() && !old.not_urgent);
+        let out = serde_json::to_value(&old).unwrap();
+        assert!(out.get("note_options").is_none() && out.get("not_urgent").is_none());
+        let new: AskRaised = serde_json::from_str(
+            r#"{"question":"q","options":["a","Other"],"note_options":["Other"],"not_urgent":true}"#,
+        )
+        .unwrap();
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/a", Level::DomainLead));
+        let e = agent_ev(Known::AskRaised(new));
+        let id = e.id.clone();
+        s.apply(&e.into_event());
+        let i = s.inbox().into_iter().find(|i| i.id == id).unwrap();
+        assert_eq!(i.ask.note_options, vec!["Other".to_string()]);
+        assert!(i.ask.not_urgent);
+    }
+
+    /// #1239 item 4: an ask on a task another open task waits on, or a host's escalation,
+    /// blocks work and comes first; then oldest; not urgent after; answered last.
+    #[test]
+    fn the_inbox_order_puts_what_blocks_work_first() {
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/a", Level::DomainLead));
+        let t0 = chrono::Utc::now();
+        let mut waiting = crate::state::task_for_test("p", "w", TaskState::Working, None, t0);
+        waiting.blocked_by.insert("task:p/blocker".into());
+        s.tasks.insert("task:p/waits".into(), waiting);
+        let mut ids = vec![];
+        for (n, (task, q, later)) in [
+            ("task:p/old", "old", false),
+            ("task:p/blocker", "blocks", false),
+            ("task:p/mid", "mid", false),
+            ("task:p/later", "later", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = raised(q);
+            r.not_urgent = later;
+            let mut e = ev(ActorKind::Agent, Known::AskRaised(r)).task(task);
+            e.ts = t0 + chrono::Duration::seconds(n as i64);
+            ids.push(e.id.clone());
+            s.apply(&e.into_event());
+        }
+        let order: Vec<String> = s
+            .inbox_ordered()
+            .into_iter()
+            .map(|i| i.ask.question)
+            .collect();
+        assert_eq!(order, ["blocks", "old", "mid", "later"]);
+        let blocker = s.inbox().into_iter().find(|i| i.id == ids[1]).unwrap();
+        assert!(blocker.blocks);
+        // Once the waiting task finishes, nothing waits on the blocker any more.
+        let done = crate::state::task_for_test("p", "w", TaskState::Completed, None, t0);
+        let mut done = done;
+        done.blocked_by.insert("task:p/blocker".into());
+        s.tasks.insert("task:p/waits".into(), done);
+        assert!(
+            !s.inbox()
+                .into_iter()
+                .find(|i| i.id == ids[1])
+                .unwrap()
+                .blocks
+        );
+    }
+
     #[test]
     fn blockers_asks_msgs_open_and_close() {
         let mut s = State::default();
@@ -338,6 +463,8 @@ mod tests {
         let bid = b.id.clone();
         s.apply(&b.into_event());
         let ask = agent_ev(Known::AskRaised(AskRaised {
+            note_options: vec![],
+            not_urgent: false,
             question: "a or b?".into(),
             options: vec!["a".into(), "b".into()],
             recommendation: Some("a".into()),
@@ -391,6 +518,8 @@ mod tests {
         let mut e = ev(
             ActorKind::Agent,
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: q.into(),
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,

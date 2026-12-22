@@ -4424,7 +4424,8 @@ const s = {
 const findings = [
   { kind: "duplicate", subject: "x", detail: "two agents edit one file" },
   { kind: "orphan", subject: "pid 1", detail: "" },
-  { kind: "unpushed", subject: "y", detail: "" },
+  { kind: "host", subject: "h", detail: "5-minute load 36.0 on 8 cores" },
+  { kind: "rotate", subject: "agent:h/s/c", detail: "coordinator rotate failed" },
 ];
 const inbox = new Set(["carded"]);
 assert(boardAlerts(s, "inbox", findings, inbox).length === 0, "the Inbox has no bars");
@@ -4432,10 +4433,16 @@ const other = boardAlerts(s, "agents", findings, inbox);
 assert(!other.some(b => b.text === "on a card"), "an ask with a card is no bar");
 assert(other.some(b => b.text === "no card"), "an ask with no card still waits");
 assert(other.some(b => b.text === "y/n?"), "a question stop still waits");
-assert(other.filter(b => !b.wait).map(b => b.kind).join() === "duplicate,orphan", "work-breaking findings only");
+assert(other.filter(b => !b.wait).map(b => b.kind).join() === "rotate", "only what a person must act on: " + other.filter(b => !b.wait).map(b => b.kind).join());
 console.log("ok");
 "#;
-        let script = format!("{}\n{}", board_fn("boardAlerts"), harness);
+        let script = format!(
+            "{}\n{}\n{}",
+            board_const("FINDING_PLAIN"),
+            board_const("findingPlain"),
+            board_fn("boardAlerts")
+        ) + "\n"
+            + harness;
         if let Some(stdout) = run_board_js(&script) {
             assert_eq!(stdout.trim(), "ok");
         }
@@ -4459,7 +4466,13 @@ for (const o of [
   "Не так, переделать",
   "Другое",
   "Other",
+  "Другой вариант",
+  "Edit first",
+  "Changes",
+  "Да, но с поправками",
 ]) assert(needsNote(o), "needs a note: " + o);
+assert(needsNote("Yes", { note_options: ["Yes"] }), "the asker's note_options name one exactly");
+assert(!needsNote("Yes", { note_options: ["No"] }), "and only those");
 for (const o of [
   "Да, делаем так — начинаем сборку",
   "Оставить — ничего не менять",
@@ -4513,6 +4526,90 @@ console.log("ok");
         if let Some(stdout) = run_board_js(&script) {
             assert_eq!(stdout.trim(), "ok");
         }
+    }
+
+    /// #1239 item 4: open asks that block work come first, then oldest; not urgent ones sit
+    /// apart in the same order.
+    #[test]
+    fn the_inbox_puts_what_blocks_work_first_and_not_urgent_apart() {
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const it = (id, since, extra = {}) => ({ id, ask: { since, ...(extra.ask || {}) }, blocks: !!extra.blocks });
+const { now, later } = inboxOrder([
+  it("old", "2026-01-01T00:00:00Z"),
+  it("new-blocks", "2026-01-03T00:00:00Z", { blocks: true }),
+  it("mid", "2026-01-02T00:00:00Z"),
+  it("later", "2026-01-01T00:00:00Z", { ask: { not_urgent: true } }),
+]);
+assert(now.map(i => i.id).join() === "new-blocks,old,mid", now.map(i => i.id).join());
+assert(later.map(i => i.id).join() === "later", "not urgent apart");
+console.log("ok");
+"#;
+        let script = format!("{}\n{}", board_fn("inboxOrder"), harness);
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
+    /// #1239 item 2: every finding kind `doctor` emits has a row in `FINDING_PLAIN`; only what a
+    /// person must act on now is red (a busy host, `host`, and a shared file, `duplicate`, are
+    /// not); an unknown kind promises nothing.
+    #[test]
+    fn every_finding_kind_says_who_handles_it_and_only_a_persons_job_is_red() {
+        // The kinds, read from where they are made: `finding("<kind>"` and `kind: "<kind>"`.
+        let mut kinds = std::collections::BTreeSet::new();
+        for src in [include_str!("doctor.rs"), include_str!("main.rs")] {
+            for (at, _) in src.match_indices("finding(") {
+                let rest = src[at + "finding(".len()..].trim_start();
+                if let Some(r) = rest.strip_prefix('"') {
+                    kinds.insert(r.split('"').next().unwrap().to_string());
+                }
+            }
+            for (at, _) in src.match_indices("Finding {") {
+                let r = src[at + "Finding {".len()..].trim_start();
+                if let Some(r) = r.strip_prefix("kind: \"") {
+                    kinds.insert(r.split('"').next().unwrap().to_string());
+                }
+            }
+        }
+        kinds.insert("bug".into());
+        kinds.retain(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+        assert!(
+            kinds.len() > 30 && kinds.contains("host") && kinds.contains("orphan-pr"),
+            "{kinds:?}"
+        );
+        let kinds: Vec<&String> = kinds.iter().collect();
+        let harness = format!(
+            r#"
+const assert = (ok, name) => {{ if (!ok) throw new Error(name); }};
+const missing = {kinds:?}.filter(k => !FINDING_PLAIN[k]);
+assert(!missing.length, "no plain words for: " + missing.join(", "));
+const extra = Object.keys(FINDING_PLAIN).filter(k => !{kinds:?}.includes(k));
+assert(!extra.length, "rows for kinds doctor never emits: " + extra.join(", "));
+assert(!findingPlain("host").you && /spawns go to other hosts/.test(findingPlain("host").next), "a busy host is the fleet's");
+assert(!findingPlain("duplicate").you && !findingPlain("hung").you && !findingPlain("hog").you, "the fleet's own");
+assert(/restarts nothing/.test(findingPlain("hung").next), "hung: the host restarts nothing");
+assert(/only when every member is a proven orphan/.test(findingPlain("hog").next), "hog: only proven orphans");
+assert(findingPlain("bug").you && findingPlain("rotate").you, "these need a person");
+const x = findingPlain("never-heard-of-it");
+assert(!x.you && /No rule/.test(x.next) && !/Nothing for you/.test(x.next), "an unknown kind promises nothing");
+console.log("ok");
+"#
+        );
+        let script = format!(
+            "{}\n{}\n{}",
+            board_const("FINDING_PLAIN"),
+            board_const("findingPlain"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+        assert!(!super::BOARD.contains(".k-duplicate, .k-breach, .b-bad"));
+        assert!(
+            super::BOARD
+                .contains("[\"findings\", `<b>${data.findings.length}</b> findings`, \"quiet\"]")
+        );
     }
 
     /// #1239 item 8, #1242: an answer waits `UNDO_MS` and Undo inside the window sends nothing;
@@ -4573,7 +4670,9 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
         assert!(super::BOARD.contains("document.addEventListener(\"pointerdown\""));
         let bind = board_fn("bindInbox");
         assert!(bind.contains("b.onpointerdown = b.onclick"));
-        assert!(bind.contains("if (needsNote(pick) && !note) { noteFor[ask] = pick;"));
+        assert!(bind.contains(
+            "if (needsNote(pick, (data.inbox || []).find(i => i.id === ask)?.ask) && !note) { noteFor[ask] = pick;"
+        ));
         assert!(
             !bind.contains("sendAnswer("),
             "a click sends past the undo window"
@@ -4796,6 +4895,8 @@ console.log("ok");
         h.state.asks.insert(
             "ask".into(),
             crate::state::AskState::Open(crate::state::Ask {
+                note_options: vec![],
+                not_urgent: false,
                 project: "p".into(),
                 task: Some("task:p/open".into()),
                 by: "agent:h/s/up".into(),
@@ -4980,6 +5081,8 @@ console.log("ok");
             agent(who),
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "which one?".into(),
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,
@@ -5184,6 +5287,8 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "q".into(),
                 options: vec![],
                 recommendation: None,
@@ -5269,6 +5374,8 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "which one?".into(),
                 options: vec![],
                 recommendation: None,
@@ -5302,6 +5409,8 @@ console.log("ok");
                     agent(worker),
                     "p",
                     Known::AskRaised(AskRaised {
+                        note_options: vec![],
+                        not_urgent: false,
                         question: "which one?".into(),
                         options: vec![],
                         recommendation: None,
@@ -5703,6 +5812,8 @@ console.log("ok");
             },
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "disk full?".into(),
                 options: vec![],
                 recommendation: None,
@@ -5724,6 +5835,8 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "q".into(),
                 options: vec![],
                 recommendation: None,
