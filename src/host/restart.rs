@@ -103,6 +103,20 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, Stop> {
     Err(Stop::Refuse(why.into()))
 }
 
+/// Whether herdr refused a start because `pane` itself still holds the name, as it does for a
+/// moment after the session in it exits (#1243). herdr 0.9.5 lists every holder in the message
+/// (`candidates: terminal_id=… pane_id=… …`); another pane, or none named, is not this.
+fn name_held_by(e: &anyhow::Error, pane: &str) -> bool {
+    let text = format!("{e:#}");
+    let mut holders = text
+        .split(" pane_id=")
+        .skip(1)
+        .map(|h| h.split([' ', ';', '"']).next());
+    mux_gone(e, &["agent_name_taken"])
+        && holders.next() == Some(Some(pane))
+        && holders.all(|h| h == Some(pane))
+}
+
 fn resting(agent: &Value) -> bool {
     matches!(agent["agent_status"].as_str(), Some("idle" | "done"))
 }
@@ -454,15 +468,16 @@ impl Host {
         plan: &Plan,
     ) -> Result<(), Stop> {
         let quote = crate::rotate::sh_quote;
-        let command: Vec<String> = std::iter::once(&plan.kind)
-            .chain(&plan.args)
-            .map(|a| quote(a))
-            .collect();
-        let command = format!("cd {} && {}", quote(&plan.cwd), command.join(" "));
+        let args: Vec<String> = plan.args.iter().map(|a| quote(a)).collect();
+        // herdr starts it where the pane's shell is, so that shell goes there first.
         let recover = format!(
-            "herdr pane run {pane} {} && herdr agent rename {pane} {}",
-            quote(&command),
-            short(agent)
+            "herdr pane run {} {} && herdr agent start {} --kind {} --pane {} -- {}",
+            quote(pane),
+            quote(&format!("cd {}", quote(&plan.cwd))),
+            quote(short(agent)),
+            quote(&plan.kind),
+            quote(pane),
+            args.join(" ")
         );
         if let Some(run) = self.restarts.lock().unwrap().runs.get_mut(id) {
             run.recover = recover;
@@ -521,11 +536,15 @@ impl Host {
             if let Ok(true) = crate::rotate::holds_agent(&self.cfg.mux, pane).await {
                 return Ok(());
             }
-            let busy = format!("{e:#}").contains("agent_pane_busy");
-            if !busy || tokio::time::Instant::now() >= deadline {
+            let passing = format!("{e:#}").contains("agent_pane_busy") || name_held_by(&e, pane);
+            if !passing || tokio::time::Instant::now() >= deadline {
                 return Err(Stop::Fail(format!("the resume did not start: {e:#}")));
             }
             tokio::time::sleep(WAITS.poll).await;
+            // It may have come up during the pause: never start it a second time.
+            if let Ok(true) = crate::rotate::holds_agent(&self.cfg.mux, pane).await {
+                return Ok(());
+            }
         }
     }
 
@@ -611,6 +630,12 @@ mod tests {
         stays: bool,
         dialog: bool,
         start_fails: bool,
+        /// This many starts answer `agent_name_taken`, listing `holder` as the panes.
+        taken: u32,
+        holder: Vec<&'static str>,
+        /// After a taken start, the program is up from the second `agent.get` on.
+        up_later: bool,
+        gets_until_up: u32,
         /// `/exit` is acted on, and its answer never comes.
         exit_unanswered: bool,
         /// herdr refuses `/exit`.
@@ -650,7 +675,13 @@ mod tests {
 
         fn answer(&mut self, method: &str, p: &Value) -> Result<Value, &'static str> {
             Ok(match method {
-                "agent.get" => json!({ "agent": self.agent() }),
+                "agent.get" => {
+                    if self.gets_until_up > 0 {
+                        self.gets_until_up -= 1;
+                        self.running |= self.gets_until_up == 0;
+                    }
+                    json!({ "agent": self.agent() })
+                }
                 "agent.read" => json!({ "read": { "text": self.screen() } }),
                 "pane.process_info" => {
                     let argv = json!(["claude", "--model", "opus", "--resume", "old", "--", "go"]);
@@ -683,6 +714,13 @@ mod tests {
                     if self.start_fails {
                         return Err("no_such_program");
                     }
+                    if self.taken > 0 {
+                        self.taken -= 1;
+                        if self.up_later {
+                            self.gets_until_up = 2;
+                        }
+                        return Err("agent_name_taken");
+                    }
                     self.running = true;
                     self.name = p["name"].as_str().unwrap().into();
                     if let Some(s) = &self.comes_back_as {
@@ -694,6 +732,18 @@ mod tests {
                 "agent.list" => json!({ "agents": [self.agent()] }),
                 m => panic!("unexpected herdr call {m}"),
             })
+        }
+
+        fn message(&self) -> String {
+            let holders: Vec<String> = self
+                .holder
+                .iter()
+                .map(|p| format!("terminal_id=t pane_id={p} workspace_id=w status=Idle"))
+                .collect();
+            format!(
+                "agent name a is already used; candidates: {}",
+                holders.join("; ")
+            )
         }
     }
 
@@ -729,7 +779,8 @@ mod tests {
                 let reply = match answer {
                     Ok(result) => json!({ "id": "fleet", "result": result }),
                     Err(code) => {
-                        json!({ "id": "fleet", "error": { "code": code, "message": "no" } })
+                        let message = fake.lock().unwrap().message();
+                        json!({ "id": "fleet", "error": { "code": code, "message": message } })
                     }
                 };
                 // The watcher hears the program leave.
@@ -766,6 +817,10 @@ mod tests {
             stays: false,
             dialog: false,
             start_fails: false,
+            taken: 0,
+            holder: vec!["w:1"],
+            up_later: false,
+            gets_until_up: 0,
             exit_unanswered: false,
             exit_refused: false,
             comes_back_as: None,
@@ -984,15 +1039,79 @@ mod tests {
             assert!(r.text.contains(why), "{why}: {}", r.text);
             let told = f.told("BLOCKED");
             assert_eq!(told.len(), 1, "{why}: {told:?}");
-            assert!(
-                told[0].text.contains("claude --resume s1"),
-                "{}",
-                told[0].text
-            );
-            assert!(told[0].text.contains("herdr agent rename w:1 a"), "{why}");
+            assert!(told[0].text.contains("--kind claude"), "{}", told[0].text);
+            let start = "herdr agent start a --kind claude --pane w:1 -- --resume s1";
+            assert!(told[0].text.contains(start), "{why}: {}", told[0].text);
             assert_eq!(f.downs(), downs, "{why}");
             assert!(!f.host.restart_holds("w:1"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_the_pane_itself_still_holds_is_retried() {
+        let f = fx(|f| f.taken = 2).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 3);
+
+        // Up by the time of the retry: not started a second time.
+        let f = fx(|f| {
+            f.taken = 1;
+            f.up_later = true;
+        })
+        .await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_name_held_past_the_bound_or_elsewhere_fails() {
+        let f = fx(|f| f.taken = u32::MAX).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Failed, "{}", r.text);
+        assert!(r.text.contains("agent_name_taken"), "{}", r.text);
+        assert!(r.text.contains("herdr agent start a "), "{}", r.text);
+        assert!(f.fake.lock().unwrap().starts.len() > 1);
+
+        for holder in [vec!["w:2"], vec!["w:10"], vec!["w:1", "w:2"], vec![]] {
+            let f = fx(|f| {
+                f.taken = u32::MAX;
+                f.holder = holder.clone();
+            })
+            .await;
+            let r = f.restart().await;
+            assert_eq!(r.outcome, RestartOutcome::Failed, "{holder:?}: {}", r.text);
+            assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{holder:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recovery_line_reaches_herdr_with_its_quoting() {
+        let f = fx(|f| {
+            f.start_fails = true;
+            f.cwd.push_str("/it's a tree");
+            std::fs::create_dir(&f.cwd).unwrap();
+        })
+        .await;
+        let cwd = f.fake.lock().unwrap().cwd.clone();
+        let r = f.restart().await;
+        let (_, line) = r.text.split_once("Recover it with: ").unwrap();
+        // Run by a shell, each `herdr` prints its arguments; the pane then runs its one.
+        let script = format!(
+            "herdr() {{ if [ \"$1\" = pane ]; then eval \"$4\" && pwd; else printf '%s\\n' \"$@\"; fi; }}\n{line}"
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "{cwd}\nagent\nstart\na\n--kind\nclaude\n--pane\nw:1\n--\n--resume\ns1\n--model\nopus\n"
+            ),
+            "{line}"
+        );
     }
 
     #[tokio::test]
@@ -1008,12 +1127,26 @@ mod tests {
         let msg = tell.id.clone();
         f.append(tell);
         f.host.wake.notify_one();
+        // #1249: wait for `/exit` rather than assume it within a fixed time; then give the
+        // doorbell a moment to (wrongly) follow it while the restart still holds the pane.
+        for _ in 0..400 {
+            if !f.fake.lock().unwrap().prompts.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         tokio::time::sleep(Duration::from_millis(30)).await;
+        // Prompts first: a hold still on after the copy was on while it was taken.
+        let prompts = f.fake.lock().unwrap().prompts.clone();
+        let held = f.host.restart_holds("w:1");
         assert_eq!(
-            f.fake.lock().unwrap().prompts,
-            ["/exit"],
-            "nothing into the shell"
+            prompts.first().map(String::as_str),
+            Some("/exit"),
+            "{prompts:?}"
         );
+        if held {
+            assert_eq!(prompts, ["/exit"], "nothing into the shell");
+        }
         assert_eq!(f.answer(&id).await.outcome, RestartOutcome::Restarted);
         for _ in 0..400 {
             if f.fake.lock().unwrap().prompts.len() > 1 {
