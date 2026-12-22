@@ -87,6 +87,10 @@ impl Runs {
 struct Plan {
     kind: String,
     session: String,
+    /// herdr itself named the session, so it will name it again.
+    herdr: bool,
+    /// The agent's `mcp.json` and its new servers, when some are named (#1271).
+    mcp: Option<(PathBuf, serde_json::Map<String, Value>)>,
     args: Vec<String>,
     cwd: String,
 }
@@ -338,7 +342,33 @@ impl Host {
         }
     }
 
-    async fn restart_plan(&self, agent: &str, pane: &str) -> Result<Plan, Stop> {
+    /// The `kind` processes in the pane's foreground with the arguments each was given, the
+    /// group's leader first.
+    async fn restart_procs(
+        &self,
+        pane: &str,
+        kind: &str,
+    ) -> Result<Vec<(Value, Vec<String>)>, Stop> {
+        let target = json!({ "pane_id": pane });
+        let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
+            Ok(v) => v["process_info"].clone(),
+            Err(e) => return refuse(format!("its processes cannot be read: {e:#}")),
+        };
+        let mut procs: Vec<(Value, Vec<String>)> = info["foreground_processes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
+                let args = crate::restart::program_args(kind, &argv)?.to_vec();
+                Some((p.clone(), args))
+            })
+            .collect();
+        procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
+        Ok(procs)
+    }
+
+    async fn restart_plan(&self, agent: &str, pane: &str, mcp: &[String]) -> Result<Plan, Stop> {
         if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
             return refuse("only herdr says how a program was started");
         }
@@ -348,53 +378,50 @@ impl Host {
             return refuse(format!("a {kind} session cannot be resumed"));
         }
         let saved = self.sessions.lock().unwrap().get(agent).cloned();
-        let session = got["agent_session"]["value"]
+        let named = got["agent_session"]["value"]
             .as_str()
-            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let herdr = named.is_some();
+        let session = named
+            .or_else(|| {
+                let view = self.view().ok().filter(|_| kind == "claude")?;
+                crate::rotate::running_session(&view.state, &self.cfg.data_dir, agent, Utc::now())
+            })
             .or_else(|| saved.filter(|s| s.kind == kind).map(|s| s.id))
             .filter(|s| !s.is_empty());
         let Some(session) = session else {
             return refuse("no session id is known");
         };
-        let target = json!({ "pane_id": pane });
-        let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
-            Ok(v) => v["process_info"].clone(),
-            Err(e) => return refuse(format!("its processes cannot be read: {e:#}")),
-        };
-        let procs: Vec<(Value, Vec<String>)> = info["foreground_processes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| {
-                let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
-                let args = crate::restart::program_args(&kind, &argv)?.to_vec();
-                Some((p.clone(), args))
-            })
-            .collect();
-        let leader = &info["foreground_process_group_id"];
-        let found = procs
-            .iter()
-            .find(|(p, _)| p["pid"] == *leader)
-            .or(procs.first());
-        let Some((proc, args)) = found else {
+        let procs = self.restart_procs(pane, &kind).await?;
+        let Some((proc, args)) = procs.first() else {
             return refuse(format!("herdr does not say how {kind} was started"));
         };
         let cwd = proc["cwd"].as_str().unwrap_or_default().to_string();
-        let tree = self.view().ok().and_then(|v| {
-            let spawn = crate::spawn::find_spawn(&v.state, agent)?;
-            spawn.result()?.worktree.clone()
-        });
+        let spawn = self
+            .view()
+            .ok()
+            .and_then(|v| crate::spawn::find_spawn(&v.state, agent).cloned());
+        let tree = spawn.as_ref().and_then(|s| s.result()?.worktree.clone());
         for dir in std::iter::once(&cwd).chain(&tree) {
             if !Path::new(dir).is_dir() {
                 return refuse(format!("its directory {dir:?} no longer exists"));
             }
         }
+        let request = spawn.as_ref().map(|s| &s.request);
+        let wt = tree.as_ref().unwrap_or(&cwd);
+        let mcp = match crate::spawn::restart_mcp(self, request, wt, args, mcp) {
+            Ok(new) => new,
+            Err(e) => return refuse(format!("{e:#}")),
+        };
         let Some(args) = crate::restart::resume_args(&kind, &session, args) else {
             return refuse(format!("a {kind} session cannot be resumed"));
         };
         Ok(Plan {
             kind,
             session,
+            herdr,
+            mcp,
             args,
             cwd,
         })
@@ -424,8 +451,13 @@ impl Host {
     }
 
     async fn restart_steps(&self, id: &str, agent: &str, pane: &str) -> Result<(), Stop> {
+        let mcp = match self.view() {
+            Ok(v) => v.state.restarts.get(id).map(|r| r.request.mcp.clone()),
+            Err(e) => return refuse(format!("the request cannot be read: {e:#}")),
+        }
+        .unwrap_or_default();
         // What can never work is said at once, not after the wait.
-        self.restart_plan(agent, pane).await?;
+        self.restart_plan(agent, pane, &mcp).await?;
         let deadline = tokio::time::Instant::now() + WAITS.idle;
         let (plan, _busy) = loop {
             let got = self.restart_agent(pane).await?;
@@ -436,8 +468,15 @@ impl Host {
                     let Some(busy) = self.busy_guard(format!("restart of {agent}")) else {
                         return Err(Stop::Later);
                     };
-                    let plan = self.restart_plan(agent, pane).await?;
+                    let plan = self.restart_plan(agent, pane, &mcp).await?;
                     self.restart_screen(pane, &plan.kind).await?;
+                    // Before `/exit`, so a failed write leaves the agent as it is; claude reads
+                    // the file only as it starts.
+                    if let Some((file, servers)) = &plan.mcp
+                        && let Err(e) = crate::spawn::write_mcp(file, servers)
+                    {
+                        return refuse(format!("{e:#}"));
+                    }
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (plan, busy);
                 }
@@ -548,6 +587,16 @@ impl Host {
         }
     }
 
+    /// The program in the pane was started to resume the plan's session: the proof when herdr
+    /// names no session.
+    async fn resumes(&self, pane: &str, plan: &Plan) -> bool {
+        let procs = self.restart_procs(pane, &plan.kind).await;
+        procs.is_ok_and(|p| {
+            p.first()
+                .is_some_and(|(_, a)| a.starts_with(&plan.args[..2]))
+        })
+    }
+
     /// The program is back in the pane, under the agent's name, in the same session, at its
     /// prompt or working; and the fleet still has the agent up, so no role, lead, task or keep
     /// was touched.
@@ -570,7 +619,7 @@ impl Host {
                             eprintln!("agent-fleet host: restart: name {pane} {name}: {e:#}");
                         }
                         "under its name"
-                    } else if session.is_none() {
+                    } else if session.is_none() && (plan.herdr || !self.resumes(pane, plan).await) {
                         "with a session herdr reports"
                     } else if got["agent_status"] == "working" {
                         break;
@@ -626,6 +675,7 @@ mod tests {
         typed: String,
         below: String,
         argv: bool,
+        args: Vec<String>,
         /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
         stays: bool,
         dialog: bool,
@@ -646,6 +696,10 @@ mod tests {
         starts: Vec<Value>,
         keys: Vec<Value>,
         subs: Vec<std::sync::Arc<tokio::sync::Mutex<OwnedWriteHalf>>>,
+    }
+
+    fn args_of(start: &Value) -> Vec<String> {
+        serde_json::from_value(start["args"].clone()).unwrap()
     }
 
     impl Fake {
@@ -684,7 +738,11 @@ mod tests {
                 }
                 "agent.read" => json!({ "read": { "text": self.screen() } }),
                 "pane.process_info" => {
-                    let argv = json!(["claude", "--model", "opus", "--resume", "old", "--", "go"]);
+                    let mut argv = vec!["claude".to_string()];
+                    match self.starts.last() {
+                        Some(s) => argv.extend(args_of(s)),
+                        None => argv.extend(self.args.iter().cloned()),
+                    }
                     let procs = match self.argv && self.running {
                         true => json!([{ "pid": 7, "argv": argv, "cwd": self.cwd }]),
                         false => json!([]),
@@ -802,6 +860,10 @@ mod tests {
 
     /// A host on the fake, `a` up in `w:1` in session `s1`, its watcher running.
     async fn fx(change: impl FnOnce(&mut Fake)) -> Fx {
+        fx_in(change, Default::default()).await
+    }
+
+    async fn fx_in(change: impl FnOnce(&mut Fake), checkouts: BTreeMap<String, PathBuf>) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("herdr.sock");
         let mut fake = Fake {
@@ -814,6 +876,9 @@ mod tests {
             typed: "\x1b[2mtry this\x1b[0m".into(),
             below: String::new(),
             argv: true,
+            args: ["--model", "opus", "--resume", "old", "--", "go"]
+                .map(String::from)
+                .into(),
             stays: false,
             dialog: false,
             start_fails: false,
@@ -841,7 +906,7 @@ mod tests {
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
-            checkouts: Default::default(),
+            checkouts,
             config_dir: None,
             locks: Vec::new(),
             stall_min: 15,
@@ -870,6 +935,10 @@ mod tests {
         }
 
         fn ask(&self) -> String {
+            self.ask_mcp(&[])
+        }
+
+        fn ask_mcp(&self, mcp: &[&str]) -> String {
             let by = Actor {
                 kind: ActorKind::Host,
                 id: "host:h".into(),
@@ -877,6 +946,7 @@ mod tests {
             let body = Known::RestartRequested(RestartRequested {
                 agent: AGENT.into(),
                 host: "h".into(),
+                mcp: mcp.iter().map(|n| n.to_string()).collect(),
             });
             let e = Envelope::new(by, "p", body).into_event();
             let id = e.id.clone();
@@ -963,6 +1033,121 @@ mod tests {
         let view = f.host.view().unwrap();
         assert_eq!(view.state.agents.get(AGENT).unwrap().session, session);
         assert!(!f.host.restart_holds("w:1"));
+    }
+
+    /// #1271: a lean claude runs without herdr's session hook, so herdr never names its session;
+    /// the statusline's snapshot does.
+    #[tokio::test]
+    async fn an_agent_herdr_has_no_session_of_resumes_the_one_its_statusline_names() {
+        let snap = |f: &Fx, session: &str, min: i64| {
+            let dir = f.host.cfg.data_dir.join("claude-context");
+            std::fs::create_dir_all(&dir).unwrap();
+            let input = json!({ "session_id": session,
+                "context_window": { "current_usage": { "input_tokens": 5 } } });
+            crate::rotate::store_context(&f.host.cfg.data_dir, AGENT, &input);
+            let file = std::fs::read_dir(&dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let mut v: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            v["read_at"] = json!(Utc::now() + chrono::Duration::minutes(min));
+            std::fs::write(&file, v.to_string()).unwrap();
+        };
+        let f = fx(|f| f.session = None).await;
+        snap(&f, "s9", 0);
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+        let start = f.fake.lock().unwrap().starts[0].clone();
+        assert_eq!(args_of(&start), ["--resume", "s9", "--model", "opus"]);
+
+        // Written before this agent came up: an earlier life's.
+        let f = fx(|f| f.session = None).await;
+        snap(&f, "s9", -1);
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("no session id"), "{}", r.text);
+    }
+
+    #[tokio::test]
+    async fn a_restart_adds_the_named_mcp_servers_or_leaves_the_agent_as_it_was() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".agent-fleet")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-fleet/fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let home = crate::tmpdir::base().unwrap();
+        let file = crate::tmpdir::dir(AGENT).unwrap().join("mcp.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let had = json!({ "mcpServers": { "chrome": { "command": "c" } } });
+        std::fs::write(&file, had.to_string()).unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            json!({ "projects": { repo.path().to_string_lossy(): {
+                "mcpServers": { "db": { "command": "d" } } } } })
+            .to_string(),
+        )
+        .unwrap();
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+        let own = ["--mcp-config".to_string(), file.to_string_lossy().into()];
+        let run = async |args: Vec<String>, names: &[&str]| {
+            let checkouts = [("o/r".to_string(), repo.path().to_path_buf())].into();
+            let f = fx_in(|f| f.args = args, checkouts).await;
+            let mut req = crate::spawn::tests::req(None);
+            req.agent = AGENT.into();
+            req.host = "h".into();
+            req.profile = "p".into();
+            req.repo = "o/r".into();
+            let by = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            f.append(Envelope::new(by, "p", Known::SpawnRequested(Box::new(req))).into_event());
+            let id = f.ask_mcp(names);
+            f.host.restarts_serve().await;
+            (f.answer(&id).await, f)
+        };
+        let (r, f) = run(own.to_vec(), &["nope"]).await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("`nope`"), "{}", r.text);
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        assert_eq!(read(), had);
+        // Another mcp.json than the fleet's is never rewritten.
+        let (r, _f) = run(vec!["--model".into(), "opus".into()], &["db"]).await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("mcp.json"), "{}", r.text);
+
+        let (r, f) = run(own.to_vec(), &["db"]).await;
+        assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+        assert_eq!(
+            read()["mcpServers"],
+            json!({ "chrome": { "command": "c" }, "db": { "command": "d" } })
+        );
+        let start = f.fake.lock().unwrap().starts[0].clone();
+        assert_eq!(args_of(&start)[2..], own);
+
+        // A plain restart adds what the profile names by now, and needs no fleet.toml to go on.
+        let toml = repo.path().join(".agent-fleet/fleet.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        for (now, want) in [
+            (
+                text.replace("\"claude\"\n", "\"claude\"\nmcp = [\"db\"]\n"),
+                2,
+            ),
+            ("broken".into(), 1),
+        ] {
+            std::fs::write(&file, had.to_string()).unwrap();
+            std::fs::write(&toml, now).unwrap();
+            let (r, _f) = run(own.to_vec(), &[]).await;
+            assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+            assert_eq!(read()["mcpServers"].as_object().unwrap().len(), want);
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[tokio::test]

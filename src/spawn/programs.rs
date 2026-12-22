@@ -285,8 +285,11 @@ fn fleet_hooks(config_root: &Path) -> Value {
 /// `<config_root>/.claude/settings.json` (home) or `<config_root>/settings.json`
 /// (`CLAUDE_CONFIG_DIR`). No file carries nothing; one that does not parse fails the spawn,
 /// as the deny list is a safety net.
-fn user_policy(config_root: &Path) -> Result<serde_json::Map<String, Value>> {
+/// Second, the `SessionStart` hook herdr installed there: it alone tells herdr the session id,
+/// which a restart, a resume and a rename match agents by (#1271).
+fn user_policy(config_root: &Path) -> Result<(serde_json::Map<String, Value>, Vec<Value>)> {
     let mut out = serde_json::Map::new();
+    let mut herdr = Vec::new();
     for file in [
         config_root.join(".claude/settings.json"),
         config_root.join("settings.json"),
@@ -303,9 +306,21 @@ fn user_policy(config_root: &Path) -> Result<serde_json::Map<String, Value>> {
                 out.insert(k.into(), v[k].clone());
             }
         }
+        for group in v["hooks"]["SessionStart"].as_array().into_iter().flatten() {
+            let mut group = group.clone();
+            if let Some(hooks) = group["hooks"].as_array_mut() {
+                hooks.retain(|h| {
+                    let c = h["command"].as_str();
+                    c.is_some_and(|c| c.contains("herdr-agent-state"))
+                });
+                if !hooks.is_empty() {
+                    herdr.push(group);
+                }
+            }
+        }
         break;
     }
-    Ok(out)
+    Ok((out, herdr))
 }
 
 /// What the brief says when `browser_launch` turned the browser tools off.
@@ -437,8 +452,9 @@ pub(super) fn browser_launch(
     config: &Path,
     wt: &str,
     scratch: &Path,
+    keep: &Keep<'_>,
 ) -> Result<Option<&'static str>> {
-    let args = browser_off_args(&prof.kind, config, wt, scratch, prof.browser)?;
+    let args = browser_off_args_for(&prof.kind, config, wt, scratch, prof.browser, keep)?;
     prof.args.extend(args);
     Ok((!prof.browser).then_some(BROWSER_OFF_NOTE))
 }
@@ -448,26 +464,117 @@ pub(super) fn browser_launch(
 pub(super) fn lean_claude_args(
     config: &Path,
     scratch: &Path,
-    keep: &Root<'_>,
+    keep: &Keep<'_>,
 ) -> Result<Vec<String>> {
     browser_off_args_for("claude", config, "", scratch, false, keep)
 }
 
-/// What the root keeps of the operator's setup (`[coordinator]` in fleet.toml, #1162).
+/// What a claude start keeps of the operator's setup: the root's by `[coordinator]` in
+/// fleet.toml (#1162), an agent's by its profile and its spawn (#1271).
 /// The default is the lean start: no user MCP server, no claude.ai connector.
 #[derive(Default)]
-pub(crate) struct Root<'a> {
-    /// User-scope MCP servers kept by exact name; one the config lacks is an error.
+pub(crate) struct Keep<'a> {
+    /// MCP servers kept by exact name (`named_servers`); one no scope has is an error.
     pub mcp: &'a [String],
+    /// The main checkout of the agent's worktree, whose local scope is searched too.
+    pub checkout: Option<&'a Path>,
     /// Leave `--strict-mcp-config` off: it is what drops the account's claude.ai connectors,
     /// and claude has no flag that keeps only those.
     pub connectors: bool,
 }
 
+/// The local-scope MCP servers of claude's config `cfg` for the directory `dir`, under the path
+/// given or its real one.
+fn local_servers<'a>(cfg: &'a Value, dir: &Path) -> Option<&'a serde_json::Map<String, Value>> {
+    let of = |d: &Path| cfg["projects"][d.to_string_lossy().as_ref()]["mcpServers"].as_object();
+    of(dir).or_else(|| of(&std::fs::canonicalize(dir).ok()?))
+}
+
+/// The servers `names` in claude's config `cfg`, read from `config`, each from the first scope
+/// that has it: the local scope of the worktree `wt` (none: empty), that of the main `checkout`
+/// (claude keys it by path, so a worktree never sees it), the user scope. An unknown name is an
+/// error naming the scopes searched.
+fn named_servers(
+    cfg: &Value,
+    config: &Path,
+    wt: &str,
+    checkout: Option<&Path>,
+    names: &[String],
+) -> Result<serde_json::Map<String, Value>> {
+    let locals: Vec<&Path> = Some(Path::new(wt))
+        .filter(|_| !wt.is_empty())
+        .into_iter()
+        .chain(checkout.filter(|c| *c != Path::new(wt)))
+        .collect();
+    names
+        .iter()
+        .map(|n| {
+            let found = locals
+                .iter()
+                .filter_map(|d| local_servers(cfg, d))
+                .chain(cfg["mcpServers"].as_object())
+                .find_map(|servers| servers.get(n));
+            let Some(v) = found else {
+                let searched: String = locals
+                    .iter()
+                    .map(|d| format!(", the local scope of {}", d.display()))
+                    .collect();
+                bail!(
+                    "mcp: no MCP server named `{n}` in {}; searched: the user scope{searched}",
+                    config.display()
+                );
+            };
+            Ok((n.clone(), v.clone()))
+        })
+        .collect()
+}
+
+/// Writes `servers` as claude's `--mcp-config` file, whole or not at all; mode 0600, as a
+/// server's `env` may hold tokens.
+pub(crate) fn write_mcp(file: &Path, servers: &serde_json::Map<String, Value>) -> Result<()> {
+    let tmp = file.with_extension("json.tmp");
+    // A file left by an earlier run keeps its mode on open: start from none.
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    std::io::Write::write_all(
+        &mut opts
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?,
+        json!({ "mcpServers": servers }).to_string().as_bytes(),
+    )
+    .with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, file).with_context(|| format!("write {}", file.display()))
+}
+
+/// The content of an agent's own `mcp.json` (`file`) with the servers `names` added, for a
+/// restart (#1271): what it runs with stays, a named one is read afresh.
+pub(crate) fn mcp_with(
+    file: &Path,
+    config: &Path,
+    wt: &str,
+    checkout: &Path,
+    names: &[String],
+) -> Result<serde_json::Map<String, Value>> {
+    let read = |f: &Path| -> Result<Value> {
+        let text = std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parse {}", f.display()))
+    };
+    let mut servers = read(file)?["mcpServers"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let named = named_servers(&read(config)?, config, wt, Some(checkout), names)?;
+    servers.extend(named);
+    Ok(servers)
+}
+
 /// The arguments that start `kind` (claude or codex) without its browser tools, given the
 /// `config` file it reads its servers from; a missing file has none.
 /// claude: the servers of its user scope and of `wt`'s local scope (local wins a name), only the
-/// browser ones kept and only with `keep_browser`, written to `scratch/mcp.json` (mode 0600: env holds tokens) and loaded alone.
+/// browser ones kept and only with `keep_browser`, plus the ones `keep` names, written to `scratch/mcp.json` (mode 0600: env holds tokens) and loaded alone.
 /// A checkout's `.mcp.json` is not carried over: claude asks before running those, and
 /// `--mcp-config` would skip the ask. Plugin servers do not load under `--strict-mcp-config`
 /// either. User settings, plugins, skills and CLAUDE.md are not read (`--setting-sources`):
@@ -475,6 +582,7 @@ pub(crate) struct Root<'a> {
 /// `scratch/fleet-settings.json` (`--settings`).
 /// codex: `enabled=false` for each browser server.
 /// The dropped servers are logged by name.
+#[cfg(test)]
 fn browser_off_args(
     kind: &str,
     config: &Path,
@@ -482,7 +590,7 @@ fn browser_off_args(
     scratch: &Path,
     keep_browser: bool,
 ) -> Result<Vec<String>> {
-    browser_off_args_for(kind, config, wt, scratch, keep_browser, &Root::default())
+    browser_off_args_for(kind, config, wt, scratch, keep_browser, &Keep::default())
 }
 
 fn browser_off_args_for(
@@ -491,7 +599,7 @@ fn browser_off_args_for(
     wt: &str,
     scratch: &Path,
     keep_browser: bool,
-    keep: &Root<'_>,
+    keep: &Keep<'_>,
 ) -> Result<Vec<String>> {
     let text = match std::fs::read_to_string(config) {
         Ok(s) => Some(s),
@@ -521,48 +629,32 @@ fn browser_off_args_for(
             }
             let (browser, other): (Vec<_>, Vec<_>) =
                 all.into_iter().partition(|(n, v)| is_browser_server(n, v));
-            if let Some(n) = keep
-                .mcp
-                .iter()
-                .find(|n| !browser.iter().chain(&other).any(|(b, _)| b == *n))
-            {
-                bail!(
-                    "coordinator.mcp: no MCP server named `{n}` in {}",
-                    config.display()
-                );
-            }
-            let (mut kept, mut dropped) = if keep_browser {
+            let named = named_servers(&cfg, config, wt, keep.checkout, keep.mcp)?;
+            let (kept, dropped): (Vec<_>, Vec<_>) = if keep_browser {
                 (browser, other)
             } else {
                 (vec![], browser.into_iter().chain(other).collect())
             };
-            let (named, rest): (Vec<_>, Vec<_>) =
-                dropped.into_iter().partition(|(n, _)| keep.mcp.contains(n));
+            log(&dropped
+                .into_iter()
+                .map(|(n, _)| n)
+                .filter(|n| !named.contains_key(n))
+                .collect::<Vec<_>>());
+            let mut kept: serde_json::Map<String, Value> = kept.into_iter().collect();
             kept.extend(named);
-            dropped = rest;
-            log(&dropped.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
-            let kept: serde_json::Map<String, Value> = kept.into_iter().collect();
             std::fs::create_dir_all(scratch)
                 .with_context(|| format!("create {}", scratch.display()))?;
             let file = scratch.join("mcp.json");
-            // A file left by an earlier run keeps its mode on open: start from none.
-            let _ = std::fs::remove_file(&file);
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-            std::io::Write::write_all(
-                &mut opts
-                    .open(&file)
-                    .with_context(|| format!("create {}", file.display()))?,
-                json!({ "mcpServers": kept }).to_string().as_bytes(),
-            )
-            .with_context(|| format!("write {}", file.display()))?;
+            write_mcp(&file, &kept)?;
             // User settings are not read, so the fleet's own hooks ride in a flag file.
             let hooks = scratch.join("fleet-settings.json");
             let root = config.parent().unwrap_or(Path::new("/"));
             let mut settings = fleet_hooks(root);
-            settings.as_object_mut().unwrap().extend(user_policy(root)?);
+            let (policy, herdr) = user_policy(root)?;
+            settings.as_object_mut().unwrap().extend(policy);
+            if !herdr.is_empty() {
+                settings["hooks"]["SessionStart"] = herdr.into();
+            }
             std::fs::write(&hooks, settings.to_string())
                 .with_context(|| format!("write {}", hooks.display()))?;
             let mut args: Vec<String> = ["--setting-sources", "project,local", "--settings"]
@@ -794,9 +886,10 @@ mod tests {
         let home = browser_home();
         let scratch = home.path().join("scratch");
         let names = ["posthog".to_string(), "chrome-devtools".to_string()];
-        let keep = Root {
+        let keep = Keep {
             mcp: &names,
             connectors: false,
+            checkout: None,
         };
         let args = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap();
         assert!(args.contains(&"--strict-mcp-config".to_string()));
@@ -807,22 +900,133 @@ mod tests {
         got.sort();
         assert_eq!(got, ["chrome-devtools", "posthog"]);
         // A local-scope server of some checkout is not a user server: the root has no checkout.
-        let keep = Root {
+        let keep = Keep {
             mcp: &["pdf".to_string()],
             connectors: false,
+            checkout: None,
         };
         let e = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap_err();
         assert!(format!("{e:#}").contains("`pdf`"), "{e:#}");
         // Connectors: the strict flag is the only difference.
-        let on = Root {
+        let on = Keep {
             mcp: &[],
             connectors: true,
+            checkout: None,
         };
         let with = lean_claude_args(&claude_cfg(&home), &scratch, &on).unwrap();
-        let mut lean = lean_claude_args(&claude_cfg(&home), &scratch, &Root::default()).unwrap();
+        let mut lean = lean_claude_args(&claude_cfg(&home), &scratch, &Keep::default()).unwrap();
         lean.retain(|a| a != "--strict-mcp-config");
         assert_eq!(with, lean);
         assert!(!with.contains(&"--strict-mcp-config".to_string()));
+    }
+
+    #[test]
+    fn a_named_server_is_kept_from_the_worktree_the_main_checkout_or_the_user_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let checkout = home.path().join("main");
+        std::fs::create_dir(&checkout).unwrap();
+        let config = claude_cfg(&home);
+        let real = std::fs::canonicalize(&checkout).unwrap();
+        std::fs::write(
+            &config,
+            json!({
+                "mcpServers": {
+                    "chrome-devtools": { "command": "u" },
+                    "a": { "command": "user" },
+                    "b": { "command": "user" },
+                    "c": { "command": "user" },
+                    "rest": { "command": "user" },
+                },
+                "projects": {
+                    "/wt": { "mcpServers": { "a": { "command": "wt" } } },
+                    real.to_string_lossy(): { "mcpServers": {
+                        "a": { "command": "main" },
+                        "b": { "command": "main" },
+                        "only-main": { "command": "main" },
+                    } },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let scratch = home.path().join("s");
+        let file = scratch.join("mcp.json");
+        let start = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let keep = Keep {
+                mcp: &names,
+                checkout: Some(&checkout),
+                connectors: false,
+            };
+            browser_off_args_for("claude", &config, "/wt", &scratch, true, &keep)
+        };
+        let written = || -> BTreeMap<String, String> {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let servers = v["mcpServers"].as_object().unwrap();
+            let of = |v: &Value| v["command"].as_str().unwrap().to_string();
+            servers.iter().map(|(n, v)| (n.clone(), of(v))).collect()
+        };
+        let want = |w: &[(&str, &str)]| -> BTreeMap<String, String> {
+            w.iter()
+                .map(|(n, c)| (n.to_string(), c.to_string()))
+                .collect()
+        };
+        start(&["a", "b", "c", "only-main"]).unwrap();
+        assert_eq!(
+            written(),
+            want(&[
+                ("a", "wt"),
+                ("b", "main"),
+                ("c", "user"),
+                ("chrome-devtools", "u"),
+                ("only-main", "main")
+            ]),
+            "the browser server and the named ones; `rest` is dropped"
+        );
+        let e = format!("{:#}", start(&["A"]).unwrap_err());
+        for part in ["`A`", "user scope", "/wt", checkout.to_str().unwrap()] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        // A restart adds to what the agent runs with.
+        start(&["c"]).unwrap();
+        let more = mcp_with(&file, &config, "/wt", &checkout, &["only-main".into()]).unwrap();
+        let mut names: Vec<_> = more.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["c", "chrome-devtools", "only-main"]);
+        assert!(mcp_with(&file, &config, "/wt", &checkout, &["x".into()]).is_err());
+    }
+
+    /// #1271: without it herdr knows no session of a lean claude, and a restart is refused.
+    #[test]
+    fn herdrs_own_session_hook_reaches_the_lean_start_and_no_other_user_hook() {
+        let home = browser_home();
+        let scratch = home.path().join("s");
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        let herdr =
+            json!({ "type": "command", "command": "bash '/h/herdr-agent-state.sh' session" });
+        std::fs::write(
+            home.path().join(".claude/settings.json"),
+            json!({ "hooks": {
+                "SessionStart": [
+                    { "matcher": "*", "hooks": [{ "type": "command", "command": "mine" }, herdr] },
+                    { "hooks": [{ "type": "command", "command": "other" }] },
+                ],
+                "Stop": [{ "hooks": [{ "type": "command", "command": "mine" }] }],
+            } })
+            .to_string(),
+        )
+        .unwrap();
+        browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
+        let got: Value = serde_json::from_str(
+            &std::fs::read_to_string(scratch.join("fleet-settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            got["hooks"]["SessionStart"],
+            json!([{ "matcher": "*", "hooks": [herdr] }])
+        );
+        assert!(!got.to_string().contains("mine"));
+        assert!(got["hooks"]["Stop"].to_string().contains("hook signal"));
     }
 
     #[test]
@@ -974,7 +1178,14 @@ mod tests {
                 ..base.clone()
             };
             let before = off.args.len();
-            let note = browser_launch(&mut off, &config, "/wt", &home.path().join("s")).unwrap();
+            let note = browser_launch(
+                &mut off,
+                &config,
+                "/wt",
+                &home.path().join("s"),
+                &Keep::default(),
+            )
+            .unwrap();
             assert_eq!(note, Some(BROWSER_OFF_NOTE));
             assert!(off.args.len() > before, "{kind}");
         }
@@ -1170,6 +1381,7 @@ mod tests {
             browser: false,
             review: Vec::new(),
             review_ready: false,
+            mcp: Vec::new(),
         };
         agy_log_arg(&host, "ag-7", &mut prof).unwrap();
         assert_eq!(prof.args[0], "--log-file");
@@ -1191,6 +1403,7 @@ mod tests {
             browser: false,
             review: Vec::new(),
             review_ready: false,
+            mcp: Vec::new(),
         };
         agy_log_arg(&host, "ag-7", &mut next).unwrap();
         assert_eq!(
