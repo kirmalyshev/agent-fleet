@@ -49,7 +49,7 @@ pub enum Fate {
 pub fn length(transcript: &Path) -> Option<u64> {
     // Opened, not only looked at: one that cannot be read proves nothing either.
     let m = std::fs::File::open(transcript).ok()?.metadata().ok()?;
-    m.is_file().then(|| m.len())
+    m.is_file().then_some(m.len())
 }
 
 /// The part of `transcript` written after `offset`; empty when it cannot be read.

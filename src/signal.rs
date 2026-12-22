@@ -952,6 +952,9 @@ mod tests {
         assert!(!first.is_empty() && first.len() < 4 && size < 2 * MAX_TEXT + 1_000);
         let huge = es.last().unwrap().id.clone();
         let others: Vec<String> = ids.iter().filter(|i| **i != huge).cloned().collect();
+        // Several tells: under the harness's cut of about 10 KB, header and all.
+        let (several, size) = printed(std::slice::from_ref(&huge));
+        assert!(several.len() == 2 && size < 9_000, "{several:?} {size}");
         assert_eq!(printed(&others).0, [huge], "alone, however long");
     }
 

@@ -1080,6 +1080,140 @@ fn a_reviews_spawn_over_the_limits_is_checked_before_it_is_queued() {
     assert!(err.contains("is not the retry of a queued"), "{err}");
 }
 
+/// #1270 through the real commands: `hook unread` prints a tell and leaves it unread; once the
+/// session's transcript shows it, each of `hook signal`, `agent-fleet read`, a READY and the next
+/// `hook unread` marks it read, and none shows it again.
+#[test]
+fn a_tell_is_read_only_once_the_transcript_shows_it_whatever_command_looks() {
+    use std::io::{BufRead, Write};
+    use std::time::Duration;
+    let fleet = ReviewHub::start(&[]);
+    let h = fleet.home.path();
+    // A herdr whose every pane holds `me`, a claude.
+    let sock = h.join("herdr.sock");
+    let herdr = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for s in herdr.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let _ = s.write_all(
+                b"{\"id\":\"fleet\",\"result\":{\"agent\":{\"name\":\"me\",\"agent\":\"claude\"}}}\n",
+            );
+        }
+    });
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let gh = h.join("gh");
+    write_script(
+        &gh,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*headRefOid*) echo {head} ;;\n*) echo '{{\"state\":\"OPEN\"}}' ;;\nesac\n"
+        ),
+    );
+    // One command in the pane, `input` on its stdin.
+    let run = |args: &[&str], input: &str| {
+        let mut c = fleet
+            .cli()
+            .args(args)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SESSION", "s")
+            .env("HERDR_SOCKET_PATH", &sock)
+            .env("CLAUDECODE", "1")
+            .env("AGENT_FLEET_GH", &gh)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A command that reads no stdin may be gone already.
+        let _ = c.stdin.take().unwrap().write_all(input.as_bytes());
+        let out = c.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), text, err)
+    };
+    // A hook gives up after a second, which a loaded machine can take: it is run again, past the
+    // 2 s in which `hook unread` does not repeat an empty check.
+    let eventually = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..10 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2100));
+        }
+        panic!("never: {what}");
+    };
+    for (n, name) in [(1, "me"), (2, "lead")] {
+        let up = serde_json::json!({
+            "agent": format!("agent:h/s/{name}"), "host": "h", "kind": "claude", "state": "working",
+        });
+        fleet.post(n, "host:h", "agent.up", up, None);
+    }
+    let transcript = h.join("session.jsonl");
+    std::fs::write(&transcript, "").unwrap();
+    let call =
+        serde_json::json!({ "hook_event_name": "PostToolUse", "transcript_path": &transcript })
+            .to_string();
+    let stop = serde_json::json!({ "hook_event_name": "Stop" }).to_string();
+    let ready = format!("done at {head}");
+    let ready = ["tell", "lead", "READY", "o/r#7", ready.as_str()];
+    for (n, by) in [
+        (11, "hook signal"),
+        (12, "read"),
+        (13, "tell READY"),
+        (14, "hook unread"),
+    ] {
+        let text = format!("tell number {n}");
+        let id = format!("01J000000000000000000001{n}");
+        let sent = serde_json::json!({
+            "to": "agent:h/s/me", "kind": "GO", "ref": "o/r#1", "text": &text,
+        });
+        fleet.post(n, "agent:h/s/lead", "msg.sent", sent, None);
+        let is_read = || fleet.state()["mail"][&id]["mail"]["state"] == "read";
+        let printed = std::cell::RefCell::new(String::new());
+        eventually("hook unread prints the tell", &|| {
+            *printed.borrow_mut() = run(&["hook", "unread"], &call).1;
+            printed.borrow().contains(&text)
+        });
+        assert!(!is_read(), "{by}: printed is not read");
+        if by == "tell READY" {
+            let (ok, _, err) = run(&ready, "");
+            assert!(!ok && err.contains(&text), "refused while unread: {err}");
+        }
+        // The harness puts the text in the session.
+        let out: serde_json::Value = serde_json::from_str(&printed.borrow()).unwrap();
+        let entry = serde_json::json!({ "type": "attachment", "attachment": {
+            "type": "hook_additional_context", "hookEvent": "PostToolUse",
+            "content": [out["hookSpecificOutput"]["additionalContext"]] } });
+        let mut f = std::fs::File::options()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(f, "{entry}").unwrap();
+        match by {
+            "hook signal" => eventually("hook signal acks it", &|| {
+                run(&["hook", "signal"], &stop);
+                is_read()
+            }),
+            "read" => {
+                let (ok, out, err) = run(&["read"], "");
+                assert!(ok && !out.contains(&text), "shown twice: {out}{err}");
+            }
+            "tell READY" => {
+                let (ok, _, err) = run(&ready, "");
+                assert!(ok, "a tell just shown blocks no READY: {err}");
+            }
+            _ => eventually("the next hook unread acks it", &|| {
+                let out = run(&["hook", "unread"], &call).1;
+                assert!(!out.contains(&text), "shown twice: {out}");
+                is_read()
+            }),
+        }
+        assert!(is_read(), "{by} marks it read");
+    }
+}
+
 /// Writes an executable script from a child process: a write descriptor held here would be
 /// inherited by a child another test thread forks, and running the script then fails with
 /// "Text file busy".
