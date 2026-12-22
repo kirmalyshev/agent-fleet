@@ -4380,6 +4380,145 @@ console.log("ok");
         }
     }
 
+    /// The text of `function <name>(` up to its closing brace at column 0, out of the board.
+    fn board_fn(name: &str) -> &'static str {
+        let start = super::BOARD
+            .find(&format!("function {name}("))
+            .unwrap_or_else(|| panic!("no function {name}"));
+        let end = start + super::BOARD[start..].find("\n}\n").unwrap() + 2;
+        &super::BOARD[start..end]
+    }
+
+    /// The `const <name> = ...;` line of the board.
+    fn board_const(name: &str) -> &'static str {
+        let start = super::BOARD
+            .find(&format!("const {name} = "))
+            .unwrap_or_else(|| panic!("no const {name}"));
+        let rest = &super::BOARD[start..];
+        // A one-line const ends at its `;`, a block one at the `};` closing it at column 0.
+        let block = rest.lines().next().unwrap_or("").ends_with('{');
+        let end = start
+            + if block {
+                rest.find("\n};\n").unwrap() + 3
+            } else {
+                rest.find(";\n").unwrap() + 1
+            };
+        &super::BOARD[start..end]
+    }
+
+    /// #1239 item 1: the Inbox shows no bars at all, and an ask that has its Inbox card is no
+    /// "waiting for" bar on any tab; elsewhere an agent stopped on a question, an ask with no
+    /// card and the work-breaking findings still show.
+    #[test]
+    fn the_inbox_shows_no_findings_bars_and_no_ask_twice() {
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const s = {
+  agents: { a1: {} },
+  episodes: { a1: { program: { cause: "question", since: "2026-01-01T00:00:00Z", detail: "y/n?" } } },
+  asks: {
+    carded: { by: "lead", question: "on a card", since: "2026-01-01T00:00:00Z" },
+    loose: { by: "impl", question: "no card", since: "2026-01-02T00:00:00Z" },
+  },
+};
+const findings = [
+  { kind: "duplicate", subject: "x", detail: "two agents edit one file" },
+  { kind: "orphan", subject: "pid 1", detail: "" },
+  { kind: "unpushed", subject: "y", detail: "" },
+];
+const inbox = new Set(["carded"]);
+assert(boardAlerts(s, "inbox", findings, inbox).length === 0, "the Inbox has no bars");
+const other = boardAlerts(s, "agents", findings, inbox);
+assert(!other.some(b => b.text === "on a card"), "an ask with a card is no bar");
+assert(other.some(b => b.text === "no card"), "an ask with no card still waits");
+assert(other.some(b => b.text === "y/n?"), "a question stop still waits");
+assert(other.filter(b => !b.wait).map(b => b.kind).join() === "duplicate,orphan", "work-breaking findings only");
+console.log("ok");
+"#;
+        let script = format!("{}\n{}", board_fn("boardAlerts"), harness);
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
+    /// #1239 items 7 and 9: an option that asks for a note (its wording, or a label ending in
+    /// "…") needs one; a plain pick does not. The labels are real ones from the Inbox.
+    #[test]
+    fn an_option_that_asks_for_a_note_needs_one() {
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+for (const o of [
+  "Нужны правки — напишите их в заметке",
+  "Ни одна — напишите в заметке, что изменить",
+  "Напишу свою — впишите её в заметку",
+  "Other…",
+  "Changes needed — say which",
+]) assert(needsNote(o), "needs a note: " + o);
+for (const o of [
+  "Да, делаем так — начинаем сборку",
+  "Оставить — ничего не менять",
+  "Нет, пропустить — отметить как непроверенное",
+  "Пока никому — держим выключенным",
+  "Сайт €9.99, США $9.99 — поднять сейчас",
+  "Deploy — canary first",
+]) assert(!needsNote(o), "a plain pick: " + o);
+console.log("ok");
+"#;
+        let script = format!(
+            "{}\n{}\n{}\n{}",
+            board_const("optParts"),
+            board_const("NOTE_WORDS"),
+            board_const("needsNote"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
+    /// #1239 item 3: the recommendation marks its option by text or label, or by its 1-based
+    /// place when the asker gave a bare number; anything else marks none.
+    #[test]
+    fn the_recommendation_marks_its_option_by_text_or_number() {
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const opts = ["Yes — ship it", "No — wait"];
+assert(recommendedIndex(opts, "No") === 1, "by label");
+assert(recommendedIndex(opts, "Yes — ship it") === 0, "by text");
+assert(recommendedIndex(opts, "2") === 1, "by number");
+assert(recommendedIndex(opts, "3") === -1 && recommendedIndex(opts, "0") === -1, "out of range");
+assert(recommendedIndex(opts, "Maybe") === -1 && recommendedIndex(opts, null) === -1, "no match");
+console.log("ok");
+"#;
+        let script = format!(
+            "{}\n{}\n{}",
+            board_const("optParts"),
+            board_fn("recommendedIndex"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
+    /// #1239 items 7 and 8: a click on an option that needs a note and has none opens the field
+    /// and sends nothing; every answer goes through the undo window (`hold`), never straight to
+    /// `sendAnswer` from a click.
+    #[test]
+    fn a_note_option_opens_the_field_and_every_click_can_be_undone() {
+        let bind = board_fn("bindInbox");
+        assert!(bind.contains("if (needsNote(pick) && !note) { noteFor[ask] = pick;"));
+        assert!(bind.contains("data-undo"));
+        assert!(
+            !bind.contains("sendAnswer("),
+            "a click sends past the undo window"
+        );
+        let hold = board_fn("hold");
+        assert!(hold.contains("UNDO_MS") && hold.contains("sendAnswer("));
+        assert!(super::BOARD.contains("const UNDO_MS = 10000;"));
+        assert!(super::BOARD.contains("Escape"));
+    }
+
     /// #1181: every open ask is one "Waiting on you" card, an idle agent that asked nothing is
     /// not, and the card opens to the ask's full text with live links.
     #[test]

@@ -148,34 +148,48 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .kc-meta { color: var(--text-3); font-size: var(--fs-meta); overflow-wrap: anywhere; }
 .kwhy { font-size: var(--fs-meta); padding: 2px 6px; border-radius: 4px; background: var(--warn-soft); color: var(--warn); overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .kwhy.blocked { background: var(--bad-soft); color: var(--bad); }
-.inbox { display: grid; gap: 10px; max-width: 760px; }
-.icard { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; display: grid; gap: 8px; }
+/* #1239: the cards use the width, two columns from about 1300 px; each card is read top-down:
+   question, who asked, context, pictures, then its own buttons. */
+.inbox { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; max-width: 880px; align-items: start; }
+@media (min-width: 1300px) { .inbox { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: none; } }
+.inbox > .ic-section { grid-column: 1 / -1; margin-top: 6px; }
+.icard { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; display: grid; gap: 10px; min-width: 0; }
 .icard.sent { opacity: .75; }
-.ic-q { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-ui); font-weight: 600; }
-.ic-ctx { white-space: pre-wrap; }
+.ic-q { white-space: pre-wrap; overflow-wrap: anywhere; font-size: calc(var(--fs-ui) + 2px); font-weight: 650; line-height: 1.35; }
+.ic-who { color: var(--text-3); font-size: var(--fs-meta); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.ic-ctx { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--fs-body); line-height: 1.5; display: grid; gap: 8px; }
+.ic-ctx p { margin: 0; }
+.ic-note { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--accent); border-radius: var(--r); }
+.ic-note b { font-weight: 600; }
+.ic-note textarea { min-height: 72px; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
+.ic-note .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ic-note .send { height: 30px; padding: 0 12px; border: 1px solid var(--accent); border-radius: var(--r); background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+.ic-note .send:disabled { opacity: .5; cursor: default; }
+.ic-pending { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 8px 10px; border-radius: var(--r); background: var(--surface-2); }
+.ic-pending .undo { height: 30px; padding: 0 14px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--surface); font-weight: 600; cursor: pointer; }
 .ic-opts, .ic-reply { display: flex; gap: 6px; flex-wrap: wrap; align-items: flex-start; }
 .ic-opts { flex-direction: column; align-items: stretch; }
 .ic-opts button, .ic-reply .send { padding: 0 12px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--surface-2); cursor: pointer; }
 .ic-reply .send { height: 30px; }
 .ic-opts button { min-height: 30px; padding-top: 4px; padding-bottom: 4px; display: inline-flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; text-align: left; }
 .ic-opts button:hover, .ic-reply .send:hover { background: var(--hover); }
-.ic-opts button.rec { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-.ic-opts button.rec:hover { background: var(--accent); filter: brightness(1.06); }
+.ic-opts button.rec { border: 2px solid var(--accent); font-weight: 600; }
 .opt-detail { flex: 1 1 100%; font-size: var(--fs-meta); font-weight: 400; color: var(--text-3); }
 .opt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .opt-url { font-size: var(--fs-meta); overflow-wrap: anywhere; padding-left: 12px; }
-.ic-opts button.rec .opt-detail, .ic-opts button.rec .rec-tag { color: inherit; opacity: .82; font-weight: 500; }
+.ic-opts button.rec .opt-detail { font-weight: 400; }
 .rec-tag { color: var(--accent); font-size: var(--fs-meta); }
-.ic-pics { display: flex; gap: 8px; flex-wrap: wrap; }
-.ic-pics img { max-width: 100%; max-height: 360px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); }
+.note-tag { color: var(--accent); font-size: var(--fs-meta); }
+.ic-opts button.rec .rec-tag { margin-left: auto; font-weight: 600; }
+.ic-pics { display: flex; gap: 8px; overflow-x: auto; }
+.ic-pics a { cursor: zoom-in; display: block; flex: none; }
+.ic-pics img { display: block; height: min(52vh, 460px); width: auto; max-width: none; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); }
 .ic-pics .pic-wait { width: 120px; height: 80px; border: 1px dashed var(--line-2); border-radius: var(--r); }
 .ic-reply textarea { flex: 1 1 260px; min-height: 34px; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); color: var(--text); font: inherit; resize: vertical; }
 .ic-reply textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .ic-approve { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 8px; }
 .ic-approve .approve { height: 30px; padding: 0 12px; border: 1px solid var(--ok); border-radius: var(--r); background: var(--ok-soft); color: var(--ok); font-weight: 600; cursor: pointer; }
 .ic-approve .approve.go { background: var(--ok); color: #fff; }
-.ic-approve-note { display: inline-flex; align-items: baseline; gap: 8px; }
-.ic-approve-hint { color: var(--text-3); font-size: var(--fs-meta); }
 .ic-err { color: var(--bad); font-size: var(--fs-meta); }
 .kempty { color: var(--line-2); padding: 0 4px 6px; text-align: center; }
 .kfoot { margin-top: 12px; color: var(--text-2); font-size: var(--fs-meta); }
@@ -205,7 +219,7 @@ h2 .dim { font-weight: 400; }
 .gate input { flex: 1; height: 34px; padding: 0 10px; font: 12px var(--mono); border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); color: var(--text); }
 .gate input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .primary { height: 34px; padding: 0 14px; border: 0; border-radius: var(--r); background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
-@media (prefers-color-scheme: dark) { .primary, .ic-opts button.rec { color: #0b1220; } }
+@media (prefers-color-scheme: dark) { .primary { color: #0b1220; } }
 .primary:hover { filter: brightness(1.06); }
 .err { color: var(--bad); margin-top: 10px; }
 
@@ -313,6 +327,20 @@ const waitsFor = (s, by, r = s.roles?.[by], up = id => id && s.agents?.[id],
   root = Object.keys(s.roles || {}).find(id => s.roles[id].level === "root-coordinator" && up(id))) =>
   !by || by.startsWith("host:") || (r && r.level !== "implementer") ? "the principal"
     : short(up(r?.lead) ? r.lead : root || "the coordinator");
+// The bars above a tab (#1239). The Inbox holds only what the operator decides: no bars there.
+// Elsewhere: what waits for a person (an agent stopped on a question; an ask with no Inbox card,
+// since a card already asks it) first, then up to three findings of the kinds that break work.
+function boardAlerts(s, tab, findings, inboxIds) {
+  if (tab === "inbox") return [];
+  const waits = [
+    ...Object.entries(s.episodes || {}).filter(([id, stop]) => stop.program?.cause === "question" && s.agents[id])
+      .map(([id, stop]) => ({ wait: true, who: id, since: stop.program.since, text: stop.program.detail || "" })),
+    ...Object.entries(s.asks || {}).filter(([id]) => !inboxIds.has(id))
+      .map(([id, a]) => ({ wait: true, who: a.by || id, since: a.since, text: a.question, by: a.by })),
+  ];
+  const found = (findings || []).filter(f => ["orphan", "hung", "duplicate", "breach"].includes(f.kind)).slice(0, 3);
+  return [...waits.reverse(), ...found];
+}
 const boardAllTasksClickTarget = dataPath => dataPath !== "/board?all=1";
 
 async function getBoard(path) {
@@ -562,6 +590,16 @@ function kanbanCard(c) {
 // Inbox: questions from leads and the root coordinator. The hub filters by level; the page only
 // sends the answer. Drafts live outside the DOM because the page redraws every few seconds.
 const drafts = {}, sending = {}, confirming = {}, changing = {}, sendErr = {};
+// #1239: `noteFor[ask]` is the option waiting for its note; `pending[ask]` a click held
+// UNDO_MS before it is sent, so any click can be taken back.
+const noteFor = {}, pending = {};
+const UNDO_MS = 10000;
+let focusNote = null;
+// An option that asks the operator to write something (changes, their own text, "none of
+// these") needs a note: it is never sent bare. Askers mark one by ending its label with "…";
+// until they all do, its wording marks it.
+const NOTE_WORDS = /заметк|правк|напиш|впиш|допиш|свой вариант|свою версию|комментар|\bnotes?\b|changes needed|needs? changes|write (?:it|them|your)|your own|in the note/i;
+const needsNote = o => { const l = optParts(String(o)).label.trim(); return /(…|\.\.\.)$/.test(l) || NOTE_WORDS.test(String(o)); };
 // An ask's pictures, fetched with the token (an <img src> cannot send one): `ask/name` → blob URL.
 const pics = {};
 const OPEN_ACKED_MS = 10 * 60 * 1000;
@@ -595,6 +633,17 @@ const linkify = text => String(text ?? "").split("\n").map(line => {
   }
   return out + esc(line.slice(last));
 }).join("\n");
+// The recommended option: the first whose text or label is the recommendation; a bare number
+// the asker gave instead names the option by its 1-based place.
+function recommendedIndex(opts, rec) {
+  if (!rec) return -1;
+  const at = opts.findIndex(o => o === rec || optParts(o).label === rec);
+  if (at >= 0) return at;
+  const n = /^\s*(\d+)\s*$/.exec(String(rec));
+  return n && +n[1] >= 1 && +n[1] <= opts.length ? +n[1] - 1 : -1;
+}
+// Context keeps the asker's paragraphs (a blank line) and line breaks.
+const paras = text => String(text ?? "").split(/\n[ \t]*\n+/).filter(p => p.trim()).map(p => `<p>${linkify(p.trim())}</p>`).join("");
 // An option's URLs render once: as links under its button (a button cannot hold a link),
 // stripped out of the text the button shows.
 const deurl = s => {
@@ -613,18 +662,24 @@ function inboxItems() {
 }
 function inboxCard(i) {
   const a = i.ask, id = esc(i.id);
-  const head = `<div class="kc-top"><span class="mono" title="${esc(a.by)}">${esc(short(a.by))}</span>${badge("b-dim", i.level)}${a.task ? `<span class="mono dim">${esc(a.task.replace(/^task:/, ""))}</span>` : ""}<span class="meta num" title="asked">${ago(a.since)}</span></div>
-    <div class="ic-q">${linkify(a.question)}</div>${a.context ? `<div class="kc-meta ic-ctx">${linkify(a.context)}</div>` : ""}`;
+  const head = `<div class="ic-q">${linkify(a.question)}</div>
+    <div class="ic-who" title="${esc(a.by)} · ${esc(i.level)}${a.task ? " · " + esc(a.task.replace(/^task:/, "")) : ""}">${esc(short(a.by))} · ${ago(a.since)} ago</div>
+    ${a.context ? `<div class="ic-ctx">${paras(a.context)}</div>` : ""}`;
   const st = sending[i.id];
   const err1 = sendErr[i.id] ? `<div class="ic-err">${esc(sendErr[i.id])}</div>` : "";
   if (i.answer && !changing[i.id]) {
     const r = i.answer;
     return `<article class="icard sent">${head}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")} <button class="linkbtn" data-change="${id}"${st ? " disabled" : ""}>Change</button></div>${err1}</article>`;
   }
+  const pend = pending[i.id];
+  if (pend) {
+    const left = Math.max(0, Math.ceil((pend.at + UNDO_MS - Date.now()) / 1000));
+    return `<article class="icard">${head}<div class="ic-pending"><span>${pend.approve ? "Approving" : "Sending"} <b>${esc(pend.answer)}</b> in ${left} s</span><button class="undo" data-undo="${id}">Undo</button></div>${err1}</article>`;
+  }
   const busy = st ? " disabled" : "";
   const cur = i.answer?.answer;
   const optsArr = a.options || [];
-  const recIdx = a.recommendation ? optsArr.findIndex(o => o === a.recommendation || optParts(o).label === a.recommendation) : -1;
+  const recIdx = recommendedIndex(optsArr, a.recommendation);
   // The option the current answer came from: the longest match, so an option that is a prefix
   // of another ("Deploy" vs "Deploy — canary") never marks both.
   let curIdx = -1;
@@ -637,7 +692,8 @@ function inboxCard(i) {
     const links = (String(o).match(URLS) || []).map(u => link(u.replace(TRAIL, ""), null, "opt-url")).join("");
     const picked = st?.opt === o ? ` ${badge(st.sent ? "b-ok" : "b-warn", st.sent ? "sent" : "sending…")}` : "";
     const held = i === curIdx ? ` <span class="rec-tag">current</span>` : "";
-    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="recommended"' : ""}><span>${esc(label)}</span>${r ? ` <span class="rec-tag">recommended</span>` : ""}${picked}${held}${detail ? `<span class="opt-detail">${esc(detail)}</span>` : ""}</button>${links}</div>`;
+    const note = needsNote(o) ? ` <span class="note-tag" title="opens a text field: this option is sent with what you write">✎ write a note</span>` : "";
+    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="the asker recommends this option"' : ""}><span>${esc(label)}</span>${r ? `<span class="rec-tag">Recommended</span>` : ""}${picked}${held}${note}${detail ? `<span class="opt-detail">${esc(detail)}</span>` : ""}</button>${links}</div>`;
   }).join("");
   const rec = a.recommendation && recIdx < 0 ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
   const shots = (data.images?.[i.id] || []).map(n => {
@@ -648,9 +704,16 @@ function inboxCard(i) {
   }).join("");
   const approve = confirming[i.id]
     ? `<span class="kc-meta">Approve exactly: “${esc(a.question)}”</span><button class="approve go" data-approve-go="${id}"${busy}>Confirm approval</button><button class="linkbtn" data-approve-no="${id}">Cancel</button>`
-    : `<span class="ic-approve-note"><button class="linkbtn" data-approve="${id}"${busy}>Approve…</button><span class="ic-approve-hint">signs off on the exact question text, not an option</span></span>`;
+    : `<button class="linkbtn" data-approve="${id}"${busy} title="signs off on the exact question text, not an option">Approve…</button>`;
   const changeBar = i.answer ? `<div class="kc-meta">Changing your answer — the asker gets a new tell saying it replaces the last one. <button class="linkbtn" data-change-no="${id}">Keep it</button></div>` : "";
   const posting = st && st.opt == null ? `<span class="kc-meta">${st.sent ? "sent" : "sending…"}</span>` : "";
+  const nf = noteFor[i.id];
+  // The option that needs a note holds the card open on its own text field: never sent empty.
+  const noteBox = nf != null ? `<div class="ic-note"><span><b>${esc(deurl(optParts(nf).label))}</b>: write what you want, then send. Esc goes back to the options.</span>
+    <textarea data-draft="${id}" data-note="${id}" rows="3" placeholder="What should change?" aria-label="Your note">${esc(drafts[i.id] || "")}</textarea>
+    <div class="row"><button class="send" data-note-send="${id}"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send with this note</button><button class="linkbtn" data-note-no="${id}">Back to the options</button></div></div>` : "";
+  if (nf != null) return `<article class="icard">${head}
+    ${shots ? `<div class="ic-pics">${shots}</div>` : ""}${changeBar}${noteBox}${err1}</article>`;
   return `<article class="icard">${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}
     ${changeBar}${opts ? `<div class="ic-opts">${opts}</div>` : ""}${rec}
@@ -671,8 +734,18 @@ function inboxTab() {
   const { live, sent } = inboxItems();
   live.sort((x, y) => Date.parse(x.ask.since) - Date.parse(y.ask.since));
   if (!live.length && !sent.length) return empty("Nothing is waiting for you", "Questions from agents and the root coordinator (agent-fleet ask) show up here.");
-  return `<div class="inbox">${live.map(inboxCard).join("")}${sent.length ? `<div class="kc-meta">Answered</div>${sent.map(inboxCard).join("")}` : ""}</div>`;
+  return `<div class="inbox">${live.map(inboxCard).join("")}${sent.length ? `<div class="kc-meta ic-section">Answered</div>${sent.map(inboxCard).join("")}` : ""}</div>`;
 }
+// Every answer waits UNDO_MS on its card with an Undo button before it is sent (#1239). A page
+// closed inside the window sends nothing; the card is still open on the next visit.
+function hold(ask, answer, approve, opt) {
+  if (sending[ask] || pending[ask]) return;
+  delete confirming[ask];
+  const p = pending[ask] = { answer, approve, opt, at: Date.now() };
+  p.timer = setTimeout(() => { if (pending[ask] === p) { delete pending[ask]; sendAnswer(ask, answer, approve, opt); } }, UNDO_MS);
+  render();
+}
+setInterval(() => { if (Object.keys(pending).length) render(); }, 1000);
 // `opt` is the option's own text when a button sends, null for a typed reply or an approval:
 // the clicked thing gets the sending/sent badge, everything else a status line.
 async function sendAnswer(ask, answer, approve, opt) {
@@ -698,16 +771,32 @@ async function sendAnswer(ask, answer, approve, opt) {
 function bindInbox(app) {
   const on = (sel, f) => app.querySelectorAll(sel).forEach(el => el.onclick = () => f(el));
   // A note in the box rides along with the option picked.
-  on("[data-opt]", b => { const note = (drafts[b.dataset.opt] || "").trim(); sendAnswer(b.dataset.opt, note ? `${b.dataset.ans} — ${note}` : b.dataset.ans, false, b.dataset.ans); });
-  on("[data-send]", b => { const t = (drafts[b.dataset.send] || "").trim(); if (t) sendAnswer(b.dataset.send, t, false, null); });
+  on("[data-opt]", b => {
+    const ask = b.dataset.opt, pick = b.dataset.ans, note = (drafts[ask] || "").trim();
+    // An option that needs a note and has none opens the field instead of sending (#1239).
+    if (needsNote(pick) && !note) { noteFor[ask] = pick; focusNote = ask; render(); return; }
+    hold(ask, note ? `${pick} — ${note}` : pick, false, pick);
+  });
+  on("[data-send]", b => { const t = (drafts[b.dataset.send] || "").trim(); if (t) hold(b.dataset.send, t, false, null); });
+  on("[data-note-send]", b => {
+    const ask = b.dataset.noteSend, pick = noteFor[ask], note = (drafts[ask] || "").trim();
+    if (pick == null || !note) return;
+    delete noteFor[ask];
+    hold(ask, `${pick} — ${note}`, false, pick);
+  });
+  on("[data-note-no]", b => { delete noteFor[b.dataset.noteNo]; render(); });
+  on("[data-undo]", b => { const p = pending[b.dataset.undo]; if (p) { clearTimeout(p.timer); delete pending[b.dataset.undo]; } render(); });
+  app.querySelectorAll("textarea[data-note]").forEach(t => t.onkeydown = e => {
+    if (e.key === "Escape") { delete noteFor[t.dataset.note]; render(); }
+  });
   on("[data-approve]", b => { confirming[b.dataset.approve] = true; render(); });
   on("[data-approve-no]", b => { delete confirming[b.dataset.approveNo]; render(); });
-  on("[data-approve-go]", b => sendAnswer(b.dataset.approveGo, (drafts[b.dataset.approveGo] || "").trim() || "approved", true, null));
+  on("[data-approve-go]", b => hold(b.dataset.approveGo, (drafts[b.dataset.approveGo] || "").trim() || "approved", true, null));
   on("[data-change]", b => { changing[b.dataset.change] = true; render(); });
   on("[data-change-no]", b => { delete changing[b.dataset.changeNo]; delete sendErr[b.dataset.changeNo]; render(); });
   app.querySelectorAll("textarea[data-draft]").forEach(t => t.oninput = () => {
     drafts[t.dataset.draft] = t.value;
-    const b = t.parentElement.querySelector("[data-send]");
+    const b = t.parentElement.querySelector("[data-send]") || t.parentElement.querySelector("[data-note-send]");
     if (b) b.disabled = !t.value.trim() || !!sending[t.dataset.draft];
   });
   app.querySelectorAll("[data-pic]").forEach(el => {
@@ -972,22 +1061,18 @@ function render() {
     undelivered ? ["doorbells", `<b>${undelivered}</b> undelivered`, "warn"] : null,
     deadLetters ? ["doorbells", `<b>${deadLetters}</b> dead letter${deadLetters === 1 ? "" : "s"}`, "warn"] : null,
   ].filter(Boolean).map(([t, html, cls]) => `<button class="stat ${cls}" data-tab="${t}">${html}</button>`).join("");
-  const alerts = data.findings.filter(f => ["orphan", "hung", "duplicate", "breach"].includes(f.kind)).slice(0, 3)
-    .map(f => `<div class="banner">${ICON.alert}<div><b>${esc(f.kind)}</b> · <span class="mono">${esc(home(f.subject))}</span><div class="sub">${esc(f.detail)}</div></div></div>`);
-  // Waiting for the principal: question signals and asks — the principal's only channel is
-  // this board, so they surface here, never as a push.
-  const waits = [
-    ...Object.entries(s.episodes || {}).filter(([id, stop]) => stop.program?.cause === "question" && s.agents[id])
-      .map(([id, stop]) => ({ who: id, since: stop.program.since, text: stop.program.detail || "" })),
-    ...Object.entries(s.asks || {}).map(([id, a]) => ({ who: a.by || id, since: a.since, text: a.question, by: a.by })),
-  ];
-  for (const w of waits) alerts.unshift(
-    `<div class="banner warn">${ICON.alert}<div><b>waiting for ${esc(waitsFor(s, w.by))}</b> · <span class="mono">${esc(short(w.who))}</span>, ${ago(w.since)}<div class="sub">${esc(w.text)}</div></div></div>`);
+  const alerts = boardAlerts(s, tab, data.findings, new Set((data.inbox || []).map(i => i.id))).map(b => b.wait
+    ? `<div class="banner warn">${ICON.alert}<div><b>waiting for ${esc(waitsFor(s, b.by))}</b> · <span class="mono">${esc(short(b.who))}</span>, ${ago(b.since)}<div class="sub">${esc(b.text)}</div></div></div>`
+    : `<div class="banner">${ICON.alert}<div><b>${esc(b.kind)}</b> · <span class="mono">${esc(home(b.subject))}</span><div class="sub">${esc(b.detail)}</div></div></div>`);
   if (err) alerts.unshift(`<div class="banner warn">${ICON.alert}<div><b>Showing data from ${ago(new Date(loadedAt).toISOString())} ago.</b><div class="sub">${esc(err)} Retrying every 3 seconds.</div></div></div>`);
   const body = { inbox: inboxTab, kanban: kanbanTab, tree: treeTab, agents: agentsTab, worktrees: worktreesTab, tasks: tasksTab, resources: resourcesTab, findings: findingsTab, flow: flowTab, doorbells: doorbellsTab, hosts: hostsTab }[tab](s);
   app.innerHTML = shell(n, statsBar, body, alerts);
   bind(focused, caret);
-  if (draftId) {
+  if (focusNote) {
+    const t = [...app.querySelectorAll("textarea[data-note]")].find(x => x.dataset.note === focusNote);
+    focusNote = null;
+    if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); }
+  } else if (draftId) {
     const t = [...app.querySelectorAll("textarea[data-draft]")].find(x => x.dataset.draft === draftId);
     if (t) { t.focus(); t.setSelectionRange(draftAt, draftAt); }
   }
