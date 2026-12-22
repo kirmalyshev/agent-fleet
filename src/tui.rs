@@ -2271,7 +2271,10 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
             )),
         ])];
         if i.blocks {
-            l.push(Line::styled("blocks work: answer this first", Style::new().fg(Color::Red)));
+            l.push(Line::styled(
+                "blocks work: answer this first",
+                Style::new().fg(Color::Red),
+            ));
         } else if i.ask.not_urgent {
             l.push(Line::raw("not urgent").fg(DIM));
         }
@@ -2290,11 +2293,23 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
             } else {
                 ""
             };
-            let line = format!("  {}. {o}{note}{}", n + 1, if rec { "  ← recommended" } else { "" });
-            l.push(if rec { Line::styled(line, Style::new().bold()) } else { Line::raw(line) });
+            let line = format!(
+                "  {}. {o}{note}{}",
+                n + 1,
+                if rec { "  ← recommended" } else { "" }
+            );
+            l.push(if rec {
+                Line::styled(line, Style::new().bold())
+            } else {
+                Line::raw(line)
+            });
         }
         if let Some(r) = &i.ask.recommendation
-            && !i.ask.options.iter().any(|o| o == r || o.split(" — ").next() == Some(r.as_str()))
+            && !i
+                .ask
+                .options
+                .iter()
+                .any(|o| o == r || o.split(" — ").next() == Some(r.as_str()))
             && r.trim().parse::<usize>().is_err()
         {
             l.push(Line::raw(format!("recommends: {r}")));

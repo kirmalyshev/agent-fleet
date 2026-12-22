@@ -298,7 +298,12 @@ impl State {
     pub fn inbox_ordered(&self) -> Vec<InboxItem> {
         let mut items = self.inbox();
         items.sort_by_key(|i| match &i.answer {
-            None => (0, i.ask.not_urgent, !i.blocks, i.ask.since.timestamp_millis()),
+            None => (
+                0,
+                i.ask.not_urgent,
+                !i.blocks,
+                i.ask.since.timestamp_millis(),
+            ),
             Some(a) => (1, false, false, -a.at.timestamp_millis()),
         });
         items
@@ -377,8 +382,7 @@ mod tests {
     /// writes none of them, and a newer writer's `note_options` and `not_urgent` reach the Inbox.
     #[test]
     fn an_old_ask_raised_reads_and_the_new_fields_reach_the_inbox() {
-        let old: AskRaised =
-            serde_json::from_str(r#"{"question":"q","options":["a"]}"#).unwrap();
+        let old: AskRaised = serde_json::from_str(r#"{"question":"q","options":["a"]}"#).unwrap();
         assert!(old.note_options.is_empty() && !old.not_urgent);
         let out = serde_json::to_value(&old).unwrap();
         assert!(out.get("note_options").is_none() && out.get("not_urgent").is_none());
@@ -436,7 +440,13 @@ mod tests {
         let mut done = done;
         done.blocked_by.insert("task:p/blocker".into());
         s.tasks.insert("task:p/waits".into(), done);
-        assert!(!s.inbox().into_iter().find(|i| i.id == ids[1]).unwrap().blocks);
+        assert!(
+            !s.inbox()
+                .into_iter()
+                .find(|i| i.id == ids[1])
+                .unwrap()
+                .blocks
+        );
     }
 
     #[test]

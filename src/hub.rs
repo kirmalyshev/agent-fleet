@@ -4440,7 +4440,8 @@ console.log("ok");
             board_const("FINDING_PLAIN"),
             board_const("findingPlain"),
             board_fn("boardAlerts")
-        ) + "\n" + harness;
+        ) + "\n"
+            + harness;
         if let Some(stdout) = run_board_js(&script) {
             assert_eq!(stdout.trim(), "ok");
         }
@@ -4572,7 +4573,10 @@ console.log("ok");
             assert_eq!(stdout.trim(), "ok");
         }
         assert!(!super::BOARD.contains(".k-duplicate, .k-breach, .b-bad"));
-        assert!(super::BOARD.contains("[\"findings\", `<b>${data.findings.length}</b> findings`, \"quiet\"]"));
+        assert!(
+            super::BOARD
+                .contains("[\"findings\", `<b>${data.findings.length}</b> findings`, \"quiet\"]")
+        );
     }
 
     /// #1239 item 8, #1242: an answer waits `UNDO_MS` and Undo inside the window sends nothing;
