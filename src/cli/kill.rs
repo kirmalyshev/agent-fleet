@@ -155,6 +155,17 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     let started = sp.0.get(&p).and_then(|x| x.started);
                     kill::killed_by(&s.killed, &host, &a.id, p, started)
                 }));
+                // Started from the caller's own pane, after its agent (#1241): a server it
+                // backgrounded from its scratch folder, a test it ran in a clone elsewhere.
+                // The daemon and login-session refusals still come first in `judge_in`.
+                if let Some(agent) = kill::agent_of(&t, me) {
+                    let started = |p: u32| sp.0.get(&p).and_then(|x| x.started);
+                    h.marked.extend(
+                        pids.iter()
+                            .copied()
+                            .filter(|&p| kill::from_own_pane(p, agent, &scan::env_mark, &started)),
+                    );
+                }
                 // One that hides its environment (`PR_SET_DUMPABLE=0`) is its job by
                 // the session it started in (#470). No login-shell list: none is.
                 if let Ok(logins) = kill::login_shells() {
@@ -265,7 +276,12 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             )
         })
         .collect();
-    let test_daemon = |pid: u32| is_test.get(&pid).copied().unwrap_or(false);
+    // An `agent-fleet` command (no `hub` or `host`) the caller's own job or pane started is
+    // no daemon either: a test's `dev clean` child (#1241).
+    let test_daemon = |pid: u32| {
+        is_test.get(&pid).copied().unwrap_or(false)
+            || (homes.marked.contains(&pid) && t.get(&pid).is_some_and(kill::fleet_cli))
+    };
     // Why a held-tree kill was allowed, read before the process (and its cwd) can be
     // gone; the whole-table cwd answer avoids a per-pid `lsof` where there is one.
     let held: std::collections::HashMap<u32, String> = if homes.held.is_empty() {
