@@ -57,7 +57,7 @@ const MAPS = ['agents', 'asks', 'blockers', 'episodes', 'gates', 'hosts', 'limit
 const whole = (state: Board['state']) => ({
   ...Object.fromEntries(MAPS.map(name => [name, {}])),
   ...state,
-  tasks: Object.fromEntries(Object.entries(state.tasks ?? {}).map(([id, task]) => [id, {blocked_by: [], ...(task as object)}])),
+  tasks: Object.fromEntries(Object.entries(state.tasks ?? {}).map(([id, task]) => [id, {blocked_by: [], ...task}])),
 });
 
 /** As `doctor` sends them: the old page reads each finding's `subject`. */
