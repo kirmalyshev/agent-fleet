@@ -1295,7 +1295,6 @@ impl State {
         self.spawn_of(agent).map(|s| s.request.profile.as_str())
     }
 
-    /// #458: forget `agent`'s size, remembering its program session against a late re-send.
     /// Drops what `agent`'s life that just ended left behind: what it was asked, told and
     /// seen doing. Its tasks, PRs and spawn record are the id's, and stay.
     fn end_life(&mut self, agent: &str) {
@@ -1311,6 +1310,7 @@ impl State {
         self.killed.retain(|_, k| k.agent != agent);
     }
 
+    /// #458: forget `agent`'s size, remembering its program session against a late re-send.
     fn drop_context(&mut self, agent: &str, at: DateTime<Utc>) {
         if let Some(c) = self.context.remove(agent)
             && c.session.is_some()

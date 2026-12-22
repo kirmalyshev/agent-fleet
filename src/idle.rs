@@ -121,6 +121,12 @@ pub(crate) fn waiting_ended(
     (told_unanswered(s, id, a) && !stale_tell) || assigned_in_stretch(s, id, a)
 }
 
+/// Whether `a`'s background job still holds back what would close its pane. A job that never
+/// ends, a dev server, holds it for `STALE_TELL` of idling (#1221).
+pub(crate) fn job_holds(a: &crate::state::Agent, now: DateTime<Utc>) -> bool {
+    a.bg_job && now - a.since < STALE_TELL
+}
+
 /// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, as the
 /// host's retire reads the tree live and refuses on work left behind.
 pub(crate) fn ended_keeps(
@@ -132,6 +138,17 @@ pub(crate) fn ended_keeps(
     use crate::recommend::Keep;
     let mut keeps = crate::recommend::keeps(s, id, a, now);
     keeps.retain(|k| !matches!(k, Keep::Unpushed(_) | Keep::Dirty(_)));
+    // A background job or a kept process may never end: once every task of the agent has
+    // ended and it has idled `STALE_TELL`, neither counts.
+    let spent = matches!(a.state, AgentState::Idle | AgentState::Done)
+        && now - a.since >= STALE_TELL
+        && !s
+            .tasks
+            .values()
+            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal());
+    if spent {
+        keeps.retain(|k| !matches!(k, Keep::BgJob | Keep::KeptProcess));
+    }
     keeps
 }
 
@@ -494,13 +511,17 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                 kind: "UNMANAGED",
                 ..
             }
-        ) && state
-            .agents
-            .get(&agent)
-            .is_some_and(|a| Utc::now() - a.since < crate::idle::HELD_CAP)
-            && crate::stuck::screen(host, state, &agent)
-                .await
-                .is_some_and(|sc| crate::stuck::background_shell(&sc));
+        ) && state.agents.get(&agent).is_some_and(|a| {
+            // #1221: an ended agent's retire waits for its shell no longer than for a tell.
+            let cap = if act == crate::idle::Act::RetireEnded {
+                crate::idle::STALE_TELL
+            } else {
+                crate::idle::HELD_CAP
+            };
+            Utc::now() - a.since < cap
+        }) && crate::stuck::screen(host, state, &agent)
+            .await
+            .is_some_and(|sc| crate::stuck::background_shell(&sc));
         if waiting {
             continue;
         }
@@ -1308,6 +1329,28 @@ mod tests {
                 "blocked={blocked} open_task={open_task}"
             );
         }
+    }
+
+    /// #1221: a job that never ends, or a keep with no end, holds an ended agent only until
+    /// it has idled `STALE_TELL`.
+    #[test]
+    fn an_endless_job_holds_an_ended_agent_until_stale_tell() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let mut a = s.agents["agent:h/s/a"].clone();
+        a.bg_job = true;
+        s.agents.insert("agent:h/s/a".into(), a);
+        let within = STALE_TELL.num_minutes() - 1;
+        assert!(
+            acts(&s, within, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded)
+        );
+        assert_eq!(
+            acts(&s, STALE_TELL.num_minutes() + 1, opted_in()),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
     }
 
     /// #903: the report is not the job — a MERGED one with open work still owned, or with no

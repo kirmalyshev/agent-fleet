@@ -1715,7 +1715,7 @@ pub fn lead_rotations(
         let idle = matches!(
             a.state,
             crate::event::AgentState::Idle | crate::event::AgentState::Done
-        ) && !a.bg_job;
+        ) && !crate::idle::job_holds(a, now);
         let idle_for = now - a.since;
         if idle && (c.tokens >= 2 * threshold || idle_for >= LEAD_IDLE) {
             let why = if c.tokens >= 2 * threshold {

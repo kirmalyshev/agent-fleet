@@ -83,7 +83,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | Family | Type | `data` | Envelope needs | Written by |
 |---|---|---|---|---|
 | presence | `agent.up` | agent, host, kind?, state, pane? — the agent is born: its event id opens the agent's session; one older than the session the agent is up in, or was last in before its down, changes nothing. In another pane or program it is a new life, and with no `agent.down` before it, it ends the old one as a down would: what that life was asked, told and delivered, its last report, first cwd, job sessions and rings go; its tasks stay (#1216) | | host |
-| | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`), session? (the `agent.up` id it belongs to) — one naming another session changes nothing; one naming none is folded (older writers), bg_job? (its own background shell runs; kept on the agent record, restated by every move; `ps` shows `done (bg job)`; the host sets it on a `done` whose screen shows the shell, #853) | | host |
+| | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`), session? (the `agent.up` id it belongs to) — one naming another session changes nothing; one naming none is folded (older writers), bg_job? (its own background shell runs; kept on the agent record, restated by every move; `ps` shows `done (bg job)`; the host sets it on a `done` or `idle` whose screen shows the shell, #853, and reads a resting `claude` agent's screen again, writing the same state when the flag changed, #1221) | | host |
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down, but a scoped token's is refused (#574); one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
 | | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell), so the tells rung to it have had no ring; written by its host | | host |
@@ -1412,6 +1412,9 @@ so does a `seat` finding before it proposes a retire. The `task.ended` rule leav
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
 open tasks (the review task closes after the post), and takes any unanswered tell. A handoff of a
 worn-out implementer or of a lead past its context size waits for a running background job.
+A background job or a kept process may never end. Once every task of the agent has ended and it
+has idled 2 h, neither holds the `task.ended` retire; a handoff waits for a job no longer than
+2 h of idling (#1221).
 
 A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default
 `false`): `true` opts the repo's agents in to the `task.ended` retire (#903). Off, an agent is
@@ -1487,7 +1490,7 @@ names two up agents here wants the full id. A standing lead is never retired thi
 `--replace-lead` or not.
 An agent whose claude footer reads `N shell(s) still running` is waiting on its own background job: the host
 neither rings it `IDLE`/`HELD` nor retires it while the footer shows, for at most 8 h of idling (a shell that never
-ends does not mute it forever); an unreadable screen changes nothing.
+ends does not mute it forever; the `task.ended` retire waits 2 h, #1221); an unreadable screen changes nothing.
 `[idle] exempt = ["name"]` lists agents the host never rings or retires, by agent name or by the
 basename of the worktree they work in. The name is fleet-wide: every connected project's list applies to every
 agent, spawned or hand-started, while `stale_min` and `auto_retire` stay the spawn repo's.

@@ -2109,7 +2109,7 @@ pub fn worn_out<'a>(
                     a.host == host
                         && matches!(a.state, AgentState::Idle | AgentState::Done)
                         // A handoff closes the pane, and its running job with it.
-                        && !a.bg_job
+                        && !crate::idle::job_holds(a, now)
                 })
                 && s.roles
                     .get(*id)
@@ -3118,6 +3118,9 @@ profile = "work"
         running.bg_job = true;
         busy.agents.insert(a.into(), running);
         assert!(worn_out(&busy, &log, "h", "agent:h/s/", Utc::now()).is_empty());
+        // A job that never ends holds it no longer than `STALE_TELL` of idling.
+        let later = busy.agents[a].since + crate::idle::STALE_TELL;
+        assert_eq!(worn_out(&busy, &log, "h", "agent:h/s/", later), [a]);
         // #651: devin's `PreCompact` fires for every background attempt, retries under a
         // rate limit included; only its `PostCompaction` is a compaction.
         let devin = |mins, signal: &str| {
