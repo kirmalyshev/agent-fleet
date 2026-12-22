@@ -445,18 +445,58 @@ pub(crate) fn claude_untrusted(
 }
 
 /// Start the program lean for this run (`config` from `agent_config`): a profile without
-/// `browser` loses its browser tools (the brief's note comes back); claude, with or without,
-/// also drops the operator's user-level plugins, skills, MCP servers and CLAUDE.md (#1162).
+/// `browser` loses its browser tools; claude, with or without, also drops the operator's
+/// user-level plugins, skills, MCP servers and CLAUDE.md (#1162). Returns what the brief says
+/// about it, if anything.
 pub(super) fn browser_launch(
     prof: &mut Profile,
     config: &Path,
     wt: &str,
     scratch: &Path,
     keep: &Keep<'_>,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<String>> {
     let args = browser_off_args_for(&prof.kind, config, wt, scratch, prof.browser, keep)?;
     prof.args.extend(args);
-    Ok((!prof.browser).then_some(BROWSER_OFF_NOTE))
+    let dropped = match prof.kind.as_str() {
+        "claude" => dropped_servers(config, wt, keep)?,
+        _ => Vec::new(),
+    };
+    let notes: Vec<String> = (!prof.browser)
+        .then(|| BROWSER_OFF_NOTE.to_string())
+        .into_iter()
+        .chain((!dropped.is_empty()).then(|| dropped_note(&dropped)))
+        .collect();
+    Ok((!notes.is_empty()).then(|| notes.join("\n")))
+}
+
+/// What the brief says about the MCP servers `names` this machine has and the agent does not
+/// (#1271): one agent worked round a missing one in a browser for hours and told nobody.
+fn dropped_note(names: &[String]) -> String {
+    format!(
+        "MCP servers not loaded in your session, though `claude mcp list` shows them: {}. If the work needs one, or a tool you expect is missing, tell your lead its name at once; do not work round it in a browser.",
+        names.join(", ")
+    )
+}
+
+/// The MCP servers a claude agent could keep by name and does not, by name: those of the scopes
+/// `named_servers` searches, browser ones aside (the `browser` key decides those).
+fn dropped_servers(config: &Path, wt: &str, keep: &Keep<'_>) -> Result<Vec<String>> {
+    let cfg: Value = match std::fs::read_to_string(config) {
+        Ok(s) => serde_json::from_str(&s).with_context(|| format!("parse {}", config.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", config.display())),
+    };
+    let names: BTreeSet<String> = cfg["mcpServers"]
+        .as_object()
+        .into_iter()
+        .chain(local_servers(&cfg, Path::new(wt)))
+        .chain(keep.checkout.and_then(|c| local_servers(&cfg, c)))
+        .flatten()
+        .filter(|(n, v)| !is_browser_server(n, v) && !keep.mcp.contains(n))
+        // The brief is typed into a pane.
+        .map(|(n, _)| n.replace(char::is_control, " "))
+        .collect();
+    Ok(names.into_iter().collect())
 }
 
 /// Claude's lean flags with no browser, for a start that is not a spawn (the root, #1162).
@@ -610,7 +650,7 @@ fn browser_off_args_for(
     let log = |dropped: &[String]| {
         if !dropped.is_empty() {
             eprintln!(
-                "agent-fleet host: {kind} starts without browser MCP servers: {}",
+                "agent-fleet host: {kind} starts without MCP servers: {}",
                 dropped.join(", ")
             );
         }
@@ -1186,9 +1226,40 @@ mod tests {
                 &Keep::default(),
             )
             .unwrap();
-            assert_eq!(note, Some(BROWSER_OFF_NOTE));
+            let note = note.unwrap();
+            assert_eq!(note.lines().next(), Some(BROWSER_OFF_NOTE));
+            assert_eq!(note.lines().count(), if kind == "claude" { 2 } else { 1 });
             assert!(off.args.len() > before, "{kind}");
         }
+    }
+
+    #[test]
+    fn the_brief_names_the_servers_an_agent_could_keep_and_does_not() {
+        let home = browser_home();
+        let config = claude_cfg(&home);
+        let base = cfg(CFG).unwrap().profiles["devin"].clone();
+        let note = |mcp: &[&str], config: &Path| {
+            let mut prof = Profile {
+                kind: "claude".into(),
+                browser: true,
+                ..base.clone()
+            };
+            let mcp: Vec<String> = mcp.iter().map(|n| n.to_string()).collect();
+            let keep = Keep {
+                mcp: &mcp,
+                checkout: Some(Path::new("/other")),
+                connectors: false,
+            };
+            browser_launch(&mut prof, config, "/wt", &home.path().join("s"), &keep).unwrap()
+        };
+        // The user scope, the worktree's and the main checkout's; no browser server.
+        let all = note(&[], &config).unwrap();
+        assert!(all.contains(": elsewhere, pdf, posthog. "), "{all}");
+        assert!(all.contains("tell your lead"), "{all}");
+        let some = note(&["pdf"], &config).unwrap();
+        assert!(some.contains(": elsewhere, posthog. "), "{some}");
+        assert_eq!(note(&["pdf", "posthog", "elsewhere"], &config), None);
+        assert_eq!(note(&[], &home.path().join("none.json")), None);
     }
 
     #[test]
