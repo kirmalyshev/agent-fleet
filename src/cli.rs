@@ -391,6 +391,11 @@ pub(crate) enum Cmd {
         /// What the work is, for a target with no issue: the task's title and `@@TITLE@@`.
         #[arg(long)]
         title: Option<String>,
+        /// Start the reviewer of this PR, `<owner/repo>#<pr>`, and name it (`agent-fleet
+        /// reviewer`): a lead or the root only. TARGET is then a repository, the profile defaults
+        /// to `reviewer`, and the agent gets its own new worktree and branch.
+        #[arg(long, value_name = "PR", conflicts_with_all = ["branch", "in_place"])]
+        reviews: Option<String>,
         /// Extra context for the rules and the `@@SCOPE@@` token.
         #[arg(long)]
         scope: Option<String>,

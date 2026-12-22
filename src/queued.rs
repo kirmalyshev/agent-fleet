@@ -350,7 +350,7 @@ pub fn shape(q: &Queued) -> Result<(), String> {
 
 /// The arguments of the retry: the same spawn, written as its requester, never queued again;
 /// `--queued` is what links its `spawn.requested` back to the entry (`re`).
-fn retry_args(id: &str, q: &Queued) -> Vec<String> {
+pub(crate) fn retry_args(id: &str, q: &Queued) -> Vec<String> {
     let mut a = vec!["--as".into(), q.by.clone()];
     a.extend(q.request.args.iter().cloned());
     a.extend([
