@@ -651,13 +651,7 @@ async fn agent_clones(state: &crate::state::State, roots: &[PathBuf]) -> BTreeSe
     out
 }
 
-/// Where a gate run over ssh leaves an agent's extra tree: /tmp, the temp dir, the cache root.
-pub(super) fn agent_tree_roots() -> Vec<PathBuf> {
-    let mut out = vec![PathBuf::from("/tmp"), std::env::temp_dir()];
-    out.extend(crate::cache::root());
-    out.dedup();
-    out
-}
+pub(super) use crate::sweep::agent_tree_roots;
 
 impl Host {
     /// fleet.toml's `retire` for a closed agent's worktree, off the event loop: the script can
@@ -1216,7 +1210,7 @@ impl Host {
                 &agent,
             )
         } else {
-            Vec::new()
+            Default::default()
         };
         let slug = crate::spawn::slug_of(Path::new(repo));
         let merged = |sha: &str| {
@@ -1257,7 +1251,8 @@ impl Host {
             patches: &patches,
             decide_cmd: &decide_cmd,
             cache: &cache,
-            extra: &extra,
+            extra: &extra.take,
+            unproven: &extra.kept,
             merged: &merged,
             reviewer,
             transcripts: &transcripts,
@@ -1726,17 +1721,6 @@ impl Host {
             .values()
             .filter_map(|s| s.result()?.worktree.as_deref().map(scan::real))
             .collect();
-        let mut roots: Vec<PathBuf> = vec![PathBuf::from(format!(
-            "/tmp/claude-{}",
-            // SAFETY: getuid only reads the process's real user id.
-            unsafe { libc::getuid() }
-        ))];
-        roots.extend(agent_tree_roots());
-        // The trees below are canonicalized; the roots must be too — on macOS `/tmp` is a
-        // symlink and a bare `starts_with` would never match.
-        for r in &mut roots {
-            *r = std::fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
-        }
         for p in trees {
             let tree = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
             let t = tree.to_string_lossy().into_owned();
@@ -1758,19 +1742,9 @@ impl Host {
             if spawned.contains(&t) {
                 continue;
             }
-            // Only a proven fleet-made extra goes: the marker names this agent — it was
-            // written only under `made_while_up`'s proof — or an unmarked record passes the
-            // same check here: inside the scratch roots it could only have come from, and
-            // made while the agent was up. Anything else stays.
-            let under_roots = roots.iter().any(|r| tree.starts_with(r));
-            let fleet_made = marked.as_deref() == Some(agent)
-                || (under_roots && crate::sweep::made_while_up(&state, agent, &t, cx.now));
-            if !fleet_made {
-                let why = if under_roots {
-                    "unproven: unmarked and not made while it was up"
-                } else {
-                    "unproven: outside the scratch roots and unmarked"
-                };
+            // Only a proven fleet-made extra goes (`sweep::fleet_made`). Anything else stays.
+            if !crate::sweep::fleet_made(&state, agent, &t, cx.now) {
+                let why = crate::sweep::unproven_why(&tree);
                 rep.kept
                     .push((t, crate::sweep::measured_size(&tree).await, why.into()));
                 continue;
