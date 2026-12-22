@@ -842,7 +842,7 @@ function inboxTab() {
   return `<div class="inbox">${none}${now.map(inboxCard).join("")}${section("Not urgent", later)}${section("Answered", sent)}</div>`;
 }
 // Every answer waits UNDO_MS on its card with an Undo button before it is sent (#1239). A page
-// closed inside the window sends nothing; the card is still open on the next visit.
+// left inside the window (reload, closed tab, another app) sends what it holds at once (#1269).
 // The answer a change replaces is the one the card held at the click, not at the send: an
 // answer given elsewhere in the window then gets the hub's 409 instead of being overwritten.
 function hold(ask, answer, approve, opt) {
@@ -858,6 +858,19 @@ function unhold(ask) {
   const p = pending[ask];
   if (p) { clearTimeout(p.timer); delete pending[ask]; }
 }
+// #1269: leaving the page sends every held answer now, not never: a reload, a closed tab, or a
+// phone switching apps (`hidden`, the last event a killed page is sure to get) ends its Undo.
+// `sendAnswer` starts its request before its first await, and with `keepalive` the request
+// outlives the page.
+function flushHeld() {
+  for (const ask of Object.keys(pending)) {
+    const p = pending[ask];
+    clearTimeout(p.timer); delete pending[ask];
+    sendAnswer(ask, p.answer, p.approve, p.opt, p.replaces);
+  }
+}
+addEventListener("pagehide", flushHeld);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushHeld(); });
 const undoLeft = p => Math.max(0, Math.ceil((p.at + UNDO_MS - Date.now()) / 1000));
 // The countdown changes only its own text: a redraw between a button's press and release
 // would drop the click (#1242).
@@ -874,7 +887,7 @@ async function sendAnswer(ask, answer, approve, opt, held) {
   sending[ask] = { opt: opt ?? null, answer, sent: false };
   render();
   try {
-    const r = await fetch("/board/answer", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ ask, answer, approve, replaces: held }) });
+    const r = await fetch("/board/answer", { method: "POST", keepalive: true, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ ask, answer, approve, replaces: held }) });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `The hub answered ${r.status}.`);
     sending[ask].sent = true;
     delete drafts[ask]; delete confirming[ask];
@@ -1292,7 +1305,8 @@ function bind(focused, caret) {
   bindInbox(app);
   q.oninput = () => { filter = q.value.trim().toLowerCase(); render(); };
   if (focused) { q.focus(); q.setSelectionRange(caret ?? q.value.length, caret ?? q.value.length); }
-  document.getElementById("out").onclick = () => { for (const a of Object.keys(pending)) unhold(a); token = null; data = null; dataPath = null; try { localStorage.removeItem(KEY); } catch (_) {} render(); };
+  // Signing out sends what is held, like leaving the page (#1269): a press is never dropped.
+  document.getElementById("out").onclick = () => { flushHeld(); token = null; data = null; dataPath = null; try { localStorage.removeItem(KEY); } catch (_) {} render(); };
 }
 
 function bindGate() {

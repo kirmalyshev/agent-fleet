@@ -4727,6 +4727,49 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
         }
     }
 
+    /// #1269: leaving the page inside the Undo window sends every held answer at once, with the
+    /// answer the click saw as `replaces`, and only once; the request outlives the page.
+    #[test]
+    fn leaving_the_page_sends_a_held_answer_at_once() {
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const UNDO_MS = 30;
+const pending = {}, sending = {}, confirming = {}, changing = { q: true };
+const data = { inbox: [{ id: "q", answer: { answer: "Yes" } }, { id: "r" }] };
+const render = () => {};
+const sent = [];
+const sendAnswer = (...a) => sent.push(a);
+const wait = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  flushHeld();
+  assert(sent.length === 0, "nothing held, nothing sent");
+  hold("q", "No", false, "No");
+  hold("r", "Go — now", true, null);
+  flushHeld();
+  assert(sent.length === 2, "both sent at once: " + JSON.stringify(sent));
+  assert(JSON.stringify(sent[0]) === JSON.stringify(["q", "No", false, "No", "Yes"]), "q: " + JSON.stringify(sent[0]));
+  assert(JSON.stringify(sent[1]) === JSON.stringify(["r", "Go — now", true, null, null]), "r: " + JSON.stringify(sent[1]));
+  assert(Object.keys(pending).length === 0, "nothing still held");
+  await wait(60);
+  assert(sent.length === 2, "the timer sent it again");
+  console.log("ok");
+})().catch(e => { console.error(e.message); process.exit(1); });
+"#;
+        let script = format!(
+            "{}\n{}\n{}\n{}",
+            board_fn("hold"),
+            board_fn("unhold"),
+            board_fn("flushHeld"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+        assert!(super::BOARD.contains("addEventListener(\"pagehide\", flushHeld);"));
+        assert!(super::BOARD.contains("if (document.visibilityState === \"hidden\") flushHeld();"));
+        assert!(board_fn("sendAnswer").contains("keepalive: true"));
+    }
+
     /// #1242: nothing redraws the page between a button's press and its release. The countdown
     /// writes only its own text, a redraw waits while a pointer is down, Undo acts on the press,
     /// and a note option with no note opens the field instead of sending.
