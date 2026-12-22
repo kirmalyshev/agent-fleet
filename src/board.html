@@ -824,9 +824,9 @@ function inboxCard(i) {
   const noteBox = nf != null ? `<div class="ic-note"><span><b>${esc(deurl(optParts(nf).label))}</b>: write what you want, then send. Esc goes back to the options.</span>
     <textarea data-draft="${id}" data-note="${id}" rows="3" placeholder="What should change?" aria-label="Your note">${esc(drafts[i.id] || "")}</textarea>
     <div class="row"><button class="send" data-note-send="${id}"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send with this note</button><button class="linkbtn" data-note-no="${id}">Back to the options</button></div></div>` : "";
-  if (nf != null) return `<article class="icard" data-card="${id}" data-open tabindex="-1">${head}
+  if (nf != null) return `<article class="icard" data-card="${id}" data-open tabindex="-1" data-fk="${id}:card">${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}${changeBar}${noteBox}${err1}</article>`;
-  return `<article class="icard" data-card="${id}" data-open tabindex="-1">${head}
+  return `<article class="icard" data-card="${id}" data-open tabindex="-1" data-fk="${id}:card">${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}
     ${changeBar}${opts ? `<div class="ic-opts">${opts}</div>` : ""}${rec}
     <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note with your pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}" data-fk="${id}:send"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send</button>${posting}</div>

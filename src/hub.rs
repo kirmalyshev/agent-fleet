@@ -4625,7 +4625,7 @@ console.log("ok");
             r#"<article class="icard fold" data-card="${id}">${q1}<div class="ic-pending">"#
         ));
         assert!(card.contains(r#"<article class="icard sent fold" data-card="${id}">"#));
-        assert!(card.contains(r#"<article class="icard" data-card="${id}" data-open>"#));
+        assert!(card.contains(r#"<article class="icard" data-card="${id}" data-open tabindex="-1" data-fk="${id}:card">"#));
         let render = board_fn("render");
         assert!(
             render.contains("keepAnchor(app, anchor)") && render.contains("preventScroll: true")
