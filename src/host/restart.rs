@@ -1127,12 +1127,25 @@ mod tests {
         let msg = tell.id.clone();
         f.append(tell);
         f.host.wake.notify_one();
+        // #1249: wait for `/exit` rather than assume it within a fixed time; then give the
+        // doorbell a moment to (wrongly) follow it while the restart still holds the pane.
+        for _ in 0..400 {
+            if !f.fake.lock().unwrap().prompts.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         tokio::time::sleep(Duration::from_millis(30)).await;
+        let held = f.host.restart_holds("w:1");
+        let prompts = f.fake.lock().unwrap().prompts.clone();
         assert_eq!(
-            f.fake.lock().unwrap().prompts,
-            ["/exit"],
-            "nothing into the shell"
+            prompts.first().map(String::as_str),
+            Some("/exit"),
+            "{prompts:?}"
         );
+        if held {
+            assert_eq!(prompts, ["/exit"], "nothing into the shell");
+        }
         assert_eq!(f.answer(&id).await.outcome, RestartOutcome::Restarted);
         for _ in 0..400 {
             if f.fake.lock().unwrap().prompts.len() > 1 {
