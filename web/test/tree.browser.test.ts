@@ -40,6 +40,21 @@ test('what a person opened or closed stays so across a refresh and a tab change'
     assert.equal(await tab.getByText('payments-reviewer').isVisible(), false);
   }));
 
+test('a branch clicked twice between two draws keeps the second click', () =>
+  open('#token=good', {}, async tab => {
+    await tab.getByRole('link', row(/^Tree\b/)).click();
+    const branch = tab.getByText('fix/418-basket-survives-the-payment-redirect');
+    const quiet = tab.getByText('2 quiet worktrees');
+    for (const node of [branch, quiet]) {
+      await node.click();
+      await node.click();
+    }
+    await tab.getByRole('link', row(/^Worktrees\b/)).click();
+    await tab.getByRole('link', row(/^Tree\b/)).click();
+    await tab.getByText('payments-reviewer').waitFor();
+    assert.equal(await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').isVisible(), false);
+  }));
+
 test('the filter, and what an empty tree says', async () => {
   await open('#token=good', {}, async tab => {
     await tab.getByRole('link', row(/^Tree\b/)).click();

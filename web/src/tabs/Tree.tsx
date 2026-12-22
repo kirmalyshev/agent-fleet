@@ -125,7 +125,8 @@ function useKeepOpened(given: Map<string, boolean>) {
         const row = target as Element;
         const id = row.querySelector('[data-node]')?.getAttribute('data-node');
         const isOpen = row.getAttribute('aria-expanded') === 'true';
-        if (id && latest.current.get(id) !== isOpen) opened.set(id, isOpen);
+        // Against the choice already kept, too: a second click can come before the next draw.
+        if (id && (opened.get(id) ?? latest.current.get(id)) !== isOpen) opened.set(id, isOpen);
       }
     });
     watch.observe(root.current, {subtree: true, attributes: true, attributeFilter: ['aria-expanded']});
