@@ -301,13 +301,13 @@ fn reseat(root: &Path) -> Result<()> {
 /// Dead tickets and dead running marks go; the lock dir goes once no live job runs.
 fn prune(root: &Path) {
     for p in entries(&waiting_dir(root)) {
-        if seat(&p).is_none_or(|(pid, started)| gone(pid, started)) {
+        if seat(&p).is_none_or(|(pid, started, id)| gone(pid, started, id.as_deref())) {
             let _ = std::fs::remove_file(&p);
         }
     }
     let rdir = dir(root).join("running");
     for p in entries(&rdir) {
-        if seat(&p).is_none_or(|(pid, started)| gone(pid, started)) {
+        if seat(&p).is_none_or(|(pid, started, id)| gone(pid, started, id.as_deref())) {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -316,19 +316,36 @@ fn prune(root: &Path) {
     }
 }
 
-/// A ticket's or running mark's (pid, recorded process start) — lines 1 and 4.
-fn seat(p: &Path) -> Option<(u32, Option<i64>)> {
+/// A ticket's or running mark's (pid, recorded process start, boot identity) — lines 1, 4 and
+/// 7. A file of an older binary has no seventh line.
+fn seat(p: &Path) -> Option<(u32, Option<i64>, Option<String>)> {
     let pid = line(p, 0)?.parse().ok()?;
-    Some((pid, line(p, 3).and_then(|s| s.parse().ok())))
+    let started = line(p, 3).and_then(|s| s.parse().ok());
+    Some((pid, started, line(p, 6).filter(|s| !s.is_empty())))
 }
 
-/// A pid that is gone, or whose process start moved on (a reused pid), is a dead mark.
-fn gone(pid: u32, started: Option<i64>) -> bool {
-    !crate::scan::alive(pid)
-        || matches!(
-            (started, crate::scan::started_of(pid)),
-            (Some(was), Some(now)) if was != now.timestamp()
-        )
+/// `pid`'s start as `<boot id> <ticks since boot>`, which a stepped clock leaves alone; `None`
+/// off Linux.
+fn boot_identity(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, _, _, ticks, _, _) = crate::scan::parse_stat(&stat)?;
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(format!("{} {ticks}", boot_id.trim()))
+}
+
+/// A pid that is gone, or whose process start moved on (a reused pid), is a dead mark. The
+/// boot identity decides where the mark has one: the start as a time of day moves with the clock.
+fn gone(pid: u32, started: Option<i64>, identity: Option<&str>) -> bool {
+    if !crate::scan::alive(pid) {
+        return true;
+    }
+    if let (Some(was), Some(now)) = (identity, boot_identity(pid)) {
+        return was != now;
+    }
+    matches!(
+        (started, crate::scan::started_of(pid)),
+        (Some(was), Some(now)) if was != now.timestamp()
+    )
 }
 
 struct Ticket {
@@ -342,7 +359,7 @@ fn tickets(root: &Path) -> Vec<Ticket> {
     let mut out: Vec<Ticket> = entries(&waiting_dir(root))
         .into_iter()
         .filter_map(|p| {
-            let (pid, _) = seat(&p)?;
+            let (pid, ..) = seat(&p)?;
             let at = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -368,7 +385,7 @@ fn running(root: &Path) -> Vec<Running> {
     entries(&dir(root).join("running"))
         .into_iter()
         .filter_map(|p| {
-            let (pid, _) = seat(&p)?;
+            let (pid, ..) = seat(&p)?;
             Some(Running {
                 pid,
                 admitted: line(&p, 4)
@@ -391,10 +408,11 @@ fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> 
     write(
         &t,
         &format!(
-            "{pid}\n{}\n{}\n{}\n",
+            "{pid}\n{}\n{}\n{}\n\n\n{}\n",
             one_line(scope),
             one_line(cwd),
-            started(pid)
+            started(pid),
+            boot_identity(pid).unwrap_or_default()
         ),
     )?;
     Ok(t)
@@ -404,12 +422,13 @@ fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> 
 /// the token its processes carry in `AGENT_FLEET_HEAVY`.
 fn mark(pid: u32, scope: &str, cwd: &str, admitted: DateTime<Utc>, token: &str) -> String {
     format!(
-        "{pid}\n{}\n{}\n{}\n{}\n{}\n",
+        "{pid}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         one_line(scope),
         one_line(cwd),
         started(pid),
         admitted.timestamp(),
-        one_line(token)
+        one_line(token),
+        boot_identity(pid).unwrap_or_default()
     )
 }
 
@@ -425,7 +444,7 @@ fn one_line(s: &str) -> &str {
 
 fn unticket(root: &Path, pid: u32) {
     for p in entries(&waiting_dir(root)) {
-        if seat(&p).is_some_and(|(q, _)| q == pid) {
+        if seat(&p).is_some_and(|(q, ..)| q == pid) {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -688,6 +707,20 @@ mod tests {
             )
             .unwrap(),
             Some(j.pid())
+        );
+    }
+
+    /// #1225: a stepped clock moves the start as a time of day; the boot identity does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stepped_clock_does_not_take_a_live_job_for_dead() {
+        let job = Sleeper::new();
+        let id = boot_identity(job.pid()).unwrap();
+        assert!(!gone(job.pid(), Some(1), Some(&id)));
+        assert!(gone(job.pid(), Some(1), Some("another-boot 1")));
+        assert!(
+            gone(job.pid(), Some(1), None),
+            "an older mark has only the time"
         );
     }
 

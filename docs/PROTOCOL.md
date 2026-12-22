@@ -1219,7 +1219,7 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   or when the 1-minute load per core is under `[heavy] max_load_per_core` (default 0: one job at
   a time), the last admission is
   60 s old (the load has had a minute to show that job) and the machine's memory is not under the
-  report's floor. A dead ticket or mark — its pid gone, or the recorded process start no longer
+  report's floor. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
@@ -1413,8 +1413,8 @@ counts to the retire, which reads the tree live. The `review.recorded` rule leav
 open tasks (the review task closes after the post), and takes any unanswered tell. A handoff of a
 worn-out implementer or of a lead past its context size waits for a running background job.
 A background job or a kept process may never end. Once every task of the agent has ended and it
-has idled 2 h, neither holds the `task.ended` retire; a handoff waits for a job no longer than
-2 h of idling (#1221).
+has idled 8 h, neither holds the `task.ended` retire; a handoff waits for a job no longer than
+8 h of idling (#1221).
 
 A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default
 `false`): `true` opts the repo's agents in to the `task.ended` retire (#903). Off, an agent is
@@ -1490,7 +1490,7 @@ names two up agents here wants the full id. A standing lead is never retired thi
 `--replace-lead` or not.
 An agent whose claude footer reads `N shell(s) still running` is waiting on its own background job: the host
 neither rings it `IDLE`/`HELD` nor retires it while the footer shows, for at most 8 h of idling (a shell that never
-ends does not mute it forever; the `task.ended` retire waits 2 h, #1221); an unreadable screen changes nothing.
+ends does not mute it forever); an unreadable screen changes nothing.
 `[idle] exempt = ["name"]` lists agents the host never rings or retires, by agent name or by the
 basename of the worktree they work in. The name is fleet-wide: every connected project's list applies to every
 agent, spawned or hand-started, while `stale_min` and `auto_retire` stay the spawn repo's.
