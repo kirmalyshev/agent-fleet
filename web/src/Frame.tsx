@@ -33,6 +33,8 @@ import {
 import {TABS, type Address, type Tab} from './address.ts';
 import {Alerts} from './Alerts.tsx';
 import {age, tabCounts} from './board.ts';
+import {TreeTab} from './tabs/Tree.tsx';
+import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {useTabScroll} from './scroll.ts';
@@ -58,6 +60,8 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 
 /** The tabs that have moved to the new design, each with the width of its column. */
 const MOVED: Partial<Record<Tab, {View: ComponentType<TabProps>; width?: number}>> = {
+  tree: {View: TreeTab},
+  worktrees: {View: WorktreesTab},
   findings: {View: Findings, width: 1000},
 };
 
