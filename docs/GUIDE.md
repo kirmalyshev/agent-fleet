@@ -700,6 +700,7 @@ and tasks, and the Inbox where you answer agents' questions. An Inbox card shows
 context with its links, the options (each its own button, `label — detail` with the detail under
 the label, the recommended one highlighted), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick.
+It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`).
 `Approve…` signs off on the exact question text, never an option. The
 hub prints the Inbox address for each new ask, and with `[hub] open_asks = true` in its machine's
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a

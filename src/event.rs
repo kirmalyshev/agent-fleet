@@ -1271,12 +1271,11 @@ pub struct AskRaised {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_urgent: bool,
     /// The lead who runs the work the question is about (#1252), an agent id: most asks are
-    /// raised by the root coordinator for somebody else. Read now, written once every host
-    /// reads it.
+    /// raised by the root coordinator for somebody else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<String>,
     /// The work the question is about (#1252), `owner/repo#n`: its task names the lead when
-    /// `lead` does not. Read now, written once every host reads it.
+    /// `lead` does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
 }

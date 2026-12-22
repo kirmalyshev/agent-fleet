@@ -352,6 +352,15 @@ pub(crate) enum Cmd {
         /// is then sent, never spooled: its pictures go up right after it.
         #[arg(long = "image", value_name = "FILE")]
         images: Vec<PathBuf>,
+        /// The lead who runs the work the question is about, named on the card: a full `agent:`
+        /// id or the short name of an agent that is up [default: your own lead; you, when you
+        /// are a lead; the task's lead, when you are the root coordinator].
+        #[arg(long)]
+        lead: Option<String>,
+        /// The issue or PR the question is about; without `--lead`, its task's lead is named
+        /// [default: the task's issue].
+        #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
+        reference: Option<String>,
     },
     /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
     /// implementation-lead, implementer), or with no level show its role, its chain of leads
@@ -1006,6 +1015,14 @@ fn parse_level(s: &str) -> Result<Level, String> {
     })
 }
 
+/// `owner/repo#n`, as an ask's card links it.
+fn parse_reference(s: &str) -> Result<String, String> {
+    match crate::state::pr_of(s, "") {
+        Some((slug, n)) if format!("{slug}#{n}") == s => Ok(s.to_string()),
+        _ => Err(format!("not <owner/repo>#<number>: {s}")),
+    }
+}
+
 fn parse_lock(s: &str) -> Result<(String, PathBuf), String> {
     match s.split_once('=') {
         Some((name, dir)) if !name.is_empty() && !dir.is_empty() => {
@@ -1182,6 +1199,12 @@ mod tests {
             Cli::try_parse_from(["agent-fleet", "ask", "withdraw", "x"]).is_err(),
             "--reason is required"
         );
+        let with_ref =
+            |r: &str| Cli::try_parse_from(["agent-fleet", "ask", "task:p/1", "q", "--ref", r]);
+        assert!(with_ref("o/r#7").is_ok());
+        for bad in ["7", "r#7", "o/r#x", "o/r"] {
+            assert!(with_ref(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
