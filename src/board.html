@@ -720,6 +720,16 @@ let advanceFrom = null;
 // pictures above it load, until the person scrolls, clicks or types.
 let pin = null;
 for (const ev of ["wheel", "touchstart", "mousedown", "keydown"]) window.addEventListener(ev, () => { pin = null; }, { passive: true, capture: true });
+// A scroll that is not the board's own and moved the pinned card off its place (a tap on an
+// iPhone's status bar, a scrollbar drag) drops the pin too (#1255). A picture loading above
+// with the browser's scroll anchoring moves the page, not the card: that keeps it.
+let ownScrollAt = 0;
+const boardScroll = (y) => { ownScrollAt = performance.now(); window.scrollBy(0, y); };
+window.addEventListener("scroll", () => {
+  if (!pin || performance.now() - ownScrollAt < 150) return;
+  const el = [...document.querySelectorAll("article[data-card]")].find(c => c.dataset.card === pin.id);
+  if (!el || Math.abs(el.getBoundingClientRect().top - pin.top) > 40) pin = null;
+}, { passive: true });
 // When the focus last moved on to the next card: for SETTLE_MS after it no answer is taken, so a
 // held Enter or a double click never answers a card that was not read (#1254).
 let movedAt = 0;
@@ -1266,7 +1276,7 @@ function render() {
     // #inbox/<ask id>: that card, once, under the bar (#1252).
     const el = [...app.querySelectorAll("article[data-card]")].find(c => c.dataset.card === cardAt);
     cardAt = null;
-    if (el) { el.classList.add("at"); window.scrollBy(0, el.getBoundingClientRect().top - barBottom() - 12); pin = { id: el.dataset.card, top: barBottom() + 12 }; el.focus({ preventScroll: true }); movedAt = Date.now(); }
+    if (el) { el.classList.add("at"); boardScroll(el.getBoundingClientRect().top - barBottom() - 12); pin = { id: el.dataset.card, top: barBottom() + 12 }; el.focus({ preventScroll: true }); movedAt = Date.now(); }
   } else if (draftId) {
     const t = byAttr("textarea[data-draft]", "draft", draftId);
     if (t) { t.focus({ preventScroll: true }); t.setSelectionRange(draftAt, draftAt); }
@@ -1284,7 +1294,7 @@ function inboxAnchor(app) {
 }
 function keepAnchor(app, a) {
   const el = [...app.querySelectorAll("article[data-card]")].find(c => c.dataset.card === a.id);
-  if (el) window.scrollBy(0, el.getBoundingClientRect().top - a.top);
+  if (el) boardScroll(el.getBoundingClientRect().top - a.top);
 }
 const barBottom = () => document.querySelector(".bar")?.getBoundingClientRect().bottom || 0;
 // After an answer: the next open card below the answered one, else the first open one above, is
@@ -1303,7 +1313,7 @@ function nextCard(app, from) {
   const id = pickNext(cards.map(c => ({ id: c.dataset.card, open: c.hasAttribute("data-open") })), from);
   const next = cards.find(c => c.dataset.card === id);
   if (!next) return;
-  window.scrollBy(0, next.getBoundingClientRect().top - barBottom() - 12);
+  boardScroll(next.getBoundingClientRect().top - barBottom() - 12);
   pin = { id: next.dataset.card, top: barBottom() + 12 };
   // The card, not its first option: Enter on it answers nothing (#1254).
   next.focus({ preventScroll: true });
