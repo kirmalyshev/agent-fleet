@@ -65,6 +65,7 @@ pub fn due(slot: &LeadSlot, now: DateTime<Utc>) -> Option<String> {
             to,
             answered: Some(at),
             holder_down: Some(down),
+            stopped: None,
             ..
         } if now - *at.max(down) >= START_GRACE => Some(format!(
             "it is down and its replacement {to}, answered ok {} ago, never came up",

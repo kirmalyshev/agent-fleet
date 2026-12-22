@@ -491,6 +491,10 @@ fn up_in_pane(agent: &str) -> Envelope<Known> {
 
 /// A handoff of `ME` to `NEXT`, answered ok at `at`; the replacement is not up yet.
 fn hand_over(s: &mut State, at: DateTime<Utc>) {
+    hand_over_answered(s, true, at);
+}
+
+fn hand_over_answered(s: &mut State, ok: bool, at: DateTime<Utc>) {
     let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
         "name": "lead-x-2", "agent": NEXT, "host": "h", "session": "s", "repo": "o/r",
         "branch": "lead-x-2", "profile": "claude", "brief": "b", "why": "handoff"
@@ -502,7 +506,7 @@ fn hand_over(s: &mut State, at: DateTime<Utc>) {
         "host:h",
         Known::SpawnResult(SpawnResult {
             agent: NEXT.into(),
-            ok: true,
+            ok,
             pane: None,
             worktree: None,
             error: None,
@@ -812,6 +816,62 @@ fn a_handoff_whose_replacement_never_came_up_is_a_finding_and_a_lead_that_is_dow
     assert_eq!(starts(&pass(&mut s, &mut seen, late + EVERY)), 0);
     assert_eq!(starts(&pass(&mut s, &mut seen, late + START_GRACE)), 1);
     assert!(matches!(slot(&s).phase(), LeadPhase::Starting { .. }));
+}
+
+#[test]
+fn a_lead_handed_off_while_down_and_held_is_not_started_beside_its_replacement() {
+    // Host review of #1266 at 8f3053e6.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now()) + Duration::hours(1);
+    down(&mut s, ME, t);
+    let held = |_: &LeadDecl| Some((Cause::Limits, "load".to_string()));
+    for m in 1..20 {
+        let at = t + Duration::minutes(m);
+        assert_eq!(
+            starts(&pass_with(&mut s, &decls(), &mut seen, &held, at)),
+            0
+        );
+    }
+    let t = t + Duration::minutes(20);
+    hand_over(&mut s, t);
+    up(&mut s, NEXT, t + EVERY);
+    assert_eq!(slot(&s).holder, NEXT);
+    // The hold is lifted.
+    for m in 1..60 {
+        let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+        assert!(acts.is_empty(), "minute {m}: {acts:?}");
+    }
+}
+
+#[test]
+fn a_stopped_lead_is_handed_off_and_a_handoff_that_fails_leaves_it_stopped() {
+    for ok in [true, false] {
+        let mut s = State::default();
+        let mut seen = Seen::default();
+        let t = started_and_up(&mut s, &mut seen, Utc::now());
+        let re = ask_retire(&mut s, t);
+        down(&mut s, ME, t);
+        answer_retire(&mut s, &re, RetireOutcome::Retired, t);
+        let t = t + Duration::hours(1);
+        hand_over_answered(&mut s, ok, t);
+        // Answered ok but not up yet: the old one is still not started.
+        for m in 0..30 {
+            assert_eq!(
+                starts(&pass(&mut s, &mut seen, t + Duration::minutes(m))),
+                0
+            );
+        }
+        if ok {
+            up(&mut s, NEXT, t + Duration::minutes(30));
+            assert_eq!(slot(&s).holder, NEXT);
+            assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+        } else {
+            assert!(
+                matches!(slot(&s).phase(), LeadPhase::Stopped { why, .. } if why.contains("moving the work"))
+            );
+        }
+    }
 }
 
 #[test]

@@ -37,12 +37,15 @@ pub enum LeadPhase {
     /// The holder is up.
     Up { since: DateTime<Utc> },
     /// A handoff of the holder to `to` (spawn `request`) is in flight; `answered` once its
-    /// result came back ok, `holder_down` once the old holder went down before `to` came up.
+    /// result came back ok, `holder_down` while the old holder is down before `to` came up,
+    /// `stopped` when the lead was stopped, and why: a handoff that fails leaves it so.
     HandingOver {
         request: String,
         to: String,
         answered: Option<DateTime<Utc>>,
         holder_down: Option<DateTime<Utc>>,
+        #[serde(default)]
+        stopped: Option<String>,
     },
     /// `retire --replace-lead` of the holder (`request`) waits for its result: up or down, it
     /// is not started.
@@ -100,10 +103,12 @@ pub enum LeadInput {
         reason: String,
         at: DateTime<Utc>,
     },
-    /// A spawn that replaces the holder (a handoff).
+    /// A spawn that replaces the holder (a handoff); `holder_up` says whether the holder runs.
     HandoffAsked {
         request: String,
         to: String,
+        holder_up: bool,
+        at: DateTime<Utc>,
     },
     /// The replacement's `agent.up`: it holds the lead now.
     ReplacementUp {
@@ -163,6 +168,7 @@ impl LeadPhase {
                 | P::HandingOver {
                     answered: Some(_),
                     holder_down: Some(_),
+                    stopped: None,
                     ..
                 },
                 I::Started { request, .. },
@@ -236,20 +242,37 @@ impl LeadPhase {
                 why: format!("retired with --replace-lead: {reason}"),
                 at: *at,
             }),
-            (P::Up { .. } | P::Retiring { .. }, I::HandoffAsked { request, to }) => {
-                Some(P::HandingOver {
-                    request: request.clone(),
-                    to: to.clone(),
-                    answered: None,
-                    holder_down: None,
-                })
-            }
+            // From any phase but a handoff: of a lead that is down too, or the host would start
+            // the old holder beside the replacement.
+            (
+                P::Missing { .. }
+                | P::Starting { .. }
+                | P::Up { .. }
+                | P::Retiring { .. }
+                | P::Stopped { .. },
+                I::HandoffAsked {
+                    request,
+                    to,
+                    holder_up,
+                    at,
+                },
+            ) => Some(P::HandingOver {
+                request: request.clone(),
+                to: to.clone(),
+                answered: None,
+                holder_down: (!holder_up).then_some(*at),
+                stopped: match self {
+                    P::Stopped { why, .. } => Some(why.clone()),
+                    _ => None,
+                },
+            }),
             (
                 P::HandingOver {
                     request,
                     to,
                     answered: None,
                     holder_down,
+                    stopped,
                 },
                 I::Answered {
                     request: r,
@@ -262,12 +285,15 @@ impl LeadPhase {
                 to: to.clone(),
                 answered: Some(*at),
                 holder_down: *holder_down,
+                stopped: stopped.clone(),
             }),
             (P::HandingOver { to, .. }, I::ReplacementUp { to: t, at }) if to == t => {
                 Some(P::Up { since: *at })
             }
             (
-                P::HandingOver { request, .. },
+                P::HandingOver {
+                    request, stopped, ..
+                },
                 I::HandoffFailed {
                     request: r,
                     holder_up,
@@ -275,6 +301,11 @@ impl LeadPhase {
                 },
             ) if request == r => Some(if *holder_up {
                 P::Up { since: *at }
+            } else if let Some(why) = stopped {
+                P::Stopped {
+                    why: why.clone(),
+                    at: *at,
+                }
             } else {
                 P::Missing {
                     since: *at,
@@ -288,6 +319,7 @@ impl LeadPhase {
                     request,
                     to,
                     answered,
+                    stopped,
                     ..
                 },
                 I::HolderDown { .. } | I::HolderUp { .. },
@@ -299,6 +331,11 @@ impl LeadPhase {
                     I::HolderDown { at } => Some(*at),
                     _ => None,
                 },
+                // Up by hand ends a stop.
+                stopped: match i {
+                    I::HolderDown { .. } => stopped.clone(),
+                    _ => None,
+                },
             }),
             (
                 P::HandingOver {
@@ -306,6 +343,7 @@ impl LeadPhase {
                     to,
                     answered,
                     holder_down,
+                    stopped,
                 },
                 I::Renamed { from, to: new },
             ) if to == from => Some(P::HandingOver {
@@ -313,6 +351,7 @@ impl LeadPhase {
                 to: new.clone(),
                 answered: *answered,
                 holder_down: *holder_down,
+                stopped: stopped.clone(),
             }),
             (_, I::Renamed { .. }) => Some(self.clone()),
             (
@@ -321,6 +360,7 @@ impl LeadPhase {
                 | P::HandingOver {
                     answered: Some(_),
                     holder_down: Some(_),
+                    stopped: None,
                     ..
                 },
                 I::Stopped { why, at },
@@ -582,6 +622,8 @@ impl State {
                 Some(r) if self.replaced_agent(r) == slot.holder => Some(LeadInput::HandoffAsked {
                     request: e.id.clone(),
                     to: d.agent.clone(),
+                    holder_up: self.agents.contains_key(&slot.holder),
+                    at: e.ts,
                 }),
                 None if host_actor
                     && (d.agent == slot.holder || d.agent == slot.next_agent())
@@ -785,6 +827,17 @@ mod tests {
                     to: "n".into(),
                     answered: None,
                     holder_down: None,
+                    stopped: None,
+                },
+            ),
+            (
+                "handing-over-stopped",
+                LeadPhase::HandingOver {
+                    request: "r1".into(),
+                    to: "n".into(),
+                    answered: Some(t),
+                    holder_down: Some(t),
+                    stopped: Some("x".into()),
                 },
             ),
             (
@@ -794,6 +847,7 @@ mod tests {
                     to: "n".into(),
                     answered: Some(t),
                     holder_down: Some(t),
+                    stopped: None,
                 },
             ),
             (
@@ -874,6 +928,8 @@ mod tests {
                 LeadInput::HandoffAsked {
                     request: "r2".into(),
                     to: "n".into(),
+                    holder_up: true,
+                    at: t,
                 },
             ),
             (
@@ -942,6 +998,15 @@ mod tests {
             ("retiring", "retire-failed"),
             ("retiring", "retired"),
             ("retiring", "handoff-asked"),
+            ("missing", "handoff-asked"),
+            ("starting", "handoff-asked"),
+            ("starting-answered", "handoff-asked"),
+            ("stopped", "handoff-asked"),
+            ("handing-over-stopped", "holder-up"),
+            ("handing-over-stopped", "holder-down"),
+            ("handing-over-stopped", "replacement-up"),
+            ("handing-over-stopped", "handoff-failed"),
+            ("handing-over-stopped", "renamed"),
             ("retiring", "renamed"),
             ("handing-over", "answered-ok"),
             ("handing-over", "holder-up"),
@@ -987,6 +1052,7 @@ mod tests {
             to: "n".into(),
             answered: None,
             holder_down: None,
+            stopped: None,
         };
         let late = LeadInput::HandoffFailed {
             request: "r1".into(),
