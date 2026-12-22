@@ -577,6 +577,8 @@ trait Io {
     fn busy(&self) -> bool;
     /// What that work is.
     fn busy_work(&self) -> Vec<String>;
+    /// Why the machine is too loaded to build and restart now: `None` when it is not (#1245).
+    fn overloaded(&self) -> Option<String>;
     /// Tells the root coordinator.
     async fn warn(&self, text: String);
     /// One line for the host's log.
@@ -590,6 +592,13 @@ trait Io {
 struct HostIo(Arc<Host>);
 
 impl Io for HostIo {
+    fn overloaded(&self) -> Option<String> {
+        overload(
+            &crate::stats::machine_usage(),
+            crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE,
+        )
+    }
+
     fn pending(&self) -> Option<Vec<Pending>> {
         match self.0.view() {
             Ok(v) => Some(pending_for(&v.state, &self.0.cfg.host, Utc::now(), COMMIT)),
@@ -975,6 +984,16 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
     match behind(c.clone, c.running).await {
         Ok(Some(target)) => {
             t.behind_since.get_or_insert_with(Utc::now);
+            // An auto-update builds, then restarts the host, which folds its whole replica
+            // again: never on a machine already past its load limit (#1245). Asked once the
+            // load is back under; a person's `agent-fleet update` is not held back.
+            if let Some(why) = io.overloaded() {
+                io.note(format!(
+                    "update: origin/main is {}; not asking while {why}",
+                    short(Some(&target))
+                ));
+                return;
+            }
             // A target this host already answered — a failed build included — is not asked for
             // again until `origin/main` moves. One it was asked for and never answered went
             // stale and is asked again. A replica read error asks nothing.
@@ -990,6 +1009,17 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
         // A failed fetch tells nothing: the clock keeps running.
         Err(e) => eprintln!("agent-fleet host: update check: {e:#}"),
     }
+}
+
+/// Why `m` is past `per_core` (the 5-minute load per online core, as `state::Host::pressure`
+/// reads it), or `None`; a machine whose cores are unknown is not held back.
+fn overload(m: &crate::event::MachineStats, per_core: f64) -> Option<String> {
+    (m.cores > 0 && m.load5 > per_core * m.cores as f64).then(|| {
+        format!(
+            "5-minute load {:.1} on {} cores is over {per_core:.1}/core",
+            m.load5, m.cores
+        )
+    })
 }
 
 pub async fn update_loop(host: Arc<Host>) {
@@ -1572,6 +1602,7 @@ chmod +x "$root/bin/agent-fleet"
         drop_publish: std::cell::Cell<bool>,
         asked: std::cell::Cell<usize>,
         ask_fails: std::cell::Cell<bool>,
+        overloaded: std::cell::RefCell<Option<String>>,
         notes: std::cell::RefCell<Vec<String>>,
         results: std::cell::RefCell<Vec<UpdateResult>>,
     }
@@ -1590,6 +1621,9 @@ chmod +x "$root/bin/agent-fleet"
     }
 
     impl Io for Fake {
+        fn overloaded(&self) -> Option<String> {
+            self.overloaded.borrow().clone()
+        }
         fn pending(&self) -> Option<Vec<Pending>> {
             if self.replica_error.get() {
                 return None;
@@ -2049,6 +2083,44 @@ chmod +x "$root/bin/agent-fleet"
         io.answer_all();
         timer(&io, &c, &mut t).await;
         assert!(t.behind_since.is_none(), "on origin/main again");
+    }
+
+    /// #1245: behind `origin/main` on a machine past its load limit, the timer asks nothing
+    /// (an update builds and restarts the host); once the load is under, it asks.
+    #[tokio::test]
+    async fn the_timer_asks_for_no_update_while_the_machine_is_overloaded() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        let (mut t, running) = (Timer::default(), Some(first.as_str()));
+        let c = ctx(&clone, &exe, running);
+        newer(&origin);
+        let m = |load5: f64| crate::event::MachineStats {
+            load5,
+            cores: 8,
+            ..Default::default()
+        };
+        *io.overloaded.borrow_mut() = overload(&m(36.0), 2.0);
+        timer(&io, &c, &mut t).await;
+        assert!(io.log.borrow().is_empty(), "overloaded: no request");
+        assert!(t.behind_since.is_some(), "still known to be behind");
+        assert!(
+            io.notes
+                .borrow()
+                .iter()
+                .any(|n| n.contains("4.5") || n.contains("36.0")),
+            "{:?}",
+            io.notes
+        );
+        *io.overloaded.borrow_mut() = overload(&m(12.0), 2.0);
+        timer(&io, &c, &mut t).await;
+        assert_eq!(*io.log.borrow(), ["ask"], "load under the limit: asked");
+        assert!(
+            overload(&m(16.0), 2.0).is_none(),
+            "at the limit is not over it"
+        );
+        assert!(overload(&crate::event::MachineStats::default(), 2.0).is_none());
     }
 
     #[tokio::test]
