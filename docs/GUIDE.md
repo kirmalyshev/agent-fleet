@@ -1042,11 +1042,12 @@ in an hour or 6 in a day is stopped: the root coordinator is told, `agent-fleet 
 `retire --replace-lead` stops it the same way once the retire has removed the agent.
 
 If the repository already has a lead when you add the entry, give that agent's name; while a domain
-lead that may be this one is up, the host starts none and tells the root. A changed name takes the
-lead only once nobody holds it. An entry removed from the file is withdrawn after 5 minutes. Two
-hosts declaring the same repository: the first keeps it until it has been silent for a day, the
-second starts none and says so. Add the table only once the host runs a build that knows it: an
-older one refuses the whole fleet.toml.
+lead that may be this one is up, the host starts none and tells the root. Change the name while
+the lead runs, and that agent keeps the lead until it goes down for good or is retired; then the
+new name is started, not the old one. An entry removed from the file is withdrawn after 5 minutes.
+Two hosts declaring the same repository: the first keeps it until it has been silent for a day,
+the second starts none and says so. Add the table only once the host runs a build that knows it:
+an older one refuses the whole fleet.toml.
 
 ## Glossary
 

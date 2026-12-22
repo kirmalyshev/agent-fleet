@@ -57,9 +57,18 @@ pub enum LeadPhase {
 /// What can happen to a lead. Ids name the attempt, so a late event of an older one is refused.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LeadInput {
-    /// The declaring host asked for a start of the holder.
+    /// The entry takes effect: it is new or changed while nobody held the lead, or the holder
+    /// went after its name changed. `holder` has the lead now, up or not.
+    Declared {
+        holder: String,
+        up: bool,
+        at: DateTime<Utc>,
+    },
+    /// The declaring host asked for a start of `agent`: the holder, or the agent a changed
+    /// entry names.
     Started {
         request: String,
+        agent: String,
     },
     /// The answer to a start, or the ok answer to a handoff.
     Answered {
@@ -120,12 +129,33 @@ pub enum LeadInput {
 }
 
 impl LeadPhase {
+    /// The first phase of a declared lead that is not up.
+    fn declared(since: DateTime<Utc>) -> Self {
+        Self::Missing {
+            since,
+            why: "declared, not up".into(),
+        }
+    }
+
     /// The transition table. `None`: refused, the phase stays.
     pub fn next(&self, i: &LeadInput) -> Option<LeadPhase> {
         use LeadInput as I;
         use LeadPhase as P;
         match (self, i) {
-            (P::Missing { .. }, I::Started { request })
+            // Not during a handoff: that decides first.
+            (
+                P::Missing { .. }
+                | P::Starting { .. }
+                | P::Up { .. }
+                | P::Retiring { .. }
+                | P::Stopped { .. },
+                I::Declared { up, at, .. },
+            ) => Some(if *up {
+                P::Up { since: *at }
+            } else {
+                P::declared(*at)
+            }),
+            (P::Missing { .. }, I::Started { request, .. })
             | (
                 P::Starting {
                     answered: Some(_), ..
@@ -135,7 +165,7 @@ impl LeadPhase {
                     holder_down: Some(_),
                     ..
                 },
-                I::Started { request },
+                I::Started { request, .. },
             ) => Some(P::Starting {
                 request: request.clone(),
                 answered: None,
@@ -321,6 +351,10 @@ pub struct LeadSlot {
     /// A holder has been up in this slot. Until then another lead of the repository, from
     /// before the declaration, may be the one (`State::other_lead`).
     pub was_up: bool,
+    /// The entry's agent name changed while another agent held the lead: that one keeps it
+    /// while it runs, and `agent` is started, or takes it, once it is gone.
+    #[serde(default)]
+    pub name_due: bool,
     phase: LeadPhase,
 }
 
@@ -329,16 +363,37 @@ impl LeadSlot {
         &self.phase
     }
 
-    /// The only writer of the phase: a move the table refuses changes nothing.
+    /// Whom the host starts when the lead is missing.
+    pub fn next_agent(&self) -> &str {
+        if self.name_due {
+            &self.agent
+        } else {
+            &self.holder
+        }
+    }
+
+    /// The only writer of the phase after a slot is made: a move the table refuses changes
+    /// nothing.
     fn step(&mut self, i: &LeadInput) -> bool {
         let Some(next) = self.phase.next(i) else {
             return false;
         };
         match i {
+            // Another agent, or an entry that takes effect: the caps count anew.
+            LeadInput::Declared { holder, .. } => {
+                self.holder = holder.clone();
+                self.name_due = false;
+                self.starts.clear();
+            }
+            LeadInput::Started { agent, .. } if *agent != self.holder => {
+                self.holder = agent.clone();
+                self.starts.clear();
+            }
             LeadInput::ReplacementUp { to, .. } => self.holder = to.clone(),
             LeadInput::Renamed { from, to } if *from == self.holder => self.holder = to.clone(),
             _ => {}
         }
+        self.name_due &= self.holder != self.agent;
         if matches!(next, LeadPhase::Up { .. }) {
             self.was_up = true;
             // Up by hand after a stop: a person looked, so the caps count anew.
@@ -436,7 +491,8 @@ impl State {
     /// A host's whole set replaces its earlier one. A repository another host already declared
     /// stays that host's (the first claim) until that claim lapses. An unchanged declaration
     /// keeps its slot. A changed one keeps its holder and leaves `Stopped`; another agent name
-    /// takes the lead only while nobody holds it. A new slot takes the lead that already runs.
+    /// takes the lead once nobody holds it (`name_due`). A new slot takes the lead that already
+    /// runs.
     fn declare_leads(&mut self, d: &LeadDeclared, ts: DateTime<Utc>) {
         let mine: BTreeMap<String, &DeclaredLead> = d
             .leads
@@ -446,15 +502,10 @@ impl State {
         self.standing_leads
             .retain(|k, s| s.host != d.host || mine.contains_key(k));
         for (key, l) in mine {
-            let now_phase = |holder: &str| {
-                if self.agents.contains_key(holder) {
-                    LeadPhase::Up { since: ts }
-                } else {
-                    LeadPhase::Missing {
-                        since: ts,
-                        why: "declared, not up".into(),
-                    }
-                }
+            let declared = |holder: String| LeadInput::Declared {
+                up: self.agents.contains_key(&holder),
+                holder,
+                at: ts,
             };
             let slot = match self.standing_leads.get(&key) {
                 Some(s) if s.host != d.host && !self.claim_lapsed(s, ts) => continue,
@@ -463,43 +514,55 @@ impl State {
                         continue;
                     }
                     let mut s = s.clone();
-                    let idle = matches!(
-                        s.phase,
-                        LeadPhase::Stopped { .. } | LeadPhase::Missing { .. }
-                    );
                     let renamed = s.agent != l.agent;
                     s.agent = l.agent.clone();
                     s.profile = l.profile.clone();
                     s.brief = l.brief.clone();
-                    if idle && renamed {
-                        s.holder = self.first_holder(&d.host, l);
-                    }
-                    if matches!(s.phase, LeadPhase::Stopped { .. }) || idle && renamed {
-                        s.phase = now_phase(&s.holder);
-                        s.was_up |= matches!(s.phase, LeadPhase::Up { .. });
-                        s.starts.clear();
+                    match s.phase {
+                        LeadPhase::Stopped { .. } | LeadPhase::Missing { .. } if renamed => {
+                            s.step(&declared(self.first_holder(&d.host, l)));
+                        }
+                        LeadPhase::Stopped { .. } => {
+                            s.step(&declared(s.holder.clone()));
+                        }
+                        _ if renamed => {
+                            s.name_due =
+                                s.holder != l.agent && self.renamed_to(&l.agent) != Some(&s.holder);
+                        }
+                        _ => {}
                     }
                     s
                 }
                 _ => {
-                    let holder = self.first_holder(&d.host, l);
-                    let phase = now_phase(&holder);
-                    LeadSlot {
+                    let mut s = LeadSlot {
                         host: d.host.clone(),
                         repo: l.repo.clone(),
                         agent: l.agent.clone(),
                         profile: l.profile.clone(),
                         brief: l.brief.clone(),
                         since: ts,
-                        holder,
+                        holder: l.agent.clone(),
                         starts: Vec::new(),
-                        was_up: matches!(phase, LeadPhase::Up { .. }),
-                        phase,
-                    }
+                        was_up: false,
+                        name_due: false,
+                        phase: LeadPhase::declared(ts),
+                    };
+                    s.step(&declared(self.first_holder(&d.host, l)));
+                    s
                 }
             };
             self.standing_leads.insert(key, slot);
         }
+    }
+
+    /// The agent a changed entry names, when it is up already: it takes the lead from a holder
+    /// that is gone.
+    fn due_name_up(&self, slot: &LeadSlot, at: DateTime<Utc>) -> Option<LeadInput> {
+        (slot.name_due && self.agents.contains_key(&slot.agent)).then(|| LeadInput::Declared {
+            holder: slot.agent.clone(),
+            up: true,
+            at,
+        })
     }
 
     /// The input `k` is for the slot, if any; `down_counted`: the reducer counted this
@@ -521,11 +584,12 @@ impl State {
                     to: d.agent.clone(),
                 }),
                 None if host_actor
-                    && d.agent == slot.holder
+                    && (d.agent == slot.holder || d.agent == slot.next_agent())
                     && d.level == Some(Level::DomainLead) =>
                 {
                     Some(LeadInput::Started {
                         request: e.id.clone(),
+                        agent: d.agent.clone(),
                     })
                 }
                 _ => None,
@@ -567,11 +631,16 @@ impl State {
                         at: e.ts,
                     })
                 }
+                LeadPhase::Missing { .. } | LeadPhase::Starting { .. } if d.agent == slot.agent => {
+                    self.due_name_up(slot, e.ts)
+                }
                 _ => None,
             },
-            Known::AgentDown(d) if down_counted && d.agent == slot.holder => {
-                Some(LeadInput::HolderDown { at: e.ts })
+            Known::AgentDown(d) if down_counted && d.agent == slot.holder => match &slot.phase {
+                LeadPhase::Up { .. } => self.due_name_up(slot, e.ts),
+                _ => None,
             }
+            .or(Some(LeadInput::HolderDown { at: e.ts })),
             Known::RetireRequested(d)
                 if d.agent == slot.holder && d.host == slot.host && d.replace_lead.is_some() =>
             {
@@ -589,7 +658,18 @@ impl State {
                 if r.request.agent != slot.holder || retire_was == Some(outcome) {
                     return None;
                 }
-                Some(if r.removed() {
+                let holder_up = self.agents.contains_key(&slot.holder);
+                if !holder_up && let Some(i) = self.due_name_up(slot, e.ts) {
+                    return Some(i);
+                }
+                Some(if r.removed() && slot.name_due {
+                    // Its entry names another agent already: that one is started.
+                    LeadInput::Declared {
+                        holder: slot.agent.clone(),
+                        up: self.agents.contains_key(&slot.agent),
+                        at: e.ts,
+                    }
+                } else if r.removed() {
                     LeadInput::Retired {
                         reason: reason.clone(),
                         at: e.ts,
@@ -597,7 +677,7 @@ impl State {
                 } else {
                     LeadInput::RetireFailed {
                         request: re.into(),
-                        holder_up: self.agents.contains_key(&slot.holder),
+                        holder_up,
                         at: e.ts,
                     }
                 })
@@ -654,7 +734,7 @@ impl State {
                 continue;
             };
             if slot.step(&i)
-                && let LeadInput::Started { request } = &i
+                && let LeadInput::Started { request, .. } = &i
             {
                 slot.starts.push(LeadStart {
                     request: request.clone(),
@@ -736,6 +816,15 @@ mod tests {
                 "started",
                 LeadInput::Started {
                     request: "r2".into(),
+                    agent: "a".into(),
+                },
+            ),
+            (
+                "declared",
+                LeadInput::Declared {
+                    holder: "a".into(),
+                    up: false,
+                    at: t,
                 },
             ),
             (
@@ -818,6 +907,12 @@ mod tests {
             ),
         ];
         let legal: BTreeSet<(&str, &str)> = [
+            ("missing", "declared"),
+            ("starting", "declared"),
+            ("starting-answered", "declared"),
+            ("up", "declared"),
+            ("retiring", "declared"),
+            ("stopped", "declared"),
             ("missing", "started"),
             ("missing", "holder-up"),
             ("missing", "retired"),

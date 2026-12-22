@@ -296,7 +296,10 @@ pub fn plan(
         if slot.starts.last().is_some_and(|l| now - l.at < RETRY) {
             continue;
         }
-        if let Some(cap) = capped(slot, now) {
+        // The caps are of the agent that kept dying, not of the one a changed entry names.
+        if !slot.name_due
+            && let Some(cap) = capped(slot, now)
+        {
             let why = format!("{cap} and it does not stay up; last: {why}");
             let text = format!(
                 "standing lead {} of {repo} is STOPPED: {why}. {} starts it again once it comes up by hand or its [leads] entry changes; `agent-fleet doctor` shows it.",
@@ -333,7 +336,8 @@ pub fn plan(
             Err((cause, cannot)) => {
                 let text = format!(
                     "standing lead {} of {repo} is missing ({why}) and {} cannot start it: {cannot}. It tries again each minute; `agent-fleet doctor` shows it.",
-                    slot.holder, me.host
+                    slot.next_agent(),
+                    me.host
                 );
                 tell_once(&mut acts, seen, repo, cause, text);
             }
@@ -342,7 +346,7 @@ pub fn plan(
     acts
 }
 
-/// The spawn of a missing lead: its holder, a domain lead under the root, in the host's own
+/// The spawn of a missing lead: its holder, or the agent a changed entry names, a domain lead under the root, in the host's own
 /// checkout, as `spawn --level domain-lead` would run it.
 fn request(
     s: &State,
@@ -353,15 +357,11 @@ fn request(
     why: &str,
 ) -> crate::event::SpawnRequested {
     let root = s.root_coordinator_holder().unwrap_or(COORDINATOR);
-    let name = slot
-        .holder
-        .rsplit('/')
-        .next()
-        .unwrap_or(&d.name)
-        .to_string();
+    let agent = slot.next_agent();
+    let name = crate::agent_id::short(agent).to_string();
     crate::event::SpawnRequested {
         name: name.clone(),
-        agent: slot.holder.clone(),
+        agent: agent.to_string(),
         host: me.host.to_string(),
         session: me.session.to_string(),
         repo: slot.repo.clone(),

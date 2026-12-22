@@ -618,18 +618,90 @@ fn a_domain_lead_of_another_repository_holds_no_start_back() {
     assert_eq!(starts(&pass(&mut s, &mut seen, t + DOWN_WAIT)), 1);
 }
 
-#[test]
-fn a_renamed_entry_takes_no_lead_from_the_agent_that_holds_it() {
-    let mut s = State::default();
-    let mut seen = Seen::default();
-    let t = started_and_up(&mut s, &mut seen, Utc::now());
+const NAMED: &str = "agent:h/s/lead-y";
+
+/// The lead is up as `ME` and the entry's name becomes `lead-y`. Returns the entry and the time.
+fn renamed_entry(s: &mut State, seen: &mut Seen) -> (BTreeMap<String, LeadDecl>, DateTime<Utc>) {
+    let t = started_and_up(s, seen, Utc::now());
     let mut d = decls();
     d.get_mut("o/r").unwrap().name = "lead-y".into();
     for m in 1..60 {
-        let acts = pass_with(&mut s, &d, &mut seen, &free, t + Duration::minutes(m));
+        let acts = pass_with(s, &d, seen, &free, t + Duration::minutes(m));
         assert_eq!(starts(&acts), 0, "minute {m}: {acts:?}");
     }
+    assert_eq!(slot(s).holder, ME, "it keeps the lead while it runs");
+    (d, t + Duration::hours(1))
+}
+
+#[test]
+fn a_changed_name_takes_the_lead_when_the_old_one_dies_and_the_old_is_not_started_again() {
+    // Third review of #1266, a minor point.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let (d, t) = renamed_entry(&mut s, &mut seen);
+    down(&mut s, ME, t);
+    // Its old session offered back within the wait keeps the lead.
+    assert_eq!(
+        starts(&pass_with(&mut s, &d, &mut seen, &free, t + EVERY)),
+        0
+    );
+    up(&mut s, ME, t + EVERY);
     assert_eq!(slot(&s).holder, ME);
+    let t = t + Duration::hours(1);
+    down(&mut s, ME, t);
+    let mut asked = Vec::new();
+    for m in 0..60 {
+        let at = t + Duration::minutes(m);
+        for a in pass_with(&mut s, &d, &mut seen, &free, at) {
+            let Act::Start(r) = a else {
+                panic!("minute {m}: {a:?}");
+            };
+            asked.push(r.agent.clone());
+            answer(&mut s, true, None, at);
+            up(&mut s, NAMED, at);
+        }
+    }
+    assert_eq!(asked, [NAMED]);
+    assert_eq!(slot(&s).holder, NAMED);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+}
+
+#[test]
+fn a_retired_lead_gives_way_to_the_name_its_entry_already_has() {
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let (d, t) = renamed_entry(&mut s, &mut seen);
+    let re = ask_retire(&mut s, t);
+    down(&mut s, ME, t);
+    answer_retire(&mut s, &re, RetireOutcome::Retired, t);
+    let acts = pass_with(&mut s, &d, &mut seen, &free, t + DOWN_WAIT);
+    let Some(Act::Start(r)) = acts.first() else {
+        panic!("{acts:?}");
+    };
+    assert_eq!(r.agent, NAMED);
+}
+
+#[test]
+fn a_new_name_already_up_by_hand_takes_the_lead_when_the_old_one_goes() {
+    // Up before the old one goes, or just after.
+    for before in [true, false] {
+        let mut s = State::default();
+        let mut seen = Seen::default();
+        let (d, t) = renamed_entry(&mut s, &mut seen);
+        if before {
+            up(&mut s, NAMED, t);
+            assert_eq!(slot(&s).holder, ME);
+        }
+        down(&mut s, ME, t);
+        if !before {
+            up(&mut s, NAMED, t);
+        }
+        assert_eq!(slot(&s).holder, NAMED);
+        for m in 0..30 {
+            let acts = pass_with(&mut s, &d, &mut seen, &free, t + Duration::minutes(m));
+            assert!(acts.is_empty(), "minute {m}: {acts:?}");
+        }
+    }
 }
 
 #[test]

@@ -313,6 +313,7 @@ impl State {
             .zip(self.standing_leads.values())
         {
             new.agent = old.agent.clone();
+            new.name_due &= new.holder != new.agent;
         }
         agents.rename(from, to);
         if let Some(e) = idle.remove(from) {
