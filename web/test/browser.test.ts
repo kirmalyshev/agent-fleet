@@ -5,7 +5,7 @@ import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
-import {BOARD, LONG} from './fixture.ts';
+import {BOARD, EVERY_TASK, LONG, REDS, TABLES} from './fixture.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = read('../../src/board-next.html');
@@ -15,6 +15,8 @@ const LABELS = ['Inbox', 'Kanban', 'Tree', 'Agents', 'Worktrees', 'Tasks', 'Reso
 let isDown = false;
 let served = BOARD;
 let version = 1;
+/** Every request for the board: its address and the ETag it sent back. */
+const asked: {url: string; sent?: string}[] = [];
 /** The hub's next answer, under a new ETag. */
 const serve = (board: typeof BOARD) => {
   served = board;
@@ -27,9 +29,11 @@ const server = createServer((request, reply) => {
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
   if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
-  const etag = `"${version}"`;
+  asked.push({url: request.url!, sent: request.headers['if-none-match']});
+  const isAll = searchParams.has('all');
+  const etag = isAll ? `"all-${version}"` : `"${version}"`;
   if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
-  return reply.writeHead(200, {'content-type': 'application/json', etag}).end(JSON.stringify(served));
+  return reply.writeHead(200, {'content-type': 'application/json', etag}).end(JSON.stringify(isAll ? EVERY_TASK : served));
 });
 
 let browser: Browser;
@@ -195,6 +199,153 @@ test('a bar that waits for you and the line under the title never say opposite t
   }
 });
 
+test('Agents and Tasks are tables with the old columns; a phone drops Branch and Host', async () => {
+  serve(TABLES);
+  try {
+    await open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+      await tab.getByRole('table').waitFor();
+      const head = () => tab.getByRole('columnheader').allInnerTexts();
+      assert.deepEqual(await head(), ['Agent', 'State', 'For', 'CPU', 'Memory', 'Task', 'Role', 'Lead', 'Branch', 'Host', 'Findings']);
+      await tab.getByRole('link', {name: /^Tasks\b/}).click();
+      await tab.getByRole('heading', {level: 2, name: 'Release gates'}).waitFor();
+      await tab.getByRole('heading', {level: 2, name: 'Tasks'}).waitFor();
+      assert.equal(await tab.getByRole('link', {name: /Cart totals/}).getAttribute('href'), 'https://github.com/acme/shop/issues/7');
+      assert.equal(await tab.getByRole('link', {name: /not a web address/}).count(), 0);
+      assert.equal(await tab.getByText('Ended long ago').count(), 0);
+      await tab.getByRole('button', {name: 'show all 3'}).click();
+      await tab.getByText('Ended long ago').waitFor();
+      await tab.getByRole('button', {name: 'show the last 7 days'}).click();
+      await tab.getByText('Ended long ago').waitFor({state: 'detached'});
+    });
+    await open('#tab=agents&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+      await tab.getByRole('table').waitFor();
+      const head = await tab.getByRole('columnheader').allInnerTexts();
+      assert.ok(!head.includes('Branch') && !head.includes('Host'), head.join());
+      // The table scrolls inside itself, not the page.
+      assert.ok(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('each address of the board sends back only its own ETag', async () => {
+  serve(TABLES);
+  asked.length = 0;
+  try {
+    await open('#tab=tasks&token=good', {}, async tab => {
+      // A poll that sends an ETag back: the second one after the address was asked first.
+      const revalidated = async (isAll: boolean, from: number) => {
+        while (!asked.slice(from).some(a => a.sent && a.url.includes('all=1') === isAll)) await tab.waitForTimeout(200);
+      };
+      await revalidated(false, 0);
+      await tab.getByRole('button', {name: 'show all 3'}).click();
+      await tab.getByText('Ended long ago').waitFor();
+      await revalidated(true, 0);
+      const back = asked.length;
+      await tab.getByRole('button', {name: 'show the last 7 days'}).click();
+      await tab.getByText('Ended long ago').waitFor({state: 'detached'});
+      await revalidated(false, back);
+      for (const {url, sent} of asked) if (sent) assert.equal(sent.startsWith('"all-'), url.includes('all=1'), `${url} sent ${sent}`);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('Agents and Tasks show red only for what a person must act on', async () => {
+  serve(REDS);
+  try {
+    await open('#tab=agents&token=good', {}, async tab => {
+      const red = () => tab.getByRole('main').locator('.astryx-token[data-color="red"]').allTextContents();
+      await tab.getByRole('table').waitFor();
+      await tab.getByRole('table').getByText('stale', {exact: true}).waitFor();
+      assert.deepEqual(await red(), ['bug']);
+      await tab.getByRole('link', {name: /^Tasks\b/}).click();
+      await tab.getByText('Failed import').waitFor();
+      // The newest run of the gate and its red lane; the older run and the failed task are not red.
+      assert.deepEqual(await red(), ['red', 'tests']);
+      assert.equal(await tab.getByRole('main').locator('.astryx-token', {hasText: /^red$/}).count(), 2);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('at 1440 and 2529 px every column of a table is in view', async () => {
+  serve(TABLES);
+  try {
+    for (const width of [1440, 2529]) {
+      for (const hash of ['#tab=agents&token=good', '#tab=tasks&token=good']) {
+        await open(hash, {viewport: {width, height: 900}}, async tab => {
+          await tab.getByRole('table').first().waitFor();
+          const scrolling = () =>
+            [...document.querySelectorAll('.astryx-table-scroll-wrapper')].filter(box => box.scrollWidth > box.clientWidth + 1).map(box => `${box.scrollWidth} in ${box.clientWidth}`);
+          assert.deepEqual(await tab.evaluate(scrolling), [], `${hash} at ${width}`);
+        });
+      }
+    }
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('at 1440 px a host name stays on one line', async () => {
+  serve(TABLES);
+  try {
+    await open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+      const lines = await tab.getByText('Mill.local', {exact: true}).evaluate(node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size;
+      });
+      assert.equal(lines, 1);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('on a phone a task title and its state are in view without scrolling, the code under the title', async () => {
+  serve(TABLES);
+  try {
+    await open('#tab=tasks&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+      const title = tab.getByRole('link', {name: /Cart totals/});
+      const code = tab.getByText('acme/shop#7', {exact: true});
+      const [above, below] = [(await title.boundingBox())!, (await code.boundingBox())!];
+      assert.ok(above.x >= 0 && above.x + above.width <= 390, `title at ${above.x}, ${above.width} wide`);
+      assert.ok(below.y > above.y, 'the code is under the title');
+      for (const word of ['working', 'submitted']) {
+        const state = (await tab.getByRole('table').last().getByText(word, {exact: true}).boundingBox())!;
+        assert.ok(state.x + state.width <= 390, `${word} ends at ${state.x + state.width}`);
+      }
+      assert.ok(!(await tab.getByRole('columnheader').allInnerTexts()).includes('Title'));
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('no tag or name in a table is cut off, also on a phone', async () => {
+  serve(TABLES);
+  try {
+    for (const width of [390, 1440]) {
+      for (const hash of ['#tab=agents&token=good', '#tab=tasks&token=good']) {
+        await open(hash, {viewport: {width, height: 900}}, async tab => {
+          await tab.getByRole('table').first().waitFor();
+          const cut = () =>
+            [...document.querySelectorAll('table *')]
+              .filter(node => getComputedStyle(node).textOverflow === 'ellipsis' && node.scrollWidth > node.clientWidth && !node.closest('th'))
+              .map(node => node.textContent!.slice(0, 80));
+          assert.deepEqual(await tab.evaluate(cut), [], `${hash} at ${width}`);
+        });
+      }
+    }
+  } finally {
+    serve(BOARD);
+  }
+});
+
 test('the bars show above the other tabs, not above the Inbox', async () => {
   serve(LONG);
   try {
@@ -260,7 +411,8 @@ for (const width of [390, 1440, 2529]) {
     const over = () => {
       const wide = [...document.querySelectorAll('body *')].filter(node => {
         const box = node.getBoundingClientRect();
-        return box.width > 0 && box.height > 0 && box.left < innerWidth && box.right > innerWidth + 1;
+        const inTable = node.parentElement!.closest('.astryx-table-scroll-wrapper');
+        return !inTable && box.width > 0 && box.height > 0 && box.left < innerWidth && box.right > innerWidth + 1;
       });
       const spilled = [...document.querySelectorAll('[role=alert], [role=status], li, h1, h2')].flatMap(box => {
         const edge = box.getBoundingClientRect().right;
