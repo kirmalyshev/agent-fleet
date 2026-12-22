@@ -391,6 +391,11 @@ pub(crate) enum Cmd {
         /// What the work is, for a target with no issue: the task's title and `@@TITLE@@`.
         #[arg(long)]
         title: Option<String>,
+        /// Start the reviewer of this PR, `<owner/repo>#<pr>`, and name it (`agent-fleet
+        /// reviewer`): a lead or the root only. TARGET is then a repository, the profile defaults
+        /// to `reviewer`, and the agent gets its own new worktree and branch.
+        #[arg(long, value_name = "PR", conflicts_with_all = ["branch", "in_place"])]
+        reviews: Option<String>,
         /// Extra context for the rules and the `@@SCOPE@@` token.
         #[arg(long)]
         scope: Option<String>,
@@ -429,6 +434,10 @@ pub(crate) enum Cmd {
         /// Write `spawn.requested` and return without waiting for the result.
         #[arg(long)]
         no_wait: bool,
+        /// An MCP server the agent keeps besides its profile's `mcp`, by exact name; its host
+        /// looks it up and fails the spawn on an unknown one. Claude only. Repeatable.
+        #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        mcp: Vec<String>,
         /// Fail (exit 75) instead of queueing a spawn refused because the host is over its load,
         /// disk, memory or swap limit. Without it the refusal is queued: this host retries it
         /// until the limits allow, for up to 2 h, then tells you.
@@ -522,6 +531,10 @@ pub(crate) enum Cmd {
         /// listed at the end; the first that does not come back stops the run.
         #[arg(long)]
         all: bool,
+        /// An MCP server the agent gets besides the ones it runs with, by exact name; an unknown
+        /// one is refused and the agent left as it was. Claude only. Repeatable.
+        #[arg(long, value_name = "NAME", conflicts_with = "all", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        mcp: Vec<String>,
     },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
@@ -555,8 +568,10 @@ pub(crate) enum Cmd {
     /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
     /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
     /// The fold counts it when the writer is the reviewer the host spawned for the PR at this
-    /// sha, the one `agent-fleet reviewer` named, or a lead or root; the PR's own implementer's verdict is refused, naming its
-    /// writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the
+    /// sha, the one `agent-fleet reviewer` named, or a lead or root when the PR's author is known (a
+    /// READY tell names it). The author's own verdict is refused, naming its writer: the
+    /// implementer's or, when no worker announced the PR, that of the lead that did. A CHANGES
+    /// is a veto anyone may write. In a herdr pane the writer is the
     /// pane's agent; a `--as` that disagrees is refused.
     Verdict {
         /// `<owner/repo>#<pr>`.
@@ -611,7 +626,8 @@ pub(crate) enum Cmd {
     /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
     /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
-    /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text.
+    /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text,
+    /// and the PR's head sha in the text.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
@@ -969,8 +985,9 @@ pub(crate) enum HookCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// PostToolUse hook for Claude Code: when the agent has unread tells, prints them and marks them read, so a tell sent during a
-    /// long turn arrives at the next tool call. Silent with none. Always exits 0.
+    /// PostToolUse hook for Claude Code: when the agent has unread tells, prints them, so a tell sent during a
+    /// long turn arrives at the next tool call. It marks them read once the session's transcript
+    /// shows their text, and prints again what the harness dropped or cut. Silent with none. Always exits 0.
     Unread {
         /// Ignored: a hook exits 0 on any error, argument errors included.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1257,6 +1274,24 @@ mod tests {
             Some(30 * 60)
         );
         assert!(Cli::try_parse_from(["agent-fleet", "spawn", "o/r#1", "--expect", "0m"]).is_err());
+    }
+
+    #[test]
+    fn mcp_is_a_repeatable_name_and_never_for_all_agents() {
+        let mcp = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Spawn { mcp, .. } | Cmd::Restart { mcp, .. }) => Some(mcp),
+            _ => None,
+        };
+        for cmd in [["spawn", "o/r#1"], ["restart", "a"]] {
+            let with = |more: &[&str]| mcp(&[&["agent-fleet"][..], &cmd[..], more].concat());
+            assert_eq!(with(&[]).unwrap(), Vec::<String>::new());
+            assert_eq!(with(&["--mcp", "a", "--mcp", "b"]).unwrap(), ["a", "b"]);
+            assert_eq!(with(&["--mcp", ""]), None);
+        }
+        assert_eq!(
+            mcp(&["agent-fleet", "restart", "--all", "--mcp", "a"]),
+            None
+        );
     }
 
     #[test]

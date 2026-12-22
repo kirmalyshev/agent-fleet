@@ -11,21 +11,32 @@ import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 
 type Row = ReturnType<typeof doorbellRows>['unread'][number];
 
-const SHARED: Column<Row>[] = [
-  {key: 'from', header: 'From', width: 140, cell: m => <Words>{shortId(m.from)}</Words>},
-  {key: 'to', header: 'To', width: 140, cell: m => <Words>{shortId(m.to)}</Words>},
-  {key: 'kind', header: 'Kind', width: 90, cell: m => <Plain>{m.kind}</Plain>},
+// A phone leads with the message, who sent it to whom under it: that is what the tab is for.
+const MESSAGE: Column<Row> = {key: 'message', header: 'Message', width: 220, isPhoneOnly: true, cell: m => (
+  <VStack gap={0.5}>
+    <Text wordBreak="break-word">{m.text}</Text>
+    <Dim>{`${shortId(m.from)} → ${shortId(m.to)}`}</Dim>
+  </VStack>
+)};
+const NAMES: Column<Row>[] = [
+  {key: 'from', header: 'From', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.from)}</Words>},
+  {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.to)}</Words>},
 ];
-const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 280, cell: m => <Dim>{m.text}</Dim>};
+const KIND: Column<Row> = {key: 'kind', header: 'Kind', width: 70, cell: m => <Plain>{m.kind}</Plain>};
+const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 460, isWideOnly: true, cell: m => <Dim>{m.text}</Dim>};
 const UNDELIVERED: Column<Row>[] = [
-  {key: 'waiting', header: 'Waiting', width: 90, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
-  ...SHARED,
-  {key: 'ref', header: 'Ref', width: 120, isWideOnly: true, cell: m => <Words>{m.ref ?? ''}</Words>},
+  MESSAGE,
+  {key: 'waiting', header: 'Waiting', width: 80, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
+  ...NAMES,
+  KIND,
+  {key: 'ref', header: 'Ref', width: 150, cell: m => <Words>{m.ref ?? ''}</Words>},
   TEXT,
 ];
 const UNREAD: Column<Row>[] = [
-  {key: 'unread', header: 'Unread', width: 100, end: true, cell: m => <Plain>{ago(m.mail.at)}</Plain>},
-  ...SHARED,
+  MESSAGE,
+  {key: 'unread', header: 'Unread', width: 80, end: true, cell: m => <Plain>{ago(m.mail.at)}</Plain>},
+  ...NAMES,
+  KIND,
   {key: 'rings', header: 'Rings', width: 70, end: true, isWideOnly: true, cell: m => <Plain>{m.mail.rings}</Plain>},
   TEXT,
 ];

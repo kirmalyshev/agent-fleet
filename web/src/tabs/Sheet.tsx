@@ -7,9 +7,10 @@ import {proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
 
 export type Cells = Record<string, unknown>;
-export type Column<T> = {key: string; header: string; width: number; cell: (row: T) => ReactNode; end?: boolean; isWideOnly?: boolean; isFirstOnPhone?: boolean};
+export type Column<T> = {key: string; header: string; width: number; cell: (row: T) => ReactNode; end?: boolean; isWideOnly?: boolean; isFirstOnPhone?: boolean; isPhoneOnly?: boolean; phoneWidth?: number};
 
-export const Words = ({children}: {children: ReactNode}) => <Text type="code" wordBreak="break-all">{children}</Text>;
+/** A name stays whole where it fits, and breaks between words where it does not. */
+export const Words = ({children}: {children: ReactNode}) => <Text type="code" wordBreak="break-word">{children}</Text>;
 export const Plain = ({children}: {children: ReactNode}) => <Text type="supporting" hasTabularNumbers>{children}</Text>;
 export const Dim = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" wordBreak="break-word">{children}</Text>;
 
@@ -21,13 +22,16 @@ export function Sheet<T extends {key: string}>({rows, columns, filter, empty}: {
     return <EmptyState headingLevel={2} isCompact title={title} description={description} />;
   }
   // A phone leaves out the wide-only columns and shows the marked ones beside the first.
-  const [first, ...rest] = columns.filter(c => !(isNarrow && c.isWideOnly));
+  const [first, ...rest] = columns.filter(c => !(isNarrow ? c.isWideOnly : c.isPhoneOnly));
   const ordered = isNarrow ? [first, ...rest.filter(c => c.isFirstOnPhone), ...rest.filter(c => !c.isFirstOnPhone)] : [first, ...rest];
   const shown: TableColumn<T & Cells>[] = ordered
-    .map(c => ({key: c.key, header: c.header, renderCell: c.cell, align: c.end ? 'end' : undefined, width: proportional(c.width / 100, {minWidth: c.width})}));
+    .map(c => {
+      const width = (isNarrow && c.phoneWidth) || c.width;
+      return {key: c.key, header: c.header, renderCell: c.cell, align: c.end ? 'end' : undefined, width: proportional(width / 100, {minWidth: width})};
+    });
   return (
     <Card padding={2}>
-      <Table<T & Cells> density="compact" data={rows as (T & Cells)[]} idKey="key" columns={shown} />
+      <Table<T & Cells> density="compact" verticalAlign="top" data={rows as (T & Cells)[]} idKey="key" columns={shown} />
     </Card>
   );
 }

@@ -51,6 +51,7 @@ The reference example is not product code. These are:
 |---|---|---|---|
 | A PR's review loop (#454) | `ReviewState` in `src/pr_lifecycle.rs`: `NotRequired`, `Due`, `Requested`, `Running`, `Reviewed`, `Gone`, each with its own data | `pr_lifecycle::next`, the only writer; a move it does not list returns the state unchanged, and `Ended` refuses every event of the ended attempt | `the_review_table_lists_every_legal_move_and_no_other` tries every state with every review event |
 | One restart of an agent's program | `Phase` in `src/restart.rs`: `Waiting`, `Exiting`, `AtShell`, `Starting`, `Proving`, `Restarted`, `Refused`, `Failed` | `Phase::next`, called by `Host::restart_move` | `the_restart_table_lists_every_legal_move_and_no_other` |
+| A standing lead (#1265) | `LeadPhase` in `src/state/leads.rs`: `Missing`, `Starting`, `Up`, `HandingOver`, `Retiring`, `Stopped` | `LeadPhase::next`, called by `LeadSlot::step` | `the_lead_table_lists_every_legal_move_and_no_other` |
 
 The attempt is the sha. A READY at a new sha starts the next attempt from any state (`Due`), and
 `OpenPr.rounds` counts them. A late event of an older attempt does not move the state: a spawn,

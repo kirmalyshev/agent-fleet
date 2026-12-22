@@ -21,11 +21,15 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+#[cfg(test)]
+pub(crate) use leads::CLAIM_LAPSE;
+pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 pub use restarts::Restart;
 
 mod asks;
 mod episodes;
 mod gates;
+mod leads;
 mod mail;
 mod org;
 pub(crate) mod pr;
@@ -131,6 +135,10 @@ pub struct State {
     /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
+    /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:
+    /// each one's holder, its last starts and its phase (`leads::LeadPhase`).
+    #[serde(default)]
+    pub standing_leads: BTreeMap<String, LeadSlot>,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -339,6 +347,12 @@ pub struct Host {
 }
 
 impl Host {
+    /// Whether the host has said which repositories it serves. One that could not read them, or
+    /// has only just started, lists none and leaves `claude_untrusted` out (#489, #1332).
+    pub fn repos_known(&self) -> bool {
+        !self.repos.is_empty() || self.claude_untrusted.is_some()
+    }
+
     /// The 5-minute load average divided by online cores; absent when the host cannot read it.
     pub fn load5_per_core(&self) -> Option<f64> {
         let m = self.machine.as_ref()?;
@@ -1548,6 +1562,15 @@ impl State {
                 if self.agents.contains_key(&d.agent)
                     && self.same_session(&d.agent, d.session.as_deref())
         );
+        // Likewise the outcome of the retire a result answers, for the leads' fold.
+        let retire_was = match (k, &e.re) {
+            (Known::RetireResult(_), Some(re)) => self
+                .retires
+                .get(re)
+                .and_then(|r| r.closed())
+                .map(|(outcome, _)| outcome),
+            _ => None,
+        };
         let ts = e.ts;
         // A new holder of an id a rename replaced ends its alias (#711).
         let holder = match k {
@@ -1865,6 +1888,7 @@ impl State {
                 );
             }
             Known::WatchReported(_) => {}
+            Known::LeadDeclared(_) | Known::LeadStopped(_) => self.fold_leads(e, k),
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 self.worktrees.remove(&key);
@@ -2029,16 +2053,29 @@ impl State {
             // The record is the newest heartbeat only: one folded late rewinds nothing.
             Known::HostHealth(d) if self.hosts.get(&d.host).is_some_and(|h| h.ts >= ts) => {}
             Known::HostHealth(d) => {
+                // A report that does not know the repositories keeps the ones reported before,
+                // and the report a host sends as it starts keeps the agent count too (#1332).
+                let before = self.hosts.get(&d.host);
+                let known = !d.repos.is_empty() || d.claude_untrusted.is_some();
+                let (repos, claude_untrusted) = match before {
+                    Some(h) if !known => (h.repos.clone(), h.claude_untrusted.clone()),
+                    _ => (d.repos.clone(), d.claude_untrusted.clone()),
+                };
+                let starting = !known && d.disk.is_none() && d.stats.is_none();
+                let agents = match before {
+                    Some(h) if starting => h.agents,
+                    _ => d.agents,
+                };
                 self.hosts.insert(
                     d.host.clone(),
                     Host {
                         disk_free: d.disk_free,
                         disk_total: d.disk_total,
-                        agents: d.agents,
+                        agents,
                         machine: d.machine.clone(),
                         disk: d.disk.clone(),
-                        repos: d.repos.clone(),
-                        claude_untrusted: d.claude_untrusted.clone(),
+                        repos,
+                        claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
                         renames: d.renames == Some(true),
@@ -2774,6 +2811,7 @@ impl State {
             }
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
+        self.apply_leads(e, k, agent_down_counted, retire_was);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -6151,6 +6189,56 @@ mod tests {
         assert_eq!(s.hosts["h"].started, None, "an old host says nothing");
     }
 
+    /// #1332: the report of a host that has not read its repositories yet keeps the earlier ones;
+    /// one that has read them replaces them, also with none.
+    #[test]
+    fn a_startup_health_keeps_the_repos_and_agents_reported_before() {
+        let mut s = State::default();
+        let mut secs = 0;
+        let mut report = |s: &mut State, mut data: serde_json::Value| {
+            data["host"] = "h".into();
+            data["disk_free"] = 1.into();
+            data["disk_total"] = 2.into();
+            let d: HostHealth = serde_json::from_value(data).unwrap();
+            let mut e = ev(ActorKind::Host, Known::HostHealth(Box::new(d)));
+            secs += 10;
+            e.ts += chrono::Duration::seconds(secs);
+            s.apply(&e.into_event());
+        };
+        let start = serde_json::json!({ "agents": 0, "commit": "new" });
+        report(&mut s, start.clone());
+        assert!(!s.hosts["h"].repos_known(), "never reported");
+        let sampled = serde_json::json!({ "sampled_at": Utc::now(), "breakdown": [] });
+        report(
+            &mut s,
+            serde_json::json!({
+                "agents": 3, "repos": ["o/r"], "claude_untrusted": ["o/r"], "disk": sampled,
+            }),
+        );
+        report(&mut s, start);
+        let h = &s.hosts["h"];
+        assert_eq!(
+            (h.repos.as_slice(), h.agents),
+            (&["o/r".to_string()][..], 3)
+        );
+        assert_eq!(h.claude_untrusted, Some(vec!["o/r".to_string()]));
+        assert_eq!(
+            h.commit.as_deref(),
+            Some("new"),
+            "the rest is the new report's"
+        );
+        // Running, but its repositories unreadable: the agents are counted.
+        report(&mut s, serde_json::json!({ "agents": 1, "disk": sampled }));
+        let h = &s.hosts["h"];
+        assert_eq!((h.repos.len(), h.agents), (1, 1));
+        report(
+            &mut s,
+            serde_json::json!({ "agents": 0, "claude_untrusted": [], "disk": sampled }),
+        );
+        let h = &s.hosts["h"];
+        assert!(h.repos.is_empty() && h.repos_known(), "it serves none now");
+    }
+
     #[test]
     fn an_older_host_health_does_not_rewind_the_record() {
         let mut s = State::default();
@@ -7395,6 +7483,7 @@ mod tests {
             include_str!("state/asks.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
+            include_str!("state/leads.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
             include_str!("state/restarts.rs"),

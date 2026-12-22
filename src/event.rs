@@ -256,6 +256,10 @@ pub enum Known {
     PaneRefused(PaneRefused),
     #[serde(rename = "watch.reported")]
     WatchReported(WatchReported),
+    #[serde(rename = "lead.declared")]
+    LeadDeclared(LeadDeclared),
+    #[serde(rename = "lead.stopped")]
+    LeadStopped(LeadStopped),
     #[serde(rename = "task.created")]
     TaskCreated(TaskCreated),
     #[serde(rename = "task.assigned")]
@@ -814,7 +818,8 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskReport>,
     /// Repositories this host serves (`[repos]` merged with its `--repo` flags), so routing can
-    /// tell whether another host can take a spawn.
+    /// tell whether another host can take a spawn. Empty with no `claude_untrusted`: not known
+    /// yet, so the ones reported before stand (#1332).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
     /// Of those, the ones whose checkout Claude Code would ask to trust ("Is this a project you
@@ -1133,6 +1138,36 @@ pub struct WatchReported {
     pub name: String,
     pub ok: bool,
     pub line: String,
+}
+
+/// A host's whole set of standing leads, as its machine fleet.toml `[leads]` declares them
+/// (#1265). It replaces that host's earlier set, so a removed declaration goes with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadDeclared {
+    pub host: String,
+    pub leads: Vec<DeclaredLead>,
+}
+
+/// The declaring host stops starting a standing lead (#1265): it kept going down, so a person
+/// looks first. It holds until the lead comes up or its declaration changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadStopped {
+    pub host: String,
+    pub repo: String,
+    pub why: String,
+}
+
+/// One standing lead: the repository it leads, its agent id on the declaring host, the profile
+/// it starts with and the brief file it is given there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredLead {
+    pub repo: String,
+    pub agent: String,
+    pub profile: String,
+    pub brief: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1751,7 +1786,7 @@ pub struct SpawnRequested {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
     /// MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host
-    /// looks them up. No writer sets it before every host reads it.
+    /// looks them up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
     /// Every step of the routing decision, for the views.
@@ -1952,8 +1987,7 @@ pub struct RestartRequested {
     pub agent: String,
     /// The host that runs it: the agent's.
     pub host: String,
-    /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No
-    /// writer sets it before every host reads it.
+    /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
 }
@@ -2336,6 +2370,8 @@ impl Known {
             Self::KillRefused(_) => "kill.refused",
             Self::PaneRefused(_) => "pane.refused",
             Self::WatchReported(_) => "watch.reported",
+            Self::LeadDeclared(_) => "lead.declared",
+            Self::LeadStopped(_) => "lead.stopped",
             Self::TaskCreated(_) => "task.created",
             Self::TaskRenamed(_) => "task.renamed",
             Self::TaskAssigned(_) => "task.assigned",
@@ -2429,6 +2465,8 @@ impl Known {
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
             | Self::WatchReported(_)
+            | Self::LeadDeclared(_)
+            | Self::LeadStopped(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)
             | Self::SpawnStarted(_)

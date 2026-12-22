@@ -58,6 +58,8 @@ test('a branch clicked twice between two draws keeps the second click', () =>
 test('the filter, and what an empty tree says', async () => {
   await open('#token=good', {}, async tab => {
     await tab.getByRole('link', row(/^Tree\b/)).click();
+    // The Inbox has a Filter box too: typing into it while the tab changes loses the text.
+    await tab.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
     await tab.getByRole('textbox', {name: 'Filter'}).fill('no such thing');
     await tab.getByRole('heading', {name: 'Nothing matches the filter'}).waitFor();
     await tab.getByRole('textbox', {name: 'Filter'}).fill('export-helper');

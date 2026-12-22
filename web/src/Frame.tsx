@@ -2,7 +2,6 @@ import {useEffect, useState, type ComponentType} from 'react';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
@@ -43,10 +42,12 @@ import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {useTabScroll} from './scroll.ts';
+import {Agents} from './tabs/Agents.tsx';
 import {Findings} from './tabs/Findings.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
 import {KanbanTab} from './tabs/Kanban.tsx';
 import type {TabProps} from './tabs/tab.ts';
+import {Tasks} from './tabs/Tasks.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
@@ -66,7 +67,9 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 /** The tabs that have moved to the new design, each with the width of its column. */
 const MOVED: Partial<Record<Tab, {View: ComponentType<TabProps>; width?: number}>> = {
   tree: {View: TreeTab},
+  agents: {View: Agents},
   worktrees: {View: WorktreesTab},
+  tasks: {View: Tasks},
   findings: {View: Findings, width: 1000},
   resources: {View: ResourcesTab},
   flow: {View: FlowTab},
@@ -116,12 +119,14 @@ function View({
   token,
   address,
   filter,
+  all,
   live: {data, skew, askedAt, error},
 }: {
   tab: Tab;
   token: string;
   address: {card: string | null};
   filter: string;
+  all: TabProps['all'];
   live: Live;
 }) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
@@ -137,17 +142,9 @@ function View({
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
   if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
   const moved = MOVED[tab];
-  if (moved) return <moved.View title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} />;
-  const {label, icon} = VIEWS[tab];
-  return (
-    <EmptyState
-      icon={<Icon icon={icon} size="lg" />}
-      headingLevel={2}
-      title={`${label} is not in the new design yet`}
-      description="It moves here in one of the next updates. Until then it is on the current board."
-      actions={<Button label={`Open ${label} on the current board`} href={`/#tab=${tab}`} target="_blank" rel="noopener" />}
-    />
-  );
+  if (moved) return <moved.View title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} />;
+  // Every tab is on this page.
+  return null;
 }
 
 /** A phone hides the menu, so what waits is counted in its one top row. */
@@ -176,7 +173,11 @@ export function Frame({
   onAppearance: (mode: 'light' | 'dark') => void;
 }) {
   const {tab} = address;
-  const live = useBoard(token, onRefused);
+  // "Show all" tasks, kept while the page lives: it changes what every tab is sent.
+  const [isAllAsked, setAllAsked] = useState(false);
+  const path = isAllAsked ? '/board?all=1' : '/board';
+  const live = useBoard(token, path, onRefused);
+  const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
   const mine = useAnswers();
   const counts = live.data ? tabCounts(live.data) : {};
   // A question with an answer on its way no longer waits for the person.
@@ -233,7 +234,7 @@ export function Frame({
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
               {live.data && <Alerts board={live.data} tab={tab} />}
               {!hasOwnHeading && <Heading level={1}>{label}</Heading>}
-              <View tab={tab} token={token} address={address} filter={filter} live={live} />
+              <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />
             </VStack>
           </LayoutContent>
         }

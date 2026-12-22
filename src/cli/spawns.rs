@@ -84,10 +84,83 @@ fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
     }
 }
 
+/// The PR `--reviews` names.
+fn reviewed_pr(target: &str) -> Result<(String, u64)> {
+    match spawn::parse_target(target)? {
+        (slug, Some(pr)) => Ok((slug, pr)),
+        _ => bail!("--reviews takes <owner/repo>#<pr>, not {target}"),
+    }
+}
+
+/// Why `by` cannot start `agent` as the reviewer of the PR, checked before the spawn is written
+/// (#1268); `None` when it can.
+fn review_spawn_refused(s: &State, slug: &str, pr: u64, agent: &str, by: &str) -> Option<String> {
+    if !s.lead_or_root(by) {
+        return Some(format!(
+            "{by} is no lead or root; ask your lead or the root to run this spawn"
+        ));
+    }
+    if s.pr_ended(&State::verdict_key(slug, pr)) {
+        return Some("the PR is merged or closed".into());
+    }
+    s.open_pr(slug, pr)
+        .and_then(|o| crate::pr_lifecycle::naming_refused(o, agent, by))
+        .map(|why| format!("{why}; start another agent with --name"))
+}
+
+/// Who a `--reviews` spawn is written as. It names the PR's reviewer, so in a herdr pane it is the
+/// pane's own agent, as for `agent-fleet reviewer` (#1268). The host's retry of a queued spawn is
+/// written as its requester instead, whatever pane the host runs in: that requester was pinned
+/// when the spawn was queued, and the retry must be exactly the entry's command.
+async fn reviews_writer(ctx: &Ctx, state: &State, queued: Option<&str>) -> Result<Actor> {
+    let Some(id) = queued else {
+        return ctx.pane_pinned_me().await;
+    };
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    match state.queued.get(id) {
+        Some(q) if q.phase.open() && queued::retry_args(id, q) == given => ctx.me().await,
+        _ => bail!("--queued {id} is not the retry of a queued --reviews spawn"),
+    }
+}
+
+/// The agent name a spawn without `--name` gets.
+fn default_name(
+    prefix: &str,
+    issue: Option<u64>,
+    reviews: Option<&(String, u64)>,
+    title: &str,
+) -> String {
+    match (issue, reviews) {
+        (Some(n), _) => format!("{prefix}{n}"),
+        (None, Some((_, pr))) => format!("{prefix}rv{pr}"),
+        // herdr caps an agent name at 32 characters.
+        (None, None) => format!(
+            "{prefix}{}",
+            spawn::title_slug(title, 32usize.saturating_sub(prefix.len()))
+        ),
+    }
+}
+
+/// What a reviewer started with `--reviews` is told after the ordinary brief, which is written
+/// for an implementer.
+fn review_brief(slug: &str, pr: u64) -> String {
+    format!(
+        "## You review {slug}#{pr}\n\n\
+         You are the named reviewer of this pull request, at its head and every later one. This \
+         section goes before anything above that says to change code.\n\n\
+         - Read the diff at the PR's head. Change, commit, push and merge nothing.\n\
+         - Post your findings as a comment on the PR.\n\
+         - `agent-fleet review-posted {slug}#{pr} <full head sha> <number of findings>`\n\
+         - `agent-fleet verdict {slug}#{pr} READY|CHANGES <full head sha>`\n\
+         - After CHANGES, review the next head the same way.\n"
+    )
+}
+
 pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let Cmd::Spawn {
         target,
         title,
+        reviews,
         scope,
         name,
         branch,
@@ -100,6 +173,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         set,
         dry_run,
         no_wait,
+        mcp,
         no_queue,
         queued,
     } = &ctx.cli.cmd
@@ -107,6 +181,20 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     let (repo, issue_n) = spawn::parse_target(target)?;
+    let reviews = reviews.as_deref().map(reviewed_pr).transpose()?;
+    if let Some((slug, pr)) = &reviews
+        && issue_n.is_some()
+    {
+        bail!(
+            "--reviews {slug}#{pr} takes a target with no issue: `agent-fleet spawn {repo} --reviews {slug}#{pr}`"
+        );
+    }
+    // A reviewer needs no --title: the PR says what the work is.
+    let title = &title.clone().or_else(|| {
+        reviews
+            .as_ref()
+            .map(|(slug, pr)| format!("review {slug}#{pr}"))
+    });
     let issue = match (issue_n, title) {
         (Some(_), Some(_)) => bail!("--title is for a target with no issue"),
         (Some(n), None) => spawn::gh_issue(&repo, n).await?,
@@ -117,7 +205,11 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         },
         (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
     };
-    let (cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &repo)?;
+    let (mut cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &repo)?;
+    if reviews.is_some() {
+        // A reviewer drains the review backlog, so the backlog never holds one (#565).
+        cfg.review.max_waiting = None;
+    }
     // With no fleet state, caps and quotas are consulted as empty — say so.
     let (state, note) = ctx.snapshot_state().await.unwrap_or_else(|e| {
         (
@@ -130,17 +222,58 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if let Some(n) = note {
         eprintln!("agent-fleet: {n}");
     }
-    let d = match spawn::decide(
-        &cfg,
-        &issue,
-        &spawn::Overrides {
-            profile: profile.as_deref(),
-            host: host.as_deref(),
-            level: *level,
-        },
-        &state,
-        &ctx.host_name(),
-    ) {
+    let profile = profile
+        .as_deref()
+        .or_else(|| reviews.is_some().then_some("reviewer"));
+    if reviews.is_some()
+        && let Some(p) = profile
+        && !cfg.profiles.contains_key(p)
+    {
+        bail!(
+            "fleet.toml has no profile `{p}` to start the reviewer with; name one with --profile"
+        );
+    }
+    let me = match &reviews {
+        Some(_) => Ok(reviews_writer(ctx, &state, queued.as_deref()).await?),
+        None => ctx.me().await,
+    };
+    let overrides = spawn::Overrides {
+        profile,
+        host: host.as_deref(),
+        level: *level,
+    };
+    let decided = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name());
+    // Before anything is written, a queue entry included: a review that would not count starts no
+    // agent (#1268). Over the limits there is no decision yet, so the one an empty fleet would get
+    // stands in for it.
+    let unlimited = match &decided {
+        Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() => spawn::decide(
+            &cfg,
+            &issue,
+            &overrides,
+            &State::default(),
+            &ctx.host_name(),
+        )
+        .ok(),
+        _ => None,
+    };
+    if let Some(d) = decided.as_ref().ok().or(unlimited.as_ref()) {
+        if let (Some((slug, pr)), Ok(me)) = (&reviews, &me) {
+            let prefix = &cfg.profiles[&d.profile].prefix;
+            let name = name
+                .clone()
+                .unwrap_or_else(|| default_name(prefix, issue_n, reviews.as_ref(), &issue.title));
+            let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
+            if let Some(why) = review_spawn_refused(&state, slug, *pr, &agent, &me.id) {
+                bail!("--reviews {slug}#{pr} refused: {why}");
+            }
+        } else if issue_n.is_none()
+            && let Some(why) = spawn::uncounted_review(&repo, &issue.title, &d.profile)
+        {
+            bail!("{why}");
+        }
+    }
+    let d = match decided {
         Ok(d) => d,
         Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() && !*dry_run => {
             if *no_queue {
@@ -148,10 +281,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 std::process::exit(queued::EXIT_OVER_LIMITS);
             }
             // Kept, not lost (#374): this host retries it until the limits allow.
-            let me = ctx
-                .me()
-                .await
-                .map_err(|m| anyhow::anyhow!("{e:#}; not queued: {m:#}"))?;
+            let me = me.map_err(|m| anyhow::anyhow!("{e:#}; not queued: {m:#}"))?;
             let target_ref = match issue_n {
                 Some(n) => format!("{repo}#{n}"),
                 None => repo.clone(),
@@ -206,24 +336,23 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Err(e) => return Err(e),
     };
     let prof = &cfg.profiles[&d.profile];
+    spawn::check_mcp_kind(&d.profile, &prof.kind, mcp)?;
     // A lead writes no code — it reads, routes and merges — so it runs in the host's
     // own checkout of the repo: --in-place asks for that outright, and --branch (which
     // conflicts with it) is a lead's opt-out back to a worktree.
     let in_place_flag = *in_place;
     let in_place = spawn::in_place(in_place_flag, branch, d.level);
-    let name = name.clone().unwrap_or_else(|| match issue_n {
-        Some(n) => format!("{}{n}", prof.prefix),
-        // herdr caps an agent name at 32 characters.
-        None => format!(
-            "{}{}",
-            prof.prefix,
-            spawn::title_slug(&issue.title, 32usize.saturating_sub(prof.prefix.len()))
-        ),
-    });
+    let name = name
+        .clone()
+        .unwrap_or_else(|| default_name(&prof.prefix, issue_n, reviews.as_ref(), &issue.title));
     if let Some(why) = spawn::name_problem(&name) {
         bail!("{why}");
     }
-    let handmade_review = spawn::handmade_review_note(&cfg, &name, &issue.title, &d.profile);
+    // A reviewer that --reviews names counts, so the warning is not for it.
+    let handmade_review = reviews
+        .is_none()
+        .then(|| spawn::handmade_review_note(&cfg, &name, &issue.title, &d.profile))
+        .flatten();
     let branch_given = branch.is_some();
     let branch = branch.clone().unwrap_or_else(|| name.clone());
     let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
@@ -238,7 +367,6 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     {
         bail!("a spawn for {agent} is already pending");
     }
-    let me = ctx.me().await;
     let lead = match &me {
         Ok(a) => a.id.clone(),
         Err(_) if *dry_run => "?".into(),
@@ -279,6 +407,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let brief = spawn::render(spawn::brief_body(&src), &vals)?;
     let machine = spawn::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+    let brief = match &reviews {
+        Some((slug, pr)) => format!("{brief}\n{}", review_brief(slug, *pr)),
+        None => brief,
+    };
     let brief = match brief_file {
         Some(f) => {
             std::fs::read_to_string(f).with_context(|| format!("read brief {}", f.display()))?
@@ -309,6 +441,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         println!("level     {}", d.level);
         println!("lead      {lead}");
         println!("task      {task}");
+        if let Some((slug, pr)) = &reviews {
+            println!("review    named the reviewer of {slug}#{pr}");
+        }
         if let Some(note) = &handmade_review {
             println!("review    {note}");
         }
@@ -374,17 +509,32 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         handoff: None,
         in_place,
         expect: Some(expect),
-        mcp: Vec::new(),
+        mcp: mcp.clone(),
         why: d.why.clone(),
     };
-    let request = spawn_request(me, &ctx.cli.project, req, queued.as_deref());
+    let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
     let id = ctx.write(request).await?;
     if let Some(note) = &handmade_review {
         eprintln!("warning: {note}");
     }
+    // Named once the agent is up, so a failed spawn replaces no earlier naming; with --no-wait
+    // there is no later moment to do it.
+    let waited = if *no_wait {
+        Ok(())
+    } else {
+        spawn::wait_result(&ctx.client()?, &id).await
+    };
+    if let (Some((slug, pr)), Ok(())) = (&reviews, &waited)
+        && let Err(e) =
+            super::merges::write_naming(ctx, me.clone(), slug, *pr, agent_id.clone()).await
+    {
+        eprintln!(
+            "warning: {agent_id} is not named the reviewer of {slug}#{pr}, so its verdict will not count: {e:#}; run `agent-fleet reviewer {slug}#{pr} {agent_id}`"
+        );
+    }
+    waited?;
     // The host assigns the task on an ok `spawn.result`, issue or not (#376).
     if !no_wait {
-        spawn::wait_result(&ctx.client()?, &id).await?;
         // The host only logs a failed assignment: say it here, where someone reads it.
         // An unowned open task is assigned here, for a host older than #376; a 409 then
         // means the host did it after all.
@@ -625,6 +775,58 @@ mod tests {
         );
         assert!(unqueue_report(&s, "s", "o/r#1").is_err());
         assert!(unqueue_report(&s, "gone", "o/r#1").is_err());
+    }
+
+    /// #1268: `--reviews` names a PR in full, and takes neither the PR's own branch nor the host's
+    /// checkout, so its worktree never holds the PR's head.
+    #[test]
+    fn a_reviewer_spawn_names_a_pr_and_gets_its_own_tree() {
+        assert_eq!(reviewed_pr("o/r#7").unwrap(), ("o/r".to_string(), 7));
+        assert!(reviewed_pr("o/r").is_err());
+        let args = ["agent-fleet", "spawn", "o/r", "--reviews", "o/r#7"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for extra in [&["--branch", "b"][..], &["--in-place"]] {
+            assert!(Cli::try_parse_from(args.iter().chain(extra)).is_err());
+        }
+        let brief = review_brief("o/r", 7);
+        assert!(brief.contains("agent-fleet verdict o/r#7"), "{brief}");
+        assert!(brief.contains("agent-fleet review-posted o/r#7"), "{brief}");
+    }
+
+    /// #1268: a naming the fold would refuse starts no agent; a PR with no READY yet is fine.
+    #[test]
+    fn a_reviewer_spawn_the_fold_would_not_count_is_refused() {
+        use crate::pr_lifecycle::{OpenPr, PrLifecycle};
+        let (lead, dv, rv) = ("agent:h/s/lead", "agent:h/s/dv", "agent:h/s/rv7");
+        let mut s = State::default();
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: event::ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::AgentRole(event::AgentRole {
+                    agent: lead.into(),
+                    level: Some(Level::DomainLead),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let why = |s: &State, agent: &str, by: &str| review_spawn_refused(s, "o/r", 7, agent, by);
+        assert_eq!(why(&s, rv, lead), None);
+        assert!(why(&s, rv, dv).is_some_and(|w| w.contains("is no lead or root")));
+        s.prs.insert(
+            State::verdict_key("o/r", 7),
+            PrLifecycle::Open(Box::new(OpenPr {
+                implementer: Some(dv.into()),
+                ..Default::default()
+            })),
+        );
+        assert_eq!(why(&s, rv, lead), None);
+        assert!(why(&s, dv, lead).is_some_and(|w| w.contains("is the PR's author")));
     }
 
     /// #779: `handoff`'s tree flags, and clap refuses both at once.

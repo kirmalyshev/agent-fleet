@@ -18,10 +18,10 @@ export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
   const flags = (key: string) => <HStack gap={1} wrap="wrap"><Flags flags={ix.flags(key)} /></HStack>;
 
   const held: Column<(typeof resources)[number]>[] = [
-    {key: 'resource', header: 'Resource', width: 180, cell: r => <Words>{r.key}</Words>},
-    {key: 'holder', header: 'Holder', width: 180, cell: r => (r.holder ? <Words>{who(r.holder)}</Words> : <Hint color="green" label="free" />)},
+    {key: 'resource', header: 'Resource', width: 180, phoneWidth: 115, cell: r => <Words>{r.key}</Words>},
+    {key: 'holder', header: 'Holder', width: 180, phoneWidth: 125, isFirstOnPhone: true, cell: r => (r.holder ? <Words>{who(r.holder)}</Words> : <Hint color="green" label="free" />)},
     {key: 'for', header: 'For', width: 80, end: true, cell: r => <Plain>{ago(r.holder?.since)}</Plain>},
-    {key: 'queue', header: 'Queue', width: 220, cell: r => (r.waiting.length
+    {key: 'queue', header: 'Queue', width: 220, phoneWidth: 100, isFirstOnPhone: true, cell: r => (r.waiting.length
       ? <VStack gap={0.5}>{r.waiting.map((w, i) => <Dim key={i}>{`${i + 1}. ${who(w)} · ${ago(w.since)}`}</Dim>)}</VStack>
       : <Dim>–</Dim>)},
     {key: 'findings', header: 'Findings', width: 120, cell: r => flags(r.key)},
@@ -34,14 +34,14 @@ export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
     {key: 'findings', header: 'Findings', width: 120, cell: l => flags(l.key)},
   ];
   const plans: Column<(typeof quotas)[number]>[] = [
-    {key: 'quota', header: 'Quota', width: 180, cell: q => (
+    {key: 'quota', header: 'Quota', width: 180, phoneWidth: 130, cell: q => (
       <HStack gap={1} vAlign="center" wrap="wrap">
         {q.exhausted && <Hint color="orange" label="exhausted" />}
         <Words>{q.key}</Words>
       </HStack>
     )},
     {key: 'plan', header: 'Plan', width: 100, cell: q => <Words>{q.plan ?? ''}</Words>},
-    {key: 'windows', header: 'Windows', width: 260, cell: q => (
+    {key: 'windows', header: 'Windows', width: 260, phoneWidth: 200, isFirstOnPhone: true, cell: q => (
       <Dim>{q.windows.map(w => `${w.name} ${Math.round(w.used_pct)}%${w.resets_at ? ` (resets ${clock(w.resets_at)})` : ''}`).join(' · ')}</Dim>
     )},
     {key: 'read', header: 'Read', width: 90, end: true, cell: q => <Plain>{`${ago(q.read_at)} ago`}</Plain>},

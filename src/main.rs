@@ -42,10 +42,12 @@ mod run_mode;
 mod scan;
 mod scorecard;
 mod setup;
+mod shown;
 mod signal;
 mod slow;
 mod spawn;
 mod stall;
+mod standing;
 mod state;
 mod stats;
 mod store;
@@ -77,7 +79,7 @@ use serde_json::json;
 
 use cli::coordinator::machine_config;
 use cli::ctx::{Ctx, host_name, open_board, read_token, short};
-use cli::tells::read_acks;
+use cli::tells::{read_ack, read_acks};
 use cli::{
     ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
 };
@@ -760,6 +762,9 @@ async fn main() -> Result<()> {
                 .and_then(|d| setup::coordinator_rotate_at_tokens(&d).ok().flatten())
             {
                 f.extend(doctor::context_findings(&state, t));
+            }
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                f.extend(doctor::lead_findings(&state, &setup::leads(&d)?));
             }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));

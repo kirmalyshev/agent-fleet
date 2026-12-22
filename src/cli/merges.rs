@@ -215,9 +215,28 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     // The trail names only the agent's short name: the full id carries a hostname
     // this public repository must not get.
-    let short = me.id.rsplit('/').next().unwrap_or(&me.id);
-    merge::post_verdict(&gh, &repo, pr, v, sha, short).await?;
+    let by = verdict_by(
+        &me.id,
+        s.open_pr(&repo, pr)
+            .and_then(|o| crate::pr_lifecycle::carried_review(o, sha, &me.id)),
+    );
+    merge::post_verdict(&gh, &repo, pr, v, sha, &by).await?;
     Ok(())
+}
+
+/// Who a verdict's comment says gave it and, when it rests on another agent's logged review,
+/// whose (#1268).
+fn verdict_by(writer: &str, review: Option<(&str, u64)>) -> String {
+    let short = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+    match review {
+        Some((by, n)) => format!(
+            "{}, on the review by {} ({n} finding{})",
+            short(writer),
+            short(by),
+            if n == 1 { "" } else { "s" }
+        ),
+        None => short(writer),
+    }
 }
 
 pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
@@ -229,11 +248,22 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     };
     let reviewer = ctx.role_agent(agent).await?;
     let me = ctx.pane_pinned_me().await?;
+    write_naming(ctx, me, &repo, pr, reviewer).await
+}
+
+/// Write `me` naming `reviewer` and confirm that the fold keeps it.
+pub(crate) async fn write_naming(
+    ctx: &Ctx,
+    me: Actor,
+    repo: &str,
+    pr: u64,
+    reviewer: String,
+) -> Result<()> {
     ctx.write_unspooled(&Envelope::new(
         me.clone(),
         &ctx.cli.project,
         Known::ReviewerNamed(event::ReviewerNamed {
-            repo: repo.clone(),
+            repo: repo.to_string(),
             pr,
             reviewer: reviewer.clone(),
         }),
@@ -242,13 +272,13 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     let s = ctx.state().await.with_context(|| {
         format!("wrote the naming but cannot confirm the fold keeps it: {repo}#{pr}")
     })?;
-    if naming_counts(&s, &repo, pr, &reviewer, &me.id) {
+    if naming_counts(&s, repo, pr, &reviewer, &me.id) {
         eprintln!("{repo}#{pr}: {reviewer} reviews it, at this head and every later one");
         return Ok(());
     }
     bail!(
         "{repo}#{pr}: the naming does not count: {}",
-        naming_refusal(&s, &repo, pr, &reviewer, &me.id)
+        naming_refusal(&s, repo, pr, &reviewer, &me.id)
     )
 }
 
@@ -585,6 +615,20 @@ mod tests {
         );
         let ended = why(&s, nm, lead);
         assert!(ended.contains("merged or closed"), "{ended}");
+    }
+
+    /// #1268: a verdict on another agent's review says whose, by short names only.
+    #[test]
+    fn a_verdicts_comment_names_the_review_it_rests_on() {
+        assert_eq!(verdict_by("agent:h/s/lead", None), "lead");
+        assert_eq!(
+            verdict_by("agent:h/s/lead", Some(("agent:h/s/rv", 1))),
+            "lead, on the review by rv (1 finding)"
+        );
+        assert_eq!(
+            verdict_by("agent:h/s/lead", Some(("agent:h/s/rv", 0))),
+            "lead, on the review by rv (0 findings)"
+        );
     }
 
     /// #704: a refusal says which reviewer the lifecycle names — or that none is owed because

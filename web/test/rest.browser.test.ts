@@ -49,3 +49,33 @@ for (const [hash, title, sign] of TABS) {
       }));
   }
 }
+
+const FIRST = {
+  resources: ['Resource', 'Holder', 'Queue', 'Quota', 'Windows'],
+  flow: ['PR', 'Waiting', 'Why no reviewer'],
+  doorbells: ['Message', 'Waiting'],
+  hosts: ['Host', 'Load, disk, report'],
+};
+for (const [hash, headers] of Object.entries(FIRST)) {
+  test(`#${hash}: on a phone, what the tab is for shows without scrolling`, () =>
+    open(`#tab=${hash}&token=good`, {viewport: {width: 390, height: 844}}, async tab => {
+      for (const name of headers) {
+        const header = tab.getByRole('columnheader', {name, exact: true}).first();
+        await header.waitFor();
+        const box = (await header.boundingBox())!;
+        assert.ok(box.x + box.width <= 390, `${name} ends at ${box.x + box.width}`);
+      }
+    }));
+}
+
+test('on a phone the first message is in view, and the load is whole', async () => {
+  for (const [hash, text] of [['doorbells', /^Which export format/], ['hosts', '21.0 / 19.0 / 12.0 · 8c']] as const) {
+    await open(`#tab=${hash}&token=good`, {viewport: {width: 390, height: 844}}, async tab => {
+      const seen = tab.getByText(text).filter({visible: true}).first();
+      await seen.waitFor();
+      const box = (await seen.boundingBox())!;
+      assert.ok(box.x >= 0 && box.x + box.width <= 390, `${hash}: ends at ${box.x + box.width}`);
+      assert.deepEqual(await tab.evaluate(shortened), []);
+    });
+  }
+});
