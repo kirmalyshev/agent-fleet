@@ -109,7 +109,7 @@ test('Findings: what needs a person on top, the rest by kind, filtered as the ol
   serve(LONG);
   try {
     await open('#tab=findings&token=good', {}, async tab => {
-      await tab.getByText('One needs you. The fleet handles the other 41 itself.').waitFor();
+      await tab.getByText('One finding needs you. The fleet handles the other 41 itself.').waitFor();
       await tab.getByText('fresh session did not start; the pane is at the shell').waitFor();
       await tab.getByRole('heading', {level: 2, name: 'stale'}).waitFor();
       await tab.getByText('No rule for this kind yet; see the detail.').waitFor();
@@ -177,12 +177,29 @@ test('red is only for what needs a person, and it says who handles it', async ()
   }
 });
 
+test('a bar that waits for you and the line under the title never say opposite things', async () => {
+  serve({
+    ...BOARD,
+    state: {...BOARD.state, episodes: {'agent:studio/acme/cart': {program: {cause: 'question', since: '2026-01-01T00:00:00Z', detail: 'Overwrite the file? (y/n)'}}}},
+    findings: [{kind: 'stale', subject: 'agent:studio/acme/cart', detail: 'idle for 6h 10m; nothing open'}],
+  });
+  try {
+    await open('#tab=findings&token=good', {}, async tab => {
+      await tab.getByText(/^Waiting for you: /).waitFor();
+      await tab.getByText('No finding needs you. The fleet handles the one itself.').waitFor();
+      assert.equal(await tab.getByText(/Nothing needs you|the principal/).count(), 0);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
 test('the bars show above the other tabs, not above the Inbox', async () => {
   serve(LONG);
   try {
     await open('#tab=agents&token=good', {}, async tab => {
       await tab.getByText(/^rotate: fresh session did not start/).waitFor();
-      await tab.getByText(/^Waiting for the principal: /).waitFor();
+      await tab.getByText(/^Waiting for you: /).waitFor();
       await tab.getByRole('link', {name: /^Inbox\b/}).click();
       await saw(tab, 'Inbox');
       assert.equal(await tab.getByText(/^rotate: fresh session did not start/).count(), 0);

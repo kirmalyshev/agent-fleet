@@ -35,11 +35,11 @@ test('what a person must act on is apart, the rest is by kind in the given order
 });
 
 test('the line under the title', () => {
-  assert.equal(findingsSummary([]), 'Nothing needs you.');
-  assert.equal(findingsSummary([finding('stale')]), 'Nothing needs you. The fleet handles the one itself.');
-  assert.equal(findingsSummary([finding('stale'), finding('hung')]), 'Nothing needs you. The fleet handles all 2 itself.');
-  assert.equal(findingsSummary([finding('bug')]), 'One needs you.');
-  assert.equal(findingsSummary([finding('bug'), finding('rotate'), finding('hung')]), '2 need you. The fleet handles the other 1 itself.');
+  assert.equal(findingsSummary([]), 'No findings.');
+  assert.equal(findingsSummary([finding('stale')]), 'No finding needs you. The fleet handles the one itself.');
+  assert.equal(findingsSummary([finding('stale'), finding('hung')]), 'No finding needs you. The fleet handles all 2 itself.');
+  assert.equal(findingsSummary([finding('bug')]), 'One finding needs you.');
+  assert.equal(findingsSummary([finding('bug'), finding('rotate'), finding('hung')]), '2 findings need you. The fleet handles the other 1 itself.');
 });
 
 const board: Board = {
@@ -87,7 +87,7 @@ test('an implementer’s ask waits for its lead when up, else the root', () => {
   };
   assert.equal(waitsFor(state, 'agent:h/r/impl'), 'lead');
   assert.equal(waitsFor(state, 'agent:h/r/orphan'), 'root');
-  assert.equal(waitsFor(state, 'agent:h/r/lead'), 'the principal');
-  assert.equal(waitsFor(state, 'host:h'), 'the principal');
+  assert.equal(waitsFor(state, 'agent:h/r/lead'), 'you');
+  assert.equal(waitsFor(state, 'host:h'), 'you');
   assert.equal(waitsFor({...state, agents: {}}, 'agent:h/r/impl'), 'the coordinator');
 });

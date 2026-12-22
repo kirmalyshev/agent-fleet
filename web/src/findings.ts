@@ -88,14 +88,14 @@ export function groupFindings(findings: Finding[]): {you: Finding[]; kinds: [kin
   return {you, kinds: [...kinds]};
 }
 
-/** The line under the title, over every finding, filtered or not. */
+/** The line under the title, over every finding, filtered or not. It speaks of findings only: a bar above may wait for the reader. */
 export function findingsSummary(findings: Finding[]): string {
   const all = findings.length;
   const you = findings.filter(finding => findingPlain(finding.kind).you).length;
-  if (!all) return 'Nothing needs you.';
+  if (!all) return 'No findings.';
   const rest = all - you;
-  if (!you) return `Nothing needs you. The fleet handles ${all === 1 ? 'the one' : `all ${all}`} itself.`;
-  const need = you === 1 ? 'One needs you.' : `${you} need you.`;
+  if (!you) return `No finding needs you. The fleet handles ${all === 1 ? 'the one' : `all ${all}`} itself.`;
+  const need = you === 1 ? 'One finding needs you.' : `${you} findings need you.`;
   return rest ? `${need} The fleet handles the other ${rest} itself.` : need;
 }
 
@@ -108,7 +108,7 @@ export const shortId = (id: string) => id.split('/').pop()!;
  */
 export function waitsFor({agents, roles = {}}: Board['state'], by?: string): string {
   const role = by ? roles[by] : undefined;
-  if (!by || by.startsWith('host:') || (role && role.level !== 'implementer')) return 'the principal';
+  if (!by || by.startsWith('host:') || (role && role.level !== 'implementer')) return 'you';
   const up = (id?: string | null) => !!id && !!agents[id];
   const root = Object.keys(roles).find(id => roles[id].level === 'root-coordinator' && up(id));
   return shortId(up(role?.lead) ? role!.lead! : root || 'the coordinator');
