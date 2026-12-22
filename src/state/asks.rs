@@ -21,6 +21,12 @@ pub struct Ask {
     /// `ask.raised`'s `not_urgent` (#1239).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_urgent: bool,
+    /// `ask.raised`'s `lead` (#1252).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// `ask.raised`'s `reference` (#1252).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     pub since: DateTime<Utc>,
 }
 
@@ -229,6 +235,24 @@ pub struct InboxItem {
     /// another open task waits on. Such cards come first.
     #[serde(default)]
     pub blocks: bool,
+    /// Who runs the work the question is about, now (#1252): `None` when the ask names no lead
+    /// and no work ("lead not named" on the board).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<InboxLead>,
+}
+
+/// The lead of an Inbox card's work (#1252), after renames and handoffs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InboxLead {
+    /// The agent id running the work now.
+    pub agent: String,
+    /// The work's title and link, from the task `reference` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 impl State {
@@ -268,6 +292,7 @@ impl State {
                     ask: ask.clone(),
                     answer: None,
                     blocks: self.ask_blocks(ask),
+                    lead: self.ask_lead(ask),
                 }),
                 AskState::Answered(a) => Some(InboxItem {
                     id: id.clone(),
@@ -275,10 +300,58 @@ impl State {
                     ask: a.ask.clone(),
                     answer: Some(a.clone()),
                     blocks: false,
+                    lead: self.ask_lead(&a.ask),
                 }),
                 AskState::Withdrawn(_) => None,
             })
             .collect()
+    }
+
+    /// Who runs the work `ask` is about, now (#1252): its `lead`, else the lead (or, with none,
+    /// the owner) of the task its `reference` names; either followed through renames and
+    /// handoffs. The work's title and link come from that task.
+    pub fn ask_lead(&self, ask: &Ask) -> Option<InboxLead> {
+        let task = ask.reference.as_deref().and_then(|r| {
+            let (repo, n) = r.split_once('#')?;
+            self.tasks
+                .get(&crate::spawn::task_id(repo, n.parse().ok()?))
+        });
+        let named = ask
+            .lead
+            .clone()
+            .or_else(|| task.and_then(|t| t.lead.clone().or(t.owner().map(str::to_string))))?;
+        Some(InboxLead {
+            agent: self.running_now(&named),
+            title: task.map(|t| t.title.clone()),
+            url: task.and_then(|t| t.url.clone()),
+            reference: ask.reference.clone(),
+        })
+    }
+
+    /// The agent that runs `agent`'s work now: through renames, and through handoffs (an ok
+    /// spawn that `replaces` it), newest first.
+    pub fn running_now(&self, agent: &str) -> String {
+        let mut cur = agent.to_string();
+        // A bounded walk: a rename or handoff loop in a bad log stops here.
+        for _ in 0..32 {
+            if let Some(next) = self.renamed_to(&cur) {
+                cur = next.clone();
+                continue;
+            }
+            let succ = self
+                .spawns
+                .values()
+                .filter(|sp| {
+                    sp.request.replaces.as_deref() == Some(cur.as_str())
+                        && sp.result().is_some_and(|r| r.ok)
+                })
+                .max_by_key(|sp| sp.since);
+            match succ {
+                Some(sp) if sp.request.agent != cur => cur = sp.request.agent.clone(),
+                _ => break,
+            }
+        }
+        cur
     }
 
     /// Whether answering `ask` unblocks work: a host's escalation (a stall only a person can
@@ -331,6 +404,8 @@ impl State {
                         cause: d.cause.clone(),
                         note_options: d.note_options.clone(),
                         not_urgent: d.not_urgent,
+                        lead: d.lead.clone(),
+                        reference: d.reference.clone(),
                         since: ts,
                     }),
                 );
@@ -370,6 +445,8 @@ mod tests {
         AskRaised {
             note_options: vec![],
             not_urgent: false,
+            lead: None,
+            reference: None,
             question: question.into(),
             options: vec![],
             recommendation: None,
@@ -398,6 +475,54 @@ mod tests {
         let i = s.inbox().into_iter().find(|i| i.id == id).unwrap();
         assert_eq!(i.ask.note_options, vec!["Other".to_string()]);
         assert!(i.ask.not_urgent);
+    }
+
+    /// #1252: a card names the lead who runs the work: the ask's `lead`, else its `reference`
+    /// task's lead; followed through a handoff; an old ask names none; the old shape reads.
+    #[test]
+    fn an_inbox_card_names_the_lead_of_its_work_after_a_handoff() {
+        let old: AskRaised = serde_json::from_str(r#"{"question":"q"}"#).unwrap();
+        assert!(old.lead.is_none() && old.reference.is_none());
+        let out = serde_json::to_value(&old).unwrap();
+        assert!(out.get("lead").is_none() && out.get("reference").is_none());
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/a", Level::RootCoordinator));
+        let t0 = chrono::Utc::now();
+        let mut work =
+            crate::state::task_for_test("r", "Fix the login", TaskState::Working, None, t0);
+        work.lead = Some("agent:h/s/lead-1".into());
+        work.url = Some("https://github.com/o/r/issues/7".into());
+        s.tasks.insert(crate::spawn::task_id("o/r", 7), work);
+        let raise = |s: &mut State, r: AskRaised| {
+            let e = agent_ev(Known::AskRaised(r));
+            let id = e.id.clone();
+            s.apply(&e.into_event());
+            id
+        };
+        let none = raise(&mut s, raised("no lead"));
+        let mut by_ref = raised("by reference");
+        by_ref.reference = Some("o/r#7".into());
+        let by_ref = raise(&mut s, by_ref);
+        let mut named = raised("named");
+        named.lead = Some("agent:h/s/other".into());
+        let named = raise(&mut s, named);
+        let lead = |s: &State, id: &str| s.inbox().into_iter().find(|i| i.id == id).unwrap().lead;
+        assert_eq!(lead(&s, &none), None, "lead not named");
+        let l = lead(&s, &by_ref).unwrap();
+        assert_eq!(l.agent, "agent:h/s/lead-1");
+        assert_eq!(l.title.as_deref(), Some("Fix the login"));
+        assert_eq!(l.url.as_deref(), Some("https://github.com/o/r/issues/7"));
+        assert_eq!(lead(&s, &named).unwrap().agent, "agent:h/s/other");
+        // lead-1 hands off to lead-2: the card follows.
+        let req = crate::state::tests::spawn_req_ev("agent:h/s/lead-2", Some("agent:h/s/lead-1"));
+        s.apply(&req);
+        s.apply(&crate::state::tests::spawn_result_ev(
+            &req,
+            "agent:h/s/lead-2",
+            true,
+            None,
+        ));
+        assert_eq!(lead(&s, &by_ref).unwrap().agent, "agent:h/s/lead-2");
     }
 
     /// #1239 item 4: an ask on a task another open task waits on, or a host's escalation,
@@ -465,6 +590,8 @@ mod tests {
         let ask = agent_ev(Known::AskRaised(AskRaised {
             note_options: vec![],
             not_urgent: false,
+            lead: None,
+            reference: None,
             question: "a or b?".into(),
             options: vec!["a".into(), "b".into()],
             recommendation: Some("a".into()),
@@ -520,6 +647,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: q.into(),
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,

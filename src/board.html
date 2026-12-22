@@ -174,6 +174,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .ic-ctx { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--fs-body); line-height: 1.5; display: grid; gap: 8px; }
 .ic-ctx p { margin: 0; }
 .ic-blocks { color: var(--bad); font-weight: 600; }
+.ic-lead { font-size: var(--fs-meta); color: var(--text-2); }
 .ic-note { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--accent); border-radius: var(--r); }
 .ic-note b { font-weight: 600; }
 .ic-note textarea { min-height: 72px; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
@@ -740,10 +741,19 @@ function inboxItems() {
   const sent = items.filter(i => i.answer && (!i.answer.acked || Date.now() - Date.parse(i.answer.acked) < OPEN_ACKED_MS));
   return { live, sent };
 }
+// Who runs the work the question is about (#1252), not the asker: by name, with the work's
+// title linked to its issue or PR. An ask that names neither says so.
+function leadLine(l) {
+  if (!l) return `<div class="ic-lead kc-meta">lead not named</div>`;
+  const work = l.title || l.reference;
+  const w = work ? ` · ${webUrl(l.url) ? link(l.url, work) : esc(work)}` : "";
+  return `<div class="ic-lead">Lead <b title="${esc(l.agent)}">${esc(short(l.agent))}</b>${w}</div>`;
+}
 function inboxCard(i) {
   const a = i.ask, id = esc(i.id);
   const head = `<div class="ic-q">${linkify(a.question)}</div>
     <div class="ic-who" title="${esc(a.by)} · ${esc(i.level)}${a.task ? " · " + esc(a.task.replace(/^task:/, "")) : ""}">${esc(short(a.by))} · ${ago(a.since)} ago${i.blocks && !i.answer ? ` · <span class="ic-blocks">blocks work</span>` : ""}</div>
+    ${leadLine(i.lead)}
     ${a.context ? `<div class="ic-ctx">${paras(a.context)}</div>` : ""}`;
   const st = sending[i.id];
   const err1 = sendErr[i.id] ? `<div class="ic-err">${esc(sendErr[i.id])}</div>` : "";

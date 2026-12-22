@@ -4943,6 +4943,8 @@ console.log("ok");
             crate::state::AskState::Open(crate::state::Ask {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 project: "p".into(),
                 task: Some("task:p/open".into()),
                 by: "agent:h/s/up".into(),
@@ -5129,6 +5131,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "which one?".into(),
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,
@@ -5335,6 +5339,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "q".into(),
                 options: vec![],
                 recommendation: None,
@@ -5422,6 +5428,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "which one?".into(),
                 options: vec![],
                 recommendation: None,
@@ -5457,6 +5465,8 @@ console.log("ok");
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
+                        lead: None,
+                        reference: None,
                         question: "which one?".into(),
                         options: vec![],
                         recommendation: None,
@@ -5860,6 +5870,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "disk full?".into(),
                 options: vec![],
                 recommendation: None,
@@ -5883,6 +5895,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "q".into(),
                 options: vec![],
                 recommendation: None,
