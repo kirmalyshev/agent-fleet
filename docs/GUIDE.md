@@ -1007,7 +1007,8 @@ back; that agent's lead gets the command to recover it.
 
 An agent starts with only its browser MCP servers. To give a running one another, put
 `mcp = ["name"]` on its claude profile in fleet.toml (once every host runs a build that reads the
-key) and restart the agent; new agents of the profile start with it.
+key) and restart the agent; new agents of the profile start with it. For one agent only, name it on
+the command: `agent-fleet restart <agent> --mcp <name>`, or `agent-fleet spawn ... --mcp <name>`.
 
 What a resume does not carry over: a mode or model changed inside the session (the restart uses
 the start arguments), and scheduled tasks or monitors (claude asks before it stops them, and the
