@@ -37,7 +37,8 @@ const COLUMNS: TableColumn<Row>[] = [
   {
     key: 'findings',
     header: 'Findings',
-    width: proportional(1.3, {minWidth: 104}),
+    // The longest kind with its count, `review-capacity ×2`, on one line: a tag never wraps, it is cut.
+    width: pixel(152),
     renderCell: a => (
       <HStack gap={1} wrap="wrap">
         {a.findings.map(f => (

@@ -64,7 +64,8 @@ export const TABLES: Board = {
     tasks,
     gates: {g1: {gate: 'release', project: 'shop', sha: '0123456789abcdef', state: 'finished', verdict: 'green', since: ago(1), lanes: {tests: {result: 'green', secs: 90}}}},
   },
-  findings: [],
+  // The longest kinds and a counted one: their tags must be whole.
+  findings: ['undelivered', 'unanswered', 'duplicate', 'duplicate', 'review-capacity', 'review-capacity'].map(kind => ({kind, subject: builder, detail: `a ${kind} finding`})),
   inbox: [],
   task_window: {total: 3, shipped: 2},
 };
@@ -72,4 +73,16 @@ export const EVERY_TASK: Board = {
   ...TABLES,
   state: {...TABLES.state, tasks: {...tasks, 'task:acme/shop#1': {phase: {kind: 'finished', outcome: 'completed'}, since: ago(40), title: 'Ended long ago'}} as Board['state']['tasks']},
   task_window: {total: 3, shipped: 3},
+};
+/** Everything that could be red on Agents and Tasks: what must be, and what must not. */
+const run = (days: number) => ({gate: 'release', project: 'shop', sha: '0123456789abcdef', state: 'finished', verdict: 'red', since: ago(days), lanes: {tests: {result: 'red', secs: 90}}});
+export const REDS: Board = {
+  ...TABLES,
+  state: {
+    ...TABLES.state,
+    agents: {[builder]: {state: 'blocked', host: 'studio', since: ago(0.1)}},
+    tasks: {...tasks, 'task:acme/shop#9': {phase: {kind: 'finished', outcome: 'failed'}, since: ago(1), title: 'Failed import'}} as Board['state']['tasks'],
+    gates: {old: run(3), new: run(1)},
+  },
+  findings: ['bug', 'stale'].map(kind => ({kind, subject: builder, detail: `a ${kind} finding`})),
 };

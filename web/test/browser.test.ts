@@ -5,7 +5,7 @@ import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
-import {BOARD, EVERY_TASK, LONG, TABLES} from './fixture.ts';
+import {BOARD, EVERY_TASK, LONG, REDS, TABLES} from './fixture.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = read('../../src/board-next.html');
@@ -15,6 +15,8 @@ const LABELS = ['Inbox', 'Kanban', 'Tree', 'Agents', 'Worktrees', 'Tasks', 'Reso
 let isDown = false;
 let served = BOARD;
 let version = 1;
+/** Every request for the board: its address and the ETag it sent back. */
+const asked: {url: string; sent?: string}[] = [];
 /** The hub's next answer, under a new ETag. */
 const serve = (board: typeof BOARD) => {
   served = board;
@@ -27,10 +29,11 @@ const server = createServer((request, reply) => {
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
   if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
-  if (request.url!.includes('all=1')) return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(EVERY_TASK));
-  const etag = `"${version}"`;
+  asked.push({url: request.url!, sent: request.headers['if-none-match']});
+  const isAll = searchParams.has('all');
+  const etag = isAll ? `"all-${version}"` : `"${version}"`;
   if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
-  return reply.writeHead(200, {'content-type': 'application/json', etag}).end(JSON.stringify(served));
+  return reply.writeHead(200, {'content-type': 'application/json', etag}).end(JSON.stringify(isAll ? EVERY_TASK : served));
 });
 
 let browser: Browser;
@@ -220,6 +223,49 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
       assert.ok(!head.includes('Branch') && !head.includes('Host'), head.join());
       // The table scrolls inside itself, not the page.
       assert.ok(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('each address of the board sends back only its own ETag', async () => {
+  serve(TABLES);
+  asked.length = 0;
+  try {
+    await open('#tab=tasks&token=good', {}, async tab => {
+      // A poll that sends an ETag back: the second one after the address was asked first.
+      const revalidated = async (isAll: boolean, from: number) => {
+        while (!asked.slice(from).some(a => a.sent && a.url.includes('all=1') === isAll)) await tab.waitForTimeout(200);
+      };
+      await revalidated(false, 0);
+      await tab.getByRole('button', {name: 'show all 3'}).click();
+      await tab.getByText('Ended long ago').waitFor();
+      await revalidated(true, 0);
+      const back = asked.length;
+      await tab.getByRole('button', {name: 'show the last 7 days'}).click();
+      await tab.getByText('Ended long ago').waitFor({state: 'detached'});
+      await revalidated(false, back);
+      for (const {url, sent} of asked) if (sent) assert.equal(sent.startsWith('"all-'), url.includes('all=1'), `${url} sent ${sent}`);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('Agents and Tasks show red only for what a person must act on', async () => {
+  serve(REDS);
+  try {
+    await open('#tab=agents&token=good', {}, async tab => {
+      const red = () => tab.getByRole('main').locator('.astryx-token[data-color="red"]').allTextContents();
+      await tab.getByRole('table').waitFor();
+      await tab.getByRole('table').getByText('stale', {exact: true}).waitFor();
+      assert.deepEqual(await red(), ['bug']);
+      await tab.getByRole('link', {name: /^Tasks\b/}).click();
+      await tab.getByText('Failed import').waitFor();
+      // The newest run of the gate and its red lane; the older run and the failed task are not red.
+      assert.deepEqual(await red(), ['red', 'tests']);
+      assert.equal(await tab.getByRole('main').locator('.astryx-token', {hasText: /^red$/}).count(), 2);
     });
   } finally {
     serve(BOARD);
