@@ -45,6 +45,11 @@ pub struct OpenPr {
     /// worker it replaced an independent reviewer of that same work.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implementer_predecessors: Vec<String>,
+    /// The PR's authors while no implementer is bound (#1265): each lead or root that sent a
+    /// READY tell on it (they never bind), and whoever a handoff put in the place of one. Kept
+    /// here because the spawn records that prove a handoff expire. Read through `lead_author`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_authors: Vec<String>,
     /// That implementer's newest READY evidence. Unlike `State.reports`, a later ordinary tell
     /// does not overwrite it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,6 +379,12 @@ pub enum PrEvent {
         repo: String,
         lead: Option<String>,
     },
+    /// A lead or the root is this PR's author (#1265): it sent a READY tell on it or, with
+    /// `replaces`, a handoff put it in the place of such an author.
+    LeadAuthor {
+        agent: String,
+        replaces: Option<String>,
+    },
     ReviewerSpawn {
         id: String,
         worker: String,
@@ -506,15 +517,32 @@ pub(crate) fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) 
             .any(|old| old == reviewer)
 }
 
+/// Whether `agent` is the PR's author as a lead or the root (#1265). With an implementer bound
+/// that one is the author, and a lead's READY tell only passes it on.
+pub(crate) fn lead_author(open: &OpenPr, agent: &str) -> bool {
+    open.implementer.is_none() && open.lead_authors.iter().any(|a| a == agent)
+}
+
+/// Why a lead that is the author of `key` gives no verdict on it.
+pub(crate) fn lead_author_refusal(key: &str, agent: &str) -> String {
+    format!(
+        "{agent} is {key}'s author: it sent the READY tell on it, or replaced the agent that did; its reviewer, or a lead or the root that did not write it, may give the verdict"
+    )
+}
+
 /// Why `reviewer` cannot be this PR's named reviewer: it is the PR's implementer, a predecessor
-/// of it, the writer of its READY, or the one naming it. `None` when it can.
+/// of it, a worker that wrote a READY for it, its author as a lead, or the one naming it. `None`
+/// when it can.
 pub(crate) fn naming_refused(open: &OpenPr, reviewer: &str, by: &str) -> Option<String> {
     if reviewer == by {
         return Some(format!("{by} cannot name itself the reviewer"));
     }
     let worker = open.ready.as_ref().map(|r| r.worker.as_str());
     if !independent_reviewer(open, reviewer, worker.unwrap_or(""))
-        || open.ready_evidence.iter().any(|r| r.worker == reviewer)
+        || lead_author(open, reviewer)
+        || open.ready_evidence.iter().any(|r| {
+            r.worker == reviewer && (r.implementer_candidate || open.implementer.is_none())
+        })
     {
         return Some(format!("{reviewer} is the PR's author"));
     }
@@ -648,9 +676,12 @@ fn remember_review(open: &mut OpenPr) {
     }
 }
 
-fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
-    let implementer =
-        || format!("{worker} is {key}'s implementer; the lead or the root may give the verdict");
+fn implementer_refusal(key: &str, worker: &str) -> String {
+    format!("{worker} is {key}'s implementer; the lead or the root may give the verdict")
+}
+
+/// Refuses the kept READY verdict of `worker`, which has just become an author of the PR.
+fn refuse_verdict(verdict: &mut VerdictState, worker: &str, why: String) {
     match verdict.clone() {
         VerdictState::Ready {
             sha,
@@ -660,7 +691,7 @@ fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
         } if by == worker => {
             *verdict = VerdictState::Refused {
                 sha,
-                why: implementer(),
+                why,
                 by,
                 at,
                 at_head,
@@ -675,7 +706,7 @@ fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
         } if by == worker => {
             *verdict = VerdictState::Refused {
                 sha,
-                why: implementer(),
+                why,
                 by,
                 at,
                 at_head,
@@ -769,7 +800,8 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
         }
     }
     if bound {
-        refuse_verdict(&mut open.verdict, key, &evidence.worker);
+        let why = implementer_refusal(key, &evidence.worker);
+        refuse_verdict(&mut open.verdict, &evidence.worker, why);
     }
 }
 
@@ -907,7 +939,21 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                     }
                     apply_ready(open.as_mut(), key, &evidence);
                 }
-                refuse_verdict(&mut open.verdict, key, new);
+                refuse_verdict(&mut open.verdict, new, implementer_refusal(key, new));
+            }
+        }
+        PrEvent::LeadAuthor { agent, replaces } => {
+            // A bound implementer is the author; a replacement takes over only from one.
+            let takes_over = replaces
+                .as_deref()
+                .is_none_or(|old| lead_author(&open, old));
+            if open.implementer.is_none() && takes_over && !open.lead_authors.contains(agent) {
+                open.lead_authors.push(agent.clone());
+                // A replacement carries the author's work on, so its earlier READY falls. A lead
+                // that sends a tell after its own verdict keeps that one.
+                if replaces.is_some() {
+                    refuse_verdict(&mut open.verdict, agent, lead_author_refusal(key, agent));
+                }
             }
         }
         PrEvent::ReviewerSpawn {
@@ -1614,6 +1660,13 @@ mod tests {
                     at: at(5),
                 }),
             ),
+            (
+                "lead author",
+                Box::new(|| PrEvent::LeadAuthor {
+                    agent: LEAD.into(),
+                    replaces: None,
+                }),
+            ),
             // Named by nobody here: it moves nothing (the named table is below).
             ("named posted", Box::new(named_posted)),
             (
@@ -1816,6 +1869,49 @@ mod tests {
                 settles,
                 "posted at {posted}"
             );
+        }
+    }
+
+    /// #1265: a lead is the author only while no implementer is bound, a replacement only of an
+    /// author, and an author or its replacement is never the named reviewer.
+    #[test]
+    fn a_lead_is_the_author_only_while_no_implementer_is_bound() {
+        const A: &str = "agent:h/s/lead";
+        const B: &str = "agent:h/s/lead-2";
+        const C: &str = "agent:h/s/other";
+        let author = |agent: &str, replaces: Option<&str>| PrEvent::LeadAuthor {
+            agent: agent.into(),
+            replaces: replaces.map(str::to_string),
+        };
+        let fold = |events: &[PrEvent]| {
+            let s = events
+                .iter()
+                .fold(PrLifecycle::default(), |s, e| next("o/r#7", &s, e));
+            let PrLifecycle::Open(open) = s else {
+                panic!("the PR is open");
+            };
+            open
+        };
+        let open = fold(&[author(A, None), author(B, Some(A)), author(B, Some(C))]);
+        assert_eq!(open.lead_authors, [A, B]);
+        for (agent, is) in [(A, true), (B, true), (C, false)] {
+            assert_eq!(lead_author(&open, agent), is, "{agent}");
+            assert_eq!(naming_refused(&open, agent, "").is_some(), is, "{agent}");
+        }
+        // Nobody's replacement: `other` wrote nothing.
+        assert!(fold(&[author(B, Some(C))]).lead_authors.is_empty());
+        // The worker's READY binds it, before or after the lead's tell: the lead passed it on.
+        let worker = || ready("agent:h/s/dv", SHA, 1, true);
+        let relay = || ready(A, SHA, 2, false);
+        for events in [
+            [worker(), relay(), author(A, None)],
+            [relay(), author(A, None), worker()],
+        ] {
+            let open = fold(&events);
+            assert_eq!(open.implementer.as_deref(), Some("agent:h/s/dv"));
+            assert!(!lead_author(&open, A));
+            assert_eq!(naming_refused(&open, A, ""), None);
+            assert!(naming_refused(&open, "agent:h/s/dv", "").is_some());
         }
     }
 

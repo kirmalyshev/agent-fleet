@@ -2175,9 +2175,25 @@ esac
         );
     }
 
-    /// A hub state whose kept verdict for o/r#7 is `v` at `sha`, written by a lead.
+    /// A hub state whose kept verdict for o/r#7 is `v` at `sha`, written by a lead. Nobody sent a
+    /// READY tell on it, so the root names that lead its reviewer first (#1265).
     fn verdict_state_at(v: crate::event::Verdict, sha: &str) -> crate::state::State {
         let mut state = crate::state::State::default();
+        let root = "agent:h/s/root";
+        let role = crate::event::Known::AgentRole(crate::event::AgentRole {
+            agent: root.into(),
+            level: Some(crate::event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        let named = crate::event::Known::ReviewerNamed(crate::event::ReviewerNamed {
+            repo: "o/r".into(),
+            pr: 7,
+            reviewer: "agent:h/s/lead".into(),
+        });
+        for body in [role, named] {
+            apply_agent(&mut state, root, body);
+        }
         apply_lead_verdict(&mut state, v, sha);
         state
     }
