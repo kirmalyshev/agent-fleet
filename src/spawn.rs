@@ -256,6 +256,8 @@ struct Made {
 struct Done {
     pane: String,
     worktree: String,
+    /// The branch the fresh tree was made on, when not the requested one (#1155).
+    branch: Option<String>,
 }
 
 /// Where to fetch `slug` from: GitHub over the transport `origin` uses (ssh or https).
@@ -845,6 +847,7 @@ async fn run_spawn(
             r.repo
         );
     }
+    let mut other_branch = None;
     let res = match &existing {
         Some(wt) => {
             if !Path::new(wt).is_dir() {
@@ -919,6 +922,7 @@ async fn run_spawn(
                     }
                     n += 1;
                 };
+                other_branch = Some(free.clone());
                 renamed = SpawnRequested {
                     branch: free,
                     ..r.clone()
@@ -1304,6 +1308,7 @@ async fn run_spawn(
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
         worktree: answer_wt,
+        branch: other_branch,
     })
 }
 
@@ -1828,10 +1833,22 @@ fn adoptable(state: &State, host: &str, session: &str, run: &str) -> Vec<String>
         .collect()
 }
 
-/// The tree an up agent's lost spawn result should name: the tree the request itself names, or
-/// the one git still holds on the request's branch for a fresh spawn. Never the pane's current
-/// cwd: the agent may have moved after the spawn.
-async fn adopted_worktree(host: &Host, r: &SpawnRequested) -> Option<String> {
+/// Whether the spawn marker of the tree at `path` names `agent` and was written since `since`:
+/// the mark of the start that began then, not of an earlier agent of the same name.
+fn marked_since(path: &str, agent: &str, since: DateTime<Utc>) -> bool {
+    crate::scan::marked_agent(path).as_deref() == Some(agent)
+        && crate::scan::worktree_gitdir(path)
+            .and_then(|gd| std::fs::metadata(gd.join(crate::scan::SPAWN_MARK)).ok())
+            .and_then(|m| m.modified().ok())
+            // A file's time is coarser than the clock that stamped the start.
+            .is_some_and(|at| DateTime::<Utc>::from(at) >= since - chrono::Duration::seconds(1))
+}
+
+/// The tree an up agent's lost spawn result should name: the tree the request itself names, or,
+/// for a fresh spawn, the one tree this start marked (its branch may be `<branch>-N`, #1155),
+/// else the one git still holds on the request's branch. Never the pane's current cwd: the
+/// agent may have moved after the spawn.
+async fn adopted_worktree(host: &Host, r: &SpawnRequested, since: DateTime<Utc>) -> Option<String> {
     if let Some(w) = &r.worktree {
         return Some(crate::scan::real(w));
     }
@@ -1842,10 +1859,32 @@ async fn adopted_worktree(host: &Host, r: &SpawnRequested) -> Option<String> {
     let list = git(&checkout, &["worktree", "list", "--porcelain"])
         .await
         .ok()?;
-    crate::scan::parse_worktrees(&list)
-        .into_iter()
-        .find(|(_, _, branch)| branch.as_deref() == Some(r.branch.as_str()))
-        .map(|(path, _, _)| crate::scan::real(&path))
+    let trees = crate::scan::parse_worktrees(&list);
+    let mut marked = trees
+        .iter()
+        .map(|(path, ..)| crate::scan::real(path))
+        .filter(|path| marked_since(path, &r.agent, since));
+    match (marked.next(), marked.next()) {
+        (Some(path), None) => Some(path),
+        (Some(_), Some(_)) => None,
+        (None, _) => trees
+            .iter()
+            .find(|(_, _, branch)| branch.as_deref() == Some(r.branch.as_str()))
+            .map(|(path, ..)| crate::scan::real(path)),
+    }
+}
+
+/// The branch an adopted answer names: the one a fresh spawn's tree is on, when not the
+/// requested one. `None` when the tree cannot be read or is detached, and for a tree the spawn
+/// was given (a handed, borrowed or in-place one), whose branch it did not pick.
+async fn adopted_branch(r: &SpawnRequested, tree: &str) -> Option<String> {
+    if r.worktree.is_some() || r.in_place {
+        return None;
+    }
+    let head = git(Path::new(tree), &["symbolic-ref", "-q", "--short", "HEAD"])
+        .await
+        .ok()?;
+    Some(head.trim().to_string()).filter(|b| !b.is_empty() && *b != r.branch)
 }
 
 /// The pane the request's agent is up in, from herdr's own record: the replica may still name
@@ -1874,7 +1913,10 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
         return false;
     };
     let proof = if reached_working(events, &r.agent, start.at) {
-        (adopted_pane(host, r).await, adopted_worktree(host, r).await)
+        (
+            adopted_pane(host, r).await,
+            adopted_worktree(host, r, start.at).await,
+        )
     } else {
         (None, None)
     };
@@ -1896,9 +1938,10 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     let Some(_busy) = host.busy_guard(format!("adopt {id}")) else {
         return false;
     };
+    let branch = adopted_branch(r, &worktree).await;
     let e = host
         .presence(Known::SpawnResult(SpawnResult {
-            branch: None,
+            branch,
             agent: host.agent_id(crate::agent_id::short(&r.agent)),
             ok: true,
             pane: Some(pane),
@@ -2009,7 +2052,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
         Ok(done) => {
             let result = || {
                 host.presence(Known::SpawnResult(SpawnResult {
-                    branch: None,
+                    branch: done.branch.clone(),
                     agent: host.agent_id(crate::agent_id::short(&r.agent)),
                     ok: true,
                     pane: Some(done.pane.clone()),
@@ -5541,6 +5584,7 @@ profile = "devin"
             r.ok && r.pane.as_deref() == Some("w:1")
                 && r.worktree.as_deref() == Some(real.as_str())
         );
+        assert_eq!(r.branch, None, "the requested branch is not named");
     }
 
     #[tokio::test]
@@ -9382,6 +9426,61 @@ profile = "devin"
             result.worktree.as_deref(),
             Some(crate::scan::real(wt.to_str().unwrap()).as_str())
         );
+        assert_eq!(result.branch, None, "the requested branch is not named");
+    }
+
+    /// #1219: a restarted host adopts a start made on `<branch>-2`: the answer names the tree
+    /// that start marked and its branch, not the older tree of the same name on `dv-7`; a
+    /// detached one names no branch.
+    #[tokio::test]
+    async fn an_adopted_start_names_the_branch_of_its_own_tree() {
+        for detached in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let r = req(None);
+            let tree = |name: &str, branch: &str| {
+                let wt = co.join(name).to_string_lossy().into_owned();
+                let st = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&co)
+                    .args(["worktree", "add", &wt, "-b", branch])
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+                let mark = crate::scan::worktree_gitdir(&wt)
+                    .unwrap()
+                    .join(crate::scan::SPAWN_MARK);
+                std::fs::write(&mark, &r.agent).unwrap();
+                (wt, mark)
+            };
+            let (_, old_mark) = tree("older", "dv-7");
+            std::fs::File::options()
+                .write(true)
+                .open(old_mark)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+            let (wt, _) = tree("newer", "dv-7-2");
+            if detached {
+                git(Path::new(&wt), &["checkout", "-q", "--detach"])
+                    .await
+                    .unwrap();
+            }
+            let got = json!({ "result": { "agent": {
+                "agent": "devin", "name": "dv-7", "pane_id": "w:9", "workspace_id": "ws9"
+            } } });
+            let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+            let (sp, events) = started_and_worked(r.clone(), 1);
+            let mut state = State::default();
+            state.agents.insert(r.agent.clone(), live_agent());
+            assert!(adopt_started(&host, "req1", &sp, &state, &events).await);
+            let result = result(&host).unwrap();
+            assert_eq!(
+                result.worktree.as_deref(),
+                Some(crate::scan::real(&wt).as_str())
+            );
+            assert_eq!(result.branch.as_deref(), (!detached).then_some("dv-7-2"));
+        }
     }
 
     #[tokio::test]
@@ -12061,6 +12160,7 @@ profile = "devin"
                 .unwrap();
             assert!(st.success());
         }
+        std::fs::create_dir(co.join("wt")).unwrap();
         let (host, stub) = run(
             dir.path(),
             &[(
@@ -12069,17 +12169,29 @@ profile = "devin"
             )],
         )
         .await;
-        execute(
-            &host,
-            "req1",
-            &spawn_of(req(None)),
-            &State::default(),
-            busy(&host),
-        )
-        .await;
+        let mut sp = spawn_of(req(None));
+        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
         let got = stub.calls.lock().unwrap().clone();
         let create = &got.iter().find(|(m, _)| m == "worktree.create").unwrap().1;
         assert_eq!(create["branch"], "dv-7-2", "{create}");
+        // #1219: the answer names it, so a handoff of this agent takes it, not the older one's.
+        let answer = result(&host).unwrap();
+        assert!(answer.ok, "{:?}", answer.error);
+        assert_eq!(answer.branch.as_deref(), Some("dv-7-2"));
+        sp.set_result_for_test(Some(answer));
+        std::fs::write(dir.path().join("b.md"), "@@BRANCH@@").unwrap();
+        let next = crate::handoff::handoff_request(
+            &State::default(),
+            &cfg(CFG).unwrap(),
+            dir.path(),
+            &sp,
+            "devin",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert_eq!(next.branch, "dv-7-2");
     }
 
     #[tokio::test]
