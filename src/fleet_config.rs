@@ -118,6 +118,10 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[leads."owner/repo"]`: the repository's standing lead (#1265). Read only from the
+    /// machine's own fleet.toml; `doctor` names one that is not up. Ignored in a checkout's.
+    #[serde(default)]
+    pub leads: BTreeMap<String, LeadDecl>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
     /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
     /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
@@ -384,6 +388,20 @@ pub struct Rule {
     /// The `agent.role` level declared for the new agent [default: implementer].
     #[serde(default)]
     pub level: Option<Level>,
+}
+
+/// One `[leads."owner/repo"]` entry (#1265).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadDecl {
+    /// The agent's name; its id is `agent:<host>/<session>/<name>`.
+    pub name: String,
+    /// The profile it starts with.
+    pub profile: String,
+    /// The host it runs on.
+    pub host: String,
+    /// The brief file it is given, `~/…` allowed.
+    pub brief: String,
 }
 
 pub(crate) fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {

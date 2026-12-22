@@ -1027,6 +1027,25 @@ reports the agent as not come back.
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
 
+### Standing leads
+
+A repository's lead is declared, not remembered by a coordinator session (#1265). In the
+fleet.toml of the machine the lead runs on:
+
+```toml
+[leads."<owner/repo>"]
+name = "<agent name>"
+profile = "<profile>"
+host = "<this machine's host name>"
+brief = "~/<path of the lead's brief>"
+```
+
+`[leads]` is named by `doctor`; started by the host in a later release. `agent-fleet doctor` on
+that machine shows a `lead` finding while the declared lead is not up. A lead that a rename or a
+handoff gave another name counts as up when its spawn, its domain or its directory names the
+repository. Add the table only once every program on the machine that reads its fleet.toml runs a
+build that knows it: an older one refuses the whole file.
+
 ## Glossary
 
 | Term | Meaning |

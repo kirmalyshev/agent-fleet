@@ -761,6 +761,14 @@ async fn main() -> Result<()> {
             {
                 f.extend(doctor::context_findings(&state, t));
             }
+            if let Some(src) = spawn::machine_dir(&ctx.cli.instance)
+                .and_then(|d| std::fs::read_to_string(d.join("fleet.toml")).ok())
+            {
+                f.extend(doctor::lead_findings(
+                    &state,
+                    &spawn::FleetConfig::parse(&src)?.leads,
+                ));
+            }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
