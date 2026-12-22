@@ -64,6 +64,14 @@ pub fn holders_only_probe(
 /// have run in, by agent id.
 pub type Attribution = BTreeMap<String, BTreeSet<String>>;
 
+/// `load` that moves nothing aside and hides nothing: for a proof, where unreadable must keep.
+pub fn read(dir: &Path) -> anyhow::Result<Attribution> {
+    match std::fs::read_to_string(dir.join(FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Attribution::new()),
+        r => Ok(serde_json::from_str(&r?)?),
+    }
+}
+
 /// What `save` wrote; none, or unreadable (moved aside and logged), is empty.
 pub fn load(dir: &Path) -> Attribution {
     let file = dir.join(FILE);
@@ -623,6 +631,7 @@ pub(crate) enum Phrase {
     CachesSkipped,
     ScratchSkipped,
     Unreadable,
+    NotIdle,
 }
 
 impl Phrase {
@@ -645,6 +654,7 @@ impl Phrase {
             Self::CachesSkipped => "target caches skipped:",
             Self::ScratchSkipped => "scratch targets skipped:",
             Self::Unreadable => "unproven: unreadable ",
+            Self::NotIdle => "idle too short",
         }
     }
 }
@@ -661,6 +671,7 @@ pub fn quiet_keep(why: &str) -> bool {
     why.starts_with(Phrase::UpOrUnproven.text())
         || why.starts_with(Phrase::DownOnly.text())
         || why.starts_with(Phrase::LiveUses.text())
+        || why.starts_with(Phrase::NotIdle.text())
         || why
             .split("; its work is in ")
             .next()
@@ -671,7 +682,7 @@ pub fn quiet_keep(why: &str) -> bool {
 /// Whether a keep reason means unprotected work may exist there: uncommitted or unpushed
 /// changes, a stopped rebase or bisect, or commits no branch or merged PR protects. The byte
 /// floor is for plain kept bytes; work at risk is news however small the tree is.
-fn unique_work_keep(why: &str) -> bool {
+pub(crate) fn unique_work_keep(why: &str) -> bool {
     let core = why.split("; its work is in ").next().unwrap_or(why);
     let core = core.strip_prefix("remove failed: ").unwrap_or(core);
     core == Phrase::Dirty.text()
@@ -960,6 +971,11 @@ pub async fn judge(
     if !p.holders.is_empty() {
         return Err("in use".into());
     }
+    vet(tree, pr_head).await
+}
+
+/// `judge`'s git half: the HEAD of a tree that holds no unique work, or why it stays.
+pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, String> {
     // A rebase or bisect stopped in it is someone's state, though the tree reads clean.
     let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
     if gitdir.is_some_and(|g| {
@@ -969,11 +985,8 @@ pub async fn judge(
     }) {
         return Err(Phrase::Rebase.to_string());
     }
-    if !git(tree, &["status", "--porcelain"])
-        .await?
-        .trim()
-        .is_empty()
-    {
+    // Named flags: a `status.showUntrackedFiles=no` must not hide work.
+    if !git(tree, &STATUS).await?.trim().is_empty() {
         return Err(Phrase::Dirty.to_string());
     }
     let tip = git(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
@@ -999,13 +1012,20 @@ pub async fn judge(
     Ok(tip)
 }
 
+const STATUS: [&str; 4] = [
+    "status",
+    "--porcelain",
+    "--ignore-submodules=none",
+    "--untracked-files=normal",
+];
+
 /// Remove `tree`, whose HEAD `judge` vetted. git refuses any tree with an initialized submodule
 /// unless forced, and forcing also drops uncommitted changes and the submodules' git dirs: so
 /// right before, the proof is read again — HEAD still `vetted`, nothing changed or untracked
 /// even where a config hides it, every checked-out submodule clean, and every submodule git
 /// dir under the tree's own `modules/` (nested, deinited) with its commits on a remote — and
 /// only then one `--force` (never two, which would also take a locked tree).
-async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
+pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
     // Its own repository's checkout: the tree may be a second clone's.
     let t = tree.to_path_buf();
     let main = tokio::task::spawn_blocking(move || crate::retire::main_of(&t))
@@ -1015,13 +1035,7 @@ async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
     if git(tree, &["rev-parse", "HEAD"]).await?.trim() != vetted {
         return Err("HEAD moved since the proof".into());
     }
-    let status = [
-        "status",
-        "--porcelain",
-        "--ignore-submodules=none",
-        "--untracked-files=normal",
-    ];
-    if !git(tree, &status).await?.trim().is_empty() {
+    if !git(tree, &STATUS).await?.trim().is_empty() {
         return Err("changed since the proof".into());
     }
     // `--force` takes the tree's whole git admin dir, its submodules' git dirs with it: every

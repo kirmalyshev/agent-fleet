@@ -47,6 +47,11 @@ pub trait Fleet {
     async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
         Ok(Vec::new())
     }
+    /// The extra trees every instance on this machine attributes to its agents
+    /// (`sweep::Attribution`).
+    fn attribution(&self) -> Result<crate::sweep::Attribution> {
+        Ok(Default::default())
+    }
     /// Positive proof this machine never had a fleet, so an unreadable state hides no agent.
     fn never_had_fleet(&self) -> bool {
         false

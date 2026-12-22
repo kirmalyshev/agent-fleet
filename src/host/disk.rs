@@ -1085,6 +1085,17 @@ impl Host {
                     )),
                 }
             }
+            // Every other linked tree of a connected repo, however it was made (#1229):
+            // after the retires above, so only what they left is looked at.
+            let listed: HashSet<String> = rep
+                .kept
+                .iter()
+                .chain(&dead_lead_full.kept)
+                .map(|(p, ..)| p.clone())
+                .chain(trees.iter().map(|t| t.display().to_string()))
+                .collect();
+            self.reap_idle_trees(&made, &listed, &job.attr, &mut rep)
+                .await;
             // Claude Code transcript leftovers (#443): only when the machine's fleet.toml
             // sets `[retire] transcripts = "delete"`; a bad `[retire]` is said by a kept
             // line, like a broken `[sweep]` above.
@@ -1186,6 +1197,97 @@ impl Host {
         done
     }
 
+    /// The idle-tree pass (#1229): `worktree::reap_idle` over every linked tree in `made` not
+    /// already `listed`. A tree with an owner is left unsaid; every other one that stays is
+    /// named in the report with its size and reason.
+    async fn reap_idle_trees(
+        &self,
+        made: &[(PathBuf, String)],
+        listed: &HashSet<String>,
+        seen_here: &crate::sweep::Attribution,
+        rep: &mut crate::sweep::Report,
+    ) {
+        use crate::worktree::Idle;
+        let mut seen = HashSet::new();
+        for (tree, repo) in made {
+            let path = tree.display().to_string();
+            // A tree the passes above removed or reported is done with.
+            if !seen.insert(path.clone()) || listed.contains(&path) || !tree.exists() {
+                continue;
+            }
+            // Judged first, so only a tree with no owner is measured; a ready one is judged
+            // again, on a fresh read, once its size is known.
+            let Some(own) = self.ownership(seen_here).await else {
+                return;
+            };
+            let (repo, at) = (Path::new(repo), &path);
+            let (host, probe) = (&self.cfg.host, self.probe);
+            let pr_head = crate::sweep::real_pr_head;
+            let got = crate::worktree::idle_tree(repo, at, &own, host, Utc::now(), probe, pr_head);
+            let (got, bytes) = match got.await {
+                Idle::Owned(_) => continue,
+                Idle::Ready { .. } => {
+                    let bytes = crate::sweep::measured_size(tree).await;
+                    let Some(own) = self.ownership(seen_here).await else {
+                        return;
+                    };
+                    let now = Utc::now();
+                    let reaped =
+                        crate::worktree::reap_idle(repo, at, &own, host, now, probe, pr_head);
+                    (reaped.await, bytes)
+                }
+                kept => (Err(kept), crate::sweep::measured_size(tree).await),
+            };
+            let why = match got {
+                Ok(unseen) => {
+                    let unseen = if unseen.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; processes nothing could be read of: {unseen:?}")
+                    };
+                    eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
+                    rep.freed += bytes;
+                    rep.removed
+                        .push(format!("{path} ({:.1} GB){unseen}", bytes as f64 / 1e9));
+                    continue;
+                }
+                Err(Idle::Owned(_) | Idle::Ready { .. }) => continue,
+                Err(Idle::Waits { until }) => format!(
+                    "{}: goes at {}",
+                    crate::sweep::Phrase::NotIdle,
+                    until.format("%Y-%m-%d %H:%M UTC")
+                ),
+                Err(Idle::Keep(why)) => why,
+            };
+            rep.kept.push((path, bytes, why));
+        }
+    }
+
+    /// Who owns what, read now: this instance's view, the others' and the attributed trees,
+    /// with those `seen_here` that may not be saved yet. `None` when there is no view.
+    async fn ownership(
+        &self,
+        seen_here: &crate::sweep::Attribution,
+    ) -> Option<crate::worktree::Ownership> {
+        let state = match self.view() {
+            Ok(v) => v.state.clone(),
+            Err(e) => {
+                eprintln!("agent-fleet host: idle trees skipped, no view: {e:#}");
+                return None;
+            }
+        };
+        let (others, attribution) = (self.others)(self.cfg.data_dir.clone()).await;
+        let attribution = attribution.map(|mut all| {
+            for (agent, trees) in seen_here {
+                all.entry(agent.clone())
+                    .or_default()
+                    .extend(trees.iter().cloned());
+            }
+            all
+        });
+        Some(crate::worktree::Ownership::new(state, others, attribution))
+    }
+
     /// The connected repos' own `[sweep] clean` commands (#430), on their own task so a long
     /// one never holds the sweep job. Returns the full report for `sweep-last.json` and the
     /// failure keys whose tells went out; empty when nothing ran.
@@ -1252,6 +1354,36 @@ mod tests {
             sw.told.contains("kept /t/a dirty"),
             "the restarted host does not tell it again"
         );
+    }
+
+    #[tokio::test]
+    async fn the_idle_pass_removes_an_old_unowned_tree_and_names_one_it_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let root = dir.path().canonicalize().unwrap();
+        let (old_co, old) = repo_tree(&root, "old");
+        let (new_co, new) = repo_tree(&root, "new");
+        let gitdir = crate::scan::worktree_gitdir(&old.to_string_lossy()).unwrap();
+        // A checkout at its creation, ten days ago: no reflog entry is newer.
+        std::fs::write(gitdir.join("logs/HEAD"), "").unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(10 * 86400);
+        for file in [gitdir.join("commondir"), gitdir.join("HEAD"), old.clone()] {
+            let file = std::fs::File::open(file).unwrap();
+            file.set_modified(then).unwrap();
+        }
+        let made: Vec<(PathBuf, String)> = [(&old, &old_co), (&new, &new_co)]
+            .map(|(t, co)| (t.clone(), co.display().to_string()))
+            .into();
+        let mut rep = crate::sweep::Report::default();
+        host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+            .await;
+        assert!(!old.exists() && new.exists(), "{rep:?}");
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        let [(path, _, why)] = &rep.kept[..] else {
+            panic!("{rep:?}");
+        };
+        assert_eq!(path, &new.display().to_string());
+        assert!(crate::sweep::quiet_keep(why), "{why}");
     }
 
     #[tokio::test]

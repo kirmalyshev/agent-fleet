@@ -254,6 +254,61 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
     }
     assert!(!t.join("merged").exists() && !t.join("closed").exists());
     assert!(t.join("open").exists() && t.join("dirty").exists() && t.join("locked").exists());
+
+    // Without a finished PR a tree goes once it has been idle (#1229): one `in main`, and the
+    // open PR's, whose branch stays. A fresh one shows when it will go.
+    let idle = t.join("in-main");
+    git(
+        &a,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "in-main",
+            idle.to_str().unwrap(),
+        ],
+    );
+    let ls = fleet(&["dev", "ls"]);
+    assert!(ls.contains("keep: goes in 71h"), "{ls}");
+    backdate(&idle);
+    backdate(&t.join("open"));
+    let ls = fleet(&["dev", "ls"]);
+    assert!(ls.contains("retire (idle 3d)"), "{ls}");
+    let out = fleet(&["dev", "clean"]);
+    assert!(!idle.exists() && !t.join("open").exists(), "{out}");
+    assert!(!has(&a, "in-main") && has(&a, "open"), "{out}");
+    assert!(t.join("dirty").exists() && t.join("locked").exists() && a.exists());
+}
+
+/// Makes every time the idle rule reads in `tree` ten days old.
+fn backdate(tree: &Path) {
+    let gitdir = std::path::PathBuf::from(git(tree, &["rev-parse", "--absolute-git-dir"]));
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
+    let seconds = then
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let log = gitdir.join("logs/HEAD");
+    let entries: String = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            // An entry with no message has no tab.
+            let (head, message) = line.split_once('\t').unwrap_or((line, ""));
+            let mut words: Vec<String> = head.split(' ').map(str::to_string).collect();
+            let at = words.len() - 2;
+            words[at] = seconds.to_string();
+            format!("{}\t{message}\n", words.join(" "))
+        })
+        .collect();
+    std::fs::write(&log, entries).unwrap();
+    for file in [gitdir.join("commondir"), gitdir.join("HEAD"), tree.into()] {
+        std::fs::File::open(file)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
 }
 
 /// Writes an executable script from a child process: a write descriptor held here would be
