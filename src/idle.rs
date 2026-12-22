@@ -76,6 +76,8 @@ fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
                 .values()
                 .filter(move |b| b.task.as_deref() == Some(tid))
         })
+        // An answered question holds nothing, whatever its wake time (#1225).
+        .filter(|b| !crate::doctor::answered(s, id, b))
         .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
         .min()
 }
@@ -1959,6 +1961,15 @@ mod tests {
         s.told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
         assert!(crate::doctor::held(&s, "agent:h/s/a").is_none());
+        // #1225: nor does its wake time delay the ring.
+        let wake = Some(t0() + Duration::minutes(120));
+        s.blockers.get_mut("b1").unwrap().wake_at = wake;
+        assert!(!acts(&s, 30, Config::default()).is_empty());
+        s.told.remove("agent:h/s/a");
+        assert!(
+            acts(&s, 30, Config::default()).is_empty(),
+            "unanswered waits"
+        );
     }
 
     /// #183: a hold with a wake time rings nobody before it; at it the agent is told once, and

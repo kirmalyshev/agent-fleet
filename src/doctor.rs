@@ -1097,6 +1097,15 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         })
 }
 
+/// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
+/// recipient) is answered once the lead told it something since; that is no hold, so the lead is
+/// not rung HELD with the question it already answered.
+pub(crate) fn answered(s: &State, id: &str, b: &crate::state::Blocker) -> bool {
+    b.by == id
+        && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
+        && s.told.get(id).is_some_and(|t| *t > b.since)
+}
+
 /// The intentional hold on an agent's open task: an open blocker, else an unfinished dep.
 /// `None` when no open task of its is held.
 pub fn held(s: &State, id: &str) -> Option<String> {
@@ -1105,13 +1114,7 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             continue;
         }
         for b in s.blockers.values() {
-            // #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned
-            // by the recipient) is answered once the lead told it something since; that is no
-            // hold, so the lead is not rung HELD with the question it already answered.
-            let answered = b.by == id
-                && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
-                && s.told.get(id).is_some_and(|t| *t > b.since);
-            if b.task.as_deref() == Some(tid) && !answered {
+            if b.task.as_deref() == Some(tid) && !answered(s, id, b) {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
