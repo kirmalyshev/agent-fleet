@@ -1222,10 +1222,11 @@ function render() {
   }
   advanceFrom = null;
 }
-// The first open card whose bottom is below the sticky bar, and where its top is (#1252).
+// The first card whose bottom is below the sticky bar, and where its top is (#1252): any card,
+// answered ones too, so a picture loading above an answered card does not move the view.
 function inboxAnchor(app) {
   const top = barBottom();
-  const el = [...app.querySelectorAll("article[data-card][data-open]")].find(c => c.getBoundingClientRect().bottom > top);
+  const el = [...app.querySelectorAll("article[data-card]")].find(c => c.getBoundingClientRect().bottom > top);
   return el ? { id: el.dataset.card, top: el.getBoundingClientRect().top } : null;
 }
 function keepAnchor(app, a) {
