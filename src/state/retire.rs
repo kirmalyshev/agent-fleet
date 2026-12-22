@@ -384,3 +384,6 @@ impl State {
         }
     }
 }
+
+/// `retire.requested.rule` of the retire a host asks when a reviewer's review is recorded.
+pub const RECORDED_RETIRE_RULE: &str = "review.recorded";

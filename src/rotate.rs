@@ -22,9 +22,7 @@ pub const HANDOVER: &str = "coordinator-handover.md";
 /// The rotated session's system prompt (the coordinator prompt and the handover), in the config
 /// dir.
 pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
-/// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
-/// session's, and the next one, under the same name, must never be rung with it (#414).
-pub const NUDGE_KIND: &str = "ROTATE";
+pub(crate) use crate::state::NUDGE_KIND;
 /// The claude sessions that started a rotation: their leftover snapshot never nudges the next
 /// session, unless the machine's rotation file is `Failed` for it and the session stays.
 pub const NUDGED: &str = "claude-rotate-nudged.json";
@@ -1529,9 +1527,7 @@ pub struct ContextSnapshot {
     pub read_at: DateTime<Utc>,
 }
 
-/// A snapshot older than this is a dead hook's or a closed pane's, not a context size.
-pub(crate) const SNAPSHOT_FRESH: chrono::Duration = chrono::Duration::minutes(10);
-
+pub(crate) use crate::state::SNAPSHOT_FRESH;
 /// Agent ids hold `:` and `/`; the snapshot file name may not.
 fn safe_name(agent: &str) -> String {
     agent
@@ -1711,10 +1707,11 @@ pub fn lead_rotations(
         {
             continue;
         }
+        // A handoff closes the pane: a running background job waits it out.
         let idle = matches!(
             a.state,
             crate::event::AgentState::Idle | crate::event::AgentState::Done
-        );
+        ) && !crate::idle::job_holds(a, now);
         let idle_for = now - a.since;
         if idle && (c.tokens >= 2 * threshold || idle_for >= LEAD_IDLE) {
             let why = if c.tokens >= 2 * threshold {
@@ -3680,6 +3677,17 @@ mod tests {
         assert!(
             matches!(&run(&idle, &log, 300_000, 2)[..], [LeadRotation::HandOff { why, .. }] if why.contains("twice")),
             "idle at twice the threshold"
+        );
+        let mut job = idle.clone();
+        let mut running = job.agents[lead].clone();
+        running.bg_job = true;
+        job.agents.insert(lead.into(), running);
+        assert!(
+            matches!(
+                &run(&job, &[], 300_000, 2)[..],
+                [LeadRotation::Nudge { .. }]
+            ),
+            "a handoff waits for the job"
         );
         let working = up(AgentState::Working, Level::DomainLead);
         assert!(

@@ -70,12 +70,14 @@ pub fn waiting(state: &State, now: DateTime<Utc>) -> BTreeMap<String, Vec<Waitin
             ReviewState::Gone { why, .. } => ("Ready", Some(why.clone())),
             ReviewState::Due { .. } => ("Ready", None),
         };
-        out.entry(repo.to_string()).or_default().push(Waiting {
-            pr,
-            state: st.into(),
-            age_s: (now - r.at).num_seconds().max(0),
-            why,
-        });
+        out.entry(repo.to_ascii_lowercase())
+            .or_default()
+            .push(Waiting {
+                pr,
+                state: st.into(),
+                age_s: (now - r.at).num_seconds().max(0),
+                why,
+            });
     }
     for v in out.values_mut() {
         v.sort_by_key(|w| std::cmp::Reverse(w.age_s));
@@ -98,7 +100,7 @@ pub fn compute(
     type Open = (DateTime<Utc>, Vec<String>, String, bool);
     let mut ready: HashMap<(String, u64), Open> = HashMap::new();
     let mut split: BTreeMap<String, (Vec<u64>, Vec<u64>)> = BTreeMap::new();
-    let mut repo_of: HashMap<&str, &str> = HashMap::new();
+    let mut repo_of: HashMap<&str, String> = HashMap::new();
     let mut leads: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     // agent -> (since, state) while it holds a seat
     let mut seat: HashMap<&str, (DateTime<Utc>, AgentState)> = HashMap::new();
@@ -107,14 +109,15 @@ pub fn compute(
         let Body::Known(k) = &e.body else { continue };
         match k {
             Known::SpawnRequested(s) => {
-                repo_of.insert(&s.agent, &s.repo);
+                repo_of.insert(&s.agent, s.repo.to_ascii_lowercase());
             }
             Known::MsgSent(m)
                 if e.actor.kind == ActorKind::Agent && m.kind.eq_ignore_ascii_case("READY") =>
             {
-                let Some(pr) = crate::state::pr::pr_of(&m.reference, &m.text) else {
+                let Some((repo, n)) = crate::state::pr::pr_of(&m.reference, &m.text) else {
                     continue;
                 };
+                let pr = (repo.to_ascii_lowercase(), n);
                 let entry =
                     ready
                         .entry(pr)
@@ -126,13 +129,16 @@ pub fn compute(
                 }
             }
             Known::MergeDone(d) => {
-                if let Some((at, shas, _, released)) = ready.remove(&(d.repo.clone(), d.pr)) {
+                let repo = d.repo.to_ascii_lowercase();
+                // No commit: `merge` found the PR closed, so its wait ends uncounted.
+                if let Some((at, shas, _, released)) = ready.remove(&(repo.clone(), d.pr))
+                    && d.commit.is_some()
+                {
                     let min = (e.ts - at).num_seconds().max(0) as u64 / 60;
-                    leads.entry(d.repo.clone()).or_default().push(min);
-                    let (rel, kept) = split.entry(d.repo.clone()).or_default();
+                    leads.entry(repo.clone()).or_default().push(min);
+                    let (rel, kept) = split.entry(repo.clone()).or_default();
                     if released { rel } else { kept }.push(min);
-                    out.entry(d.repo.clone()).or_default().fix_rounds +=
-                        shas.len().saturating_sub(1) as u64;
+                    out.entry(repo).or_default().fix_rounds += shas.len().saturating_sub(1) as u64;
                 }
             }
             Known::AgentUp(a) => {
@@ -208,7 +214,7 @@ pub fn compute(
 #[allow(clippy::too_many_arguments)]
 fn idle(
     acc: &mut BTreeMap<String, i64>,
-    repo_of: &HashMap<&str, &str>,
+    repo_of: &HashMap<&str, String>,
     agent: &str,
     state: AgentState,
     a: DateTime<Utc>,
@@ -326,7 +332,7 @@ mod tests {
             mins,
             "host:h",
             "merge.done",
-            json!({"repo": "o/r", "pr": pr, "sha": sha}),
+            json!({"repo": "o/r", "pr": pr, "sha": sha, "commit": "m"}),
         )
     }
 
@@ -507,5 +513,39 @@ mod tests {
         );
         assert_eq!((w[1].pr, w[1].state.as_str()), (1, "Ready"));
         assert!(render(&compute(&[], &s, at(60))).contains("waiting #2  Ready  1h00m  (no quota)"));
+    }
+
+    /// #1223: a repository is one project however it is spelled, and a PR `merge` found closed
+    /// is no merge.
+    #[test]
+    fn a_closed_pr_is_no_merge_and_case_names_one_project() {
+        let ready = ev(
+            "r",
+            1,
+            "agent:h/s/a",
+            "msg.sent",
+            json!({"to": "agent:h/s/l", "kind": "READY", "ref": "O/R#4",
+                   "text": "at 0123456789abcdef0123456789abcdef01234567"}),
+        );
+        let done = |commit: Option<&str>| {
+            ev(
+                "d",
+                30,
+                "host:h",
+                "merge.done",
+                json!({"repo": "o/r", "pr": 4, "sha": "s", "commit": commit}),
+            )
+        };
+        let flow = |done| compute(&[ready.clone(), done], &State::default(), at(60));
+        assert!(
+            flow(done(None))
+                .get("o/r")
+                .is_none_or(|f| f.lead_min.n == 0)
+        );
+        assert!(
+            flow(done(Some("m")))
+                .get("o/r")
+                .is_some_and(|f| f.lead_min.n == 1)
+        );
     }
 }

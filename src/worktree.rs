@@ -1009,6 +1009,7 @@ mod tests {
         };
         let request = host(Known::SpawnRequested(Box::new(req)));
         let result = host(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: "agent:h/s/a".into(),
             ok: true,
             pane: Some("p".into()),

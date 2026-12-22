@@ -584,6 +584,7 @@ mod tests {
         )
         .with_answer_for_test(
             answered.map(|(ok, _)| crate::event::SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok,
                 pane: None,

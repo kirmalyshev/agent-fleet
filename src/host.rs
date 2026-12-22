@@ -98,6 +98,8 @@ pub(crate) struct View {
     /// all of it here is what grew the host without bound (#228).
     pub(crate) events: Vec<Event>,
     pub(crate) state: State,
+    /// The refusals recorded when this view was folded.
+    refused: usize,
 }
 
 /// The most events `View.events` holds. Its scans dedupe over an episode, a report's life or
@@ -508,21 +510,32 @@ impl Host {
         let mut cur = self.view.lock().unwrap();
         let new = {
             let replica = self.replica.lock().unwrap();
-            // A refused row may already be folded: start over without it.
+            // A refused row may already be folded: start over without it. Counted, not taken
+            // from `apply_verdicts`: a CLI on this machine may have marked the row first, and
+            // the change is reported to one of them only (#1225).
             // ponytail: reads every verdict each call; the file only grows on a refusal.
+            let refused = self.client.verdicts()?.len();
             for v in self.client.apply_verdicts(&replica)? {
                 eprintln!(
                     "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
                     v.id, v.status, v.why
                 );
-                *cur = Arc::new(View::default());
+            }
+            if refused != cur.refused {
+                *cur = Arc::new(View {
+                    refused,
+                    ..View::default()
+                });
             }
             let last = cur.state.last.clone();
             match replica.after(last.as_deref(), usize::MAX >> 1) {
                 Ok(new) => new,
                 // The replica was replaced under this connection: fold its new log from scratch.
                 Err(err) if err.downcast_ref::<UnknownCursor>().is_some() => {
-                    *cur = Arc::new(View::default());
+                    *cur = Arc::new(View {
+                        refused,
+                        ..View::default()
+                    });
                     replica.all()?
                 }
                 Err(err) => return Err(err),
@@ -2453,6 +2466,7 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(crate::spawn::spawn_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
+        r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
         why = start_watchdog(START_LIMIT, &host.health_sent, &host.health_step) => bail!("{why}"),
     }
 }
@@ -3983,6 +3997,9 @@ pub(crate) mod tests {
         // Another process on the machine drains the shared spool.
         let other = Client::new(&base, "t".into(), spool);
         assert_eq!(other.flush_spool().await.unwrap().rejected, 2);
+        // And applies the verdicts first, as a CLI reading the replica does (#1225).
+        let marked = other.apply_verdicts(&Store::open(&replica).unwrap());
+        assert!(!marked.unwrap().is_empty());
         let after = host.view().unwrap();
         assert!(!after.state.msgs().contains_key(&id), "refused: unfolded");
         assert!(after.events.iter().all(|e| e.id != id));

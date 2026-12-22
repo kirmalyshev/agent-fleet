@@ -1738,6 +1738,10 @@ pub struct SpawnResult {
     pub worktree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The branch the spawn used, when the request's name was taken (`<branch>-2`). No writer
+    /// sets it yet (#1219): readers ship first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// The host began the `spawn.requested` named by `re` and will run it. Written before the host

@@ -55,11 +55,11 @@ impl State {
             return Some(format!("{from} is not up"));
         };
         let base = |id: &str| id.rsplit_once('/').map(|(b, _)| b.to_string());
-        let (old_base, name) = (base(from), crate::spawn::short(to));
+        let (old_base, name) = (base(from), crate::agent_id::short(to));
         if base(to) != old_base {
             return Some(format!("{} is not on {from}'s host and session", to));
         }
-        if let Some(why) = crate::spawn::name_problem(name) {
+        if let Some(why) = crate::state::name_problem(name) {
             return Some(why);
         }
         if self.agents.contains_key(to) {
@@ -326,7 +326,7 @@ impl State {
     }
 
     /// The agents up that report to `id`, by declared role; a report that is down is not listed.
-    pub fn reports(&self, id: &str) -> Vec<&String> {
+    pub fn led_by(&self, id: &str) -> Vec<&String> {
         self.roles
             .iter()
             .filter(|(k, r)| r.lead.as_deref() == Some(id) && self.agents.contains_key(k))
@@ -425,7 +425,7 @@ impl State {
         if let Some(l) = self.roles.get(id).and_then(|r| r.lead.as_deref()) {
             return Some(l.to_string());
         }
-        let l = crate::spawn::lead_of(self.spawn_of(id)?);
+        let l = crate::state::lead_of(self.spawn_of(id)?);
         if l != COORDINATOR && !self.roles.contains_key(&l) && self.spawn_of(&l).is_none() {
             return Some(COORDINATOR.into());
         }
@@ -621,6 +621,37 @@ impl State {
     }
 }
 
+/// Why herdr would refuse `name` as an agent name (`invalid_agent_name`): it starts with a
+/// lowercase letter and holds only lowercase letters, digits, `-` and `_`, 1-32 characters.
+/// Checked before `spawn.requested`, which would otherwise fail at the host (#338).
+pub fn name_problem(name: &str) -> Option<String> {
+    let ok = name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    let fix: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let example = if fix.starts_with(|c: char| c.is_ascii_lowercase()) {
+        format!("{fix}, not {name}")
+    } else {
+        format!("r-1154, not {name}")
+    };
+    (!ok).then(|| {
+        format!(
+            "agent name {name:?}: herdr wants a lowercase letter first, then only lowercase \
+             letters, digits, '-' or '_', 1-32 characters (e.g. {example})"
+        )
+    })
+}
+
+/// A snapshot older than this is a dead hook's or a closed pane's, not a context size.
+pub(crate) const SNAPSHOT_FRESH: chrono::Duration = chrono::Duration::minutes(10);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,7 +762,7 @@ mod tests {
             ["agent:h/s/loop-b", "agent:h/s/loop-a"]
         );
         assert!(
-            s.reports(&a("lead")).is_empty(),
+            s.led_by(&a("lead")).is_empty(),
             "a report that is not up is not listed"
         );
         let mut s = s;
@@ -748,7 +779,7 @@ mod tests {
             )
             .into_event(),
         );
-        let reports: Vec<&str> = s.reports(&a("lead")).iter().map(|s| s.as_str()).collect();
+        let reports: Vec<&str> = s.led_by(&a("lead")).iter().map(|s| s.as_str()).collect();
         assert_eq!(reports, ["agent:h/s/impl"]);
     }
 

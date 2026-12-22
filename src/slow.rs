@@ -300,7 +300,11 @@ fn waiting(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> Option<(
         return Some(("input from its lead".into(), lead_is_root(s, owner, t)));
     }
     let this = |task: &Option<String>| task.as_deref() == Some(id);
-    if let Some(b) = s.blockers.values().find(|b| b.by == owner && this(&b.task)) {
+    if let Some(b) = s
+        .blockers
+        .values()
+        .find(|b| b.by == owner && this(&b.task) && !crate::doctor::answered(s, owner, b))
+    {
         // An unowned blocker with a pid or an `unblocks_when` lifts itself — the host resolves
         // it once the process exits or the condition holds — so only one with neither waits on
         // the root handing it out; listing a wait on a running build is the noise #456 cuts.
@@ -2666,6 +2670,7 @@ mod tests {
             mins,
             "r",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok: false,
                 pane: None,

@@ -1033,7 +1033,7 @@ impl Host {
     ) {
         // A `done` whose screen shows the agent's own background shell is not a stop (#853).
         // Read before the lock; an unreadable screen leaves it unset.
-        let bg_job = if state == AgentState::Done {
+        let bg_job = if matches!(state, AgentState::Done | AgentState::Idle) {
             crate::stuck::screen_of(self, pane)
                 .await
                 .is_some_and(|t| crate::stuck::background_shell(&t))
@@ -1067,6 +1067,50 @@ impl Host {
         drop(write);
         self.seen.notify_waiters();
         self.wake.notify_one();
+    }
+
+    /// #853, #1221: reads the screen of each `claude` agent at rest again and records a changed
+    /// background-job flag: a job ends without a state change, and the `agent.seen` of a
+    /// restarted host says nothing of one. An unreadable screen, or a dialog over it, leaves
+    /// the flag as it was.
+    pub(crate) async fn background_jobs(&self, s: &State) {
+        let rest = |state| matches!(state, AgentState::Idle | AgentState::Done);
+        let panes: Vec<(String, u64, bool)> = self
+            .panes
+            .read()
+            .agents()
+            .filter(|(_, l)| rest(l.state))
+            .filter_map(|(p, l)| {
+                let a = s.agents.get(&l.agent)?;
+                (a.kind.as_deref() == Some("claude")).then(|| (p.clone(), l.epoch, a.bg_job))
+            })
+            .collect();
+        for (pane, epoch, was) in panes {
+            let Some(job) = crate::stuck::screen_of(self, &pane)
+                .await
+                .filter(|t| !crate::stuck::dialog_open(t))
+                .map(|t| crate::stuck::background_shell(&t))
+            else {
+                continue;
+            };
+            if job == was {
+                continue;
+            }
+            let write = self.panes.write().await;
+            let Some(l) = write.running(&pane) else {
+                continue;
+            };
+            if l.epoch != epoch || !rest(l.state) {
+                continue;
+            }
+            self.publish(self.presence(Known::AgentState(AgentStateChanged {
+                bg_job: job.then_some(true),
+                session: Some(l.session.clone()),
+                agent: l.agent.clone(),
+                state: l.state,
+            })))
+            .await;
+        }
     }
 
     /// Presence is push. If herdr goes away, restarts or speaks another protocol, presence
@@ -1325,6 +1369,34 @@ mod tests {
             host.observe("w:1", epoch, state).await;
             assert_eq!(sent(&host), want, "{footer} {state:?}");
         }
+    }
+
+    /// #1221: the flag follows the screen while the agent rests: cleared when the job ends
+    /// with no state change, set again when it was lost, left alone on an unreadable screen.
+    #[tokio::test]
+    async fn a_resting_agents_background_job_flag_follows_its_screen() {
+        let box_ = "─".repeat(40);
+        let screen = |footer: &str| format!("⏺ Started it.\n\n{box_}\n❯ \n{box_}\n  {footer}\n");
+        let running = screen("bypass permissions on · 1 shell still running");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "idle", "FYI", 0, "claude", (&running, false)).await;
+        let epoch = host.panes.lock().unwrap()["w:1"].epoch();
+        host.observe("w:1", epoch, AgentState::Done).await;
+        let pass = async || {
+            let state = host.view().unwrap().state.clone();
+            host.background_jobs(&state).await;
+            host.view().unwrap().state.agents["agent:h/s/a"].bg_job
+        };
+        assert!(pass().await);
+        *fake.screen.lock().unwrap() = screen("bypass permissions on");
+        assert!(!pass().await, "the job ended and the agent stayed done");
+        // As after `agent.seen`: the record says no job while the screen shows one.
+        *fake.screen.lock().unwrap() = running.clone();
+        assert!(pass().await);
+        *fake.unreadable.lock().unwrap() = true;
+        *fake.screen.lock().unwrap() = screen("bypass permissions on");
+        assert!(pass().await, "an unreadable screen changes nothing");
     }
 
     /// #455: an agent this host let go of in the pane is born again, even while the hub has

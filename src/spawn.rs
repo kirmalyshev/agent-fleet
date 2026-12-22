@@ -108,11 +108,7 @@ pub fn render(template: &str, vals: &BTreeMap<String, String>) -> Result<String>
     Ok(out)
 }
 
-/// The project an `owner/repo` issue's task lives in: the repo's name.
-pub fn task_project(repo: &str) -> &str {
-    repo.rsplit('/').next().unwrap_or(repo)
-}
-
+pub(crate) use crate::state::task_project;
 /// `task:<repo name>/<issue>`: the one id an issue has, whether a spawn assigns it or the agent
 /// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
 pub fn task_id(repo: &str, issue: u64) -> String {
@@ -124,14 +120,7 @@ pub fn title_task_id(repo: &str, name: &str) -> String {
     format!("task:{}/{name}", task_project(repo))
 }
 
-/// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the
-/// project names; a slug that is not all digits names work with no issue (#785).
-pub fn issue_of(task: &str) -> Option<(&str, u64)> {
-    let (p, n) = task.strip_prefix("task:")?.split_once('/')?;
-    n.bytes().all(|b| b.is_ascii_digit()).then_some(n)?;
-    n.parse().ok().map(|n| (p, n))
-}
-
+pub(crate) use crate::state::issue_of;
 /// Whether the task names the repository: its project is the repository's name, or its url
 /// points into it. The match `repo rm`'s sweep uses (#785).
 pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
@@ -149,17 +138,7 @@ pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
     }
 }
 
-/// Who hears about an agent's retire: its spawn's `lead`, else the agent that spawned it, else
-/// the root coordinator.
-pub fn lead_of(sp: &Spawn) -> String {
-    sp.request
-        .lead
-        .clone()
-        .filter(|l| is_agent_id(l))
-        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
-        .unwrap_or_else(|| COORDINATOR.into())
-}
-
+pub(crate) use crate::state::lead_of;
 /// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
 /// (#743), else the spawn's (`lead_of`).
 pub fn lead_now(state: &State, sp: &Spawn) -> String {
@@ -171,20 +150,8 @@ pub fn lead_now(state: &State, sp: &Spawn) -> String {
         .unwrap_or_else(|| lead_of(sp))
 }
 
-/// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
-/// session.
-pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {
-    state
-        .spawns
-        .iter()
-        .filter(|(_, s)| s.request.agent == agent || short(&s.request.agent) == agent)
-        .max_by_key(|(_, s)| s.since)
-}
-
-/// The latest fleet spawn of an agent: by full id or by its name in the session.
-pub fn find_spawn<'a>(state: &'a State, agent: &str) -> Option<&'a Spawn> {
-    find_spawn_entry(state, agent).map(|(_, s)| s)
-}
+pub(crate) use crate::state::find_spawn;
+pub(crate) use crate::state::find_spawn_entry;
 
 /// The worktree `agent`'s latest spawn answered ok put it in (`find_spawn`'s "latest"
 /// rule): where its branch lives while it is down or being spawned again.
@@ -271,8 +238,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
 
 // ---------- the host executes ----------
 
-/// A request this old when the host first sees it is answered "expired", not executed.
-pub const REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(15);
+pub(crate) use crate::state::REQUEST_MAX_AGE;
 /// Default `host --stall-min`; doctor's `stalled` finding uses the same.
 pub const STALL_MIN: u64 = 15;
 /// What a spawn took, so a failure hands back exactly that.
@@ -380,6 +346,7 @@ fn tree_kept(host: &Host, path: &str, own: &str) -> Option<String> {
             s.spawns.remove(own);
         } else {
             let failed = host.presence(Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent,
                 ok: false,
                 pane: None,
@@ -1808,6 +1775,7 @@ async fn write_reject(
     let left = proven_cutoff_tree(host, r, s).await;
     let mut answer = host
         .presence(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: r.agent.clone(),
             ok: false,
             pane: None,
@@ -1930,6 +1898,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     };
     let e = host
         .presence(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: host.agent_id(crate::agent_id::short(&r.agent)),
             ok: true,
             pane: Some(pane),
@@ -2040,6 +2009,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
         Ok(done) => {
             let result = || {
                 host.presence(Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: host.agent_id(crate::agent_id::short(&r.agent)),
                     ok: true,
                     pane: Some(done.pane.clone()),
@@ -2076,22 +2046,82 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     }
 }
 
+/// The lead a spawn gives its agent: the one the request names, else the agent that asked.
+fn spawned_lead(sp: &Spawn) -> Option<String> {
+    sp.request
+        .lead
+        .clone()
+        .filter(|l| is_agent_id(l))
+        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
+}
+
+/// The domain a handoff's replacement keeps: the replaced lead's (#1223).
+fn kept_domain(state: &State, r: &SpawnRequested) -> Option<String> {
+    let old = state.replaced_agent(r.replaces.as_deref()?);
+    state.roles.get(old)?.domain.clone()
+}
+
+/// How long before this process started an ok answer may be and still be finished by it.
+const FINISH_LOST_FOR: chrono::Duration = chrono::Duration::minutes(10);
+
+/// #1225: a host that died right after answering a spawn ok left the agent with no role and no
+/// task, and an answered request is never adopted. Once per process: fill what is missing for
+/// the spawns answered just before it started. A handoff's task moves need the proof of the
+/// close, so only its role is filled. `false` when the hub could not be read: asked again.
+async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
+    let Ok(state) = host.client.state().await else {
+        return false;
+    };
+    for sp in state.spawns.values() {
+        let r = &sp.request;
+        let lost = sp.result().is_some_and(|res| res.ok)
+            && r.host == host.cfg.host
+            && r.session == host.cfg.session
+            && sp
+                .answered()
+                .is_some_and(|at| at < booted && booted - at < FINISH_LOST_FOR)
+            && state.agents.contains_key(&r.agent);
+        if !lost {
+            continue;
+        }
+        if let Some(level) = r.level
+            && !state.roles.contains_key(&r.agent)
+        {
+            host.publish(host.presence(Known::AgentRole(AgentRole {
+                agent: r.agent.clone(),
+                level: Some(level),
+                lead: spawned_lead(sp),
+                domain: kept_domain(&state, r),
+            })))
+            .await;
+        }
+        let unowned = |task: &String| {
+            state
+                .tasks
+                .get(task)
+                .is_none_or(|t| !t.state().is_terminal() && t.owner_or_last_owner().is_none())
+        };
+        if let Some(task) = spawn_task(r).filter(|t| r.replaces.is_none() && unowned(t))
+            && let Err(e) = assign_task(host, sp, &task, None).await
+        {
+            eprintln!("agent-fleet host: {task} of {}: {e:#}", r.agent);
+        }
+    }
+    true
+}
+
 /// What an ok answer does next: the role the request asked for, the tasks, and the close of a
 /// replaced agent. Shared by a fresh start and an adopted one (#573). `landed` is whether the
 /// log is known to hold the success.
 async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     let r = &sp.request;
-    let lead = r
-        .lead
-        .clone()
-        .filter(|l| is_agent_id(l))
-        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
+    let lead = spawned_lead(sp);
     if let Some(level) = r.level {
         host.publish(host.presence(Known::AgentRole(AgentRole {
             agent: r.agent.clone(),
             level: Some(level),
             lead: lead.clone(),
-            domain: None,
+            domain: host.view().ok().and_then(|v| kept_domain(&v.state, r)),
         })))
         .await;
     }
@@ -2181,7 +2211,7 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     // it stays, and the lead hears why.
     if let Some(replaces) = r.replaces.as_deref() {
         let view = host.view().ok();
-        let mut late = Vec::new();
+        let mut late = Some(Vec::new());
         let mut left_open = false;
         let old_agent = view
             .as_ref()
@@ -2281,7 +2311,12 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     " Closing the old agent's pane failed: `agent-fleet retire {old_agent} --pane-only` closes it without its worktree."
                 ));
             }
-            if !late.is_empty() {
+            if late.is_none() {
+                m.text.push_str(&format!(
+                    " {old_agent}'s down did not fold in time: tasks it took after it was closed were not checked (`agent-fleet ps` shows who holds what)."
+                ));
+            }
+            if let Some(late) = late.as_ref().filter(|l| !l.is_empty()) {
                 m.text.push_str(&format!(
                     " These tasks were released when {old_agent} went down and did not move to {}: {}.",
                     r.agent,
@@ -2306,9 +2341,9 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
 
 /// #710: work the replaced agent acquired after the close-time read is released as its orphan
 /// when its `agent.down` folds. Wait (bounded) until the hub shows that fold, then move what it
-/// released. Returns the tasks that could not be proven moved: the down never folded in time,
-/// or an assignment was refused.
-async fn move_after_down(host: &Host, sp: &Spawn) -> Vec<String> {
+/// released. Returns the tasks whose assignment was refused, or `None` when the down never
+/// folded in time, so that what it released could not be checked.
+async fn move_after_down(host: &Host, sp: &Spawn) -> Option<Vec<String>> {
     let r = &sp.request;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2316,7 +2351,7 @@ async fn move_after_down(host: &Host, sp: &Spawn) -> Vec<String> {
             continue;
         };
         let Some((_, old)) = fresh.current_handoff_target_of_request(r) else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         if !matches!(
             old.handoff,
@@ -2337,13 +2372,13 @@ async fn move_after_down(host: &Host, sp: &Spawn) -> Vec<String> {
                 failed.push(task);
             }
         }
-        return failed;
+        return Some(failed);
     }
     eprintln!(
         "agent-fleet host: handoff of {}: the old agent's down did not fold; late tasks unchecked",
         r.agent
     );
-    Vec::new()
+    None
 }
 
 /// The `agent-fleet role` command that points `sub` at `lead`, keeping its level and domain:
@@ -2919,6 +2954,8 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut queued_seen = crate::queued::Seen::default();
     // Names this process in every `spawn.started` it writes, so a restart can tell them apart.
     let run = ulid::Ulid::new().to_string();
+    let booted = Utc::now();
+    let mut finished_lost = false;
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         // A self-update restart is waiting for the work in flight: start none.
@@ -2933,6 +2970,9 @@ pub async fn spawn_loop(host: Arc<Host>) {
             }
         };
         let (state, events) = (&view.state, &view.events);
+        if !finished_lost {
+            finished_lost = finish_lost(&host, booted).await;
+        }
         seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
         host.reject_rings
             .lock()
@@ -3004,6 +3044,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
         crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
         host.program_screens(state).await;
+        host.background_jobs(state).await;
         handoffs(&host, state, events, &mut warned).await;
         stuck(&host, state, events, &mut stuck_seen).await;
         still_waiting(&host, state).await;
@@ -3427,6 +3468,7 @@ pub(crate) mod tests {
             },
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -3972,6 +4014,7 @@ profile = "devin"
         let mut s = spawn_of(r);
         s.since = Utc::now() + chrono::Duration::seconds(secs);
         s.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: agent.into(),
             ok: true,
             pane: None,
@@ -4029,6 +4072,7 @@ profile = "devin"
     fn retire_target_reaches_the_tree_a_failed_spawn_left() {
         let mut left = answered(req(None), "agent:h/s/a", "/w/a", 0);
         left.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: "agent:h/s/a".into(),
             ok: false,
             pane: None,
@@ -4042,6 +4086,7 @@ profile = "devin"
         );
         let mut bare = answered(req(None), "agent:h/s/b", "/w/b", 0);
         bare.set_result_for_test(Some(SpawnResult {
+            branch: None,
             agent: "agent:h/s/b".into(),
             ok: false,
             pane: None,
@@ -4405,6 +4450,7 @@ profile = "devin"
             let mut sp = spawn_of(old.clone());
             sp.since = Utc::now() - chrono::Duration::minutes(40);
             sp.set_result_for_test(Some(SpawnResult {
+                branch: None,
                 agent: old.agent.clone(),
                 ok: true,
                 pane: Some("w:7".into()),
@@ -4960,6 +5006,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: r.agent.clone(),
                 ok: true,
                 pane: Some("w9:p2".into()),
@@ -5010,6 +5057,7 @@ profile = "devin"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: r.agent.clone(),
                     ok: true,
                     pane: Some("w9:p2".into()),
@@ -5033,6 +5081,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok: true,
                 pane: Some("w9:p1".into()),
@@ -5240,6 +5289,7 @@ profile = "devin"
 
     fn answer_ok(host: &Host, id: &str, r: &SpawnRequested) {
         let ok = host.presence(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: r.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
@@ -7036,6 +7086,91 @@ profile = "devin"
         );
     }
 
+    /// #1223: the replacement keeps the replaced lead's domain, and a down that never folds is
+    /// reported as unchecked, not as nothing left behind.
+    #[tokio::test]
+    async fn a_handoff_keeps_the_domain_and_says_when_it_could_not_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let old = "agent:h/s/dv-7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        r.level = Some(Level::DomainLead);
+        let old_spawn = spawned_old(old);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let answered = replacement_answered(&asked, &r);
+        let role = Envelope::new(
+            actor(),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: old.into(),
+                level: Some(Level::DomainLead),
+                lead: None,
+                domain: Some("payments".into()),
+            }),
+        )
+        .into_event();
+        for e in old_spawn.into_iter().chain([role, asked.clone(), answered]) {
+            write_replayed(&host, &e).await;
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        finish_up(&host, &spawn_of(r.clone()), true).await;
+        let fresh = host.client.state().await.unwrap();
+        assert_eq!(fresh.roles[&r.agent].domain.as_deref(), Some("payments"));
+        // No `agent.down` was ever written, though the pane closed.
+        assert_eq!(move_after_down(&host, &spawn_of(r)).await, None);
+    }
+
+    /// #1225: an ok answer whose role and task were never written is finished by the next
+    /// host process; an answer older than the window is left alone.
+    #[tokio::test]
+    async fn a_new_host_process_finishes_a_spawn_the_old_one_only_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_hubbed(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.level = Some(Level::Implementer);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let answered = replacement_answered(&asked, &r);
+        let up = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: r.agent.clone(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            }),
+        )
+        .into_event();
+        for e in [asked, up, answered] {
+            write_replayed(&host, &e).await;
+        }
+        let task = spawn_task(&r).unwrap();
+        let later = Utc::now() + FINISH_LOST_FOR + chrono::Duration::minutes(1);
+        assert!(finish_lost(&host, later).await);
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .roles
+                .contains_key(&r.agent)
+        );
+
+        assert!(finish_lost(&host, Utc::now()).await);
+        let fresh = host.client.state().await.unwrap();
+        assert_eq!(fresh.roles[&r.agent].level, Level::Implementer);
+        assert_eq!(fresh.owner_of(&task), Some(r.agent.as_str()));
+    }
+
     /// #743: once the handoff lands, the replaced agent's sub-agents report to the new agent.
     #[tokio::test]
     async fn a_handoff_repoints_the_old_agents_sub_agents_to_the_new_one() {
@@ -7355,7 +7490,7 @@ profile = "devin"
 
         let failed = move_after_down(&host, &spawn_of(r.clone())).await;
 
-        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(failed, Some(Vec::new()));
         let after = host.client.state().await.unwrap();
         assert_eq!(after.tasks[task].owner(), Some(r.agent.as_str()));
     }
@@ -7657,6 +7792,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: r.agent.clone(),
                 ok: true,
                 pane: None,
@@ -7761,6 +7897,7 @@ profile = "devin"
             },
             "r",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: r.agent.clone(),
                 ok: true,
                 pane: None,
@@ -8492,6 +8629,7 @@ profile = "devin"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: stale.agent.clone(),
                     ok: false,
                     pane: None,
@@ -9515,6 +9653,7 @@ profile = "devin"
         let r = req(None);
         let id = asked(&host, &r);
         let failed = host.presence(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: r.agent.clone(),
             ok: false,
             pane: None,
@@ -9656,6 +9795,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -9735,6 +9875,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7-2".into(),
                 ok: false,
                 pane: None,
@@ -9750,6 +9891,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7-2".into(),
                 ok: true,
                 pane: None,
@@ -9812,6 +9954,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7-2".into(),
                 ok: true,
                 pane: None,
@@ -9886,6 +10029,7 @@ profile = "devin"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/dv-7-2".into(),
                     ok,
                     pane: None,
@@ -11128,6 +11272,7 @@ profile = "devin"
             let id = asked(&host, &req(None));
             if let Some(ok) = answered {
                 let answer = host.presence(Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: req(None).agent,
                     ok,
                     pane: None,

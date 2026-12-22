@@ -323,21 +323,9 @@ pub fn pick(
     plan
 }
 
-/// The spawns that hold a seat and their issue, fleet-wide as `spawn` counts them: those of
-/// live agents on any host, and requests not yet answered and not past `REQUEST_MAX_AGE` (older
-/// ones are expired by their host, so they hold nothing).
+/// The spawns that hold a seat and their issue (`State::seat_holders`).
 pub fn holders(s: &State, now: DateTime<Utc>) -> Vec<&crate::state::Spawn> {
-    let mut out: Vec<&crate::state::Spawn> =
-        s.agents.keys().filter_map(|id| s.spawn_of(id)).collect();
-    for sp in s.spawns.values() {
-        if sp.result().is_none()
-            && now - sp.since <= crate::spawn::REQUEST_MAX_AGE
-            && !out.iter().any(|o| o.request.agent == sp.request.agent)
-        {
-            out.push(sp);
-        }
-    }
-    out
+    s.seat_holders(now)
 }
 
 fn target_of(sp: &crate::state::Spawn) -> String {
@@ -372,7 +360,7 @@ pub fn cooling(s: &State, now: DateTime<Utc>) -> HashSet<String> {
         .values()
         .filter(|sp| match (sp.result(), sp.answered()) {
             (Some(_), Some(t)) => now - t < COOLDOWN,
-            (None, _) => {
+            (None, _) if !s.spawn_pending(sp, now) => {
                 let over = now - (sp.since + crate::spawn::REQUEST_MAX_AGE);
                 over >= Duration::zero() && over < COOLDOWN
             }
@@ -480,6 +468,12 @@ fn settle(slots: &mut Slots, s: &State, now: DateTime<Utc>) -> Vec<String> {
             }),
             Slot::Cooling { .. } => None,
         };
+        // A request its host still runs does not expire its line.
+        let running = matches!(&slot, Slot::Requested { spawn, .. }
+            if s.spawns.get(spawn).is_some_and(|sp| s.spawn_pending(sp, now)));
+        if answered.is_none() && running {
+            continue;
+        }
         if step(slots, &target, answered.unwrap_or(Move::Tick), now) {
             done.push(target);
         }
@@ -831,6 +825,17 @@ async fn prompt(host: &Host, pane: &str, text: &str) -> bool {
     .is_ok()
 }
 
+/// Whether `id` waits for something the fleet can see: an open blocker or dependency, a
+/// resource held or queued for in its tree, a kept process, or a background shell.
+fn waits(s: &State, id: &str, a: &crate::state::Agent, screen: &str, now: DateTime<Utc>) -> bool {
+    use crate::recommend::Keep;
+    crate::doctor::held(s, id).is_some()
+        || crate::stuck::background_shell(screen)
+        || crate::recommend::keeps(s, id, a, now)
+            .iter()
+            .any(|k| matches!(k, Keep::Resource(_) | Keep::KeptProcess | Keep::BgJob))
+}
+
 pub(crate) async fn nudge(
     host: &Arc<Host>,
     s: &State,
@@ -875,6 +880,10 @@ pub(crate) async fn nudge(
         let Some(act) = n.step(&screen, &cfg.unsent_hints, now) else {
             continue;
         };
+        // An unmoving spinner over a wait is no hang: interrupt nothing (#1225).
+        if act == Act::Unhang && waits(s, id, a, &screen, now) {
+            continue;
+        }
         let name = short(id);
         let p = pane.as_str();
         let ok = match &act {
@@ -1533,6 +1542,57 @@ mod tests {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
     }
 
+    /// #1225: a spinner that does not move over a wait the fleet can see is no hang.
+    #[test]
+    fn a_held_agent_waits_and_is_not_unhung() {
+        let now = Utc::now();
+        let id = "agent:h/s/a";
+        let mut s = State::default();
+        s.agents.insert(
+            id.into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Working,
+                since: now,
+                worked: None,
+                finished: None,
+                usage: None,
+                session: String::new(),
+                life: String::new(),
+                bg_job: false,
+            },
+        );
+        let waiting = |s: &State| waits(s, id, &s.agents[id], "thinking (esc to interrupt)", now);
+        assert!(!waiting(&s));
+        s.tasks.insert(
+            "t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Working,
+                Some(id.into()),
+                now,
+            ),
+        );
+        s.blockers.insert(
+            "b".into(),
+            crate::state::Blocker {
+                task: Some("t".into()),
+                what: "the build".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+                by: id.into(),
+                since: now,
+            },
+        );
+        assert!(waiting(&s));
+    }
+
     #[test]
     fn sweep_also_lists_more_checkouts() {
         let c: Config = toml::from_str("[sweep]\nrun = [\"x\"]\nalso = [\"/a\", \"~/b\"]").unwrap();
@@ -1723,6 +1783,7 @@ mod tests {
             crate::state::Spawn::requested(req, String::new(), String::new(), t(since))
                 .with_answer_for_test(
                     result.map(|ok| crate::event::SpawnResult {
+                        branch: None,
                         agent: agent.into(),
                         ok,
                         pane: None,

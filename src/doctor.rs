@@ -347,7 +347,7 @@ pub struct SeatIdle {
     pub since: DateTime<Utc>,
     /// The work that waits for a seat: submitted tasks and queued spawns of the repository.
     pub queued: Vec<String>,
-    /// Nothing is left to lose in it: no open task, no unpushed or dirty file. Only then is
+    /// Nothing is left to lose in it (`recommend::keeps`) and no hold is on it. Only then is
     /// `agent-fleet retire` proposed; the host retires nothing itself.
     pub retirable: bool,
 }
@@ -400,6 +400,7 @@ pub fn seat_idle(
                 .tasks
                 .iter()
                 .any(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal());
+            let keeps = crate::recommend::keeps(s, id, a, now);
             let state = serde_json::to_value(a.state)
                 .ok()
                 .and_then(|v| v.as_str().map(String::from))
@@ -413,8 +414,6 @@ pub fn seat_idle(
             } else {
                 "nothing: no open task".to_string()
             };
-            let clean =
-                worktree_of(s, a).is_none_or(|(_, w)| w.state.unpushed == 0 && w.state.dirty == 0);
             out.push(SeatIdle {
                 agent: id.clone(),
                 profile: profile.clone(),
@@ -422,7 +421,8 @@ pub fn seat_idle(
                 detail: format!("{state} since {}, waits on {on}", ago(now, a.since)),
                 since: a.since,
                 queued: queued.clone(),
-                retirable: !open_task && held_on.is_none() && clean,
+                // A hold is the one thing only this rule reads: `keeps` has no blockers.
+                retirable: keeps.is_empty() && held_on.is_none(),
             });
         }
     }
@@ -1097,6 +1097,15 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         })
 }
 
+/// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
+/// recipient) is answered once the lead told it something since; that is no hold, so the lead is
+/// not rung HELD with the question it already answered.
+pub(crate) fn answered(s: &State, id: &str, b: &crate::state::Blocker) -> bool {
+    b.by == id
+        && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
+        && s.told.get(id).is_some_and(|t| *t > b.since)
+}
+
 /// The intentional hold on an agent's open task: an open blocker, else an unfinished dep.
 /// `None` when no open task of its is held.
 pub fn held(s: &State, id: &str) -> Option<String> {
@@ -1105,13 +1114,7 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             continue;
         }
         for b in s.blockers.values() {
-            // #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned
-            // by the recipient) is answered once the lead told it something since; that is no
-            // hold, so the lead is not rung HELD with the question it already answered.
-            let answered = b.by == id
-                && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
-                && s.told.get(id).is_some_and(|t| *t > b.since);
-            if b.task.as_deref() == Some(tid) && !answered {
+            if b.task.as_deref() == Some(tid) && !answered(s, id, b) {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
@@ -2891,6 +2894,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: id.into(),
                 ok: true,
                 pane: None,
@@ -5720,6 +5724,7 @@ mod tests {
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    branch: None,
                     agent: id.into(),
                     ok,
                     pane: None,

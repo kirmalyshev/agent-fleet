@@ -2,6 +2,8 @@
 //! replacements, and the worktree a spawn assigns.
 
 use super::*;
+use crate::agent_id::short;
+use crate::event::is_agent_id;
 
 /// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
 /// an `--in-place` spawn made that checkout the agent's own home.
@@ -89,6 +91,13 @@ impl Spawn {
             SpawnPhase::Running { start } => Some(start),
             _ => None,
         }
+    }
+
+    /// The branch this spawn's agent works on: the one its answer names, else the one asked.
+    pub fn branch(&self) -> &str {
+        self.result()
+            .and_then(|r| r.branch.as_deref())
+            .unwrap_or(&self.request.branch)
     }
 
     /// Fixtures only: put the record on `Running`.
@@ -436,6 +445,35 @@ impl State {
         self.spawn_entry_of(agent).map(|(_, s)| s)
     }
 
+    /// Whether `sp` still waits for its answer: its host runs it, however long that takes, or
+    /// has not begun it and still may. A host answers every start it began, at the latest after
+    /// a restart; one that never returns holds it until the record is pruned (`SPAWN_KEPT`).
+    pub fn spawn_pending(&self, sp: &Spawn, now: DateTime<Utc>) -> bool {
+        match sp.phase {
+            SpawnPhase::Running { .. } => true,
+            SpawnPhase::Requested => now - sp.since <= crate::state::REQUEST_MAX_AGE,
+            SpawnPhase::Up { .. } | SpawnPhase::Failed { .. } | SpawnPhase::Expired { .. } => false,
+        }
+    }
+
+    /// The spawns that hold a seat, one per agent, fleet-wide: those of up agents on any host,
+    /// and the pending ones. What a profile's `cap` counts.
+    pub fn seat_holders(&self, now: DateTime<Utc>) -> Vec<&Spawn> {
+        let mut out: Vec<&Spawn> = self
+            .agents
+            .keys()
+            .filter_map(|id| self.spawn_of(id))
+            .collect();
+        for sp in self.spawns.values() {
+            if self.spawn_pending(sp, now)
+                && !out.iter().any(|o| o.request.agent == sp.request.agent)
+            {
+                out.push(sp);
+            }
+        }
+        out
+    }
+
     /// The spawn a handoff's `replaces` names. Since #640 that is the replaced incarnation's
     /// spawn request id; events written before it name the agent id, and resolve to its latest
     /// spawn.
@@ -677,9 +715,8 @@ impl State {
                     let dead = match self.spawns.get(spawn) {
                         None => true,
                         Some(r) => {
-                            r.start().is_none()
-                                && r.result().is_none()
-                                && now - r.since > crate::spawn::REQUEST_MAX_AGE
+                            r.result().is_none()
+                                && !self.spawn_pending(r, now)
                                 && !self.agents.contains_key(&r.request.agent)
                         }
                     };
@@ -718,7 +755,7 @@ impl State {
             && self
                 .hosts
                 .get(&s.request.host)
-                .is_some_and(|h| h.ts < s.since && at - h.ts > crate::spawn::HOST_DOWN_AFTER)
+                .is_some_and(|h| h.ts < s.since && at - h.ts > crate::state::HOST_DOWN_AFTER)
     }
 
     pub(super) fn answer_spawn(
@@ -1245,6 +1282,39 @@ impl State {
     }
 }
 
+/// A request this old when the host first sees it is answered "expired", not executed.
+pub const REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(15);
+
+/// A host's `host.health` comes every minute: none for this long and it is down. A host the
+/// hub never heard of proves nothing (a fresh hub), so it is not named down.
+pub(crate) const HOST_DOWN_AFTER: chrono::Duration = chrono::Duration::minutes(3);
+
+/// Who hears about an agent's retire: its spawn's `lead`, else the agent that spawned it, else
+/// the root coordinator.
+pub fn lead_of(sp: &Spawn) -> String {
+    sp.request
+        .lead
+        .clone()
+        .filter(|l| is_agent_id(l))
+        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
+        .unwrap_or_else(|| COORDINATOR.into())
+}
+
+/// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
+/// session.
+pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {
+    state
+        .spawns
+        .iter()
+        .filter(|(_, s)| s.request.agent == agent || short(&s.request.agent) == agent)
+        .max_by_key(|(_, s)| s.since)
+}
+
+/// The latest fleet spawn of an agent: by full id or by its name in the session.
+pub fn find_spawn<'a>(state: &'a State, agent: &str) -> Option<&'a Spawn> {
+    find_spawn_entry(state, agent).map(|(_, s)| s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,6 +1381,7 @@ mod tests {
 
     fn spawn_ok(pane: &str) -> SpawnResult {
         SpawnResult {
+            branch: None,
             agent: "agent:h/s/dv-1".into(),
             ok: true,
             pane: Some(pane.into()),
@@ -1466,6 +1537,7 @@ mod tests {
     fn an_ok_after_the_spawn_expired_corrects_it_to_up() {
         let (req, re) = spawn_asked();
         let expired = SpawnResult {
+            branch: None,
             agent: "agent:h/s/dv-1".into(),
             ok: false,
             pane: None,
@@ -1488,6 +1560,7 @@ mod tests {
     fn held_early_answers_apply_in_time_order_so_a_later_ok_corrects_an_earlier_failure() {
         let (req, re) = spawn_asked();
         let failed = SpawnResult {
+            branch: None,
             agent: "agent:h/s/dv-1".into(),
             ok: false,
             pane: None,
@@ -1538,6 +1611,7 @@ mod tests {
         let mut res = ev(
             ActorKind::Host,
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: None,
@@ -1577,6 +1651,7 @@ mod tests {
         }))
         .unwrap();
         let res = |ok, wt: Option<&str>| SpawnResult {
+            branch: None,
             agent: "agent:h/s/a".into(),
             ok,
             pane: None,
@@ -1696,6 +1771,7 @@ mod tests {
             crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
                 .with_answer_for_test(
                     Some(SpawnResult {
+                        branch: None,
                         agent: "agent:h/s/a".into(),
                         ok: true,
                         pane: None,
@@ -1762,6 +1838,7 @@ mod tests {
             crate::state::MADE
         );
         let result = |agent: &str| SpawnResult {
+            branch: None,
             agent: agent.into(),
             ok: true,
             pane: None,
@@ -1796,6 +1873,7 @@ mod tests {
             crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
                 .with_answer_for_test(
                     Some(SpawnResult {
+                        branch: None,
                         agent,
                         ok: true,
                         pane: None,
@@ -1941,6 +2019,7 @@ mod tests {
             )
             .with_answer_for_test(
                 Some(SpawnResult {
+                    branch: None,
                     agent: a.clone(),
                     ok,
                     pane: None,
@@ -1985,6 +2064,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: Some("w:dv-1".into()),
@@ -1997,6 +2077,7 @@ mod tests {
         let wrong_host = from(
             "host:h2",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: false,
                 pane: None,
@@ -2340,6 +2421,7 @@ mod tests {
             crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
                 .with_answer_for_test(
                     Some(SpawnResult {
+                        branch: None,
                         agent,
                         ok: true,
                         pane: None,
@@ -2832,5 +2914,40 @@ mod tests {
             ),
             "an open entry is never pruned"
         );
+    }
+
+    /// #1218: a spawn its host runs stays pending past the request's age, and a starting agent
+    /// that is already up holds one seat.
+    #[test]
+    fn a_long_running_spawn_is_pending_and_a_starting_agent_holds_one_seat() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(&crate::state::tests::spawn_req_ev(a, None));
+        let later = Utc::now() + crate::spawn::REQUEST_MAX_AGE * 2;
+        assert!(s.seat_holders(later).is_empty(), "never started: expired");
+        let sp = s.spawns.values_mut().next().unwrap();
+        sp.set_start_for_test("run", Utc::now());
+        assert_eq!(s.seat_holders(later).len(), 1, "running");
+        s.apply(&crate::state::tests::up_ev(a));
+        assert_eq!(s.seat_holders(Utc::now()).len(), 1, "up and still starting");
+    }
+
+    /// #1219: readers take the branch a `spawn.result` names; one in the old shape names none,
+    /// and the request's stands.
+    #[test]
+    fn a_spawns_branch_is_the_one_its_answer_names_else_the_asked_one() {
+        let mut s = State::default();
+        s.apply(&crate::state::tests::spawn_req_ev("agent:h/s/a", None));
+        let sp = s.spawns.values_mut().next().unwrap();
+        let old: SpawnResult =
+            serde_json::from_value(serde_json::json!({"agent": "agent:h/s/a", "ok": true}))
+                .unwrap();
+        sp.set_result_for_test(Some(old.clone()));
+        assert_eq!(sp.branch(), "b");
+        sp.set_result_for_test(Some(SpawnResult {
+            branch: Some("b-2".into()),
+            ..old
+        }));
+        assert_eq!(sp.branch(), "b-2");
     }
 }

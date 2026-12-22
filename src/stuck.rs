@@ -2106,7 +2106,10 @@ pub fn worn_out<'a>(
             c.count >= COMPACTIONS
                 && id.starts_with(prefix)
                 && s.agents.get(id).is_some_and(|a| {
-                    a.host == host && matches!(a.state, AgentState::Idle | AgentState::Done)
+                    a.host == host
+                        && matches!(a.state, AgentState::Idle | AgentState::Done)
+                        // A handoff closes the pane, and its running job with it.
+                        && !crate::idle::job_holds(a, now)
                 })
                 && s.roles
                     .get(*id)
@@ -2150,15 +2153,14 @@ pub(crate) fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     })
 }
 
-/// Whether a PR `id` sent a `READY` for has ended its merge lifecycle (`merge.done`): its work
-/// is delivered and merged, whatever its task's state says.
+/// Whether a PR `id` sent a `READY` for has merged: its work is delivered and merged, whatever its task's state says.
 fn merged(s: &State, events: &[Event], id: &str) -> bool {
     events.iter().any(|e| {
         e.actor.id == id
             && matches!(&e.body, Body::Known(Known::MsgSent(m))
                 if m.kind == "READY"
                     && crate::review::pr_of(&m.reference, &m.text)
-                        .is_some_and(|(slug, n)| s.pr_ended(&State::verdict_key(&slug, n))))
+                        .is_some_and(|(slug, n)| s.pr_merged(&State::verdict_key(&slug, n))))
     })
 }
 
@@ -3110,6 +3112,15 @@ profile = "work"
         assert!(worn(&log).is_empty(), "mid-turn: no work in flight is cut");
         log.push(state(4, a, AgentState::Done));
         assert_eq!(worn(&log), [a]);
+        // #1221: a running background job is work in flight too.
+        let mut busy = State::fold(&log);
+        let mut running = busy.agents[a].clone();
+        running.bg_job = true;
+        busy.agents.insert(a.into(), running);
+        assert!(worn_out(&busy, &log, "h", "agent:h/s/", Utc::now()).is_empty());
+        // A job that never ends holds it no longer than `HELD_CAP` of idling.
+        let later = busy.agents[a].since + crate::idle::HELD_CAP;
+        assert_eq!(worn_out(&busy, &log, "h", "agent:h/s/", later), [a]);
         // #651: devin's `PreCompact` fires for every background attempt, retries under a
         // rate limit included; only its `PostCompaction` is a compaction.
         let devin = |mins, signal: &str| {
@@ -3248,7 +3259,7 @@ profile = "work"
                 repo: "o/r".into(),
                 pr: 12,
                 sha: "s".into(),
-                commit: None,
+                commit: Some("m".into()),
                 skip_review: None,
             }),
         ));
@@ -3274,6 +3285,7 @@ profile = "work"
             4,
             "host:h",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a-2".into(),
                 ok: false,
                 pane: None,
@@ -4743,6 +4755,7 @@ profile = "work"
             )
             .with_answer_for_test(
                 Some(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/dv-7".into(),
                     ok: true,
                     pane: Some("w:1".into()),
@@ -6047,6 +6060,7 @@ profile = "work"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/a".into(),
                     ok: true,
                     pane: Some("w:1".into()),
@@ -6244,6 +6258,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6327,6 +6342,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6369,6 +6385,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6465,6 +6482,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6722,6 +6740,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -6796,6 +6815,7 @@ profile = "work"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),

@@ -818,6 +818,7 @@ impl Host {
         for (id, agent) in stale {
             self.publish(
                 self.presence(Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent,
                     ok: false,
                     pane: None,
@@ -1016,7 +1017,10 @@ impl Host {
                     repo,
                     claim,
                     Some(ahead),
-                    "unproven: commits on no remote and its repo's slug is unknown".into(),
+                    format!(
+                        "unproven: commits {} and its repo's slug is unknown",
+                        crate::sweep::Phrase::NoRemote
+                    ),
                 )
                 .await;
                 return;
@@ -1039,7 +1043,7 @@ impl Host {
                         repo,
                         claim,
                         Some(ahead),
-                        format!("unproven: its PRs are unreadable: {e}"),
+                        format!("{}: {e}", crate::sweep::Phrase::PrsUnreadable),
                     )
                     .await;
                     return;
@@ -1566,7 +1570,7 @@ impl Host {
                 reps.entry(lead).or_default().kept.push((
                     t.clone(),
                     0,
-                    format!("{} is up in it", att.holders.join(", ")),
+                    format!("{}{}", att.holders.join(", "), crate::sweep::Phrase::UpInIt),
                 ));
                 continue;
             }
@@ -1735,7 +1739,8 @@ impl Host {
                 .iter()
                 .any(|(a, s)| a != agent && live.contains(a) && s.contains(p))
             {
-                rep.kept.push((t, 0, "a live agent uses it too".into()));
+                rep.kept
+                    .push((t, 0, crate::sweep::Phrase::LiveUses.to_string()));
                 continue;
             }
             if spawned.contains(&t) {
@@ -1960,6 +1965,7 @@ mod tests {
             Known::SpawnRequested(Box::new(req)),
         );
         let result = host(Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: "agent:h/s/a".into(),
             ok,
             pane: ok.then(|| "p".into()),
@@ -2612,6 +2618,7 @@ mod tests {
             },
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -2875,6 +2882,7 @@ mod tests {
         let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
         let id = spawn_of_agent(&host, "agent:h/s/d", None);
         let ok = Known::SpawnResult(SpawnResult {
+            branch: None,
             agent: "agent:h/s/d".into(),
             ok: true,
             pane: Some("w:9".into()),
@@ -3158,6 +3166,7 @@ mod tests {
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: agent.into(),
                     ok: true,
                     pane: Some("w:9".into()),
@@ -3432,7 +3441,7 @@ mod tests {
                     repo: "o/r".into(),
                     pr,
                     sha: head(wt),
-                    commit: None,
+                    commit: Some("m".into()),
                     skip_review: None,
                 }),
             );
@@ -3724,6 +3733,7 @@ mod tests {
             host_actor(),
             "p",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/rev".into(),
                 ok: true,
                 pane: Some("w:9".into()),
@@ -4066,6 +4076,7 @@ mod tests {
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: agent.into(),
                     ok: true,
                     pane: Some("w:10".into()),

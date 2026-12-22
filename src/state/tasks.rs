@@ -1077,6 +1077,10 @@ impl State {
                                 t.since = ts;
                             }
                         }
+                        // #1222: a task that has ended waits on nothing.
+                        if t.state().is_terminal() {
+                            self.blockers.retain(|_, b| b.task.as_deref() != Some(id));
+                        }
                     }
                 }
             }
@@ -1149,10 +1153,10 @@ pub(crate) fn record_of(
     if let Some(r) = url.and_then(record_url) {
         return Some(r);
     }
-    let (p, n) = crate::spawn::issue_of(id)?;
+    let (p, n) = crate::state::issue_of(id)?;
     let mut hits = checkouts
         .keys()
-        .filter(|k| crate::spawn::task_project(k) == p);
+        .filter(|k| crate::state::task_project(k) == p);
     match (hits.next(), hits.next()) {
         (Some(repo), None) => Some(Record {
             repo: repo.clone(),
@@ -1167,7 +1171,7 @@ pub(crate) fn record_of(
 /// url. The rule the owner's end and `repo rm` share: a record's task outlives its owner, a
 /// bare one does not (#785).
 pub(crate) fn names_record(id: &str, url: Option<&str>) -> bool {
-    crate::spawn::issue_of(id).is_some() || url.is_some_and(|u| record_url(u).is_some())
+    crate::state::issue_of(id).is_some() || url.is_some_and(|u| record_url(u).is_some())
 }
 
 /// `https://github.com/<owner>/<repo>/issues|pull/<n>`; anything else is no record.
@@ -1184,6 +1188,19 @@ fn record_url(url: &str) -> Option<Record> {
         kind,
         n: n.parse().ok()?,
     })
+}
+
+/// The project an `owner/repo` issue's task lives in: the repo's name.
+pub fn task_project(repo: &str) -> &str {
+    repo.rsplit('/').next().unwrap_or(repo)
+}
+
+/// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the
+/// project names; a slug that is not all digits names work with no issue (#785).
+pub fn issue_of(task: &str) -> Option<(&str, u64)> {
+    let (p, n) = task.strip_prefix("task:")?.split_once('/')?;
+    n.bytes().all(|b| b.is_ascii_digit()).then_some(n)?;
+    n.parse().ok().map(|n| (p, n))
 }
 
 #[cfg(test)]
@@ -2397,6 +2414,48 @@ mod tests {
         let second = assign_ev(b, b).into_event();
         let s = State::fold(&[first, second]);
         assert_eq!(s.owner_of("task:p/1"), Some(a));
+    }
+
+    /// #1222: `task done` (and a cancel or fail) resolves the task's blockers, on a replay of an
+    /// old log too; another task's blocker stays.
+    #[test]
+    fn a_task_that_ends_resolves_its_blockers() {
+        let owner = "agent:h/s/a";
+        let blocker = |task: &str| {
+            agent_ev(Known::BlockerRaised(BlockerRaised {
+                what: "wait".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        for state in [TaskState::Completed, TaskState::Canceled, TaskState::Failed] {
+            let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }))
+            .task("task:p/1")
+            .into_event();
+            let ended = agent_ev(Known::TaskState(TaskStateChanged { state }))
+                .task("task:p/1")
+                .re(&assigned.id)
+                .into_event();
+            let s = State::fold(&[
+                up_ev(owner),
+                assigned,
+                blocker("task:p/1"),
+                blocker("task:p/2"),
+                ended,
+            ]);
+            assert!(s.tasks["task:p/1"].state().is_terminal(), "{state:?}");
+            let left: Vec<_> = s.blockers.values().map(|b| b.task.as_deref()).collect();
+            assert_eq!(left, [Some("task:p/2")], "{state:?}");
+        }
     }
 
     #[test]

@@ -22,9 +22,7 @@ use crate::state::{State, TRUST_REF};
 
 pub(crate) mod release;
 
-/// `retire.requested.rule` of the retire a host asks when a reviewer's review is recorded.
-pub const RECORDED_RETIRE_RULE: &str = "review.recorded";
-
+pub(crate) use crate::state::RECORDED_RETIRE_RULE;
 /// When the PR lifecycle recorded a review by `agent`, if it has. `Reviewed` exists only once
 /// that reviewer's spawn result landed, so a post still pending on that proof never answers this.
 /// The recording is durable evidence: a newer READY, a terminal merge or a reopen does not erase it.
@@ -415,7 +413,7 @@ pub fn due(
         let in_place = sp.is_some_and(|sp| sp.request.in_place);
         let mut tree = sp.and_then(|sp| {
             let r = sp.result().filter(|r| r.ok && !sp.request.in_place)?;
-            Some((r.worktree.clone()?, sp.request.branch.clone()))
+            Some((r.worktree.clone()?, sp.branch().to_string()))
         });
         // Borrow more often (#713): the spawn record prunes long before the PR is merged, but
         // the scan still knows the author's tree. An in-place author works in the host's own
@@ -1708,6 +1706,7 @@ mod tests {
         );
         for sp in s.spawns.values_mut() {
             sp.set_result_for_test(Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7".into(),
                 ok: true,
                 pane: None,
@@ -1779,6 +1778,7 @@ mod tests {
         s.apply(&req.into_event());
         s.apply(
             &host_actor(Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: reviewer.clone(),
                 ok: true,
                 pane: None,
@@ -1939,6 +1939,7 @@ mod tests {
             host_actor(),
             "r",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: first.request.agent.clone(),
                 ok: true,
                 pane: None,
@@ -2024,6 +2025,7 @@ mod tests {
             host_actor(),
             "r",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: first.request.agent.clone(),
                 ok: true,
                 pane: None,
@@ -3560,6 +3562,7 @@ mod tests {
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
             sp.set_result_for_test(Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-7".into(),
                 ok: true,
                 pane: Some("w:7".into()),
@@ -3597,6 +3600,7 @@ mod tests {
         s.apply(&req.into_event());
         s.apply(
             &host_actor(Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: w.request.agent,
                 ok: true,
                 pane: None,

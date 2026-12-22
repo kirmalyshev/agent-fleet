@@ -76,6 +76,8 @@ fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
                 .values()
                 .filter(move |b| b.task.as_deref() == Some(tid))
         })
+        // An answered question holds nothing, whatever its wake time (#1225).
+        .filter(|b| !crate::doctor::answered(s, id, b))
         .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
         .min()
 }
@@ -119,6 +121,37 @@ pub(crate) fn waiting_ended(
             .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
         && s.told.get(id).is_some_and(|t| now - *t >= STALE_TELL);
     (told_unanswered(s, id, a) && !stale_tell) || assigned_in_stretch(s, id, a)
+}
+
+/// Whether `a`'s background job still holds back what would close its pane. A job that never
+/// ends, a dev server, holds it for `HELD_CAP` of idling (#1221).
+pub(crate) fn job_holds(a: &crate::state::Agent, now: DateTime<Utc>) -> bool {
+    a.bg_job && now - a.since < HELD_CAP
+}
+
+/// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, as the
+/// host's retire reads the tree live and refuses on work left behind.
+pub(crate) fn ended_keeps(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    now: DateTime<Utc>,
+) -> Vec<crate::recommend::Keep> {
+    use crate::recommend::Keep;
+    let mut keeps = crate::recommend::keeps(s, id, a, now);
+    keeps.retain(|k| !matches!(k, Keep::Unpushed(_) | Keep::Dirty(_)));
+    // A background job or a kept process may never end: once every task of the agent has
+    // ended and it has idled `HELD_CAP`, neither counts.
+    let spent = matches!(a.state, AgentState::Idle | AgentState::Done)
+        && now - a.since >= HELD_CAP
+        && !s
+            .tasks
+            .values()
+            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal());
+    if spent {
+        keeps.retain(|k| !matches!(k, Keep::BgJob | Keep::KeptProcess));
+    }
+    keeps
 }
 
 /// What this host owes now, as `(agent, act)`. `cfg` gives an agent's config (its repo's
@@ -166,7 +199,19 @@ pub fn due(
             // reviewer may be asked again after that work ends.
             let since = recorded.unwrap_or_else(|| a.stretch()).max(a.stretch());
             let asked = asks.iter().any(|r| r.since >= since);
-            let waiting = waiting_work(s, id, a);
+            // Its own review task closes after the post, the reviewer implements no PR, and
+            // the retire itself checks its tree.
+            let waiting = waiting_work(s, id, a)
+                || crate::recommend::keeps(s, id, a, now).iter().any(|k| {
+                    use crate::recommend::Keep;
+                    !matches!(
+                        k,
+                        Keep::OpenTasks(_)
+                            | Keep::Unpushed(_)
+                            | Keep::Dirty(_)
+                            | Keep::UnansweredTell
+                    )
+                });
             if !waiting && !open && !asked {
                 out.push((id.clone(), Act::RetireReviewed));
             }
@@ -193,7 +238,7 @@ pub fn due(
         let level = s.roles.get(id).map(|r| r.level);
         let is_lead = matches!(level, Some(Level::DomainLead | Level::RootCoordinator));
         // A lead is not finished while anyone it leads is up; a standing lead never is (#201, #288).
-        let leads_live = !s.reports(id).is_empty();
+        let leads_live = !s.led_by(id).is_empty();
         let report = s
             .reports
             .get(id)
@@ -227,7 +272,7 @@ pub fn due(
             && pane_idle
             && c.auto_retire
             && idle >= stale
-            && !waiting_ended(s, id, a, now)
+            && ended_keeps(s, id, a, now).is_empty()
         {
             let asks: Vec<_> = s.retires_of(id).collect();
             // #913: only this rule's own asks count — a manual `retire` refused in the same
@@ -317,7 +362,7 @@ pub fn due(
         // An IDLE nobody can act on is not sent: a lead whose report is working waits on it
         // (#239), and a pane the fleet neither spawned nor gave a role is a person's own session
         // (#229; UNMANAGED above names it once). A declared wait still rings HELD.
-        let leads_working = s.reports(id).into_iter().any(|r| {
+        let leads_working = s.led_by(id).into_iter().any(|r| {
             s.agents
                 .get(r.as_str())
                 .is_some_and(|b| b.state == AgentState::Working)
@@ -678,6 +723,7 @@ mod tests {
             ev(
                 "host:h",
                 Known::SpawnResult(crate::event::SpawnResult {
+                    branch: None,
                     agent: reviewer.clone(),
                     ok: true,
                     pane: Some("w:1".into()),
@@ -907,16 +953,18 @@ mod tests {
 
     /// A reopened PR is a new attempt, but the reviewer of the ended one is still done.
     #[test]
-    fn a_reopen_after_the_merge_does_not_lose_the_reviewers_end() {
+    fn a_reopen_after_a_close_does_not_lose_the_reviewers_end() {
         let (mut s, reviewer) = reviewed_reviewer();
         let mut done = ev(
             "host:h",
-            Known::MergeDone(crate::event::MergeDone {
+            Known::PrState(crate::event::PrState {
                 repo: "o/r".into(),
                 pr: 7,
-                sha: REVIEW_SHA.into(),
-                commit: None,
-                skip_review: None,
+                state: crate::event::PrPhase::Closed,
+                head: Some(REVIEW_SHA.into()),
+                checks: None,
+                review: None,
+                mergeable: None,
             }),
         );
         done.ts = Utc::now() + Duration::seconds(1);
@@ -1279,6 +1327,28 @@ mod tests {
                 "blocked={blocked} open_task={open_task}"
             );
         }
+    }
+
+    /// #1221: a job that never ends, or a keep with no end, holds an ended agent only until
+    /// it has idled `HELD_CAP`.
+    #[test]
+    fn an_endless_job_holds_an_ended_agent_until_held_cap() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let mut a = s.agents["agent:h/s/a"].clone();
+        a.bg_job = true;
+        s.agents.insert("agent:h/s/a".into(), a);
+        let within = HELD_CAP.num_minutes() - 1;
+        assert!(
+            acts(&s, within, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded)
+        );
+        assert_eq!(
+            acts(&s, HELD_CAP.num_minutes() + 1, opted_in()),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
     }
 
     /// #903: the report is not the job — a MERGED one with open work still owned, or with no
@@ -1891,6 +1961,15 @@ mod tests {
         s.told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
         assert!(crate::doctor::held(&s, "agent:h/s/a").is_none());
+        // #1225: nor does its wake time delay the ring.
+        let wake = Some(t0() + Duration::minutes(120));
+        s.blockers.get_mut("b1").unwrap().wake_at = wake;
+        assert!(!acts(&s, 30, Config::default()).is_empty());
+        s.told.remove("agent:h/s/a");
+        assert!(
+            acts(&s, 30, Config::default()).is_empty(),
+            "unanswered waits"
+        );
     }
 
     /// #183: a hold with a wake time rings nobody before it; at it the agent is told once, and

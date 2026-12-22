@@ -212,6 +212,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/n".into(),
                 ok: true,
                 pane: None,

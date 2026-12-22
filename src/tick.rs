@@ -848,17 +848,35 @@ pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<crate:
         .collect()
 }
 
-/// How a PR that left the open list ended: `None` while GitHub still lists it open.
+/// Whether `gh`'s error says the number is no pull request: an issue, or nothing.
+fn no_such_pr(stderr: &str) -> bool {
+    stderr.contains("Could not resolve to a PullRequest")
+}
+
+/// Whether GitHub says `<slug>#<n>` is not a pull request. No answer is not a yes.
+pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> bool {
+    let mut cmd = tokio::process::Command::new(gh);
+    cmd.args(["pr", "view", &n.to_string(), "-R", slug, "--json", "state"]);
+    crate::kill::limited(cmd, std::time::Duration::from_secs(15))
+        .await
+        .is_ok_and(|out| !out.status.success() && no_such_pr(&String::from_utf8_lossy(&out.stderr)))
+}
+
+/// How a PR that left the open list ended: `None` while GitHub still lists it open. A number
+/// that is no pull request reads as closed, which ends a lifecycle opened under an issue number.
 pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<crate::event::PrState>> {
     use crate::event::PrPhase;
     let mut cmd = tokio::process::Command::new(gh);
     let n = pr.to_string();
     cmd.args(["pr", "view", &n, "-R", slug, "--json", "state,headRefOid"]);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
-    if !out.status.success() {
+    let v: serde_json::Value = if out.status.success() {
+        serde_json::from_slice(&out.stdout)?
+    } else if no_such_pr(&String::from_utf8_lossy(&out.stderr)) {
+        serde_json::json!({ "state": "CLOSED" })
+    } else {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    };
     let state = match v["state"].as_str() {
         Some("MERGED") => PrPhase::Merged,
         Some("CLOSED") => PrPhase::Closed,
@@ -873,6 +891,48 @@ pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<crate::eve
         review: None,
         mergeable: None,
     }))
+}
+
+/// How often a host asks GitHub how its open PR lifecycles ended.
+const PR_END_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The open lifecycles of the repositories in `slugs`, as `(repo, pr)`.
+fn open_lifecycles<'a>(
+    s: &crate::state::State,
+    slugs: impl Iterator<Item = &'a String>,
+) -> Vec<(String, u64)> {
+    let slugs: std::collections::BTreeSet<String> = slugs.map(|s| s.to_ascii_lowercase()).collect();
+    s.prs
+        .iter()
+        .filter(|(_, life)| matches!(life, crate::pr_lifecycle::PrLifecycle::Open(_)))
+        .filter_map(|(key, _)| {
+            let (repo, n) = key.rsplit_once('#')?;
+            let n = n.parse().ok()?;
+            slugs.contains(repo).then(|| (repo.to_string(), n))
+        })
+        .collect()
+}
+
+/// A host's watch for PRs merged or closed outside the queue: the coordinator tick's `pr.state`
+/// needs a scheduler the machine may not have. Two hosts may write the same end; the fold takes
+/// the first.
+pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
+    loop {
+        tokio::time::sleep(PR_END_EVERY).await;
+        let (Some(dir), Ok(view)) = (host.cfg.config_dir.as_deref(), host.view()) else {
+            continue;
+        };
+        let Ok(repos) = crate::setup::registered(dir) else {
+            continue;
+        };
+        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        let open = open_lifecycles(&view.state, repos.keys());
+        for o in ended_observations(&gh, &open).await {
+            // An unwritten end is asked again on the next pass.
+            host.publish(host.presence(crate::event::Known::PrState(o)))
+                .await;
+        }
+    }
 }
 
 /// Run one configured shell probe to completion, with the same process-group timeout discipline
@@ -1611,6 +1671,31 @@ mod tests {
     /// being computed keeps the last value at the same head, and a PR the fold holds open that
     /// left the open list is asked how it ended.
     #[test]
+    fn a_host_asks_after_the_open_lifecycles_of_its_repositories_only() {
+        use crate::pr_lifecycle::{PrEnded, PrLifecycle};
+        let mut s = crate::state::State::default();
+        for key in ["o/r#1", "o/other#2"] {
+            s.prs.insert(key.into(), PrLifecycle::default());
+        }
+        s.prs.insert(
+            "o/r#3".into(),
+            PrLifecycle::Ended(PrEnded {
+                sha: String::new(),
+                commit: None,
+                skip_review: None,
+                recorded_reviews: Vec::new(),
+                closed: false,
+                at: chrono::Utc::now(),
+            }),
+        );
+        let slugs = ["O/R".to_string()];
+        assert_eq!(
+            open_lifecycles(&s, slugs.iter()),
+            vec![("o/r".to_string(), 1)]
+        );
+    }
+
+    #[test]
     fn the_tick_writes_a_pr_state_only_when_the_pr_changed() {
         use crate::event::{PrChecks, PrPhase};
         let pr = |head: &str, mergeable: &str, checks: &str, review: &str| -> crate::prs::OpenPr {
@@ -1985,12 +2070,19 @@ mod tests {
 case \"$3\" in
   5) printf '%s' '{\"state\":\"MERGED\",\"headRefOid\":\"abc\"}' ;;
   6) printf '%s' '{\"state\":\"OPEN\",\"headRefOid\":\"abc\"}' ;;
+  8) echo 'GraphQL: Could not resolve to a PullRequest with the number of 8.' >&2; exit 1 ;;
   *) echo nope >&2; exit 1 ;;
 esac
 ",
         );
         let gh = gh.display().to_string();
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let issue = rt.block_on(ended_pr(&gh, "o/r", 8)).unwrap().unwrap();
+        assert_eq!(issue.state, crate::event::PrPhase::Closed);
+        assert!(rt.block_on(not_a_pr(&gh, "o/r", 8)));
+        for n in [5, 6, 7] {
+            assert!(!rt.block_on(not_a_pr(&gh, "o/r", n)), "{n}");
+        }
         let merged = rt.block_on(ended_pr(&gh, "o/r", 5)).unwrap().unwrap();
         assert_eq!(
             (merged.state, merged.head.as_deref()),

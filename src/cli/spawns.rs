@@ -230,11 +230,12 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if state.agents.contains_key(&agent) {
         bail!("{agent} is already up");
     }
-    if state.spawns.values().any(|s| {
-        s.result().is_none()
-            && s.request.agent == agent
-            && Utc::now() - s.since <= spawn::REQUEST_MAX_AGE
-    }) {
+    let now = Utc::now();
+    if state
+        .spawns
+        .values()
+        .any(|s| s.request.agent == agent && state.spawn_pending(s, now))
+    {
         bail!("a spawn for {agent} is already pending");
     }
     let me = ctx.me().await;

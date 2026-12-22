@@ -81,12 +81,12 @@ pub struct State {
     #[serde(default)]
     pub reports: BTreeMap<String, Report>,
     /// When anyone but a host last told each agent anything: new work after a `MERGED`, so
-    /// `auto_retire` waits for a fresh report. Gone when the agent goes down.
+    /// `auto_retire` waits for a fresh report. Gone when its life ends.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
-    /// Gone when the agent goes down.
+    /// Gone when its life ends.
     #[serde(default)]
     pub delivered: BTreeMap<String, Delivered>,
     /// What each up agent's idle episode has said to its lead (see `idle_state`).
@@ -251,7 +251,7 @@ pub struct State {
     #[serde(default)]
     pub turns: BTreeMap<String, DateTime<Utc>>,
     /// #457: each up agent's automatic context compactions this incarnation (`agent.signal`
-    /// `compacting`): how many, and when the latest began. Gone when the agent goes down.
+    /// `compacting`): how many, and when the latest began. Gone when its life ends.
     #[serde(default)]
     pub compactions: BTreeMap<String, Compactions>,
     /// #811: when each up agent's context was last reset without a new program (`/clear`,
@@ -417,10 +417,12 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_load_per_core: crate::spawn::DEFAULT_MAX_LOAD_PER_CORE,
-            min_disk_free: crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB),
-            min_memory_free: crate::spawn::disk_floor_bytes(
-                crate::spawn::DEFAULT_MIN_MEMORY_FREE_GB,
+            max_load_per_core: crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE,
+            min_disk_free: crate::fleet_config::disk_floor_bytes(
+                crate::fleet_config::DEFAULT_MIN_DISK_FREE_GB,
+            ),
+            min_memory_free: crate::fleet_config::disk_floor_bytes(
+                crate::fleet_config::DEFAULT_MIN_MEMORY_FREE_GB,
             ),
             max_swap_used: u64::MAX,
         }
@@ -1003,7 +1005,7 @@ pub struct Unmanaged {
 /// (`rotate::SNAPSHOT_FRESH`) and a minute, past which no re-send of the predecessor's snapshot
 /// exists. A session Claude keeps across `--resume` is refused no longer than that (#855).
 const CONTEXT_DROPPED_KEPT: chrono::Duration =
-    chrono::Duration::minutes(crate::rotate::SNAPSHOT_FRESH.num_minutes() + 1);
+    chrono::Duration::minutes(crate::state::SNAPSHOT_FRESH.num_minutes() + 1);
 
 /// An agent's context size: tokens, the program session they are of, and when it was read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1116,7 +1118,7 @@ impl Sweep {
     /// Still unanswered past the window a host picks a request up in.
     pub fn expired(&self, now: DateTime<Utc>) -> bool {
         matches!(self.phase, SweepPhase::Requested)
-            && now - self.since > crate::spawn::REQUEST_MAX_AGE
+            && now - self.since > crate::state::REQUEST_MAX_AGE
     }
 
     /// The transition table; `None`: refused — a second answer, or one from a host the
@@ -1295,6 +1297,21 @@ impl State {
         self.spawn_of(agent).map(|s| s.request.profile.as_str())
     }
 
+    /// Drops what `agent`'s life that just ended left behind: what it was asked, told and
+    /// seen doing. Its tasks, PRs and spawn record are the id's, and stay.
+    fn end_life(&mut self, agent: &str) {
+        self.waiting.remove(agent);
+        self.idle.remove(agent);
+        self.reports.remove(agent);
+        self.told.remove(agent);
+        self.delivered.remove(agent);
+        self.compactions.remove(agent);
+        self.resets.remove(agent);
+        self.first_cwd.remove(agent);
+        self.job_sessions.retain(|_, j| j.agent != agent);
+        self.killed.retain(|_, k| k.agent != agent);
+    }
+
     /// #458: forget `agent`'s size, remembering its program session against a late re-send.
     fn drop_context(&mut self, agent: &str, at: DateTime<Utc>) {
         if let Some(c) = self.context.remove(agent)
@@ -1357,7 +1374,7 @@ impl State {
             Known::RetireRequested(d)
                 if matches!(
                     d.rule.as_deref(),
-                    Some(AUTO_RETIRE_RULE | TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+                    Some(AUTO_RETIRE_RULE | TASK_ENDED_RULE | crate::state::RECORDED_RETIRE_RULE)
                 ) =>
             {
                 (&d.agent, true)
@@ -1553,11 +1570,6 @@ impl State {
                 if !self.agents.apply(&d.agent, up) {
                     break 'up;
                 }
-                // A handoff's replacement continues its predecessor's PR only once the
-                // current incarnation's handoff proof names it (#477, #553).
-                if old.is_none() {
-                    self.inherit_delivered(&d.agent);
-                }
                 // A new incarnation is the rotation (or a start by hand) that worked. Even a
                 // re-up without a down is a new `agent.up` session for late-event purposes: a
                 // lost down must never wedge the rotation on the old session.
@@ -1584,6 +1596,16 @@ impl State {
                 }
                 let life = self.agents.get(&d.agent).map(|a| &a.life);
                 let new_incarnation = old.as_ref().is_none_or(|a| Some(&a.life) != life);
+                // A new life with no `agent.down` (its host was offline) ends the old one here.
+                if old.is_some() && new_incarnation {
+                    self.end_life(&d.agent);
+                    self.forget_rings(&d.agent);
+                }
+                // A handoff's replacement continues its predecessor's PR only once the
+                // current incarnation's handoff proof names it (#477, #553).
+                if new_incarnation {
+                    self.inherit_delivered(&d.agent);
+                }
                 if new_incarnation {
                     // A size is one incarnation's: a rotated lead's old size must not hand off
                     // its fresh session. A same-life re-up (a host restart) keeps it.
@@ -1899,13 +1921,7 @@ impl State {
                 if let Some(pane) = closed_pane {
                     self.close_handed_off(&d.agent, &pane);
                 }
-                self.waiting.remove(&d.agent);
-                self.idle.remove(&d.agent);
-                self.reports.remove(&d.agent);
-                self.told.remove(&d.agent);
-                self.delivered.remove(&d.agent);
-                self.compactions.remove(&d.agent);
-                self.resets.remove(&d.agent);
+                self.end_life(&d.agent);
                 // The program that was rung left: the next one has had no ring. A listing gap
                 // (`gone from herdr`) is no such proof.
                 if d.reason.as_deref() != Some("gone from herdr") {
@@ -1914,9 +1930,6 @@ impl State {
                     // Not proof the program left, but the next one under this id holds none of it.
                     self.move_rung(&d.agent, MailEvent::Untake);
                 }
-                self.first_cwd.remove(&d.agent);
-                self.job_sessions.retain(|_, j| j.agent != d.agent);
-                self.killed.retain(|_, k| k.agent != d.agent);
                 self.episode_move(&d.agent, EpisodeInput::Gone);
                 self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                 self.never_started_move(&d.agent, None, crate::stall::NeverStartedInput::Gone);
@@ -2594,7 +2607,7 @@ impl State {
                     Some(
                         crate::state::AUTO_RETIRE_RULE
                         | crate::state::TASK_ENDED_RULE
-                        | crate::review::RECORDED_RETIRE_RULE,
+                        | crate::state::RECORDED_RETIRE_RULE,
                     ) => stale_idle || duplicate,
                     _ => false,
                 };
@@ -3374,6 +3387,7 @@ mod tests {
         s.apply(&req);
         let result = |agent: &str| {
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok: true,
                 pane: None,
@@ -4164,6 +4178,7 @@ mod tests {
         let replacement_answer = ev(
             ActorKind::Host,
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: a2.into(),
                 ok: true,
                 pane: None,
@@ -5728,6 +5743,7 @@ mod tests {
             },
             "p",
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok,
                 pane: None,
@@ -6736,6 +6752,45 @@ mod tests {
         e.into_event()
     }
 
+    /// #1216: a new life with no `agent.down` keeps nothing of the old one; a re-up of the
+    /// same life keeps it all.
+    #[test]
+    fn a_new_life_without_a_down_drops_the_old_lifes_records() {
+        let a = "agent:h/s/a";
+        let up = |pane: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some(pane.into()),
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&up("w:p1"));
+        let now = Utc::now();
+        let what = "READY o/r#7".into();
+        s.delivered.insert(a.into(), Delivered { what, since: now });
+        s.told.insert(a.into(), now);
+        s.first_cwd.insert(a.into(), "/tree".into());
+        s.apply(&ready_by(
+            a,
+            "o/r",
+            7,
+            "0123456789abcdef0123456789abcdef01234567",
+        ));
+        s.apply(&up("w:p1"));
+        assert!(s.delivered.contains_key(a) && s.first_cwd.contains_key(a));
+        s.apply(&up("w:p2"));
+        assert!(!s.delivered.contains_key(a), "a new life delivered nothing");
+        assert!(!s.told.contains_key(a) && !s.first_cwd.contains_key(a));
+        assert!(!s.reports.contains_key(a));
+    }
+
     /// An older host's sample names no session, a newer one does, and a later one may carry more:
     /// each parses and folds.
     #[test]
@@ -6793,6 +6848,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/a".into(),
                     ok: true,
                     pane: Some("p".into()),
@@ -6806,6 +6862,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: "agent:h/s/a".into(),
                     ok: false,
                     pane: None,
@@ -6929,6 +6986,7 @@ mod tests {
             "h",
             &id,
             SpawnResult {
+                branch: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: Some("p".into()),
@@ -7010,6 +7068,7 @@ mod tests {
         ev(
             ActorKind::Host,
             Known::SpawnResult(SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("p".into()),

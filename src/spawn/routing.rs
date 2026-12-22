@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::{FleetConfig, REQUEST_MAX_AGE, quota_kind};
+use super::{FleetConfig, quota_kind};
 use crate::event::*;
 use crate::state::State;
 pub(crate) use crate::state::quota_block_reason;
@@ -81,34 +81,7 @@ pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
     Ok((repo.to_string(), n))
 }
 
-/// Why herdr would refuse `name` as an agent name (`invalid_agent_name`): it starts with a
-/// lowercase letter and holds only lowercase letters, digits, `-` and `_`, 1-32 characters.
-/// Checked before `spawn.requested`, which would otherwise fail at the host (#338).
-pub fn name_problem(name: &str) -> Option<String> {
-    let ok = name.len() <= 32
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    let fix: String = name
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(32)
-        .collect();
-    let example = if fix.starts_with(|c: char| c.is_ascii_lowercase()) {
-        format!("{fix}, not {name}")
-    } else {
-        format!("r-1154, not {name}")
-    };
-    (!ok).then(|| {
-        format!(
-            "agent name {name:?}: herdr wants a lowercase letter first, then only lowercase \
-             letters, digits, '-' or '_', 1-32 characters (e.g. {example})"
-        )
-    })
-}
-
+pub(crate) use crate::state::name_problem;
 /// An agent-name tail from a title: lowercase words joined by `-`, at most `max` characters.
 pub fn title_slug(title: &str, max: usize) -> String {
     let mut out = String::new();
@@ -402,10 +375,7 @@ fn choose_host(
     Err(OverLimits(format!("{detail}; no allowed host can take it")).into())
 }
 
-/// A host's `host.health` comes every minute: none for this long and it is down. A host the
-/// hub never heard of proves nothing (a fresh hub), so it is not named down.
-pub(crate) const HOST_DOWN_AFTER: chrono::Duration = chrono::Duration::minutes(3);
-
+pub(crate) use crate::state::HOST_DOWN_AFTER;
 fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<String> {
     let h = state.hosts.get(host)?;
     (now - h.ts > HOST_DOWN_AFTER).then(|| {
@@ -416,26 +386,14 @@ fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<St
     })
 }
 
-/// Agents of `profile` in `repo` that are up, plus its spawn requests still pending, on every
-/// host: what its `cap` counts.
+/// The seats of `profile` in `repo` that are held (`State::seat_holders`): what its `cap`
+/// counts.
 pub(crate) fn profile_load(state: &State, profile: &str, repo: &str) -> usize {
-    let live = state
-        .agents
-        .keys()
-        .filter_map(|a| state.spawn_of(a))
+    state
+        .seat_holders(Utc::now())
+        .iter()
         .filter(|s| s.request.profile == profile && s.request.repo == repo)
-        .count();
-    let pending = state
-        .spawns
-        .values()
-        .filter(|s| {
-            s.result().is_none()
-                && s.request.profile == profile
-                && s.request.repo == repo
-                && Utc::now() - s.since <= REQUEST_MAX_AGE
-        })
-        .count();
-    live + pending
+        .count()
 }
 
 /// Pick the rule (or the `--profile` override), then walk fallbacks past a profile out of
@@ -528,7 +486,8 @@ pub fn decide(
     // it. Reviewers never come through here; leads are not implementers.
     if level == Level::Implementer
         && let Some(max) = cfg.review.max_waiting
-        && let Some(w) = crate::flow::waiting(state, Utc::now()).get(&issue.repo)
+        && let Some(w) =
+            crate::flow::waiting(state, Utc::now()).get(&issue.repo.to_ascii_lowercase())
         && w.len() >= max
     {
         let prs: Vec<String> = w.iter().map(|w| format!("#{}", w.pr)).collect();
@@ -1439,6 +1398,7 @@ profile = ["devin", "codex", "agy"]
                 },
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    branch: None,
                     agent: format!("agent:h/s/{name}"),
                     ok: true,
                     pane: None,
@@ -1669,6 +1629,12 @@ profile = ["devin", "codex", "agy"]
         assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
         let reason = e.to_string();
         assert!(reason.contains("review backlog 2/2: #"), "{reason}");
+        // #1223: the backlog is the repository's however the issue spells it.
+        let mut spelled = issue("x", &[]);
+        spelled.repo = spelled.repo.to_ascii_uppercase();
+        let o = Overrides::default();
+        let e = decide(&cfg(&capped).unwrap(), &spelled, &o, &s, "h").unwrap_err();
+        assert!(e.to_string().contains("review backlog"), "{e:#}");
         assert!(reason.contains("#1") && reason.contains("#2"), "{reason}");
         // Reviewers and fixes are not implementer spawns; a lead is no implementer.
         assert!(run(&capped, &s, Some(Level::ImplementationLead)).is_ok());

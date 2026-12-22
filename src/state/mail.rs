@@ -136,7 +136,7 @@ impl Msg {
         } else if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
             2
         } else {
-            crate::host::MAX_RINGS
+            crate::state::MAX_RINGS
         }
     }
 
@@ -215,6 +215,24 @@ pub struct TellDigestPlan {
     pub digest: Option<(Vec<String>, MsgSent)>,
 }
 
+/// The part of `MAX_EVENT_BYTES` a tell digest leaves for what is not its lines: the
+/// envelope (id, time, actor) and the digest's other fields.
+const DIGEST_ENVELOPE: usize = 4 * 1024;
+
+/// How many of `lines` (event id and text line, oldest first) one digest event holds, counted
+/// as written: each line JSON-escaped, plus its id in `closes`.
+fn digest_fit(lines: &[(&String, String)]) -> usize {
+    let mut left = crate::event::MAX_EVENT_BYTES - DIGEST_ENVELOPE;
+    lines
+        .iter()
+        .take_while(|(id, line)| {
+            // Two quotes on the line stand in for the id's quotes and comma.
+            let size = serde_json::Value::from(line.as_str()).to_string().len() + id.len() + 3;
+            left.checked_sub(size).map(|rest| left = rest).is_some()
+        })
+        .count()
+}
+
 /// The kind of the tell that tells a sender its tell to a working agent is still unread.
 pub const UNREAD: &str = "UNREAD";
 
@@ -253,7 +271,7 @@ impl State {
                         || w.strip_prefix('#') == Some(&pr.to_string())
                         || w.to_ascii_lowercase() == key
                 };
-                self.pr_ended(&key)
+                self.pr_merged(&key)
                     && [&m.reference, &m.text]
                         .iter()
                         .flat_map(|s| s.split_whitespace())
@@ -474,7 +492,7 @@ impl State {
                 let rerouted = m.text.ends_with(REROUTED)
                     && matches!(mail.state(), MailState::Delivered { at, rings, .. }
                         if *rings >= REROUTED_RINGS
-                            && now - *at >= crate::host::retransmit_after(*rings));
+                            && now - *at >= crate::state::retransmit_after(*rings));
                 let stale = *mail.state() == MailState::Sent && m.stale(now).is_some();
                 let moot = self.moot(m);
                 (m.expired(now) && (mine || self.coordinator_on(host))
@@ -531,7 +549,7 @@ impl State {
                     && m.text.ends_with(REROUTED)
                     && matches!(mail.state(), MailState::Delivered { at, rings, .. }
                         if *rings >= REROUTED_RINGS
-                            && now - *at >= crate::host::retransmit_after(*rings))
+                            && now - *at >= crate::state::retransmit_after(*rings))
                 {
                     // A report the root's tell sent to a lead instead: unread there after its
                     // rings, it goes to the root after all, not a day later (#803).
@@ -624,8 +642,7 @@ impl State {
                 continue;
             }
             // An agent that just turned idle or blocked has had no chance to read yet: give it
-            // `UNREAD_ESCALATE` from the delivery (which working<->idle flaps do not reset). A tell
-            // never delivered is still to be rung.
+            // `UNREAD_ESCALATE` from the delivery (which working<->idle flaps do not reset).
             let grace = delivered.is_some_and(|d| now - d >= UNREAD_ESCALATE);
             let why = match a.state {
                 AgentState::Working if now - a.since >= WORKING_HUNG => {
@@ -639,16 +656,22 @@ impl State {
                 // Mid-turn: it cannot take mail until the turn ends, and the tell is retransmitted.
                 AgentState::Working => continue,
                 AgentState::Blocked if grace => "blocked".into(),
-                // A dialog keeps the ring from ever being typed: measured from the later of the
-                // send and the block.
-                AgentState::Blocked
-                    if delivered.is_none() && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
-                {
-                    "blocked (ring not delivered)".into()
-                }
                 // Its screen is unreadable: it may be mid-turn, so keep retransmitting.
                 AgentState::Unknown => continue,
                 AgentState::Idle | AgentState::Done if grace => "idle".into(),
+                // Never delivered: a dialog keeps the ring from being typed, or it was typed and
+                // not seen on the screen, and is not typed again. Measured from the later of the
+                // send and the state, so an agent that just turned idle is rung first.
+                AgentState::Blocked | AgentState::Idle | AgentState::Done
+                    if delivered.is_none()
+                        && !m.silent()
+                        && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
+                {
+                    match a.state {
+                        AgentState::Blocked => "blocked (ring not delivered)".into(),
+                        _ => "idle (ring not delivered)".into(),
+                    }
+                }
                 AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
             };
             groups
@@ -672,6 +695,9 @@ impl State {
                         m.text
                     )
                 };
+                // The oldest that fit one written event; the rest go back on a later pass.
+                let lines: Vec<(&String, String)> = tells.iter().map(|t| (t.0, line(t))).collect();
+                tells.truncate(digest_fit(&lines).max(1));
                 let text = if let [(_, m)] = tells.as_slice() {
                     let age = now - m.since;
                     format!(
@@ -767,7 +793,8 @@ impl State {
             MailState::Sent => true,
             MailState::Delivered { .. } => unread.get(id).is_some_and(|u| {
                 u.rings < m.msg.max_rings()
-                    && (u.rings == 0 || now - u.delivered >= crate::host::retransmit_after(u.rings))
+                    && (u.rings == 0
+                        || now - u.delivered >= crate::state::retransmit_after(u.rings))
             }),
             _ => false,
         };
@@ -810,15 +837,34 @@ impl State {
             plan.held.clear();
             return plan;
         }
-        let n = batch.len();
-        let mut text = format!("{n} relayed tell{}:", if n == 1 { "" } else { "s" });
-        for (id, m) in &batch {
-            text.push_str(&format!(
-                "\n- {} {} {}: {} (event {})",
-                m.from, m.kind, m.reference, m.text, id
-            ));
+        // The oldest tells that fit one written event; the rest wait for the next digest. A
+        // tell that leaves no room for a second goes direct, so there is always progress.
+        let lines: Vec<(&String, String)> = batch
+            .iter()
+            .map(|(id, m)| {
+                let line = format!(
+                    "\n- {} {} {}: {} (event {})",
+                    m.from, m.kind, m.reference, m.text, id
+                );
+                (*id, line)
+            })
+            .collect();
+        let mut from = 0;
+        let fit = loop {
+            let fit = digest_fit(&lines[from..]);
+            if fit > 1 || from == lines.len() {
+                break fit;
+            }
+            plan.held.remove(lines[from].0);
+            from += 1;
+        };
+        if fit == 0 {
+            return plan;
         }
-        let ids: Vec<String> = batch.iter().map(|(id, _)| (*id).clone()).collect();
+        let taken = &lines[from..from + fit];
+        let mut text = format!("{fit} relayed tells:");
+        taken.iter().for_each(|(_, line)| text.push_str(line));
+        let ids: Vec<String> = taken.iter().map(|(id, _)| (*id).clone()).collect();
         plan.digest = Some((
             ids.clone(),
             MsgSent {
@@ -868,8 +914,8 @@ impl State {
                 "\n- {}h{:02}m ago {} → {} {} {}: {}",
                 age.num_hours(),
                 age.num_minutes() % 60,
-                crate::host::short(&m.from),
-                crate::host::short(&m.to),
+                crate::agent_id::short(&m.from),
+                crate::agent_id::short(&m.to),
                 m.kind,
                 m.reference,
                 m.text
@@ -969,6 +1015,21 @@ impl State {
 /// The window and the head-count of the loop guard: the same sender+type+text to this many other
 /// agents within this long is forwarded to the sender's lead instead of rung.
 pub const LOOP_WINDOW: Duration = Duration::minutes(10);
+
+/// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
+/// session's, and the next one, under the same name, must never be rung with it (#414).
+pub const NUDGE_KIND: &str = "ROTATE";
+
+/// Deliveries after which an unread tell is rung no more (about 2 h 15 min of retransmits): an
+/// agent that never runs `agent-fleet read` is not typed into all day. It stays unread on the board.
+pub(crate) const MAX_RINGS: u32 = 6;
+
+/// How long a delivered tell waits for its `msg.read` after its `rings`-th delivery before it is
+/// rung again: 5 min, doubling, at most an hour.
+pub(crate) fn retransmit_after(rings: u32) -> chrono::Duration {
+    let first = chrono::Duration::minutes(5);
+    (first * 2i32.saturating_pow(rings.saturating_sub(1))).min(chrono::Duration::hours(1))
+}
 
 #[cfg(test)]
 mod tests {
@@ -2454,12 +2515,21 @@ mod tests {
         let mut s = esc_state("idle", 0, now);
         esc_tell_delivered(&mut s, "t", now, 0);
         assert!(s.escalations("h", now).is_empty(), "just delivered");
-        // A tell never delivered to an idle agent is still to be rung, not bounced.
-        let mut s = esc_state("idle", 30, now);
-        esc_tell(&mut s, "t", now);
-        let msg = s.mail["t"].msg.clone();
-        s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
-        assert!(s.escalations("h", now).is_empty(), "never delivered");
+        // A tell never delivered to an idle agent is still to be rung for the first minutes,
+        // then goes back to its sender once (#1217).
+        for (mins, n) in [(2, 0), (10, 1), (30, 1)] {
+            let mut s = esc_state("idle", mins, now);
+            esc_tell(&mut s, "t", now);
+            let msg = s.mail["t"].msg.clone();
+            s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
+            let got = s.escalations("h", now);
+            assert_eq!(got.len(), n, "idle {mins} min");
+            if n == 1 {
+                assert!(got[0].1.text.contains("is idle (ring not delivered)"));
+                s.escalated.insert("t".into());
+                assert!(s.escalations("h", now).is_empty(), "once");
+            }
+        }
         // Blocked: the dialog keeps the ring out, so it bounces 10 min after the later of the
         // send and the block.
         for (mins, n) in [(10, 1), (2, 0)] {
@@ -2839,7 +2909,7 @@ mod tests {
                     repo: "Owner/Repo".into(),
                     pr: 1,
                     sha: "abc".into(),
-                    commit: None,
+                    commit: Some("m".into()),
                     skip_review: None,
                 }),
             )
@@ -3615,7 +3685,7 @@ mod tests {
         let (id, mut m) = relay(
             "rot",
             "host:h",
-            crate::rotate::NUDGE_KIND,
+            crate::state::NUDGE_KIND,
             "rotate",
             now - chrono::Duration::minutes(3),
         );
@@ -3684,6 +3754,40 @@ mod tests {
         // The window is up and it is still alone: it rings as itself, never wrapped (#456).
         let plan = s.tell_digest("h", now + chrono::Duration::seconds(111), window);
         assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn a_digest_takes_only_the_oldest_tells_that_fit_one_event() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let add = |s: &mut State, id: &str, age: i64, len: usize| {
+            // Newlines and quotes double when written.
+            let text = "\"\n".repeat(len / 2);
+            let at = now - chrono::Duration::seconds(age);
+            let (id, m) = relay(id, "agent:h/s/worker", "DONE", &text, at);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        };
+        add(&mut s, "a", 500, 40 * 1024);
+        add(&mut s, "b", 400, 12_000);
+        add(&mut s, "c", 300, 12_000);
+        add(&mut s, "d", 200, 12_000);
+        let window = chrono::Duration::seconds(120);
+        let plan = s.tell_digest("h", now, window);
+        // "a" leaves no room beside it: it goes direct, the oldest of the rest digest.
+        assert!(!plan.held.contains("a"), "{:?}", plan.held);
+        assert_eq!(plan.held.len(), 3);
+        let (ids, digest) = plan.digest.unwrap();
+        assert_eq!(ids, ["b", "c"]);
+        assert_eq!(digest.closes, ids);
+        let written = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "session",
+            Known::MsgSent(digest),
+        );
+        parse_strict(&serde_json::to_value(written).unwrap()).unwrap();
     }
 
     /// After a quiet spell a lone tell does not ring at once: the window runs from the later
