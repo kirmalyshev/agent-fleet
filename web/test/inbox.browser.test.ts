@@ -376,8 +376,8 @@ test("line 10: each tab's scroll comes back, on Back and on reload", () =>
       await card(page, 'second').evaluate(c => c.scrollIntoView());
       await page.waitForTimeout(100);
       const was = await at();
-      await page.getByRole('link', {name: /^Tree/}).click();
-      await page.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
+      await page.getByRole('link', {name: /^Kanban/}).click();
+      await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
       await page.goBack();
       await card(page, 'second').waitFor();
       assert.equal(await at(), was);

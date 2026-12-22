@@ -52,6 +52,17 @@ export function inbox(): Item[] {
   ];
 }
 
+/** A real hub's state has every map, and its task a `blocked_by`: the old page reads them all. */
+const MAPS = ['agents', 'asks', 'blockers', 'episodes', 'gates', 'hosts', 'limits', 'mail', 'queued', 'quotas', 'replace', 'resources', 'roles', 'tasks', 'worktree_procs', 'worktrees'];
+const whole = (state: Board['state']) => ({
+  ...Object.fromEntries(MAPS.map(name => [name, {}])),
+  ...state,
+  tasks: Object.fromEntries(Object.entries(state.tasks ?? {}).map(([id, task]) => [id, {blocked_by: [], ...(task as object)}])),
+});
+
+/** As `doctor` sends them: the old page reads each finding's `subject`. */
+const FINDINGS = ['cart', 'export', 'search'].map(name => ({kind: 'stale', subject: `agent:studio/acme/${name}`, detail: 'nothing new for 2 hours'}));
+
 export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = {}) {
   let items = inbox();
   let version = 0;
@@ -81,7 +92,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     if (path === '/board') {
       const etag = `"${version}"`;
       if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
-      const board: Board = {...BOARD, state: {...BOARD.state, ...state}, inbox: items, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
+      const board: Board = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
       return json(200, board, {etag});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();
