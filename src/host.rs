@@ -175,6 +175,9 @@ pub(crate) struct Host {
     /// whole life of the process (#1064, #1245); `health_step` is what it names.
     health_at: Mutex<Option<tokio::time::Instant>>,
     health_step: Mutex<&'static str>,
+    /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
+    /// long fold that moves is never taken for a hang.
+    folded: std::sync::atomic::AtomicU64,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
     pub(crate) rejects: Mutex<crate::spawn::Rejects>,
@@ -422,6 +425,7 @@ impl Host {
             rotation_wait_logged: Mutex::default(),
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
+            folded: Default::default(),
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
@@ -548,6 +552,8 @@ impl Host {
         let mut next = (**cur).clone();
         for e in new {
             next.state.apply(&e);
+            self.folded
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if dedupe_worthy(&e) {
                 next.events.push(e);
             }
@@ -2508,15 +2514,11 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         replica.len()?
     );
     let host = Arc::new(Host::new(cfg, client, replica));
-    // Beside the loops, not before them: the watchdog is armed while it runs (#1245).
-    let first = host.clone();
-    tokio::spawn(async move {
-        if !first.first_health().await {
-            eprintln!(
-                "agent-fleet host: the first host.health was not written; the health loop retries"
-            );
-        }
-    });
+    if let Err(why) = warm_up(&host, FOLD_STALL).await {
+        // As the health watchdog: no `bail!`, which waits for the blocking fold (#1246).
+        eprintln!("Error: {why}");
+        std::process::exit(1)
+    }
     tokio::select! {
         r = tokio::spawn(host.clone().sync_loop()) => bail!("replica sync stopped: {r:?}"),
         r = tokio::spawn(host.clone().health_loop()) => bail!("health reports stopped: {r:?}"),
@@ -2534,6 +2536,56 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
             eprintln!("Error: {why}");
             std::process::exit(1)
         }
+    }
+}
+
+/// How long the start's fold of the replica may go without folding one more event (#1245).
+const FOLD_STALL: Duration = Duration::from_secs(5 * 60);
+
+/// The start, before any loop runs (#1245): the first `host.health` goes out at once, and the
+/// replica is folded on a blocking thread. The loops all read the view; started first, each
+/// waited on the fold's lock and pinned a runtime thread, the first report never got one, and
+/// the watchdog stopped the host 5 min into a 10 min fold, on every restart. Here nothing waits
+/// on the fold but this, and only a fold that stops moving for `stall` ends the host.
+async fn warm_up(host: &Arc<Host>, stall: Duration) -> Result<(), String> {
+    let first = host.clone();
+    tokio::spawn(async move {
+        if !first.first_health().await {
+            eprintln!(
+                "agent-fleet host: the first host.health was not written; the health loop retries"
+            );
+        }
+    });
+    let warm = host.clone();
+    let fold = tokio::task::spawn_blocking(move || warm.view().map(|_| ()));
+    tokio::select! {
+        r = fold => match r {
+            Ok(Ok(())) => Ok(()),
+            // The loops read the view again and report what fails.
+            Ok(Err(err)) => {
+                eprintln!("agent-fleet host: the first fold of the replica: {err:#}");
+                Ok(())
+            }
+            Err(err) => Err(format!("the first fold of the replica stopped: {err}")),
+        },
+        why = fold_watchdog(stall, &host.folded) => Err(why),
+    }
+}
+
+/// Pending while `folded` moves at least once per `stall`; then what it stopped at.
+async fn fold_watchdog(stall: Duration, folded: &std::sync::atomic::AtomicU64) -> String {
+    let load = || folded.load(std::sync::atomic::Ordering::Relaxed);
+    let mut last = load();
+    loop {
+        tokio::time::sleep(stall).await;
+        let now = load();
+        if now == last {
+            return format!(
+                "the replica's fold made no progress for {} s, at event {now}",
+                stall.as_secs()
+            );
+        }
+        last = now;
     }
 }
 
@@ -2744,6 +2796,73 @@ pub(crate) mod tests {
         assert!(why.contains("no host.health for 900 s"), "{why}");
         assert!(why.contains("reading panes and checkouts"), "{why}");
         assert_eq!(Instant::now() - t1, Duration::from_secs(300));
+    }
+
+    /// #1245: the start folds the whole replica (a million events with
+    /// `AF_FOLD_EVENTS=1000000`) before any loop runs, and the first `host.health` is written
+    /// meanwhile, not after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_start_reports_at_once_and_folds_a_large_replica_before_the_loops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let n: u64 = std::env::var("AF_FOLD_EVENTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        {
+            let replica = host.replica.lock().unwrap();
+            for i in 0..n {
+                let e = Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: "agent:h/s/a".into(),
+                    },
+                    "s",
+                    Known::AgentState(
+                        serde_json::from_value(serde_json::json!({
+                            "agent": "agent:h/s/a",
+                            "state": if i % 2 == 0 { "working" } else { "idle" },
+                        }))
+                        .unwrap(),
+                    ),
+                );
+                replica.append_local(&e.into_event()).unwrap();
+            }
+        }
+        let t = std::time::Instant::now();
+        warm_up(&host, Duration::from_secs(60)).await.unwrap();
+        eprintln!("folded {n} events in {:?}", t.elapsed());
+        assert!(host.folded.load(std::sync::atomic::Ordering::Relaxed) >= n);
+        // The first report is a spawned task beside the fold: give it a moment if the fold won.
+        for _ in 0..100 {
+            if host.health_at.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            host.health_at.lock().unwrap().is_some(),
+            "first report written"
+        );
+    }
+
+    /// #1245: a fold that keeps moving is never stopped; one that stops is, after `stall`.
+    #[tokio::test(start_paused = true)]
+    async fn the_fold_watchdog_waits_while_the_fold_moves() {
+        let folded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let f = folded.clone();
+        let dog = tokio::spawn(async move { fold_watchdog(Duration::from_secs(300), &f).await });
+        for _ in 0..5 {
+            folded.fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::advance(Duration::from_secs(299)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(!dog.is_finished(), "a moving fold of 25 min is not a hang");
+        let why = dog.await.unwrap();
+        assert!(
+            why.contains("no progress for 300 s, at event 5000"),
+            "{why}"
+        );
     }
 
     /// #1245: the first `host.health` needs none of the health loop's sampling, carries the
