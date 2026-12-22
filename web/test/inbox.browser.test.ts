@@ -414,11 +414,3 @@ test('line 12: one highlighted number, and it counts what waits; a phone has one
     {width: 390},
   );
 });
-
-test('a tab that has not moved opens the old board in a new browser tab', () =>
-  open(async page => {
-    await page.getByRole('link', {name: /^Tree/}).click();
-    const link = page.getByRole('link', {name: /current board/});
-    assert.equal(await link.getAttribute('target'), '_blank');
-    assert.equal(await link.getAttribute('href'), '/#tab=tree');
-  }));

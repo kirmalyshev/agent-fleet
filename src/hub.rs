@@ -1722,10 +1722,11 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
 
 #[derive(Deserialize)]
 struct PageQuery {
-    next: Option<String>,
+    old: Option<String>,
 }
 
-/// `/` is the board; `/?next` the one that replaces it, tab by tab (#1253).
+/// `/` is the board's new version; `/?old` the one it replaces, for the tabs that have not moved
+/// yet (#1253). `/?next`, its address before, still opens the new one.
 async fn board_page(Query(q): Query<PageQuery>) -> Response {
     (
         [
@@ -1733,7 +1734,7 @@ async fn board_page(Query(q): Query<PageQuery>) -> Response {
             (header::CACHE_CONTROL, "no-store"),
             (header::CONTENT_SECURITY_POLICY, BOARD_CSP),
         ],
-        if q.next.is_some() { BOARD_NEXT } else { BOARD },
+        if q.old.is_some() { BOARD } else { BOARD_NEXT },
     )
         .into_response()
 }
@@ -4042,7 +4043,9 @@ mod tests {
         let http = reqwest::Client::new();
         let page = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(page.status(), 200);
-        assert_eq!(page.text().await.unwrap(), super::BOARD);
+        assert_eq!(page.text().await.unwrap(), super::BOARD_NEXT);
+        let old = http.get(format!("{base}/?old")).send().await.unwrap();
+        assert_eq!(old.text().await.unwrap(), super::BOARD);
         let next = http.get(format!("{base}/?next")).send().await.unwrap();
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()

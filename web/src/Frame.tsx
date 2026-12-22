@@ -2,7 +2,6 @@ import {useEffect, useState} from 'react';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
@@ -104,16 +103,8 @@ function View({tab, token, address, live: {data, skew, askedAt, error}}: {tab: T
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
   if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
-  const {label, icon} = VIEWS[tab];
-  return (
-    <EmptyState
-      icon={<Icon icon={icon} size="lg" />}
-      headingLevel={2}
-      title={`${label} is not in the new design yet`}
-      description="It moves here in one of the next updates. Until then it is on the current board."
-      actions={<Button label={`Open ${label} on the current board`} href={`/#tab=${tab}`} target="_blank" rel="noopener" />}
-    />
-  );
+  // Any other tab is on the old board: the page is already on its way there.
+  return null;
 }
 
 /** A phone hides the menu, so what waits is counted in its one top row. */
