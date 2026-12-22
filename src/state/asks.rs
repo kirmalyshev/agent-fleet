@@ -541,7 +541,7 @@ impl State {
                 })
                 .or_else(of_task),
         };
-        let fallback = lead.is_none() && is_agent_id(me);
+        let fallback = lead.is_none() && crate::event::is_agent_id(me);
         (
             lead.or_else(|| fallback.then(|| me.to_string())),
             reference,
