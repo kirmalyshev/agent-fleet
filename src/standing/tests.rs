@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::event::{
-    Actor, ActorKind, AgentDown, AgentRenamed, AgentState, AgentUp, RetireRequested,
-    SpawnRequested, SpawnResult,
+    Actor, ActorKind, AgentDown, AgentRenamed, AgentRole, AgentState, AgentUp, RetireOutcome,
+    RetireRequested, RetireResult, SpawnRequested, SpawnResult,
 };
 
 const ME: &str = "agent:h/s/lead-x";
@@ -47,11 +47,11 @@ fn decls() -> BTreeMap<String, LeadDecl> {
     BTreeMap::from([("o/r".to_string(), decl("lead-x", "h", "~/b/lead-x.md"))])
 }
 
-fn free(_: &LeadDecl) -> Option<String> {
+fn free(_: &LeadDecl) -> Option<(Cause, String)> {
     None
 }
 
-fn me<'a>(blocked: &'a dyn Fn(&LeadDecl) -> Option<String>) -> Me<'a> {
+fn me<'a>(blocked: &'a dyn Fn(&LeadDecl) -> Option<(Cause, String)>) -> Me<'a> {
     Me {
         host: "h",
         session: "s",
@@ -70,7 +70,7 @@ fn starts(acts: &[Act]) -> usize {
 fn tells(acts: &[Act]) -> Vec<&str> {
     acts.iter()
         .filter_map(|a| match a {
-            Act::Tell { text, .. } => Some(text.as_str()),
+            Act::Tell { text, .. } | Act::Stop { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()
@@ -81,7 +81,7 @@ fn pass_with(
     s: &mut State,
     d: &BTreeMap<String, LeadDecl>,
     seen: &mut Seen,
-    blocked: &dyn Fn(&LeadDecl) -> Option<String>,
+    blocked: &dyn Fn(&LeadDecl) -> Option<(Cause, String)>,
     now: DateTime<Utc>,
 ) -> Vec<Act> {
     let acts = plan(s, d, &me(blocked), &brief_ok, seen, now);
@@ -97,7 +97,7 @@ fn pass_with(
             Act::Start(r) => {
                 fold(s, ev_as("host:h", Known::SpawnRequested(r.clone())), now);
             }
-            Act::Stop { repo, why } => {
+            Act::Stop { repo, why, .. } => {
                 let body = Known::LeadStopped(LeadStopped {
                     host: "h".into(),
                     repo: repo.clone(),
@@ -314,12 +314,8 @@ fn failed_starts_are_one_per_retry_window_even_across_host_restarts() {
     );
 }
 
-#[test]
-fn a_retire_with_replace_lead_stops_the_lead_until_its_declaration_changes() {
-    // #1266 review 4.
-    let mut s = State::default();
-    let mut seen = Seen::default();
-    let t = started_and_up(&mut s, &mut seen, Utc::now());
+/// `retire --replace-lead` of the lead, asked at `at`; returns the request's id.
+fn ask_retire(s: &mut State, at: DateTime<Utc>) -> String {
     let body = Known::RetireRequested(RetireRequested {
         agent: ME.into(),
         host: "h".into(),
@@ -327,8 +323,25 @@ fn a_retire_with_replace_lead_stops_the_lead_until_its_declaration_changes() {
         rule: None,
         replace_lead: Some("moving the work".into()),
     });
-    fold(&mut s, ev_as("agent:h/s/coordinator", body), t);
+    fold(s, ev_as("agent:h/s/coordinator", body), at)
+}
+
+fn answer_retire(s: &mut State, re: &str, outcome: RetireOutcome, at: DateTime<Utc>) {
+    let r = RetireResult::new(ME.into(), outcome, "t".into());
+    let mut e = ev_as("host:h", Known::RetireResult(r));
+    e.re = Some(re.into());
+    fold(s, e, at);
+}
+
+#[test]
+fn a_retire_with_replace_lead_stops_the_lead_until_its_declaration_changes() {
+    // #1266 review 4.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now());
+    let re = ask_retire(&mut s, t);
     down(&mut s, ME, t);
+    answer_retire(&mut s, &re, RetireOutcome::Retired, t);
     assert!(matches!(slot(&s).phase(), LeadPhase::Stopped { .. }));
     assert_eq!(starts(&pass(&mut s, &mut seen, t + Duration::hours(2))), 0);
     // A changed declaration (another brief) starts afresh.
@@ -341,6 +354,65 @@ fn a_retire_with_replace_lead_stops_the_lead_until_its_declaration_changes() {
         starts(&pass_with(&mut s, &d, &mut seen, &free, t2 + DOWN_WAIT)),
         1
     );
+}
+
+#[test]
+fn a_refused_retire_leaves_the_lead_up_and_started_again_when_it_dies_later() {
+    // Second review of #1266, point 5: the result stops the slot, not the request.
+    for outcome in [
+        RetireOutcome::Refused,
+        RetireOutcome::Kept,
+        RetireOutcome::Expired,
+    ] {
+        let mut s = State::default();
+        let mut seen = Seen::default();
+        let t = started_and_up(&mut s, &mut seen, Utc::now());
+        let re = ask_retire(&mut s, t);
+        assert!(
+            matches!(slot(&s).phase(), LeadPhase::Retiring { .. }),
+            "asked is not stopped: {:?}",
+            slot(&s).phase()
+        );
+        answer_retire(&mut s, &re, outcome, t + EVERY);
+        assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+        assert!(findings(&s, t + Duration::hours(1)).is_empty());
+        let td = t + Duration::hours(5);
+        down(&mut s, ME, td);
+        assert_eq!(starts(&pass(&mut s, &mut seen, td + DOWN_WAIT)), 1);
+    }
+}
+
+#[test]
+fn a_lead_being_retired_is_not_started_whatever_goes_up_or_down_before_the_result() {
+    // Point 5: a host restart re-ups the agent between the request and its down.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now());
+    let re = ask_retire(&mut s, t);
+    up(&mut s, ME, t + EVERY);
+    down(&mut s, ME, t + EVERY);
+    for m in 2..18 {
+        assert!(pass(&mut s, &mut seen, t + Duration::minutes(m)).is_empty());
+    }
+    // No answer: doctor says so.
+    let late = t + RETIRE_WAIT;
+    let f = findings(&s, late);
+    assert!(f.len() == 1 && f[0].1.contains("being retired"), "{f:?}");
+    answer_retire(&mut s, &re, RetireOutcome::Retired, late);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Stopped { .. }));
+    assert_eq!(
+        starts(&pass(&mut s, &mut seen, late + Duration::hours(9))),
+        0
+    );
+    // The same answer again, after a person started it by hand, stops nothing.
+    up(&mut s, ME, late + Duration::hours(10));
+    answer_retire(
+        &mut s,
+        &re,
+        RetireOutcome::Retired,
+        late + Duration::hours(10),
+    );
+    assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
 }
 
 #[test]
@@ -359,6 +431,388 @@ fn a_renamed_lead_is_followed_and_not_started_again_under_its_old_name() {
     assert_eq!(slot(&s).holder, "agent:h/s/af-lead");
     let acts = pass(&mut s, &mut seen, t + Duration::hours(30));
     assert!(acts.is_empty(), "{acts:?}");
+}
+
+#[test]
+fn a_lead_renamed_by_command_keeps_its_declared_name_and_no_second_one_starts() {
+    // Second review of #1266, point 1: `agent-fleet rename` moves the id in the whole state.
+    let new = "agent:h/s/af-lead";
+    let mut s = State::default();
+    s.follows_renames("h");
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now());
+    let rename = |from: &str, to: &str| {
+        let body = Known::AgentRenamed(AgentRenamed {
+            agent: to.into(),
+            pane: "p1".into(),
+            from: Some(from.into()),
+            rule: "rename".into(),
+        });
+        ev_as(from, body)
+    };
+    fold(&mut s, up_in_pane(ME), t);
+    let e = rename(ME, new);
+    assert_eq!(s.refuses_rename(&e.clone().into_event()), None);
+    fold(&mut s, e, t);
+    assert_eq!(
+        (slot(&s).agent.as_str(), slot(&s).holder.as_str()),
+        (ME, new)
+    );
+    for m in 1..60 {
+        let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+        assert!(acts.is_empty(), "minute {m}: {acts:?}");
+    }
+    // The declared name is no record of an agent: the lead may take it back.
+    let back = rename(new, ME);
+    assert_eq!(s.refuses_rename(&back.clone().into_event()), None);
+    fold(&mut s, back, t + Duration::hours(1));
+    assert_eq!(slot(&s).holder, ME);
+    // A refused rename moves nothing.
+    fold(
+        &mut s,
+        rename(ME, "agent:h/other/x"),
+        t + Duration::hours(1),
+    );
+    assert_eq!(slot(&s).holder, ME);
+}
+
+fn up_in_pane(agent: &str) -> Envelope<Known> {
+    ev_as(
+        "host:h",
+        Known::AgentUp(AgentUp {
+            agent: agent.into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: Some("p1".into()),
+        }),
+    )
+}
+
+/// A handoff of `ME` to `NEXT`, answered ok at `at`; the replacement is not up yet.
+fn hand_over(s: &mut State, at: DateTime<Utc>) {
+    let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
+        "name": "lead-x-2", "agent": NEXT, "host": "h", "session": "s", "repo": "o/r",
+        "branch": "lead-x-2", "profile": "claude", "brief": "b", "why": "handoff"
+    }))
+    .unwrap();
+    r.replaces = slot(s).starts.last().map(|l| l.request.clone());
+    let id = fold(s, ev_as("host:h", Known::SpawnRequested(Box::new(r))), at);
+    let mut e = ev_as(
+        "host:h",
+        Known::SpawnResult(SpawnResult {
+            agent: NEXT.into(),
+            ok: true,
+            pane: None,
+            worktree: None,
+            error: None,
+            branch: None,
+        }),
+    );
+    e.re = Some(id);
+    fold(s, e, at);
+}
+
+#[test]
+fn a_fleet_toml_missing_for_a_moment_after_a_handoff_starts_no_second_lead() {
+    // Second review of #1266, point 2.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now());
+    hand_over(&mut s, t);
+    up(&mut s, NEXT, t);
+    down(&mut s, ME, t);
+    let none = BTreeMap::new();
+    assert!(pass_with(&mut s, &none, &mut seen, &free, t + EVERY).is_empty());
+    assert_eq!(slot(&s).holder, NEXT);
+    for m in 2..60 {
+        let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+        assert!(acts.is_empty(), "minute {m}: {acts:?}");
+    }
+    // The next gap is counted anew.
+    let t = t + Duration::hours(1);
+    assert!(pass_with(&mut s, &none, &mut seen, &free, t).is_empty());
+}
+
+fn role(s: &mut State, agent: &str, domain: Option<&str>, at: DateTime<Utc>) {
+    let body = Known::AgentRole(AgentRole {
+        agent: agent.into(),
+        level: Some(Level::DomainLead),
+        lead: None,
+        domain: domain.map(str::to_string),
+    });
+    fold(s, ev_as("agent:h/s/coordinator", body), at);
+}
+
+#[test]
+fn a_new_slot_takes_the_lead_its_host_spawned_for_the_repository_before() {
+    // Point 2, at the first rollout: a lead runs under another name.
+    let old = "agent:h/s/earlier-lead";
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = Utc::now();
+    let r: SpawnRequested = serde_json::from_value(serde_json::json!({
+        "name": "earlier-lead", "agent": old, "host": "h", "session": "s", "repo": "O/r",
+        "branch": "earlier-lead", "profile": "claude", "brief": "b", "why": "w",
+        "level": "domain-lead"
+    }))
+    .unwrap();
+    fold(
+        &mut s,
+        ev_as("agent:h/s/coordinator", Known::SpawnRequested(Box::new(r))),
+        t,
+    );
+    role(&mut s, old, None, t);
+    up(&mut s, old, t);
+    for m in 0..60 {
+        let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+        assert_eq!(starts(&acts), 0, "minute {m}: {acts:?}");
+        assert!(tells(&acts).is_empty(), "minute {m}: {acts:?}");
+    }
+    assert_eq!(slot(&s).holder, old);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+}
+
+#[test]
+fn a_new_slot_starts_nothing_while_a_lead_that_may_be_its_own_is_up_and_the_root_hears_once() {
+    // Point 2: the running lead's spawn record is gone. Its domain names the repository, or
+    // nothing tells what it leads.
+    let other = "agent:h/s/earlier-lead";
+    for domain in [Some("o/r"), None] {
+        let mut s = State::default();
+        let mut seen = Seen::default();
+        let t = Utc::now();
+        role(&mut s, other, domain, t);
+        up(&mut s, other, t);
+        let mut told = 0;
+        for m in 0..60 {
+            let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+            assert_eq!(starts(&acts), 0, "minute {m}: {acts:?}");
+            assert!(tells(&acts).iter().all(|x| x.contains(other)));
+            told += tells(&acts).len();
+        }
+        assert_eq!(told, 1);
+        // Named in the file, it holds the lead.
+        let mut d = decls();
+        d.get_mut("o/r").unwrap().name = "earlier-lead".into();
+        pass_with(&mut s, &d, &mut seen, &free, t + Duration::hours(1));
+        assert_eq!(slot(&s).holder, other);
+        assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+    }
+}
+
+#[test]
+fn a_domain_lead_of_another_repository_holds_no_start_back() {
+    let other = "agent:h/s/other-lead";
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = Utc::now();
+    role(&mut s, other, None, t);
+    up(&mut s, other, t);
+    let usage: Known = serde_json::from_value(serde_json::json!({
+        "type": "agent.usage", "data": { "agent": other, "cwd": "/w/elsewhere" }
+    }))
+    .unwrap();
+    fold(&mut s, ev_as("host:h", usage), t);
+    pass(&mut s, &mut seen, t);
+    assert_eq!(starts(&pass(&mut s, &mut seen, t + DOWN_WAIT)), 1);
+}
+
+#[test]
+fn a_renamed_entry_takes_no_lead_from_the_agent_that_holds_it() {
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now());
+    let mut d = decls();
+    d.get_mut("o/r").unwrap().name = "lead-y".into();
+    for m in 1..60 {
+        let acts = pass_with(&mut s, &d, &mut seen, &free, t + Duration::minutes(m));
+        assert_eq!(starts(&acts), 0, "minute {m}: {acts:?}");
+    }
+    assert_eq!(slot(&s).holder, ME);
+}
+
+#[test]
+fn a_held_start_is_told_once_per_cause_however_its_figures_move() {
+    // Second review of #1266, point 3.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t0 = Utc::now();
+    pass(&mut s, &mut seen, t0);
+    let mut told = Vec::new();
+    for m in 2..=61 {
+        // Load and quota take turns, the load figure moves each minute.
+        let held = |_: &LeadDecl| {
+            Some(if m % 7 == 0 {
+                (Cause::Quota, "the window is used up".to_string())
+            } else {
+                (Cause::Limits, format!("5-minute load {m}.3 on 10 cores"))
+            })
+        };
+        let at = t0 + Duration::minutes(m);
+        let acts = pass_with(&mut s, &decls(), &mut seen, &held, at);
+        assert_eq!(starts(&acts), 0);
+        told.extend(tells(&acts).iter().map(|t| t.to_string()));
+    }
+    assert_eq!(told.len(), 2, "{told:?}");
+    // Up again, then missing again: a new episode is told.
+    up(&mut s, ME, t0 + Duration::minutes(62));
+    pass(&mut s, &mut seen, t0 + Duration::minutes(63));
+    down(&mut s, ME, t0 + Duration::minutes(64));
+    let held = |_: &LeadDecl| Some((Cause::Limits, "load".to_string()));
+    let at = t0 + Duration::minutes(66);
+    let acts = pass_with(&mut s, &decls(), &mut seen, &held, at);
+    assert_eq!(tells(&acts).len(), 1);
+}
+
+#[test]
+fn a_start_answered_ok_that_never_came_up_is_told_once_while_held() {
+    // Point 3: the reason itself says how long ago.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t0 = Utc::now();
+    pass(&mut s, &mut seen, t0);
+    assert_eq!(starts(&pass(&mut s, &mut seen, t0 + DOWN_WAIT)), 1);
+    answer(&mut s, true, None, t0 + DOWN_WAIT);
+    let held = |_: &LeadDecl| Some((Cause::Quota, "the window is used up".to_string()));
+    let mut told = 0;
+    for m in 3..63 {
+        let at = t0 + Duration::minutes(m);
+        told += tells(&pass_with(&mut s, &decls(), &mut seen, &held, at)).len();
+    }
+    assert_eq!(told, 1);
+}
+
+#[test]
+fn a_lead_that_dies_slowly_is_stopped_within_a_day_and_the_root_is_told_once() {
+    // Second review of #1266, point 4: lives of 21, 30 and 60 minutes.
+    for life in [21, 30, 60] {
+        let mut s = State::default();
+        let mut seen = Seen::default();
+        let t0 = Utc::now();
+        let (mut n, mut told, mut died) = (0, 0, t0);
+        for m in 0..24 * 60 {
+            let t = t0 + Duration::minutes(m);
+            if matches!(slot_phase(&s), Some(LeadPhase::Up { since }) if t - *since >= Duration::minutes(life))
+            {
+                down(&mut s, ME, t);
+                died = t;
+            }
+            let acts = pass(&mut s, &mut seen, t);
+            told += tells(&acts).len();
+            if starts(&acts) == 1 {
+                n += 1;
+                answer(&mut s, true, None, t);
+                up(&mut s, ME, t);
+            }
+        }
+        assert_eq!((n, told), (DAY_CAP, 1), "a life of {life} min");
+        let LeadPhase::Stopped { why, .. } = slot(&s).phase() else {
+            panic!("{:?}", slot(&s).phase());
+        };
+        assert!(why.contains("in the last 24 h"), "{why}");
+        // Up by hand: a person looked, and its next death is a start again.
+        up(&mut s, ME, died + Duration::hours(1));
+        down(&mut s, ME, died + Duration::hours(2));
+        let at = died + Duration::hours(2) + DOWN_WAIT;
+        assert_eq!(starts(&pass(&mut s, &mut seen, at)), 1);
+    }
+}
+
+fn slot_phase(s: &State) -> Option<&LeadPhase> {
+    s.standing_leads.get("o/r").map(LeadSlot::phase)
+}
+
+#[test]
+fn a_handoff_whose_replacement_never_came_up_is_a_finding_and_a_lead_that_is_down_starts() {
+    // Second review of #1266, a minor point.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now()) + Duration::hours(1);
+    hand_over(&mut s, t);
+    assert!(findings(&s, t + EVERY).is_empty());
+    // The old lead still runs: a finding, no start.
+    let late = t + Duration::minutes(30);
+    assert_eq!(starts(&pass(&mut s, &mut seen, late)), 0);
+    let f = findings(&s, late);
+    assert!(f.len() == 1 && f[0].1.contains("never came up"), "{f:?}");
+    down(&mut s, ME, late);
+    assert_eq!(starts(&pass(&mut s, &mut seen, late + EVERY)), 0);
+    assert_eq!(starts(&pass(&mut s, &mut seen, late + START_GRACE)), 1);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Starting { .. }));
+}
+
+#[test]
+fn a_lead_at_its_cap_that_is_lost_in_a_handoff_is_stopped_and_told_once() {
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let mut t = started_and_up(&mut s, &mut seen, Utc::now());
+    for _ in 1..START_CAP {
+        down(&mut s, ME, t);
+        t += RETRY;
+        assert_eq!(starts(&pass(&mut s, &mut seen, t)), 1);
+        answer(&mut s, true, None, t);
+        up(&mut s, ME, t);
+    }
+    hand_over(&mut s, t);
+    down(&mut s, ME, t);
+    let mut told = 0;
+    for m in 0..30 {
+        let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+        assert_eq!(starts(&acts), 0);
+        told += tells(&acts).len();
+    }
+    assert_eq!(told, 1);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Stopped { .. }));
+}
+
+#[test]
+fn a_replacement_renamed_before_it_comes_up_still_takes_the_lead() {
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now());
+    hand_over(&mut s, t);
+    let new = "agent:h/s/af-lead";
+    let body = Known::AgentRenamed(AgentRenamed {
+        agent: new.into(),
+        pane: "p2".into(),
+        from: Some(NEXT.into()),
+        rule: "pane-name-memory".into(),
+    });
+    fold(&mut s, ev_as("host:h", body), t);
+    assert_eq!(slot(&s).holder, ME);
+    up(&mut s, new, t);
+    down(&mut s, ME, t);
+    assert_eq!(slot(&s).holder, new);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+}
+
+#[test]
+fn the_claim_of_a_host_silent_for_a_day_lapses_and_another_host_may_declare() {
+    // Second review of #1266, a minor point.
+    let mut s = State::default();
+    let t0 = Utc::now();
+    let theirs = Known::LeadDeclared(LeadDeclared {
+        host: "k".into(),
+        leads: vec![DeclaredLead {
+            repo: "o/r".into(),
+            agent: "agent:k/s/lead-x".into(),
+            profile: "claude".into(),
+            brief: "b".into(),
+        }],
+    });
+    fold(&mut s, ev_as("host:k", theirs), t0);
+    s.follows_renames("k");
+    let heard = t0 + Duration::hours(30);
+    s.hosts.get_mut("k").unwrap().ts = heard;
+    let mut seen = Seen::default();
+    // Declared 30 h ago and heard just now: it stands.
+    assert_eq!(tells(&pass(&mut s, &mut seen, heard)).len(), 1);
+    assert_eq!(slot(&s).host, "k");
+    let t = heard + crate::state::CLAIM_LAPSE + EVERY;
+    pass(&mut s, &mut seen, t);
+    assert_eq!(slot(&s).host, "h");
+    assert_eq!(starts(&pass(&mut s, &mut seen, t + DOWN_WAIT)), 1);
 }
 
 #[test]
@@ -411,7 +865,12 @@ fn a_host_out_of_quota_or_over_its_limits_holds_the_start_and_tells_once() {
     let mut s = State::default();
     let mut seen = Seen::default();
     let t0 = Utc::now();
-    let quota = |_: &LeadDecl| Some("claude's 5-hour window is used up until 18:00".to_string());
+    let quota = |_: &LeadDecl| {
+        Some((
+            Cause::Quota,
+            "claude's 5-hour window is used up until 18:00".to_string(),
+        ))
+    };
     pass_with(&mut s, &decls(), &mut seen, &quota, t0);
     let t = t0 + DOWN_WAIT;
     let acts = pass_with(&mut s, &decls(), &mut seen, &quota, t);
@@ -453,13 +912,20 @@ fn the_declared_set_compares_by_repository_whatever_its_spelling() {
         let acts = pass_with(&mut s, &d, &mut seen, &free, t0 + Duration::minutes(m));
         assert_eq!(declares(&acts), 0, "minute {m}: {acts:?}");
     }
-    // An emptied or removed fleet.toml declares the empty set once.
+    // An emptied or removed fleet.toml declares the empty set once, when it stays so.
     let none = BTreeMap::new();
-    let acts = pass_with(&mut s, &none, &mut seen, &free, t0 + Duration::minutes(11));
-    assert!(
-        matches!(&acts[..], [Act::Declare(l)] if l.is_empty()),
-        "{acts:?}"
-    );
+    let mut sets = Vec::new();
+    for m in 11..30 {
+        let at = t0 + Duration::minutes(m);
+        for a in pass_with(&mut s, &none, &mut seen, &free, at) {
+            assert!(
+                matches!(&a, Act::Declare(l) if l.is_empty()),
+                "minute {m}: {a:?}"
+            );
+            sets.push(at - t0 - Duration::minutes(11));
+        }
+    }
+    assert_eq!(sets, [GONE_WAIT]);
     assert!(s.standing_leads.is_empty());
 }
 

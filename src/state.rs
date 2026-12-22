@@ -21,7 +21,9 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
-pub use leads::{LeadPhase, LeadSlot, START_CAP};
+#[cfg(test)]
+pub(crate) use leads::CLAIM_LAPSE;
+pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP};
 pub use restarts::Restart;
 
 mod asks;
@@ -1549,6 +1551,15 @@ impl State {
                 if self.agents.contains_key(&d.agent)
                     && self.same_session(&d.agent, d.session.as_deref())
         );
+        // Likewise the outcome of the retire a result answers, for the leads' fold.
+        let retire_was = match (k, &e.re) {
+            (Known::RetireResult(_), Some(re)) => self
+                .retires
+                .get(re)
+                .and_then(|r| r.closed())
+                .map(|(outcome, _)| outcome),
+            _ => None,
+        };
         let ts = e.ts;
         // A new holder of an id a rename replaced ends its alias (#711).
         let holder = match k {
@@ -2775,7 +2786,7 @@ impl State {
             }
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
-        self.apply_leads(e, k, agent_down_counted);
+        self.apply_leads(e, k, agent_down_counted, retire_was);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);

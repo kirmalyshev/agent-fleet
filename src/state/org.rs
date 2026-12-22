@@ -147,6 +147,12 @@ impl State {
             return true;
         };
         v.as_object_mut().map(|m| m.remove("renamed"));
+        // The name a lead is declared under is fleet.toml's, not a record of an agent (#1265).
+        if let Some(leads) = v["standing_leads"].as_object_mut() {
+            for l in leads.values_mut().filter_map(|l| l.as_object_mut()) {
+                l.remove("agent");
+            }
+        }
         names(&v, id)
     }
 
@@ -299,6 +305,15 @@ impl State {
             return;
         };
         s.read_starts();
+        // The name a lead is declared under stays: fleet.toml still holds it (#1265). The swap
+        // moves no key here (they are repositories), so both maps are in one order.
+        for (new, old) in s
+            .standing_leads
+            .values_mut()
+            .zip(self.standing_leads.values())
+        {
+            new.agent = old.agent.clone();
+        }
         agents.rename(from, to);
         if let Some(e) = idle.remove(from) {
             idle.insert(to.to_string(), e);

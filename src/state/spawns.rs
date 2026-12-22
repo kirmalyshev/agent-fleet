@@ -427,7 +427,7 @@ impl State {
             .max_by_key(|sp| sp.since)
     }
 
-    pub(crate) fn successful_replacement_of(&self, agent: &str) -> Option<&str> {
+    pub(super) fn successful_replacement_of(&self, agent: &str) -> Option<&str> {
         self.successful_replacement_spawn_of(agent)
             .map(|sp| sp.request.agent.as_str())
     }

@@ -6,7 +6,7 @@
 //! its quota. A lead that keeps going down is stopped (`lead.stopped`) and the root is told; a
 //! person looks first. Everything that must survive a host restart is in the log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -16,7 +16,7 @@ use crate::event::{
 };
 use crate::fleet_config::LeadDecl;
 use crate::host::{Host, PublishOutcome};
-use crate::state::{LeadPhase, LeadSlot, START_CAP, State};
+use crate::state::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, State};
 
 /// How often the host reads its declarations and acts on them.
 const EVERY: Duration = Duration::seconds(60);
@@ -28,6 +28,13 @@ pub const START_GRACE: Duration = Duration::minutes(3);
 pub const RETRY: Duration = Duration::minutes(10);
 /// `START_CAP` starts in this long and it is missing again: stopped.
 pub const CAP_WINDOW: Duration = Duration::minutes(60);
+/// `DAY_CAP` starts in this long: a lead that dies slowly is stopped too.
+pub const DAY: Duration = Duration::hours(24);
+/// An entry gone from the fleet.toml is withdrawn after this long: an editor that replaces the
+/// file leaves it missing or empty for a moment.
+pub const GONE_WAIT: Duration = Duration::minutes(5);
+/// A retire with no result after this long is a finding: its host answers within 15 min.
+const RETIRE_WAIT: Duration = Duration::minutes(20);
 
 /// The agent id a declaration names on `host`.
 pub fn agent_id(host: &str, session: &str, name: &str) -> String {
@@ -44,7 +51,7 @@ fn ago(now: DateTime<Utc>, t: DateTime<Utc>) -> String {
 }
 
 /// Why the host should start the slot's lead now, or `None`: it is up, starting, handing
-/// over, stopped, or down for less than `DOWN_WAIT`.
+/// over, being retired, stopped, or down for less than `DOWN_WAIT`.
 pub fn due(slot: &LeadSlot, now: DateTime<Utc>) -> Option<String> {
     match slot.phase() {
         LeadPhase::Missing { since, why } if now - *since >= DOWN_WAIT => Some(why.clone()),
@@ -52,6 +59,15 @@ pub fn due(slot: &LeadSlot, now: DateTime<Utc>) -> Option<String> {
             answered: Some(at), ..
         } if now - *at >= START_GRACE => Some(format!(
             "its start was answered ok {} ago and it never came up",
+            ago(now, *at)
+        )),
+        LeadPhase::HandingOver {
+            to,
+            answered: Some(at),
+            holder_down: Some(down),
+            ..
+        } if now - *at.max(down) >= START_GRACE => Some(format!(
+            "it is down and its replacement {to}, answered ok {} ago, never came up",
             ago(now, *at)
         )),
         _ => None,
@@ -62,9 +78,19 @@ pub fn due(slot: &LeadSlot, now: DateTime<Utc>) -> Option<String> {
 pub fn describe(slot: &LeadSlot, now: DateTime<Utc>) -> String {
     match slot.phase() {
         LeadPhase::Up { .. } => format!("up as {}", slot.holder),
-        LeadPhase::HandingOver { to, .. } => {
-            format!("up as {}, handing over to {to}", slot.holder)
-        }
+        LeadPhase::HandingOver { to, answered, .. } => match (due(slot, now), answered) {
+            (Some(why), _) => format!("MISSING: {why}"),
+            (None, Some(at)) if now - *at >= START_GRACE => format!(
+                "handing over from {} to {to}, which was answered ok {} ago and never came up",
+                slot.holder,
+                ago(now, *at)
+            ),
+            _ => format!("handing over from {} to {to}", slot.holder),
+        },
+        LeadPhase::Retiring { since, .. } => format!(
+            "being retired since {} ago, not started until the retire is answered",
+            ago(now, *since)
+        ),
         LeadPhase::Starting { .. } => match due(slot, now) {
             Some(why) => format!("MISSING: {why}"),
             None => "starting".into(),
@@ -77,13 +103,34 @@ pub fn describe(slot: &LeadSlot, now: DateTime<Utc>) -> String {
     }
 }
 
-/// What the host remembers between passes: when it last acted, and what it already told the
-/// root in this run (load, quota, an unreadable brief, another host's claim). What must outlive
-/// a restart (starts, stops) is in the log.
+/// Why the root is told about a lead. The root hears each cause once while the lead stays
+/// missing, however the figures in its text move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cause {
+    /// Another host declared the repository first.
+    Claim,
+    /// The host is over its spawn limits.
+    Limits,
+    Quota,
+    /// The profile is not in fleet.toml.
+    Profile,
+    /// The brief is unreadable or empty.
+    Brief,
+    /// Another agent may lead the repository already.
+    OtherLead,
+    /// The hub refused the start.
+    Refused,
+}
+
+/// What the host remembers between passes: when it last acted, which causes it already told
+/// the root in this run, and since when an entry is gone from the file. What must outlive a
+/// restart (starts, stops) is in the log.
 #[derive(Debug, Default)]
 pub struct Seen {
     last: Option<DateTime<Utc>>,
-    told: BTreeMap<String, String>,
+    /// (repository, cause).
+    told: BTreeSet<(String, Cause)>,
+    gone: BTreeMap<String, DateTime<Utc>>,
 }
 
 /// One thing a pass does.
@@ -93,10 +140,18 @@ pub enum Act {
     Declare(Vec<DeclaredLead>),
     /// Start the missing lead.
     Start(Box<crate::event::SpawnRequested>),
-    /// Stop starting it (`lead.stopped`).
-    Stop { repo: String, why: String },
-    /// Tell the root why a lead stays missing or stopped.
-    Tell { repo: String, text: String },
+    /// Stop starting it (`lead.stopped`) and, once that is written, tell the root `text`.
+    Stop {
+        repo: String,
+        why: String,
+        text: String,
+    },
+    /// Tell the root why a lead stays missing.
+    Tell {
+        repo: String,
+        cause: Cause,
+        text: String,
+    },
 }
 
 /// What this host is, for a pass.
@@ -105,17 +160,18 @@ pub struct Me<'a> {
     pub session: &'a str,
     /// Why this host may not start this declaration now (load, disk, memory, quota, an unknown
     /// profile); `None` when it may.
-    pub blocked: &'a dyn Fn(&LeadDecl) -> Option<String>,
+    pub blocked: &'a dyn Fn(&LeadDecl) -> Option<(Cause, String)>,
 }
 
 type Own<'a> = BTreeMap<String, (&'a String, &'a LeadDecl)>;
 
 /// This host's declarations by repository in lower case, without those another host already
-/// holds (the first claim stands), which come back as (repository, that host).
+/// holds (the first claim stands until it lapses), which come back as (repository, that host).
 fn own<'a>(
     s: &State,
     decls: &'a BTreeMap<String, LeadDecl>,
     me: &Me,
+    now: DateTime<Utc>,
 ) -> (Own<'a>, Vec<(String, String)>) {
     let mut mine = BTreeMap::new();
     let mut taken = Vec::new();
@@ -125,7 +181,9 @@ fn own<'a>(
     {
         let key = repo.to_ascii_lowercase();
         match s.standing_leads.get(&key) {
-            Some(slot) if slot.host != me.host => taken.push((repo.clone(), slot.host.clone())),
+            Some(slot) if slot.host != me.host && !s.claim_lapsed(slot, now) => {
+                taken.push((repo.clone(), slot.host.clone()))
+            }
             _ => {
                 mine.insert(key, (repo, d));
             }
@@ -144,15 +202,28 @@ fn declared_of(l: &LeadSlot) -> DeclaredLead {
     }
 }
 
-/// Pushes a tell unless this run already told the root the same about `repo`.
-fn tell_once(acts: &mut Vec<Act>, told: &mut BTreeMap<String, String>, repo: &str, text: String) {
-    if told.get(repo) != Some(&text) {
-        told.insert(repo.to_string(), text.clone());
+/// Pushes a tell unless this run already told the root this cause about `repo`.
+fn tell_once(acts: &mut Vec<Act>, seen: &mut Seen, repo: &str, cause: Cause, text: String) {
+    if seen.told.insert((repo.to_string(), cause)) {
         acts.push(Act::Tell {
             repo: repo.to_string(),
+            cause,
             text,
         });
     }
+}
+
+/// Why a lead with these starts is not started again: a cap is reached.
+fn capped(slot: &LeadSlot, now: DateTime<Utc>) -> Option<String> {
+    let within = |w: Duration| slot.starts.iter().filter(|l| now - l.at < w).count();
+    if within(CAP_WINDOW) >= START_CAP {
+        return Some(format!(
+            "started {START_CAP} times in the last {} min",
+            CAP_WINDOW.num_minutes()
+        ));
+    }
+    (within(DAY) >= DAY_CAP)
+        .then(|| format!("started {DAY_CAP} times in the last {} h", DAY.num_hours()))
 }
 
 /// One pass over this machine's `[leads]`: pure, so the tests drive it.
@@ -165,15 +236,18 @@ pub fn plan(
     now: DateTime<Utc>,
 ) -> Vec<Act> {
     let mut acts = Vec::new();
-    let (mine, taken) = own(s, decls, me);
+    let (mine, taken) = own(s, decls, me, now);
+    // A claim conflict that ended is told again if it comes back.
+    seen.told
+        .retain(|(repo, c)| *c != Cause::Claim || taken.iter().any(|(r, _)| r == repo));
     for (repo, other) in taken {
         let text = format!(
             "{} declares a standing lead of {repo}, and so does {other}, whose claim came first: {} starts none. Remove one of the two [leads] entries.",
             me.host, me.host
         );
-        tell_once(&mut acts, &mut seen.told, &repo, text);
+        tell_once(&mut acts, seen, &repo, Cause::Claim, text);
     }
-    let declared: BTreeMap<String, DeclaredLead> = mine
+    let mut declared: BTreeMap<String, DeclaredLead> = mine
         .iter()
         .map(|(key, (repo, d))| {
             let l = DeclaredLead {
@@ -191,6 +265,19 @@ pub fn plan(
         .filter(|(_, l)| l.host == me.host)
         .map(|(key, l)| (key.clone(), declared_of(l)))
         .collect();
+    // An entry that is gone stays declared until it has been gone for `GONE_WAIT`; one the
+    // file moved to another host goes at once.
+    seen.gone
+        .retain(|key, _| hub.contains_key(key) && !declared.contains_key(key));
+    for (key, l) in &hub {
+        if declared.contains_key(key) || decls.keys().any(|r| r.eq_ignore_ascii_case(key)) {
+            continue;
+        }
+        let since = *seen.gone.entry(key.clone()).or_insert(now);
+        if now - since < GONE_WAIT {
+            declared.insert(key.clone(), l.clone());
+        }
+    }
     if declared != hub {
         acts.push(Act::Declare(declared.into_values().collect()));
         // The slots are acted on once the hub has folded this set.
@@ -201,7 +288,7 @@ pub fn plan(
             continue;
         };
         if matches!(slot.phase(), LeadPhase::Up { .. }) {
-            seen.told.remove(*repo);
+            seen.told.retain(|(r, _)| r != *repo);
         }
         let Some(why) = due(slot, now) else {
             continue;
@@ -209,46 +296,47 @@ pub fn plan(
         if slot.starts.last().is_some_and(|l| now - l.at < RETRY) {
             continue;
         }
-        let recent = slot
-            .starts
-            .iter()
-            .filter(|l| now - l.at < CAP_WINDOW)
-            .count();
-        if recent >= START_CAP {
-            let why = format!(
-                "started {recent} times in the last {} min and it does not stay up; last: {why}",
-                CAP_WINDOW.num_minutes()
+        if let Some(cap) = capped(slot, now) {
+            let why = format!("{cap} and it does not stay up; last: {why}");
+            let text = format!(
+                "standing lead {} of {repo} is STOPPED: {why}. {} starts it again once it comes up by hand or its [leads] entry changes; `agent-fleet doctor` shows it.",
+                slot.holder, me.host
             );
             acts.push(Act::Stop {
                 repo: (*repo).clone(),
-                why: why.clone(),
-            });
-            acts.push(Act::Tell {
-                repo: (*repo).clone(),
-                text: format!(
-                    "standing lead {} of {repo} is STOPPED: {why}. {} starts it again once it comes up by hand or its [leads] entry changes; `agent-fleet doctor` shows it.",
-                    slot.holder, me.host
-                ),
+                why,
+                text,
             });
             continue;
         }
-        let cannot = match (me.blocked)(d) {
-            Some(b) => Some(b),
-            None => match brief_of(&d.brief) {
-                Err(e) => Some(format!("its brief {} cannot be read: {e}", d.brief)),
-                Ok(b) if b.trim().is_empty() => Some(format!("its brief {} is empty", d.brief)),
-                Ok(brief) => {
-                    acts.push(Act::Start(Box::new(request(s, slot, d, me, brief, &why))));
-                    None
-                }
-            },
+        let ready = || -> Result<String, (Cause, String)> {
+            if let Some(other) = s.other_lead(slot, now) {
+                return Err((
+                    Cause::OtherLead,
+                    format!(
+                        "{other} is up as a domain lead and may lead it already. Name it in [leads], or retire it"
+                    ),
+                ));
+            }
+            if let Some(b) = (me.blocked)(d) {
+                return Err(b);
+            }
+            match brief_of(&d.brief) {
+                Err(e) => Err(format!("its brief {} cannot be read: {e}", d.brief)),
+                Ok(b) if b.trim().is_empty() => Err(format!("its brief {} is empty", d.brief)),
+                Ok(b) => Ok(b),
+            }
+            .map_err(|e| (Cause::Brief, e))
         };
-        if let Some(cannot) = cannot {
-            let text = format!(
-                "standing lead {} of {repo} is missing ({why}) and {} cannot start it: {cannot}. It tries again each minute; `agent-fleet doctor` shows it.",
-                slot.holder, me.host
-            );
-            tell_once(&mut acts, &mut seen.told, repo, text);
+        match ready() {
+            Ok(brief) => acts.push(Act::Start(Box::new(request(s, slot, d, me, brief, &why)))),
+            Err((cause, cannot)) => {
+                let text = format!(
+                    "standing lead {} of {repo} is missing ({why}) and {} cannot start it: {cannot}. It tries again each minute; `agent-fleet doctor` shows it.",
+                    slot.holder, me.host
+                );
+                tell_once(&mut acts, seen, repo, cause, text);
+            }
         }
     }
     acts
@@ -305,7 +393,7 @@ fn expand(p: &str) -> std::path::PathBuf {
 }
 
 /// The host's pass: read the machine's fleet.toml, then declare, start, stop and tell as
-/// `plan` says. A missing fleet.toml declares no leads.
+/// `plan` says. A missing fleet.toml names no leads.
 pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     let now = Utc::now();
     if seen.last.is_some_and(|t| now - t < EVERY) {
@@ -337,20 +425,22 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
         .unwrap_or_default();
     // The plan is made in a block: its closures are not `Send` and must not live across an await.
     let acts = {
-        let blocked = |d: &LeadDecl| -> Option<String> {
+        let blocked = |d: &LeadDecl| -> Option<(Cause, String)> {
             if !pressure.is_empty() {
-                return Some(format!(
+                let text = format!(
                     "host {} is over its spawn limits: {}",
                     host.cfg.host,
                     pressure.join("; ")
-                ));
+                );
+                return Some((Cause::Limits, text));
             }
             let c = cfg.as_ref()?;
             let Some(p) = c.profiles.get(&d.profile) else {
-                return Some(format!("its profile {} is not in fleet.toml", d.profile));
+                let text = format!("its profile {} is not in fleet.toml", d.profile);
+                return Some((Cause::Profile, text));
             };
             let kind = crate::spawn::quota_kind(p);
-            crate::spawn::quota_gate(c, s, &host.cfg.host, &kind, now)
+            crate::spawn::quota_gate(c, s, &host.cfg.host, &kind, now).map(|q| (Cause::Quota, q))
         };
         let me = Me {
             host: &host.cfg.host,
@@ -384,9 +474,9 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                         let text = format!(
                             "the hub refused the start of the standing lead of {repo}: {r}"
                         );
-                        if seen.told.get(&repo) != Some(&text) {
-                            seen.told.insert(repo.clone(), text.clone());
-                            tell(host, &repo, text, seen).await;
+                        let key = (repo.clone(), Cause::Refused);
+                        if seen.told.insert(key.clone()) && !tell(host, &repo, text).await {
+                            seen.told.remove(&key);
                         }
                     }
                     PublishOutcome::Unwritten(r) => eprintln!(
@@ -394,22 +484,32 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     ),
                 }
             }
-            Act::Stop { repo, why } => {
+            Act::Stop { repo, why, text } => {
                 let body = Known::LeadStopped(LeadStopped {
                     host: host.cfg.host.clone(),
-                    repo,
+                    repo: repo.clone(),
                     why,
                 });
                 if !host.publish(host.presence(body)).await {
                     eprintln!("agent-fleet host: leads: the stop was not written; next pass");
+                } else if !tell(host, &repo, text).await {
+                    eprintln!(
+                        "agent-fleet host: leads: the stop of {repo} was not told; doctor shows it"
+                    );
                 }
             }
-            Act::Tell { repo, text } => tell(host, &repo, text, seen).await,
+            Act::Tell { repo, cause, text } => {
+                if !tell(host, &repo, text).await {
+                    // Told again next pass.
+                    seen.told.remove(&(repo, cause));
+                }
+            }
         }
     }
 }
 
-async fn tell(host: &Arc<Host>, repo: &str, text: String, seen: &mut Seen) {
+/// Tells the root `BLOCKED`; whether it was written.
+async fn tell(host: &Arc<Host>, repo: &str, text: String) -> bool {
     let m = Known::MsgSent(MsgSent {
         to: COORDINATOR.into(),
         kind: "BLOCKED".into(),
@@ -418,18 +518,25 @@ async fn tell(host: &Arc<Host>, repo: &str, text: String, seen: &mut Seen) {
         closes: Vec::new(),
         group: None,
     });
-    if !host.publish(host.presence(m)).await {
-        // Told again next pass.
-        seen.told.remove(repo);
-    }
+    host.publish(host.presence(m)).await
 }
 
 /// `doctor`'s `lead` findings: each declared lead that is missing past `DOWN_WAIT`, whose start
-/// never came up, or that is stopped.
+/// or handoff never came up, whose retire got no answer, or that is stopped.
 pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<(String, String)> {
     s.standing_leads
         .values()
-        .filter(|l| matches!(l.phase(), LeadPhase::Stopped { .. }) || due(l, now).is_some())
+        .filter(|l| {
+            due(l, now).is_some()
+                || match l.phase() {
+                    LeadPhase::Stopped { .. } => true,
+                    LeadPhase::HandingOver {
+                        answered: Some(at), ..
+                    } => now - *at >= START_GRACE,
+                    LeadPhase::Retiring { since, .. } => now - *since >= RETIRE_WAIT,
+                    _ => false,
+                }
+        })
         .map(|l| {
             (
                 l.holder.clone(),

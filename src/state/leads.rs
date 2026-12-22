@@ -6,10 +6,15 @@
 //! a second lead.
 
 use super::*;
-use crate::event::{DeclaredLead, LeadDeclared};
+use crate::event::{DeclaredLead, LeadDeclared, RetireOutcome};
 
-/// How many starts a slot remembers: enough for the host's cap.
+/// The host's caps on starts (`standing`): this many in an hour, and this many in a day. A slot
+/// remembers the last `DAY_CAP`.
 pub const START_CAP: usize = 3;
+pub const DAY_CAP: usize = 6;
+/// A claim lapses once its host has sent no health for this long: another host may declare the
+/// repository then.
+pub const CLAIM_LAPSE: chrono::Duration = chrono::Duration::hours(24);
 
 /// One start the host wrote for a lead: its `spawn.requested` id and time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -31,8 +36,20 @@ pub enum LeadPhase {
     },
     /// The holder is up.
     Up { since: DateTime<Utc> },
-    /// The holder is up and a handoff to `to` (spawn `request`) is in flight.
-    HandingOver { request: String, to: String },
+    /// A handoff of the holder to `to` (spawn `request`) is in flight; `answered` once its
+    /// result came back ok, `holder_down` once the old holder went down before `to` came up.
+    HandingOver {
+        request: String,
+        to: String,
+        answered: Option<DateTime<Utc>>,
+        holder_down: Option<DateTime<Utc>>,
+    },
+    /// `retire --replace-lead` of the holder (`request`) waits for its result: up or down, it
+    /// is not started.
+    Retiring {
+        request: String,
+        since: DateTime<Utc>,
+    },
     /// Not started again until a person starts it or the declaration changes.
     Stopped { why: String, at: DateTime<Utc> },
 }
@@ -44,7 +61,7 @@ pub enum LeadInput {
     Started {
         request: String,
     },
-    /// The answer to a start.
+    /// The answer to a start, or the ok answer to a handoff.
     Answered {
         request: String,
         ok: bool,
@@ -57,7 +74,19 @@ pub enum LeadInput {
     HolderDown {
         at: DateTime<Utc>,
     },
-    /// `retire --replace-lead` of the holder.
+    /// `retire --replace-lead` of the holder was asked.
+    RetireAsked {
+        request: String,
+        at: DateTime<Utc>,
+    },
+    /// Its result removed nobody (refused, kept, expired); `holder_up` says whether the holder
+    /// runs.
+    RetireFailed {
+        request: String,
+        holder_up: bool,
+        at: DateTime<Utc>,
+    },
+    /// Its result removed the holder.
     Retired {
         reason: String,
         at: DateTime<Utc>,
@@ -78,8 +107,9 @@ pub enum LeadInput {
         holder_up: bool,
         at: DateTime<Utc>,
     },
-    /// The holder was renamed: the slot follows it, the phase stays.
+    /// The holder, or the replacement a handoff waits for, was renamed: the slot follows it.
     Renamed {
+        from: String,
         to: String,
     },
     /// The host stopped starting it (`lead.stopped`).
@@ -99,6 +129,11 @@ impl LeadPhase {
             | (
                 P::Starting {
                     answered: Some(_), ..
+                }
+                | P::HandingOver {
+                    answered: Some(_),
+                    holder_down: Some(_),
+                    ..
                 },
                 I::Started { request },
             ) => Some(P::Starting {
@@ -137,16 +172,66 @@ impl LeadPhase {
                 since: *at,
                 why: "it went down".into(),
             }),
+            // A handoff in flight is not listed here: whoever retires the old holder then wants
+            // the replacement, so the handoff decides.
             (
-                P::Missing { .. } | P::Starting { .. } | P::Up { .. } | P::HandingOver { .. },
+                P::Missing { .. } | P::Starting { .. } | P::Up { .. },
+                I::RetireAsked { request, at },
+            ) => Some(P::Retiring {
+                request: request.clone(),
+                since: *at,
+            }),
+            // A host restart re-ups it, and the retire itself takes it down: the result decides.
+            (P::Retiring { .. }, I::HolderUp { .. } | I::HolderDown { .. }) => Some(self.clone()),
+            (
+                P::Retiring { request, .. },
+                I::RetireFailed {
+                    request: r,
+                    holder_up,
+                    at,
+                },
+            ) if request == r => Some(if *holder_up {
+                P::Up { since: *at }
+            } else {
+                P::Missing {
+                    since: *at,
+                    why: "it went down and its retire removed nothing".into(),
+                }
+            }),
+            // Also without `Retiring`: a removal may follow an `expired` answer.
+            (
+                P::Missing { .. } | P::Starting { .. } | P::Up { .. } | P::Retiring { .. },
                 I::Retired { reason, at },
             ) => Some(P::Stopped {
                 why: format!("retired with --replace-lead: {reason}"),
                 at: *at,
             }),
-            (P::Up { .. }, I::HandoffAsked { request, to }) => Some(P::HandingOver {
+            (P::Up { .. } | P::Retiring { .. }, I::HandoffAsked { request, to }) => {
+                Some(P::HandingOver {
+                    request: request.clone(),
+                    to: to.clone(),
+                    answered: None,
+                    holder_down: None,
+                })
+            }
+            (
+                P::HandingOver {
+                    request,
+                    to,
+                    answered: None,
+                    holder_down,
+                },
+                I::Answered {
+                    request: r,
+                    ok: true,
+                    at,
+                    ..
+                },
+            ) if request == r => Some(P::HandingOver {
                 request: request.clone(),
                 to: to.clone(),
+                answered: Some(*at),
+                holder_down: *holder_down,
             }),
             (P::HandingOver { to, .. }, I::ReplacementUp { to: t, at }) if to == t => {
                 Some(P::Up { since: *at })
@@ -168,9 +253,48 @@ impl LeadPhase {
             }),
             // The old holder closes once its replacement is up, or just before: the handoff
             // still stands.
-            (P::HandingOver { .. }, I::HolderDown { .. }) => Some(self.clone()),
+            (
+                P::HandingOver {
+                    request,
+                    to,
+                    answered,
+                    ..
+                },
+                I::HolderDown { .. } | I::HolderUp { .. },
+            ) => Some(P::HandingOver {
+                request: request.clone(),
+                to: to.clone(),
+                answered: *answered,
+                holder_down: match i {
+                    I::HolderDown { at } => Some(*at),
+                    _ => None,
+                },
+            }),
+            (
+                P::HandingOver {
+                    request,
+                    to,
+                    answered,
+                    holder_down,
+                },
+                I::Renamed { from, to: new },
+            ) if to == from => Some(P::HandingOver {
+                request: request.clone(),
+                to: new.clone(),
+                answered: *answered,
+                holder_down: *holder_down,
+            }),
             (_, I::Renamed { .. }) => Some(self.clone()),
-            (P::Missing { .. } | P::Starting { .. }, I::Stopped { why, at }) => Some(P::Stopped {
+            (
+                P::Missing { .. }
+                | P::Starting { .. }
+                | P::HandingOver {
+                    answered: Some(_),
+                    holder_down: Some(_),
+                    ..
+                },
+                I::Stopped { why, at },
+            ) => Some(P::Stopped {
                 why: why.clone(),
                 at: *at,
             }),
@@ -184,7 +308,7 @@ impl LeadPhase {
 pub struct LeadSlot {
     pub host: String,
     pub repo: String,
-    /// The agent the declaration names.
+    /// The agent the declaration names. It is the file's: no rename moves it (`State::rename`).
     pub agent: String,
     pub profile: String,
     pub brief: String,
@@ -192,8 +316,11 @@ pub struct LeadSlot {
     pub since: DateTime<Utc>,
     /// Who holds the lead now: the declared agent, or whom a handoff or a rename moved it to.
     pub holder: String,
-    /// The host's last starts of it, oldest first, at most `START_CAP`.
+    /// The host's last starts of it, oldest first, at most `DAY_CAP`.
     pub starts: Vec<LeadStart>,
+    /// A holder has been up in this slot. Until then another lead of the repository, from
+    /// before the declaration, may be the one (`State::other_lead`).
+    pub was_up: bool,
     phase: LeadPhase,
 }
 
@@ -208,10 +335,16 @@ impl LeadSlot {
             return false;
         };
         match i {
-            LeadInput::ReplacementUp { to, .. } | LeadInput::Renamed { to } => {
-                self.holder = to.clone();
-            }
+            LeadInput::ReplacementUp { to, .. } => self.holder = to.clone(),
+            LeadInput::Renamed { from, to } if *from == self.holder => self.holder = to.clone(),
             _ => {}
+        }
+        if matches!(next, LeadPhase::Up { .. }) {
+            self.was_up = true;
+            // Up by hand after a stop: a person looked, so the caps count anew.
+            if matches!(self.phase, LeadPhase::Stopped { .. }) {
+                self.starts.clear();
+            }
         }
         self.phase = next;
         true
@@ -219,9 +352,90 @@ impl LeadSlot {
 }
 
 impl State {
+    /// Whether the slot's host has been silent for so long that its claim no longer stands.
+    pub fn claim_lapsed(&self, slot: &LeadSlot, now: DateTime<Utc>) -> bool {
+        self.lead_host_gone(&slot.host, now) && now - slot.since > CLAIM_LAPSE
+    }
+
+    fn lead_host_gone(&self, host: &str, now: DateTime<Utc>) -> bool {
+        self.hosts
+            .get(host)
+            .is_none_or(|h| now - h.ts > CLAIM_LAPSE)
+    }
+
+    /// The up domain leads that hold no slot and that no handoff replaced.
+    fn free_leads(&self) -> impl Iterator<Item = &String> {
+        self.roles
+            .iter()
+            .filter(|(id, r)| {
+                r.level == Level::DomainLead
+                    && self.agents.contains_key(id)
+                    && self.superseded(id).is_none()
+                    && !self.standing_leads.values().any(|s| {
+                        s.holder == **id
+                            || matches!(&s.phase, LeadPhase::HandingOver { to, .. } if to == *id)
+                    })
+            })
+            .map(|(id, _)| id)
+    }
+
+    /// Whether `agent` works for `repo`, as far as the hub knows: by its spawn (kept 24 h), the
+    /// domain it declared, or the directory it runs in. `None`: nothing says.
+    fn leads_repo(&self, agent: &str, repo: &str) -> Option<bool> {
+        if let Some(sp) = self.spawn_of(agent) {
+            return Some(sp.request.repo.eq_ignore_ascii_case(repo));
+        }
+        let short = repo.rsplit('/').next().unwrap_or(repo);
+        let named = |s: &str| s.eq_ignore_ascii_case(repo) || s.eq_ignore_ascii_case(short);
+        if self
+            .roles
+            .get(agent)
+            .and_then(|r| r.domain.as_deref())
+            .is_some_and(named)
+        {
+            return Some(true);
+        }
+        let cwd = self.agents.get(agent)?.usage.as_ref()?.cwd.as_deref()?;
+        Some(cwd.split('/').any(|c| c.eq_ignore_ascii_case(short)))
+    }
+
+    /// An up domain lead that leads, or for all the hub knows may lead, the slot's repository
+    /// already. Asked only of a slot whose holder was never up: later the holder is known.
+    pub fn other_lead(&self, slot: &LeadSlot, now: DateTime<Utc>) -> Option<&str> {
+        if slot.was_up {
+            return None;
+        }
+        self.free_leads()
+            .filter(|id| !self.lead_host_gone(&self.agents[id.as_str()].host, now))
+            .find(|id| self.leads_repo(id, &slot.repo) != Some(false))
+            .map(String::as_str)
+    }
+
+    /// Who holds a lead declared now for the first time: the declared agent, itself or as a
+    /// rename left it, else a domain lead the host already runs for the repository.
+    fn first_holder(&self, host: &str, l: &DeclaredLead) -> String {
+        if self.agents.contains_key(&l.agent) {
+            return l.agent.clone();
+        }
+        if let Some(now) = self.renamed_to(&l.agent)
+            && self.agents.contains_key(now)
+        {
+            return now.clone();
+        }
+        self.free_leads()
+            .filter(|id| self.agents[id.as_str()].host == host)
+            .find(|id| {
+                self.spawn_of(id)
+                    .is_some_and(|sp| sp.request.repo.eq_ignore_ascii_case(&l.repo))
+            })
+            .unwrap_or(&l.agent)
+            .clone()
+    }
+
     /// A host's whole set replaces its earlier one. A repository another host already declared
-    /// stays that host's (the first claim). An unchanged declaration keeps its slot; one whose
-    /// profile or brief changed keeps its holder and leaves `Stopped`; another agent starts anew.
+    /// stays that host's (the first claim) until that claim lapses. An unchanged declaration
+    /// keeps its slot. A changed one keeps its holder and leaves `Stopped`; another agent name
+    /// takes the lead only while nobody holds it. A new slot takes the lead that already runs.
     fn declare_leads(&mut self, d: &LeadDeclared, ts: DateTime<Utc>) {
         let mine: BTreeMap<String, &DeclaredLead> = d
             .leads
@@ -242,44 +456,61 @@ impl State {
                 }
             };
             let slot = match self.standing_leads.get(&key) {
-                Some(s) if s.host != d.host => continue,
-                Some(s) if s.agent == l.agent && s.profile == l.profile && s.brief == l.brief => {
-                    continue;
-                }
-                Some(s) if s.agent == l.agent => {
+                Some(s) if s.host != d.host && !self.claim_lapsed(s, ts) => continue,
+                Some(s) if s.host == d.host => {
+                    if s.agent == l.agent && s.profile == l.profile && s.brief == l.brief {
+                        continue;
+                    }
                     let mut s = s.clone();
+                    let idle = matches!(
+                        s.phase,
+                        LeadPhase::Stopped { .. } | LeadPhase::Missing { .. }
+                    );
+                    let renamed = s.agent != l.agent;
+                    s.agent = l.agent.clone();
                     s.profile = l.profile.clone();
                     s.brief = l.brief.clone();
-                    if matches!(s.phase, LeadPhase::Stopped { .. }) {
+                    if idle && renamed {
+                        s.holder = self.first_holder(&d.host, l);
+                    }
+                    if matches!(s.phase, LeadPhase::Stopped { .. }) || idle && renamed {
                         s.phase = now_phase(&s.holder);
+                        s.was_up |= matches!(s.phase, LeadPhase::Up { .. });
                         s.starts.clear();
                     }
                     s
                 }
-                _ => LeadSlot {
-                    host: d.host.clone(),
-                    repo: l.repo.clone(),
-                    agent: l.agent.clone(),
-                    profile: l.profile.clone(),
-                    brief: l.brief.clone(),
-                    since: ts,
-                    holder: l.agent.clone(),
-                    starts: Vec::new(),
-                    phase: now_phase(&l.agent),
-                },
+                _ => {
+                    let holder = self.first_holder(&d.host, l);
+                    let phase = now_phase(&holder);
+                    LeadSlot {
+                        host: d.host.clone(),
+                        repo: l.repo.clone(),
+                        agent: l.agent.clone(),
+                        profile: l.profile.clone(),
+                        brief: l.brief.clone(),
+                        since: ts,
+                        holder,
+                        starts: Vec::new(),
+                        was_up: matches!(phase, LeadPhase::Up { .. }),
+                        phase,
+                    }
+                }
             };
             self.standing_leads.insert(key, slot);
         }
     }
 
     /// The input `k` is for the slot, if any; `down_counted`: the reducer counted this
-    /// `agent.down` (not a late one of another session).
+    /// `agent.down` (not a late one of another session); `retire_was`: the outcome the retire
+    /// this event answers had before it.
     fn lead_input(
         &self,
         slot: &LeadSlot,
         e: &Event,
         k: &Known,
         down_counted: bool,
+        retire_was: Option<RetireOutcome>,
     ) -> Option<LeadInput> {
         let host_actor = e.actor.id == format!("host:{}", slot.host);
         match k {
@@ -309,7 +540,15 @@ impl State {
                             at: e.ts,
                         })
                     }
-                    LeadPhase::HandingOver { request, .. } if request == re && !d.ok => {
+                    LeadPhase::HandingOver { request, .. } if request == re && d.ok => {
+                        Some(LeadInput::Answered {
+                            request: re.into(),
+                            ok: true,
+                            error: None,
+                            at: e.ts,
+                        })
+                    }
+                    LeadPhase::HandingOver { request, .. } if request == re => {
                         Some(LeadInput::HandoffFailed {
                             request: re.into(),
                             holder_up: self.agents.contains_key(&slot.holder),
@@ -332,14 +571,44 @@ impl State {
             Known::AgentDown(d) if down_counted && d.agent == slot.holder => {
                 Some(LeadInput::HolderDown { at: e.ts })
             }
-            Known::RetireRequested(d) if d.agent == slot.holder => {
-                d.replace_lead.as_ref().map(|reason| LeadInput::Retired {
-                    reason: reason.clone(),
+            Known::RetireRequested(d)
+                if d.agent == slot.holder && d.host == slot.host && d.replace_lead.is_some() =>
+            {
+                Some(LeadInput::RetireAsked {
+                    request: e.id.clone(),
                     at: e.ts,
                 })
             }
-            Known::AgentRenamed(d) if d.from.as_deref() == Some(slot.holder.as_str()) => {
-                Some(LeadInput::Renamed {
+            // The retire's own table judged the answer: only one that changed it counts.
+            Known::RetireResult(_) => {
+                let re = e.re.as_deref()?;
+                let r = self.retires.get(re)?;
+                let (outcome, _) = r.closed()?;
+                let reason = r.request.replace_lead.as_ref()?;
+                if r.request.agent != slot.holder || retire_was == Some(outcome) {
+                    return None;
+                }
+                Some(if r.removed() {
+                    LeadInput::Retired {
+                        reason: reason.clone(),
+                        at: e.ts,
+                    }
+                } else {
+                    LeadInput::RetireFailed {
+                        request: re.into(),
+                        holder_up: self.agents.contains_key(&slot.holder),
+                        at: e.ts,
+                    }
+                })
+            }
+            // Rule `rename` moved every record that names the agent already (`State::rename`),
+            // or was refused.
+            Known::AgentRenamed(d) if d.rule != org::RENAME => {
+                let from = d.from.as_deref()?;
+                let awaited =
+                    matches!(&slot.phase, LeadPhase::HandingOver { to, .. } if to == from);
+                (from == slot.holder || awaited).then(|| LeadInput::Renamed {
+                    from: from.into(),
                     to: d.agent.clone(),
                 })
             }
@@ -354,7 +623,13 @@ impl State {
     }
 
     /// The leads' fold, after the main match (the holder's `agent.up` or `down` is folded).
-    pub(super) fn apply_leads(&mut self, e: &Event, k: &Known, down_counted: bool) {
+    pub(super) fn apply_leads(
+        &mut self,
+        e: &Event,
+        k: &Known,
+        down_counted: bool,
+        retire_was: Option<RetireOutcome>,
+    ) {
         if let Known::LeadDeclared(d) = k {
             // Only the named host declares its own leads.
             if e.actor.id == format!("host:{}", d.host) {
@@ -369,7 +644,7 @@ impl State {
             .standing_leads
             .iter()
             .filter_map(|(key, slot)| {
-                self.lead_input(slot, e, k, down_counted)
+                self.lead_input(slot, e, k, down_counted, retire_was)
                     .map(|i| (key.clone(), i))
             })
             .collect();
@@ -384,7 +659,7 @@ impl State {
                     request: request.clone(),
                     at: e.ts,
                 });
-                let over = slot.starts.len().saturating_sub(START_CAP);
+                let over = slot.starts.len().saturating_sub(DAY_CAP);
                 slot.starts.drain(..over);
             }
         }
@@ -427,6 +702,24 @@ mod tests {
                 LeadPhase::HandingOver {
                     request: "r1".into(),
                     to: "n".into(),
+                    answered: None,
+                    holder_down: None,
+                },
+            ),
+            (
+                "handing-over-lost",
+                LeadPhase::HandingOver {
+                    request: "r1".into(),
+                    to: "n".into(),
+                    answered: Some(t),
+                    holder_down: Some(t),
+                },
+            ),
+            (
+                "retiring",
+                LeadPhase::Retiring {
+                    request: "r1".into(),
+                    since: t,
                 },
             ),
             (
@@ -472,6 +765,21 @@ mod tests {
                 },
             ),
             (
+                "retire-asked",
+                LeadInput::RetireAsked {
+                    request: "r2".into(),
+                    at: t,
+                },
+            ),
+            (
+                "retire-failed",
+                LeadInput::RetireFailed {
+                    request: "r1".into(),
+                    holder_up: true,
+                    at: t,
+                },
+            ),
+            (
                 "handoff-asked",
                 LeadInput::HandoffAsked {
                     request: "r2".into(),
@@ -493,7 +801,13 @@ mod tests {
                     at: t,
                 },
             ),
-            ("renamed", LeadInput::Renamed { to: "n".into() }),
+            (
+                "renamed",
+                LeadInput::Renamed {
+                    from: "n".into(),
+                    to: "m".into(),
+                },
+            ),
             (
                 "stopped",
                 LeadInput::Stopped {
@@ -523,7 +837,25 @@ mod tests {
             ("up", "retired"),
             ("up", "handoff-asked"),
             ("up", "renamed"),
-            ("handing-over", "retired"),
+            ("missing", "retire-asked"),
+            ("starting", "retire-asked"),
+            ("starting-answered", "retire-asked"),
+            ("up", "retire-asked"),
+            ("retiring", "holder-up"),
+            ("retiring", "holder-down"),
+            ("retiring", "retire-failed"),
+            ("retiring", "retired"),
+            ("retiring", "handoff-asked"),
+            ("retiring", "renamed"),
+            ("handing-over", "answered-ok"),
+            ("handing-over", "holder-up"),
+            ("handing-over-lost", "started"),
+            ("handing-over-lost", "stopped"),
+            ("handing-over-lost", "holder-up"),
+            ("handing-over-lost", "holder-down"),
+            ("handing-over-lost", "replacement-up"),
+            ("handing-over-lost", "handoff-failed"),
+            ("handing-over-lost", "renamed"),
             ("handing-over", "replacement-up"),
             ("handing-over", "handoff-failed"),
             ("handing-over", "holder-down"),
@@ -557,6 +889,8 @@ mod tests {
         let h = LeadPhase::HandingOver {
             request: "r2".into(),
             to: "n".into(),
+            answered: None,
+            holder_down: None,
         };
         let late = LeadInput::HandoffFailed {
             request: "r1".into(),
@@ -569,5 +903,15 @@ mod tests {
             at: t,
         };
         assert_eq!(h.next(&other), None);
+        let r = LeadPhase::Retiring {
+            request: "r2".into(),
+            since: t,
+        };
+        let late = LeadInput::RetireFailed {
+            request: "r1".into(),
+            holder_up: true,
+            at: t,
+        };
+        assert_eq!(r.next(&late), None);
     }
 }
