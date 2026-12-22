@@ -1266,7 +1266,7 @@ function render() {
     // #inbox/<ask id>: that card, once, under the bar (#1252).
     const el = [...app.querySelectorAll("article[data-card]")].find(c => c.dataset.card === cardAt);
     cardAt = null;
-    if (el) { el.classList.add("at"); window.scrollBy(0, el.getBoundingClientRect().top - barBottom() - 12); el.focus({ preventScroll: true }); movedAt = Date.now(); }
+    if (el) { el.classList.add("at"); window.scrollBy(0, el.getBoundingClientRect().top - barBottom() - 12); pin = { id: el.dataset.card, top: barBottom() + 12 }; el.focus({ preventScroll: true }); movedAt = Date.now(); }
   } else if (draftId) {
     const t = byAttr("textarea[data-draft]", "draft", draftId);
     if (t) { t.focus({ preventScroll: true }); t.setSelectionRange(draftAt, draftAt); }
