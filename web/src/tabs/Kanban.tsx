@@ -116,7 +116,8 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
   return (
     <Card padding={3}>
       <Collapsible isOpen={isOpen} onOpenChange={open => setOpen(`ask:${id}`, open)} trigger={
-        <VStack gap={1}>
+        // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
+        <VStack gap={1} style={{contain: 'inline-size'}}>
           <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word">{ask.question}</Text>
           <Name>{short(item?.lead?.agent ?? ask.by)}</Name>
           <Small>{[reference, since(ask.since)].filter(Boolean).join(' · ')}</Small>

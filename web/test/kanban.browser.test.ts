@@ -38,7 +38,19 @@ for (const [width, across] of [[390, 1], [1440, 3], [2529, 6]]) {
       const boxes = await titles.evaluateAll(all => all.map(h => h.getBoundingClientRect().toJSON()));
       assert.equal(boxes.length, 6);
       assert.equal(new Set(boxes.map(b => Math.round(b.x))).size, across);
-      assert.ok(await page.evaluate(() => [...document.querySelectorAll('main *')].every(n => n.getBoundingClientRect().right <= innerWidth + 1)));
+      assert.ok(await page.evaluate(() => [...document.querySelectorAll('body *')].filter(n => n.getBoundingClientRect().width > 0 && !n.closest('[popover], dialog')).every(n => n.getBoundingClientRect().right <= innerWidth + 1)));
+      // Nothing runs out of its card either: names are shortened, questions wrap.
+      assert.deepEqual(
+        await page.evaluate(() =>
+          [...document.querySelectorAll('.astryx-card .astryx-card')].flatMap(card => {
+            const edge = card.getBoundingClientRect().right;
+            return [...card.querySelectorAll('span, a, button')]
+              .filter(n => n.getBoundingClientRect().width > 0 && n.getBoundingClientRect().right > edge + 1 && !n.closest('[popover]'))
+              .map(n => n.textContent!.slice(0, 60));
+          }),
+        ),
+        [],
+      );
     }, width));
 }
 
