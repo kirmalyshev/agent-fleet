@@ -8,7 +8,9 @@
 use super::*;
 use crate::event::{DeclaredLead, LeadDeclared, RetireOutcome};
 
-/// How many starts a slot remembers: enough for a host's cap on starts per day.
+/// The host's caps on starts (`standing`): this many in an hour, and this many in a day. A slot
+/// remembers the last `DAY_CAP`.
+pub const START_CAP: usize = 3;
 pub const DAY_CAP: usize = 6;
 /// A claim lapses once its host has sent no health for this long: another host may declare the
 /// repository then.
@@ -444,7 +446,7 @@ pub struct LeadSlot {
     /// The host's last starts of it, oldest first, at most `DAY_CAP`.
     pub starts: Vec<LeadStart>,
     /// A holder has been up in this slot. Until then an up lead of which nothing says what it
-    /// leads may be the one.
+    /// leads may be the one (`State::other_lead`).
     pub was_up: bool,
     /// The entry's agent name changed while another agent held the lead: that one keeps it
     /// while it runs, and `agent` is started, or takes it, once it is gone.
@@ -454,6 +456,10 @@ pub struct LeadSlot {
 }
 
 impl LeadSlot {
+    pub fn phase(&self) -> &LeadPhase {
+        &self.phase
+    }
+
     /// Whom the host starts when the lead is missing.
     pub fn next_agent(&self) -> &str {
         if self.name_due {
@@ -545,6 +551,23 @@ impl State {
         }
         let cwd = self.agents.get(agent)?.usage.as_ref()?.cwd.as_deref()?;
         Some(cwd.split('/').any(|c| c.eq_ignore_ascii_case(short)))
+    }
+
+    /// The invariant behind every start (`standing::plan`), whatever the phase says: a domain
+    /// lead of the slot's repository that is up, so none may be started. Until a holder was up
+    /// in this slot, one of which nothing says what it leads counts too.
+    pub fn other_lead(&self, slot: &LeadSlot, now: DateTime<Utc>) -> Option<&str> {
+        self.up_leads()
+            .filter(|id| !self.holds_slot(id, |s| !s.repo.eq_ignore_ascii_case(&slot.repo)))
+            // One on a host silent for a day proves nothing; a host never heard of may run it.
+            .filter(|id| {
+                self.agents
+                    .get(id)
+                    .and_then(|a| self.hosts.get(&a.host))
+                    .is_none_or(|h| now - h.ts <= CLAIM_LAPSE)
+            })
+            .find(|id| self.leads_repo(id, &slot.repo).unwrap_or(!slot.was_up))
+            .map(String::as_str)
     }
 
     /// Whether the lead `name` on `host`, as a fleet.toml declares it for `repo`, is up: under

@@ -753,14 +753,15 @@ pub fn stale_fleet_toml_findings(
         .collect()
 }
 
-/// `lead`: each standing lead the machine's fleet.toml declares (`[leads]`, #1265) that is not up
-/// on any host the hub knows. Nothing starts one by itself yet.
+/// `lead`: each standing lead the machine's fleet.toml declares (`[leads]`, #1265) that is not up,
+/// and that the hub has no slot for yet; once its host declared it, `standing::findings` tells.
 pub fn lead_findings(
     s: &State,
     leads: &std::collections::BTreeMap<String, crate::fleet_config::LeadDecl>,
 ) -> Vec<Finding> {
     leads
         .iter()
+        .filter(|(repo, _)| !s.standing_leads.contains_key(&repo.to_ascii_lowercase()))
         .filter(|(repo, d)| !s.declared_lead_up(repo, &d.host, &d.name))
         .map(|(repo, d)| {
             finding(
@@ -2200,6 +2201,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 p.command
             ),
         ));
+    }
+    for (agent, detail) in crate::standing::findings(s, now) {
+        out.push(finding("lead", agent, detail));
     }
     for w in s.watches.values().filter(|w| !w.ok) {
         out.push(finding(
@@ -5485,6 +5489,12 @@ mod tests {
             (1, "lead", "lead-x")
         );
         assert!(f[0].detail.contains("o/r") && f[0].detail.contains("not up"));
+        // Declared by its host: its slot speaks for it, so one lead is never named twice.
+        let mut s = State::default();
+        let declared = serde_json::json!({ "host": "h", "leads": [{ "repo": "O/R",
+            "agent": "agent:h/s/lead-x", "profile": "claude", "brief": "~/b.md" }] });
+        fold(&mut s, "lead.declared", declared);
+        assert!(lead_findings(&s, &leads).is_empty());
         // The same name on another host is another agent.
         let mut s = State::default();
         up(&mut s, "agent:k/s/lead-x");

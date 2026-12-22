@@ -119,9 +119,9 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
     /// `[leads."owner/repo"]`: the repository's standing lead (#1265). Read only from the
-    /// machine's own fleet.toml, by `doctor` through `setup::leads`; ignored in a checkout's.
+    /// machine's own fleet.toml: by its host (`standing::serve`), which declares it to the hub and
+    /// starts it when it is missing, and by `doctor` (`setup::leads`). Ignored in a checkout's.
     #[serde(default)]
-    #[allow(dead_code)]
     pub leads: BTreeMap<String, LeadDecl>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
     /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
@@ -417,7 +417,7 @@ pub struct LeadDecl {
     pub name: String,
     /// The profile it starts with.
     pub profile: String,
-    /// The host it runs on.
+    /// The host it runs on: only that host starts it.
     pub host: String,
     /// The brief file it is given, `~/…` allowed.
     pub brief: String,
