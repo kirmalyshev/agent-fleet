@@ -89,7 +89,10 @@ export function Tasks({title, board, filter, onFilter, all}: TabProps) {
         </VStack>
       )}
       {rows.length > 0 ? (
-        <Table density="compact" hasHover idKey="id" data={rows as Row[]} columns={COLUMNS} verticalAlign="top" />
+        <VStack gap={2}>
+          {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
+          <Table density="compact" hasHover idKey="id" data={rows as Row[]} columns={COLUMNS} verticalAlign="top" />
+        </VStack>
       ) : total === 0 ? (
         <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />
       ) : (

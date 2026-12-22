@@ -204,6 +204,7 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
       assert.deepEqual(await head(), ['Agent', 'State', 'For', 'CPU', 'Memory', 'Task', 'Role', 'Lead', 'Branch', 'Host', 'Findings']);
       await tab.getByRole('link', {name: /^Tasks\b/}).click();
       await tab.getByRole('heading', {level: 2, name: 'Release gates'}).waitFor();
+      await tab.getByRole('heading', {level: 2, name: 'Tasks'}).waitFor();
       assert.equal(await tab.getByRole('link', {name: /Cart totals/}).getAttribute('href'), 'https://github.com/acme/shop/issues/7');
       assert.equal(await tab.getByRole('link', {name: /not a web address/}).count(), 0);
       assert.equal(await tab.getByText('Ended long ago').count(), 0);
@@ -234,6 +235,26 @@ test('at 1440 and 2529 px every column of a table is in view', async () => {
           const scrolling = () =>
             [...document.querySelectorAll('.astryx-table-scroll-wrapper')].filter(box => box.scrollWidth > box.clientWidth + 1).map(box => `${box.scrollWidth} in ${box.clientWidth}`);
           assert.deepEqual(await tab.evaluate(scrolling), [], `${hash} at ${width}`);
+        });
+      }
+    }
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('no tag or name in a table is cut off, also on a phone', async () => {
+  serve(TABLES);
+  try {
+    for (const width of [390, 1440]) {
+      for (const hash of ['#tab=agents&token=good', '#tab=tasks&token=good']) {
+        await open(hash, {viewport: {width, height: 900}}, async tab => {
+          await tab.getByRole('table').first().waitFor();
+          const cut = () =>
+            [...document.querySelectorAll('table *')]
+              .filter(node => getComputedStyle(node).textOverflow === 'ellipsis' && node.scrollWidth > node.clientWidth && !node.closest('th'))
+              .map(node => node.textContent!.slice(0, 80));
+          assert.deepEqual(await tab.evaluate(cut), [], `${hash} at ${width}`);
         });
       }
     }
