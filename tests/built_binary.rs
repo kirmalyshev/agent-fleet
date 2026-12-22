@@ -826,6 +826,34 @@ impl ReviewHub {
         let token = std::fs::read_to_string(self.token()).unwrap();
         serde_json::from_str(&http(&self.addr, "GET", token.trim(), "").1).unwrap()
     }
+
+    /// Posts one event as `actor` (`host:..` or `agent:..`); `n` makes its id.
+    fn post(&self, n: u32, actor: &str, ty: &str, data: serde_json::Value, re: Option<&str>) {
+        let mut e = serde_json::json!({
+            "id": format!("01J000000000000000000001{n:02}"), "v": 1, "type": ty,
+            "ts": chrono::Utc::now().to_rfc3339(), "project": "p", "data": data,
+            "actor": { "kind": actor.split(':').next().unwrap(), "id": actor },
+        });
+        if let Some(re) = re {
+            e["re"] = re.into();
+        }
+        let token = std::fs::read_to_string(self.token()).unwrap();
+        let posted = http(&self.addr, "POST", token.trim(), &e.to_string());
+        assert!(posted.0.contains("200"), "{posted:?}");
+    }
+
+    /// The reviewer named for `o/r#7`, or "".
+    fn named(&self) -> String {
+        fn find(v: &serde_json::Value) -> Option<&str> {
+            let o = v.as_object()?;
+            o.get("named_reviewer")
+                .and_then(|n| n["reviewer"].as_str())
+                .or_else(|| o.values().find_map(find))
+        }
+        find(&self.state()["prs"]["o/r#7"])
+            .unwrap_or_default()
+            .to_string()
+    }
 }
 
 /// The spawns a review never counts for, each with what its refusal says.
@@ -881,6 +909,99 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
         pr.contains("named_reviewer") && pr.contains("agent:h/s/o-rv7"),
         "{pr}"
     );
+}
+
+/// #1268: without `--no-wait` the reviewer is named once the host answers that it is up; a spawn
+/// that failed exits non-zero and leaves the earlier naming.
+#[test]
+fn a_waited_reviews_spawn_names_the_reviewer_only_once_it_is_up() {
+    use std::time::{Duration, Instant};
+    let fleet = ReviewHub::start(&[]);
+    // Runs the spawn of `agent`, answers it as the host, and returns how it ended.
+    let spawn = |n: u32, name: &str, ok: bool| {
+        let agent = format!("agent:h/s/{name}");
+        let mut cli = fleet
+            .cli()
+            .args(["--as", "agent:h/s/lead", "spawn", "o/r", "--expect", "1h"])
+            .args(["--reviews", "o/r#7", "--profile", "opus", "--name", name])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        let id = loop {
+            let state = fleet.state();
+            let found = state["spawns"].as_object().and_then(|spawns| {
+                let (id, _) = spawns
+                    .iter()
+                    .find(|(_, s)| s["request"]["agent"] == agent.as_str())?;
+                Some(id.clone())
+            });
+            if let Some(id) = found {
+                break id;
+            }
+            if Instant::now() >= until || cli.try_wait().unwrap().is_some() {
+                let _ = cli.kill();
+                panic!("no spawn.requested: {:?}", cli.wait_with_output().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let before = fleet.named();
+        let answer = if ok {
+            serde_json::json!({ "agent": agent, "ok": true, "pane": "w:1", "worktree": "/w" })
+        } else {
+            serde_json::json!({ "agent": agent, "ok": false, "error": "no pane" })
+        };
+        fleet.post(n, "host:h", "spawn.result", answer, Some(&id));
+        (before, cli.wait_with_output().unwrap())
+    };
+    let (before, out) = spawn(1, "o-one", true);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(before, "", "named before it was up");
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("is not named"), "{err}");
+    assert_eq!(fleet.named(), "agent:h/s/o-one");
+
+    let (_, out) = spawn(2, "o-two", false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("spawn failed: no pane"), "{err}");
+    assert_eq!(fleet.named(), "agent:h/s/o-one", "the earlier naming stays");
+}
+
+/// #1268, #565: with `[review] max_waiting` PRs waiting for a review an ordinary spawn is queued,
+/// and the `--reviews` spawn that drains them is not.
+#[test]
+fn the_review_backlog_queues_an_ordinary_spawn_and_not_a_reviews_one() {
+    let healthy = r#"{"host":"h","disk_free":900000000000,"disk_total":1000000000000,"agents":0}"#;
+    let fleet = ReviewHub::start(&[("host.health", healthy)]);
+    let toml = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+    let src = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, format!("{src}[review]\nmax_waiting = 1\n")).unwrap();
+    let ready = serde_json::json!({
+        "to": "agent:h/s/lead", "kind": "READY", "ref": "o/r#7",
+        "text": "0123456789abcdef0123456789abcdef01234567",
+    });
+    fleet.post(1, "agent:h/s/dv-1", "msg.sent", ready, None);
+    let lead = "agent:h/s/lead";
+    let out = fleet.spawn(lead, &["--title", "fix it", "--profile", "opus"]);
+    let says = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && says.contains("review backlog 1/1"),
+        "{says}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = fleet.state();
+    assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
+    assert!(state["spawns"].as_object().is_none_or(|s| s.is_empty()));
+
+    let out = fleet.spawn(lead, &["--reviews", "o/r#7", "--profile", "opus"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
+    assert_eq!(state["spawns"].as_object().unwrap().len(), 1, "{state}");
+    assert_eq!(fleet.named(), "agent:h/s/o-rv7");
 }
 
 /// #1268: on a host over its limits the same spawns are refused, not queued. In a herdr pane
