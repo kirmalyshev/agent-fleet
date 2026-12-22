@@ -303,11 +303,14 @@ pub fn repos(
     here: Option<PathBuf>,
     only: Option<&str>,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let mut seen: BTreeSet<PathBuf> = registered.values().cloned().collect();
+    // One checkout is one repository however its path is spelled: listed twice, the second
+    // pass has no slug to read PRs by (macOS's `/var` is a symlink).
+    let real = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+    let mut seen: BTreeSet<PathBuf> = registered.values().map(|d| real(d)).collect();
     let mut out: Vec<(String, PathBuf)> = registered.into_iter().collect();
     let reported = s.worktrees.values().filter(|w| w.state.host == host);
     for dir in reported.map(|w| PathBuf::from(&w.state.repo)).chain(here) {
-        if seen.insert(dir.clone()) {
+        if seen.insert(real(&dir)) {
             let slug = crate::spawn::slug_of(&dir).unwrap_or_else(|| dir.display().to_string());
             out.push((slug, dir));
         }
@@ -1785,6 +1788,15 @@ mod tests {
             1
         );
         assert!(repos(reg, &s, "h", here, Some("o/b")).is_err());
+
+        // The checkout you are in, spelled through a symlink, is the connected one.
+        let dir = tempfile::tempdir().unwrap();
+        let (checkout, link) = (dir.path().join("co"), dir.path().join("link"));
+        std::fs::create_dir(&checkout).unwrap();
+        std::os::unix::fs::symlink(&checkout, &link).unwrap();
+        let reg = BTreeMap::from([("o/c".to_string(), link)]);
+        let got = repos(reg, &State::default(), "h", Some(checkout), None).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
     }
 
     struct Stub(std::sync::Mutex<Option<State>>, bool);
