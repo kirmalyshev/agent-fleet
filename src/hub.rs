@@ -4478,7 +4478,7 @@ for (const o of [
 console.log("ok");
 "#;
         let script = format!(
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}",
             board_const("optParts"),
             board_const("NOTE_WORDS"),
             board_const("NO_NOTE"),
