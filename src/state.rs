@@ -2742,7 +2742,7 @@ impl State {
                 }
             }
             // The lifecycle fold carries review reports; no flat state keeps one.
-            Known::ReviewPosted(_) | Known::ReviewHandoff(_) => {}
+            Known::ReviewPosted(_) | Known::ReviewHandoff(_) | Known::ReviewerNamed(_) => {}
             // Only the rotating coordinator's own session-and-attempt report, or its host's,
             // counts. A legacy report without either is ambiguous by design — it can be the late
             // report of an old incarnation — so the fold leaves it in the log but changes no
