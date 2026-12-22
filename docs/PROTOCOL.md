@@ -811,7 +811,9 @@ note) when the hub is unreachable. `--force` goes before the text.
 
 `tell` refuses a `READY` that names no `<owner/repo>#<pr>` in its ref or text (`repo#12` lacks the
 owner): it would start no review and nobody would be told (#1268). The refusal gives the right form.
-It also refuses one that names an issue (#1215). `--force` lifts neither.
+It also refuses one that names an issue (#1215), and one whose text holds no full commit sha (40 hex
+digits; the review starts at that sha and takes no short one), giving the form with the PR's head on
+GitHub when `gh` can read it. `--force` lifts none of these.
 
 Tells to the root coordinator are coalesced into at most one wake per five-minute window.
 Only `BLOCKED`, `ASK` and a human's tell (`human:` sender) go direct at once. Every other kind,
