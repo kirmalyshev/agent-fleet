@@ -431,7 +431,7 @@ pub fn role_lines(s: &State, id: &str, now: DateTime<Utc>) -> Vec<String> {
         lines.push(format!("  reports to {}", chain.join(" → ")));
     }
     let reports: Vec<String> = s
-        .reports(id)
+        .led_by(id)
         .iter()
         .map(|k| format!("{} ({})", short(k), s.roles[*k].level.short()))
         .collect();

@@ -2,6 +2,8 @@
 //! replacements, and the worktree a spawn assigns.
 
 use super::*;
+use crate::agent_id::short;
+use crate::event::is_agent_id;
 
 /// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
 /// an `--in-place` spawn made that checkout the agent's own home.
@@ -449,7 +451,7 @@ impl State {
     pub fn spawn_pending(&self, sp: &Spawn, now: DateTime<Utc>) -> bool {
         match sp.phase {
             SpawnPhase::Running { .. } => true,
-            SpawnPhase::Requested => now - sp.since <= crate::spawn::REQUEST_MAX_AGE,
+            SpawnPhase::Requested => now - sp.since <= crate::state::REQUEST_MAX_AGE,
             SpawnPhase::Up { .. } | SpawnPhase::Failed { .. } | SpawnPhase::Expired { .. } => false,
         }
     }
@@ -753,7 +755,7 @@ impl State {
             && self
                 .hosts
                 .get(&s.request.host)
-                .is_some_and(|h| h.ts < s.since && at - h.ts > crate::spawn::HOST_DOWN_AFTER)
+                .is_some_and(|h| h.ts < s.since && at - h.ts > crate::state::HOST_DOWN_AFTER)
     }
 
     pub(super) fn answer_spawn(
@@ -1278,6 +1280,39 @@ impl State {
             _ => {}
         }
     }
+}
+
+/// A request this old when the host first sees it is answered "expired", not executed.
+pub const REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(15);
+
+/// A host's `host.health` comes every minute: none for this long and it is down. A host the
+/// hub never heard of proves nothing (a fresh hub), so it is not named down.
+pub(crate) const HOST_DOWN_AFTER: chrono::Duration = chrono::Duration::minutes(3);
+
+/// Who hears about an agent's retire: its spawn's `lead`, else the agent that spawned it, else
+/// the root coordinator.
+pub fn lead_of(sp: &Spawn) -> String {
+    sp.request
+        .lead
+        .clone()
+        .filter(|l| is_agent_id(l))
+        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
+        .unwrap_or_else(|| COORDINATOR.into())
+}
+
+/// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
+/// session.
+pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {
+    state
+        .spawns
+        .iter()
+        .filter(|(_, s)| s.request.agent == agent || short(&s.request.agent) == agent)
+        .max_by_key(|(_, s)| s.since)
+}
+
+/// The latest fleet spawn of an agent: by full id or by its name in the session.
+pub fn find_spawn<'a>(state: &'a State, agent: &str) -> Option<&'a Spawn> {
+    find_spawn_entry(state, agent).map(|(_, s)| s)
 }
 
 #[cfg(test)]

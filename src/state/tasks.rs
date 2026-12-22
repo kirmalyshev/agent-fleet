@@ -1153,10 +1153,10 @@ pub(crate) fn record_of(
     if let Some(r) = url.and_then(record_url) {
         return Some(r);
     }
-    let (p, n) = crate::spawn::issue_of(id)?;
+    let (p, n) = crate::state::issue_of(id)?;
     let mut hits = checkouts
         .keys()
-        .filter(|k| crate::spawn::task_project(k) == p);
+        .filter(|k| crate::state::task_project(k) == p);
     match (hits.next(), hits.next()) {
         (Some(repo), None) => Some(Record {
             repo: repo.clone(),
@@ -1171,7 +1171,7 @@ pub(crate) fn record_of(
 /// url. The rule the owner's end and `repo rm` share: a record's task outlives its owner, a
 /// bare one does not (#785).
 pub(crate) fn names_record(id: &str, url: Option<&str>) -> bool {
-    crate::spawn::issue_of(id).is_some() || url.is_some_and(|u| record_url(u).is_some())
+    crate::state::issue_of(id).is_some() || url.is_some_and(|u| record_url(u).is_some())
 }
 
 /// `https://github.com/<owner>/<repo>/issues|pull/<n>`; anything else is no record.
@@ -1188,6 +1188,19 @@ fn record_url(url: &str) -> Option<Record> {
         kind,
         n: n.parse().ok()?,
     })
+}
+
+/// The project an `owner/repo` issue's task lives in: the repo's name.
+pub fn task_project(repo: &str) -> &str {
+    repo.rsplit('/').next().unwrap_or(repo)
+}
+
+/// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the
+/// project names; a slug that is not all digits names work with no issue (#785).
+pub fn issue_of(task: &str) -> Option<(&str, u64)> {
+    let (p, n) = task.strip_prefix("task:")?.split_once('/')?;
+    n.bytes().all(|b| b.is_ascii_digit()).then_some(n)?;
+    n.parse().ok().map(|n| (p, n))
 }
 
 #[cfg(test)]

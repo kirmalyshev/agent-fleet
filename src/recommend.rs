@@ -126,8 +126,7 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
         }
     }
     let level = s.roles.get(id).map(|r| r.level);
-    if matches!(level, Some(Level::DomainLead | Level::RootCoordinator))
-        || !s.reports(id).is_empty()
+    if matches!(level, Some(Level::DomainLead | Level::RootCoordinator)) || !s.led_by(id).is_empty()
     {
         keep.push(Keep::Lead);
     }

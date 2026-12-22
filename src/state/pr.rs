@@ -3,7 +3,7 @@
 //! checks.
 
 use super::*;
-use crate::spawn::task_project;
+use crate::state::task_project;
 
 /// One `pr.state` observation: what the PR looked like, who read it and when.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -204,7 +204,7 @@ impl State {
     /// The profile, repository and lead evidence a worker's spawn and role currently prove for
     /// its durable READY. The lifecycle keeps them because the spawn record prunes first.
     fn ready_context(&self, worker: &str) -> (Option<String>, Option<String>, Option<String>) {
-        let spawn = crate::spawn::find_spawn(self, worker);
+        let spawn = crate::state::find_spawn(self, worker);
         (
             self.profile_of(worker).map(str::to_string),
             spawn.map(|sp| sp.request.repo.clone()),
@@ -815,7 +815,7 @@ impl State {
                     let Some(new) = self.successful_replacement_of(&old) else {
                         continue;
                     };
-                    let Some(spawn) = crate::spawn::find_spawn(self, new) else {
+                    let Some(spawn) = crate::state::find_spawn(self, new) else {
                         continue;
                     };
                     let (profile, repo, lead) = (

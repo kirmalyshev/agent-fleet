@@ -136,7 +136,7 @@ impl Msg {
         } else if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
             2
         } else {
-            crate::host::MAX_RINGS
+            crate::state::MAX_RINGS
         }
     }
 
@@ -492,7 +492,7 @@ impl State {
                 let rerouted = m.text.ends_with(REROUTED)
                     && matches!(mail.state(), MailState::Delivered { at, rings, .. }
                         if *rings >= REROUTED_RINGS
-                            && now - *at >= crate::host::retransmit_after(*rings));
+                            && now - *at >= crate::state::retransmit_after(*rings));
                 let stale = *mail.state() == MailState::Sent && m.stale(now).is_some();
                 let moot = self.moot(m);
                 (m.expired(now) && (mine || self.coordinator_on(host))
@@ -549,7 +549,7 @@ impl State {
                     && m.text.ends_with(REROUTED)
                     && matches!(mail.state(), MailState::Delivered { at, rings, .. }
                         if *rings >= REROUTED_RINGS
-                            && now - *at >= crate::host::retransmit_after(*rings))
+                            && now - *at >= crate::state::retransmit_after(*rings))
                 {
                     // A report the root's tell sent to a lead instead: unread there after its
                     // rings, it goes to the root after all, not a day later (#803).
@@ -793,7 +793,8 @@ impl State {
             MailState::Sent => true,
             MailState::Delivered { .. } => unread.get(id).is_some_and(|u| {
                 u.rings < m.msg.max_rings()
-                    && (u.rings == 0 || now - u.delivered >= crate::host::retransmit_after(u.rings))
+                    && (u.rings == 0
+                        || now - u.delivered >= crate::state::retransmit_after(u.rings))
             }),
             _ => false,
         };
@@ -913,8 +914,8 @@ impl State {
                 "\n- {}h{:02}m ago {} → {} {} {}: {}",
                 age.num_hours(),
                 age.num_minutes() % 60,
-                crate::host::short(&m.from),
-                crate::host::short(&m.to),
+                crate::agent_id::short(&m.from),
+                crate::agent_id::short(&m.to),
                 m.kind,
                 m.reference,
                 m.text
@@ -1014,6 +1015,21 @@ impl State {
 /// The window and the head-count of the loop guard: the same sender+type+text to this many other
 /// agents within this long is forwarded to the sender's lead instead of rung.
 pub const LOOP_WINDOW: Duration = Duration::minutes(10);
+
+/// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
+/// session's, and the next one, under the same name, must never be rung with it (#414).
+pub const NUDGE_KIND: &str = "ROTATE";
+
+/// Deliveries after which an unread tell is rung no more (about 2 h 15 min of retransmits): an
+/// agent that never runs `agent-fleet read` is not typed into all day. It stays unread on the board.
+pub(crate) const MAX_RINGS: u32 = 6;
+
+/// How long a delivered tell waits for its `msg.read` after its `rings`-th delivery before it is
+/// rung again: 5 min, doubling, at most an hour.
+pub(crate) fn retransmit_after(rings: u32) -> chrono::Duration {
+    let first = chrono::Duration::minutes(5);
+    (first * 2i32.saturating_pow(rings.saturating_sub(1))).min(chrono::Duration::hours(1))
+}
 
 #[cfg(test)]
 mod tests {
@@ -3669,7 +3685,7 @@ mod tests {
         let (id, mut m) = relay(
             "rot",
             "host:h",
-            crate::rotate::NUDGE_KIND,
+            crate::state::NUDGE_KIND,
             "rotate",
             now - chrono::Duration::minutes(3),
         );

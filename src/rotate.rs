@@ -22,9 +22,7 @@ pub const HANDOVER: &str = "coordinator-handover.md";
 /// The rotated session's system prompt (the coordinator prompt and the handover), in the config
 /// dir.
 pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
-/// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
-/// session's, and the next one, under the same name, must never be rung with it (#414).
-pub const NUDGE_KIND: &str = "ROTATE";
+pub(crate) use crate::state::NUDGE_KIND;
 /// The claude sessions that started a rotation: their leftover snapshot never nudges the next
 /// session, unless the machine's rotation file is `Failed` for it and the session stays.
 pub const NUDGED: &str = "claude-rotate-nudged.json";
@@ -1529,9 +1527,7 @@ pub struct ContextSnapshot {
     pub read_at: DateTime<Utc>,
 }
 
-/// A snapshot older than this is a dead hook's or a closed pane's, not a context size.
-pub(crate) const SNAPSHOT_FRESH: chrono::Duration = chrono::Duration::minutes(10);
-
+pub(crate) use crate::state::SNAPSHOT_FRESH;
 /// Agent ids hold `:` and `/`; the snapshot file name may not.
 fn safe_name(agent: &str) -> String {
     agent

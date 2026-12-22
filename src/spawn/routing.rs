@@ -81,34 +81,7 @@ pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
     Ok((repo.to_string(), n))
 }
 
-/// Why herdr would refuse `name` as an agent name (`invalid_agent_name`): it starts with a
-/// lowercase letter and holds only lowercase letters, digits, `-` and `_`, 1-32 characters.
-/// Checked before `spawn.requested`, which would otherwise fail at the host (#338).
-pub fn name_problem(name: &str) -> Option<String> {
-    let ok = name.len() <= 32
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    let fix: String = name
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(32)
-        .collect();
-    let example = if fix.starts_with(|c: char| c.is_ascii_lowercase()) {
-        format!("{fix}, not {name}")
-    } else {
-        format!("r-1154, not {name}")
-    };
-    (!ok).then(|| {
-        format!(
-            "agent name {name:?}: herdr wants a lowercase letter first, then only lowercase \
-             letters, digits, '-' or '_', 1-32 characters (e.g. {example})"
-        )
-    })
-}
-
+pub(crate) use crate::state::name_problem;
 /// An agent-name tail from a title: lowercase words joined by `-`, at most `max` characters.
 pub fn title_slug(title: &str, max: usize) -> String {
     let mut out = String::new();
@@ -402,10 +375,7 @@ fn choose_host(
     Err(OverLimits(format!("{detail}; no allowed host can take it")).into())
 }
 
-/// A host's `host.health` comes every minute: none for this long and it is down. A host the
-/// hub never heard of proves nothing (a fresh hub), so it is not named down.
-pub(crate) const HOST_DOWN_AFTER: chrono::Duration = chrono::Duration::minutes(3);
-
+pub(crate) use crate::state::HOST_DOWN_AFTER;
 fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<String> {
     let h = state.hosts.get(host)?;
     (now - h.ts > HOST_DOWN_AFTER).then(|| {

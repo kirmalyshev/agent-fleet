@@ -1088,16 +1088,9 @@ pub(crate) async fn mail_hook(
     Some(out.to_string())
 }
 
-/// Deliveries after which an unread tell is rung no more (about 2 h 15 min of retransmits): an
-/// agent that never runs `agent-fleet read` is not typed into all day. It stays unread on the board.
-pub(crate) const MAX_RINGS: u32 = 6;
-
-/// How long a delivered tell waits for its `msg.read` after its `rings`-th delivery before it is
-/// rung again: 5 min, doubling, at most an hour.
-pub(crate) fn retransmit_after(rings: u32) -> chrono::Duration {
-    let first = chrono::Duration::minutes(5);
-    (first * 2i32.saturating_pow(rings.saturating_sub(1))).min(chrono::Duration::hours(1))
-}
+#[cfg(test)]
+use crate::state::MAX_RINGS;
+pub(crate) use crate::state::retransmit_after;
 
 /// Whether the doorbell's event `id` shows in `screen`; whitespace is dropped, the screen wraps.
 fn has_id(screen: &str, id: &str) -> bool {

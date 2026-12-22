@@ -22,9 +22,7 @@ use crate::state::{State, TRUST_REF};
 
 pub(crate) mod release;
 
-/// `retire.requested.rule` of the retire a host asks when a reviewer's review is recorded.
-pub const RECORDED_RETIRE_RULE: &str = "review.recorded";
-
+pub(crate) use crate::state::RECORDED_RETIRE_RULE;
 /// When the PR lifecycle recorded a review by `agent`, if it has. `Reviewed` exists only once
 /// that reviewer's spawn result landed, so a post still pending on that proof never answers this.
 /// The recording is durable evidence: a newer READY, a terminal merge or a reopen does not erase it.

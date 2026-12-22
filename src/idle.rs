@@ -238,7 +238,7 @@ pub fn due(
         let level = s.roles.get(id).map(|r| r.level);
         let is_lead = matches!(level, Some(Level::DomainLead | Level::RootCoordinator));
         // A lead is not finished while anyone it leads is up; a standing lead never is (#201, #288).
-        let leads_live = !s.reports(id).is_empty();
+        let leads_live = !s.led_by(id).is_empty();
         let report = s
             .reports
             .get(id)
@@ -362,7 +362,7 @@ pub fn due(
         // An IDLE nobody can act on is not sent: a lead whose report is working waits on it
         // (#239), and a pane the fleet neither spawned nor gave a role is a person's own session
         // (#229; UNMANAGED above names it once). A declared wait still rings HELD.
-        let leads_working = s.reports(id).into_iter().any(|r| {
+        let leads_working = s.led_by(id).into_iter().any(|r| {
             s.agents
                 .get(r.as_str())
                 .is_some_and(|b| b.state == AgentState::Working)

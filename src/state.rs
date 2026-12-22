@@ -417,10 +417,12 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_load_per_core: crate::spawn::DEFAULT_MAX_LOAD_PER_CORE,
-            min_disk_free: crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB),
-            min_memory_free: crate::spawn::disk_floor_bytes(
-                crate::spawn::DEFAULT_MIN_MEMORY_FREE_GB,
+            max_load_per_core: crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE,
+            min_disk_free: crate::fleet_config::disk_floor_bytes(
+                crate::fleet_config::DEFAULT_MIN_DISK_FREE_GB,
+            ),
+            min_memory_free: crate::fleet_config::disk_floor_bytes(
+                crate::fleet_config::DEFAULT_MIN_MEMORY_FREE_GB,
             ),
             max_swap_used: u64::MAX,
         }
@@ -1003,7 +1005,7 @@ pub struct Unmanaged {
 /// (`rotate::SNAPSHOT_FRESH`) and a minute, past which no re-send of the predecessor's snapshot
 /// exists. A session Claude keeps across `--resume` is refused no longer than that (#855).
 const CONTEXT_DROPPED_KEPT: chrono::Duration =
-    chrono::Duration::minutes(crate::rotate::SNAPSHOT_FRESH.num_minutes() + 1);
+    chrono::Duration::minutes(crate::state::SNAPSHOT_FRESH.num_minutes() + 1);
 
 /// An agent's context size: tokens, the program session they are of, and when it was read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1116,7 +1118,7 @@ impl Sweep {
     /// Still unanswered past the window a host picks a request up in.
     pub fn expired(&self, now: DateTime<Utc>) -> bool {
         matches!(self.phase, SweepPhase::Requested)
-            && now - self.since > crate::spawn::REQUEST_MAX_AGE
+            && now - self.since > crate::state::REQUEST_MAX_AGE
     }
 
     /// The transition table; `None`: refused — a second answer, or one from a host the
@@ -1372,7 +1374,7 @@ impl State {
             Known::RetireRequested(d)
                 if matches!(
                     d.rule.as_deref(),
-                    Some(AUTO_RETIRE_RULE | TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+                    Some(AUTO_RETIRE_RULE | TASK_ENDED_RULE | crate::state::RECORDED_RETIRE_RULE)
                 ) =>
             {
                 (&d.agent, true)
@@ -2605,7 +2607,7 @@ impl State {
                     Some(
                         crate::state::AUTO_RETIRE_RULE
                         | crate::state::TASK_ENDED_RULE
-                        | crate::review::RECORDED_RETIRE_RULE,
+                        | crate::state::RECORDED_RETIRE_RULE,
                     ) => stale_idle || duplicate,
                     _ => false,
                 };

@@ -973,7 +973,7 @@ impl State {
         let mut matches = self
             .agents
             .iter()
-            .filter(|(id, a)| a.host == host && crate::host::short(id) == reference)
+            .filter(|(id, a)| a.host == host && crate::agent_id::short(id) == reference)
             .map(|(id, _)| id.clone());
         let first = matches.next()?;
         matches.next().is_none().then_some(first)

@@ -108,11 +108,7 @@ pub fn render(template: &str, vals: &BTreeMap<String, String>) -> Result<String>
     Ok(out)
 }
 
-/// The project an `owner/repo` issue's task lives in: the repo's name.
-pub fn task_project(repo: &str) -> &str {
-    repo.rsplit('/').next().unwrap_or(repo)
-}
-
+pub(crate) use crate::state::task_project;
 /// `task:<repo name>/<issue>`: the one id an issue has, whether a spawn assigns it or the agent
 /// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
 pub fn task_id(repo: &str, issue: u64) -> String {
@@ -124,14 +120,7 @@ pub fn title_task_id(repo: &str, name: &str) -> String {
     format!("task:{}/{name}", task_project(repo))
 }
 
-/// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the
-/// project names; a slug that is not all digits names work with no issue (#785).
-pub fn issue_of(task: &str) -> Option<(&str, u64)> {
-    let (p, n) = task.strip_prefix("task:")?.split_once('/')?;
-    n.bytes().all(|b| b.is_ascii_digit()).then_some(n)?;
-    n.parse().ok().map(|n| (p, n))
-}
-
+pub(crate) use crate::state::issue_of;
 /// Whether the task names the repository: its project is the repository's name, or its url
 /// points into it. The match `repo rm`'s sweep uses (#785).
 pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
@@ -149,17 +138,7 @@ pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
     }
 }
 
-/// Who hears about an agent's retire: its spawn's `lead`, else the agent that spawned it, else
-/// the root coordinator.
-pub fn lead_of(sp: &Spawn) -> String {
-    sp.request
-        .lead
-        .clone()
-        .filter(|l| is_agent_id(l))
-        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
-        .unwrap_or_else(|| COORDINATOR.into())
-}
-
+pub(crate) use crate::state::lead_of;
 /// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
 /// (#743), else the spawn's (`lead_of`).
 pub fn lead_now(state: &State, sp: &Spawn) -> String {
@@ -171,20 +150,8 @@ pub fn lead_now(state: &State, sp: &Spawn) -> String {
         .unwrap_or_else(|| lead_of(sp))
 }
 
-/// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
-/// session.
-pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {
-    state
-        .spawns
-        .iter()
-        .filter(|(_, s)| s.request.agent == agent || short(&s.request.agent) == agent)
-        .max_by_key(|(_, s)| s.since)
-}
-
-/// The latest fleet spawn of an agent: by full id or by its name in the session.
-pub fn find_spawn<'a>(state: &'a State, agent: &str) -> Option<&'a Spawn> {
-    find_spawn_entry(state, agent).map(|(_, s)| s)
-}
+pub(crate) use crate::state::find_spawn;
+pub(crate) use crate::state::find_spawn_entry;
 
 /// The worktree `agent`'s latest spawn answered ok put it in (`find_spawn`'s "latest"
 /// rule): where its branch lives while it is down or being spawned again.
@@ -271,8 +238,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
 
 // ---------- the host executes ----------
 
-/// A request this old when the host first sees it is answered "expired", not executed.
-pub const REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(15);
+pub(crate) use crate::state::REQUEST_MAX_AGE;
 /// Default `host --stall-min`; doctor's `stalled` finding uses the same.
 pub const STALL_MIN: u64 = 15;
 /// What a spawn took, so a failure hands back exactly that.
@@ -2089,6 +2055,12 @@ fn spawned_lead(sp: &Spawn) -> Option<String> {
         .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
 }
 
+/// The domain a handoff's replacement keeps: the replaced lead's (#1223).
+fn kept_domain(state: &State, r: &SpawnRequested) -> Option<String> {
+    let old = state.replaced_agent(r.replaces.as_deref()?);
+    state.roles.get(old)?.domain.clone()
+}
+
 /// How long before this process started an ok answer may be and still be finished by it.
 const FINISH_LOST_FOR: chrono::Duration = chrono::Duration::minutes(10);
 
@@ -2119,7 +2091,7 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
                 agent: r.agent.clone(),
                 level: Some(level),
                 lead: spawned_lead(sp),
-                domain: None,
+                domain: kept_domain(&state, r),
             })))
             .await;
         }
@@ -2149,12 +2121,7 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             agent: r.agent.clone(),
             level: Some(level),
             lead: lead.clone(),
-            // A handoff keeps the replaced lead's domain (#1223).
-            domain: r.replaces.as_deref().and_then(|replaces| {
-                let v = host.view().ok()?;
-                let old = v.state.replaced_agent(replaces);
-                v.state.roles.get(old)?.domain.clone()
-            }),
+            domain: host.view().ok().and_then(|v| kept_domain(&v.state, r)),
         })))
         .await;
     }
