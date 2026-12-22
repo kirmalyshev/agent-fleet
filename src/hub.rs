@@ -4362,6 +4362,7 @@ mod tests {
             replaces: None,
             handoff: None,
             expect: None,
+            mcp: Vec::new(),
             why: "why".into(),
         }
     }

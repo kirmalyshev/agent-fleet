@@ -121,7 +121,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `msg.delivered` | to, observed, rung?, attempts?, session?, taken? (the ring is proven taken, so `hook unread` acks the tell and names it in one line; set by the host for a mailbox doorbell read at a tool call, and for a ring typed into a pane that was not busy whose program then reported a `prompt` naming the doorbell; never for a queued ring. The fold ignores it when a compaction, a `context_reset` or a new `agent.up` came after `rung`, #811) | re = the send | host |
 | | `msg.read` | — (a second one for a tell already read is acknowledged as a duplicate and not logged, #456) | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
-| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
+| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), mcp? (MCP servers to keep, by exact name; #1271, no writer yet), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
 | | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr; its worktree from the request, else the one tree this start marked, else the request branch's; `branch` from that fresh tree when it is on another than the requested one, and none when it cannot be read), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. With no agent up, and only once the start is older than the longest spawn step — the ready hook's 15-minute cap, with margin; a younger one could still be a live overlapping host process inside it, nothing stopping two host processes running at once — it is handed back what the cut-off attempt took, through the same undo a spawn that failed in process uses and never anything not proved the attempt's own: the pane only when the mux shows it named for the agent with no agent running in it (a live agent is adoption's or the operator's), the workspace only the one the spawn's label names or, on a proved fresh tree, the mux's window on that tree, and the tree and branch only for the one tree whose spawn marker names the agent and was written since the start, with the branch that tree is on (no start recorded, or two such trees, proves none) and no up agent works inside, under the ordinary uncommitted-work guards — a handoff's branch is the replaced agent's work and is never deleted, a borrowed or in-place tree never touched. What cannot be proved stays, the answer naming it, and the request is answered `host restarted`, never run again (an unfolded reject answer is retried as `spawn.result` says); one no process started is run. A host that dies after its ok answer and before the role and task writes leaves them to its next process, which fills, once, what is missing for spawns answered in the 10 minutes before it started (a handoff: the role only, #1225). | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error?, branch? — `branch` is the one the spawn used when not the requested one; readers prefer it to the request's; `None` when it is the requested one and on a failed answer (#1219). folds only from the host the request names, for the agent it names, except that a failed answer from any other host folds when the named host's last `host.health` is older than the request and more than 3 minutes older than the answer (the host is down and cannot answer; its own later ok still corrects it to up; a live host writes it for an unstarted request whose host has sent no health since before the request and for 10 minutes, #109); the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands. A failed answer is one recorded attempt in the host process's memory: its first send rings `SPAWN-FAILED` whether or not the answer is written, and while no result for the request folds the host re-sends it after 1 min, then 2, 4, 8 and every 15 min after that, ending after the 8th send with one log line. A capped reject leaves the request open; the cap is seen only in the host log. A hub verdict that refuses the answer itself is logged once and ends that request's retries. A restart loses the attempt count and ring marker, so a restarted process may ring once again; `spawn_next` still refuses a duplicate answer | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
@@ -129,7 +129,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`, `idle.task_ended` or `review.recorded`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
-| | `restart.requested` | agent, host — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell) | | agent, host |
+| | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271, no writer yet) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell) | | agent, host |
 | | `restart.result` | agent, outcome (`restarted`; `refused`: the agent was left as it was; `failed`: it did not come back), text — folds only from the host the request names, once. A restart writes no `agent.down` or `agent.up`, so the agent's session, role, lead, tasks and keeps are untouched | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
@@ -3011,7 +3011,7 @@ out of the browser (their tabs are not attributed). With `browser = false` the h
   server's `env` may hold tokens), and appends `--no-chrome --strict-mcp-config --mcp-config
   <file>`. A checkout's `.mcp.json` is not carried over (claude asks before running those, and
   `--mcp-config` would skip the ask), and plugin servers do not load under
-  `--strict-mcp-config`.
+  `--strict-mcp-config`. The servers named by `mcp` (below) are written too.
 - **codex**: appends `-c mcp_servers.<name>.enabled=false` for each browser server in its
   `config.toml`. codex splits a `-c` key at every dot and reads no quotes in it, so a browser
   server whose name is not made of letters, digits, `_` and `-` fails the spawn with its name.
@@ -3031,6 +3031,35 @@ with `browser = false` may not pass the switches the host sets (claude's `--mcp-
 fails to load, naming the profile. For claude and codex the brief ends with the line
 `browser tools: off (profile)`. `browser = true`, the default, starts the agent unchanged, with
 no line.
+
+### MCP servers by name
+
+A claude agent starts with only its browser servers (#1162); its other MCP servers are dropped,
+though `claude mcp list` in the worktree, which reads the config and not the session, still lists
+them. `mcp = ["name"]` on a claude profile keeps servers by exact name (#1271), as does `mcp` of
+the `spawn.requested`, which adds to the profile's. Each is taken from the first scope of the
+agent's `.claude.json` that has it: the local scope of the worktree, the local scope of the
+repository's main checkout (claude keys that scope by path, so a worktree never sees it), the user
+scope. A name none of them has fails the spawn, naming the scopes searched; `mcp` on another
+program's profile does not load, and on its spawn fails it.
+
+A restart adds the servers the agent's profile and spawn name by then, and those in `mcp` of the
+`restart.requested`: the same lookup, written before `/exit` to the `mcp.json` it was started with.
+So a name put on a profile reaches a running agent with a plain `agent-fleet restart`; one taken off
+stays until a new spawn. An unknown name is refused, as is a request for servers of an agent started
+without the fleet's `mcp.json`, and the agent is left as it was. With a fleet.toml that does not
+load, a restart that asks for no server goes on with the file as it is.
+
+A restart resumes the session herdr names; for a claude herdr has none of, the one the agent's
+statusline wrote in the last 3 minutes, in this life and not cleared; else the last one saved. A
+lean start carries herdr's own `SessionStart` hook (`herdr-agent-state`) from the operator's
+settings: without it herdr never learns the session, and a restart was refused with "no session id
+is known".
+
+Rollout (#1271): `mcp` on a profile is refused by an older binary, so it goes into a fleet.toml
+only once every host that reads the file runs this build. The `mcp` fields of `spawn.requested`
+and `restart.requested` are read from this build on and written by none; the `--mcp` flags follow
+once the hub and every host run it.
 
 ## Merging
 

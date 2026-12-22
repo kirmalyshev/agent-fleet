@@ -1092,6 +1092,7 @@ host = ["rule-a", "rule-b"]
             replaces: None,
             handoff: None,
             in_place: false,
+            mcp: Vec::new(),
             why: String::new(),
         };
         let at = |t| crate::state::Spawn::requested(req.clone(), "a".into(), "o/r".into(), t);
@@ -1184,6 +1185,7 @@ profile = "work"
                 replaces: None,
                 handoff: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             s.apply(
@@ -1379,6 +1381,7 @@ profile = ["devin", "codex", "agy"]
                 replaces: None,
                 handoff: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             let req_ev = Envelope::new(

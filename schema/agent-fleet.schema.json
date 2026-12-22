@@ -2159,6 +2159,13 @@
             "host": {
               "description": "The host that runs it: the agent's.",
               "type": "string"
+            },
+            "mcp": {
+              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No\nwriter sets it before every host reads it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -2591,6 +2598,13 @@
                 }
               ],
               "description": "The `agent.role` level declared once the agent is up."
+            },
+            "mcp": {
+              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up. No writer sets it before every host reads it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "name": {
               "description": "The agent's name in its session.",
@@ -8378,6 +8392,13 @@
             "host": {
               "description": "The host that runs it: the agent's.",
               "type": "string"
+            },
+            "mcp": {
+              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No\nwriter sets it before every host reads it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -9270,6 +9291,13 @@
                 }
               ],
               "description": "The `agent.role` level declared once the agent is up."
+            },
+            "mcp": {
+              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up. No writer sets it before every host reads it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "name": {
               "description": "The agent's name in its session.",

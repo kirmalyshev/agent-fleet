@@ -39,6 +39,7 @@ import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {useTabScroll} from './scroll.ts';
 import {Findings} from './tabs/Findings.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
+import {KanbanTab} from './tabs/Kanban.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {useBoard, type Live} from './useBoard.ts';
 
@@ -122,6 +123,7 @@ function View({
     );
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
+  if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
   const moved = MOVED[tab];
   if (moved) return <moved.View title={VIEWS[tab].label} board={data} filter={filter} onFilter={setFilter} />;
   const {label, icon} = VIEWS[tab];
@@ -170,7 +172,7 @@ export function Frame({
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const scroller = useTabScroll(tab, live.data !== null, address.card !== null);
   // A tab that has moved draws its own header, once there is a board to draw.
-  const hasOwnHeading = live.data !== null && (tab === 'inbox' || !!MOVED[tab]);
+  const hasOwnHeading = live.data !== null && (tab === 'inbox' || tab === 'kanban' || !!MOVED[tab]);
   const {filter} = useKept();
   const {label} = VIEWS[tab];
   useEffect(() => {

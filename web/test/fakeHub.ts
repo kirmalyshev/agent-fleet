@@ -52,7 +52,7 @@ export function inbox(): Item[] {
   ];
 }
 
-export async function fakeHub(holdMs = 10_000) {
+export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = {}) {
   let items = inbox();
   let version = 0;
   let isUnreachable = false;
@@ -81,7 +81,7 @@ export async function fakeHub(holdMs = 10_000) {
     if (path === '/board') {
       const etag = `"${version}"`;
       if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
-      const board: Board = {...BOARD, inbox: items, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
+      const board: Board = {...BOARD, state: {...BOARD.state, ...state}, inbox: items, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
       return json(200, board, {etag});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();

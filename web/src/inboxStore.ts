@@ -53,9 +53,10 @@ export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), kee
 
 /** One card's unsent state. `note` is the option waiting for its note. */
 export type Card = {draft?: string; note?: string; isConfirming?: boolean; isChanging?: boolean};
-type Kept = {filter: string; cards: Readonly<Record<string, Card>>};
+/** `open` holds which columns and questions a person opened or closed. */
+type Kept = {filter: string; cards: Readonly<Record<string, Card>>; open: Readonly<Record<string, boolean>>};
 
-let kept: Kept = {filter: '', cards: read<Card>(DRAFTS)};
+let kept: Kept = {filter: '', cards: read<Card>(DRAFTS), open: {}};
 const listeners = new Set<() => void>();
 const set = (next: Kept) => {
   kept = next;
@@ -68,6 +69,7 @@ const subscribe = (listener: () => void) => {
 };
 
 export const setFilter = (filter: string) => set({...kept, filter});
+export const setOpen = (key: string, isOpen: boolean) => set({...kept, open: {...kept.open, [key]: isOpen}});
 export const setCard = (ask: string, change: Card) => set({...kept, cards: {...kept.cards, [ask]: {...kept.cards[ask], ...change}}});
 export const cardOf = (ask: string): Card => kept.cards[ask] ?? {};
 
@@ -84,7 +86,7 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
 /** Signing out forgets all of it; what the hub saved stays saved. */
 export function forget() {
   answers.clear();
-  set({filter: '', cards: {}});
+  set({filter: '', cards: {}, open: {}});
 }
 
 export const useKept = () => useSyncExternalStore(subscribe, () => kept);
