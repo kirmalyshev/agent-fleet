@@ -365,7 +365,25 @@ pub(crate) fn handmade_review_note(
         return None;
     }
     Some(format!(
-        "no `review` profile applies to this hand-spawned reviewer: its verdict will not count; set `review = \"{reviewer_profile}\"` on the worker's profile, or the lead gives the verdict"
+        "no `review` profile applies to this hand-spawned reviewer: its verdict will not count; set `review = \"{reviewer_profile}\"` on the worker's profile, start it with `agent-fleet spawn --reviews <owner/repo>#<pr>`, or the lead gives the verdict"
+    ))
+}
+
+/// Why a `--title` spawn that says it reviews a PR (`review ... #7`) is refused: with any profile
+/// but `reviewer` its verdict would not count (#1268). It names the command that starts one that
+/// counts.
+pub(crate) fn uncounted_review(repo: &str, title: &str, profile: &str) -> Option<String> {
+    let mut words = title.split_whitespace();
+    if profile == "reviewer" || !words.next()?.eq_ignore_ascii_case("review") {
+        return None;
+    }
+    let (slug, pr) = words.find_map(|w| {
+        let (slug, n) = w.trim_matches(crate::state::PUNCT).split_once('#')?;
+        let slug = if slug.contains('/') { slug } else { repo };
+        Some((slug, n.parse::<u64>().ok()?))
+    })?;
+    Some(format!(
+        "the title says this agent reviews {slug}#{pr}, but its verdict would not count; run `agent-fleet spawn {repo} --reviews {slug}#{pr} --profile {profile}`"
     ))
 }
 
@@ -942,6 +960,32 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert!(handmade_review_note(&cfg, "rv-7", "fix the bug", "opus").is_none());
+    }
+
+    /// #1268: a title that says it reviews a PR is refused with the command that counts; work
+    /// that names no PR, or only mentions one, is not.
+    #[test]
+    fn a_title_that_reviews_a_pr_is_refused_unless_it_counts() {
+        for (title, pr) in [
+            ("review #7", "o/r#7"),
+            ("Review PR x/y#12, again", "x/y#12"),
+        ] {
+            let why = uncounted_review("o/r", title, "opus").expect(title);
+            assert!(
+                why.contains(&format!(
+                    "`agent-fleet spawn o/r --reviews {pr} --profile opus`"
+                )),
+                "{why}"
+            );
+            assert_eq!(uncounted_review("o/r", title, "reviewer"), None);
+        }
+        for title in [
+            "review the docs",
+            "fix the review of #7",
+            "review: #7 crashes",
+        ] {
+            assert_eq!(uncounted_review("o/r", title, "opus"), None, "{title}");
+        }
     }
 
     #[test]

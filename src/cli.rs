@@ -391,6 +391,11 @@ pub(crate) enum Cmd {
         /// What the work is, for a target with no issue: the task's title and `@@TITLE@@`.
         #[arg(long)]
         title: Option<String>,
+        /// Start the reviewer of this PR, `<owner/repo>#<pr>`, and name it (`agent-fleet
+        /// reviewer`): a lead or the root only. TARGET is then a repository, the profile defaults
+        /// to `reviewer`, and the agent gets its own new worktree and branch.
+        #[arg(long, value_name = "PR", conflicts_with_all = ["branch", "in_place"])]
+        reviews: Option<String>,
         /// Extra context for the rules and the `@@SCOPE@@` token.
         #[arg(long)]
         scope: Option<String>,
@@ -620,7 +625,7 @@ pub(crate) enum Cmd {
     /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
     /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text,
-    /// and the full head sha in the text.
+    /// and the PR's head sha in the text.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.

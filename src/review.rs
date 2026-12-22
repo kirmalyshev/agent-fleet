@@ -178,6 +178,46 @@ pub struct Skip {
     /// `<host> <repo> <pr slug>#<pr>` when the skip is a claude reviewer refused for an untrusted folder:
     /// the tell's ref is then `TRUST_REF@` this, which the fold reads as a held cause (#585).
     pub trust: Option<String>,
+    /// What stays the same while the reason does, when `why` does not: it carries a load that
+    /// changes every tick. One key is told once (#1316). `None`: `why` itself is.
+    pub key: Option<Box<str>>,
+}
+
+/// The key of a refusal that passes by itself: a host over its limits, a full cap, a quota.
+const WAITS: &str = "waits";
+
+impl Skip {
+    /// Whether nothing but time is in the way: the host asks again every tick.
+    fn waits(&self) -> bool {
+        self.key
+            .as_deref()
+            .is_some_and(|k| k.split("; ").all(|part| part.ends_with(WAITS)))
+    }
+
+    /// The text to log and tell, the first time this refusal is seen for its PR and sha.
+    fn first(&self, warned: &mut HashSet<String>) -> Option<String> {
+        if !warned.insert(self.said()) {
+            return None;
+        }
+        Some(if self.waits() {
+            format!(
+                "{}; the host retries by itself and says when it starts one",
+                self.why
+            )
+        } else {
+            self.why.clone()
+        })
+    }
+
+    /// What `warned` keeps of it.
+    fn said(&self) -> String {
+        self.key.as_deref().unwrap_or(&self.why).to_string()
+    }
+}
+
+/// How the keys of one PR's refusals at `sha` start.
+fn refusal_key(slug: &str, pr: u64, sha: &str) -> String {
+    format!("reviewer for {}#{pr} at {sha}: ", slug.to_ascii_lowercase())
 }
 
 impl From<String> for Skip {
@@ -187,6 +227,7 @@ impl From<String> for Skip {
             tell: None,
             pr: None,
             trust: None,
+            key: None,
         }
     }
 }
@@ -200,6 +241,8 @@ pub struct Want {
     /// durable READY of a PR closed outside `agent-fleet merge` must not resurrect one.
     pub repo: String,
     pub pr: u64,
+    /// The READY's sha, checked to be a commit of the PR before the spawn (#1316).
+    pub sha: String,
     pub request: SpawnRequested,
 }
 
@@ -379,6 +422,7 @@ pub fn due(
                 tell: Some(lead_of(s, worker, ready_lead.clone())),
                 pr: Some((slug.clone(), pr)),
                 trust: None,
+                key: None,
             })
         };
         // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
@@ -437,6 +481,9 @@ pub fn due(
         out.push(
             pick(s, &facts, repos, rvs, (&slug, pr, &ready.sha)).map_err(|mut e| {
                 e.pr = Some((slug.clone(), pr));
+                e.key = e
+                    .key
+                    .map(|k| format!("{}{k}", refusal_key(&slug, pr, &ready.sha)).into());
                 e
             }),
         );
@@ -774,6 +821,8 @@ fn pick(
     let cfg = &repos[&w.repo].cfg;
     let now = Utc::now();
     let mut skipped = Vec::new();
+    // The same refusals without what changes every tick (#1316).
+    let mut keys = Vec::new();
     let mut last: Option<Skip> = None;
     let mut attempts = 0;
     let mut trusted_out = 0;
@@ -789,6 +838,7 @@ fn pick(
         });
         if let Some(c) = cap {
             skipped.push(format!("{rv} skipped: at cap {c}"));
+            keys.push(format!("{rv} {WAITS}"));
             continue;
         }
         let on = prof.host.as_deref().unwrap_or(&w.host);
@@ -796,6 +846,7 @@ fn pick(
             crate::spawn::quota_gate(cfg, s, on, &crate::spawn::quota_kind(prof), now)
         {
             skipped.push(format!("{rv} skipped: {reason} on {on}"));
+            keys.push(format!("{rv} {WAITS}"));
             continue;
         }
         attempts += 1;
@@ -812,6 +863,7 @@ fn pick(
                     .split_once(" not started: ")
                     .map_or(sk.why.as_str(), |x| x.1);
                 skipped.push(format!("{rv} skipped: {reason}"));
+                keys.push(format!("{rv} {}", sk.key.as_deref().unwrap_or(reason)));
                 trusted_out += usize::from(sk.trust.is_some());
                 last = Some(sk);
             }
@@ -834,6 +886,7 @@ fn pick(
         trust: last
             .and_then(|l| l.trust)
             .filter(|_| trusted_out == attempts),
+        key: (!keys.is_empty()).then(|| keys.join("; ").into()),
     })
 }
 
@@ -950,6 +1003,7 @@ fn want(
         tell: Some(lead.clone()),
         pr: None,
         trust: None,
+        key: None,
     };
     // The spawn-time check (#713): the author's tree is borrowed only while its HEAD is the PR
     // head right now. A tree that moved — or whose record is stale — is not a failed review
@@ -991,7 +1045,10 @@ fn want(
         (&prof.kind, &quota),
         (&w.host, opened_repo, pinned),
     )
-    .map_err(skip)?;
+    .map_err(|why| Skip {
+        key: Some(WAITS.into()),
+        ..skip(why)
+    })?;
     let (tree, branch) = if place.fresh {
         (None, name.clone())
     } else {
@@ -1052,6 +1109,7 @@ After posting the review comment and before closing the task, record its evidenc
         task,
         repo: slug.to_string(),
         pr,
+        sha: sha.to_string(),
         request: SpawnRequested {
             branch,
             name,
@@ -1204,14 +1262,9 @@ fn missing_tasks(
     out
 }
 
-/// Whether GitHub still has `<owner/repo>#<pr>` open. `AGENT_FLEET_GH` names the binary, as in
-/// the rest of the fleet; an unreadable PR is no proof either way and is retried next tick.
-async fn pr_open(repo: &str, pr: u64) -> Result<bool> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    pr_open_with(&gh, repo, pr).await
-}
-
-async fn pr_open_with(gh: &str, repo: &str, pr: u64) -> Result<bool> {
+/// Whether GitHub still has `<owner/repo>#<pr>` open; an unreadable PR is no proof either way and
+/// is retried next tick.
+async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
     let n = pr.to_string();
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -1235,6 +1288,114 @@ async fn pr_open_with(gh: &str, repo: &str, pr: u64) -> Result<bool> {
     Ok(v["state"].as_str() == Some("OPEN"))
 }
 
+/// The PR's head when `sha` is no commit of `<repo>#<pr>`, `None` when the PR holds it (#1316).
+async fn foreign_sha(gh: &str, repo: &str, pr: u64, sha: &str) -> Result<Option<String>> {
+    use crate::pr_lifecycle::same_sha;
+    let n = pr.to_string();
+    let mut cmd = tokio::process::Command::new(gh);
+    cmd.args(["pr", "view", &n, "-R", repo, "--json", "headRefOid,commits"]);
+    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(10)).await?;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("gh pr view: bad JSON")?;
+    let head = v["headRefOid"].as_str().unwrap_or_default();
+    let commits = v["commits"].as_array().map_or(&[][..], Vec::as_slice);
+    if head.is_empty() || commits.is_empty() {
+        anyhow::bail!("gh answered no head or no commits");
+    }
+    let held = same_sha(head, sha)
+        || commits
+            .iter()
+            .any(|c| c["oid"].as_str().is_some_and(|oid| same_sha(oid, sha)))
+        // GitHub lists the first 100 commits: past them a missing one proves nothing.
+        || commits.len() >= 100;
+    Ok((!held).then(|| head.to_string()))
+}
+
+/// Who is told that the READY of `<repo>#<pr>` names a commit the PR does not hold, and what: its
+/// worker while it is up, else the worker's lead.
+fn foreign_tell(
+    s: &State,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    head: &str,
+) -> Option<crate::event::MsgSent> {
+    let ready = s.open_pr(repo, pr)?.ready.as_ref()?;
+    let to = if s.agents.contains_key(&ready.worker) {
+        ready.worker.clone()
+    } else {
+        lead_of(s, &ready.worker, ready.lead.clone())
+    };
+    Some(crate::event::MsgSent {
+        to,
+        kind: "BLOCKED".into(),
+        reference: format!("{repo}#{pr}"),
+        text: format!(
+            "no review of {repo}#{pr} starts: the READY names {sha}, which is no commit of that PR. Its head is {head}; send READY again at the head"
+        ),
+        closes: Vec::new(),
+        group: None,
+    })
+}
+
+/// What GitHub last said of a PR, and when: whether it is open (`still_open`), and that it does
+/// not hold a sha (`held`, under that refusal's key).
+type Checks = BTreeMap<(String, u64), (bool, DateTime<Utc>)>;
+
+/// Whether the review the READY of `<repo>#<pr>` asks for may start at `sha`: only at a commit
+/// the PR holds. That it holds none is told once, but asked again after a minute: GitHub may show
+/// a pushed commit late, and a READY sent again at the same sha is the same review. When GitHub
+/// does not say, the next tick asks again.
+async fn held(
+    host: &Host,
+    state: &State,
+    warned: &mut HashSet<String>,
+    checks: &mut Checks,
+    (gh, now): (&str, DateTime<Utc>),
+    (repo, pr, sha): (&str, u64, &str),
+) -> bool {
+    let key = format!("{}foreign", refusal_key(repo, pr, sha));
+    let asked = (key.clone(), pr);
+    if checks
+        .get(&asked)
+        .is_some_and(|(_, at)| now - *at < Duration::minutes(1))
+    {
+        return false;
+    }
+    let head = match foreign_sha(gh, repo, pr, sha).await {
+        Ok(None) => {
+            checks.remove(&asked);
+            warned.remove(&key);
+            return true;
+        }
+        Ok(Some(head)) => head,
+        Err(e) => {
+            warn_once(
+                warned,
+                format!(
+                    "{repo}#{pr}: its commits could not be read ({e:#}): no reviewer this tick"
+                ),
+            );
+            return false;
+        }
+    };
+    checks.insert(asked, (false, now));
+    if warned.contains(&key) {
+        return false;
+    }
+    let Some(tell) = foreign_tell(state, repo, pr, sha, &head) else {
+        return false;
+    };
+    eprintln!("agent-fleet host: review: {}", tell.text);
+    if host.publish(host.presence(Known::MsgSent(tell))).await {
+        warned.insert(key);
+    }
+    false
+}
+
 /// The host's tick: reads each connected repository's fleet.toml, then writes each due
 /// reviewer's spawn, then its task and the task's assignment. A spawn the hub did not take is
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
@@ -1244,7 +1405,7 @@ async fn pr_open_with(gh: &str, repo: &str, pr: u64) -> Result<bool> {
 // ponytail: one gh call an hour per stale lifecycle PR per host; end such lifecycles if it adds up.
 async fn still_open<F, Fut>(
     (repo, pr): &(String, u64),
-    open_checks: &mut BTreeMap<(String, u64), (bool, DateTime<Utc>)>,
+    open_checks: &mut Checks,
     warned: &mut HashSet<String>,
     now: DateTime<Utc>,
     check: F,
@@ -1300,7 +1461,19 @@ pub async fn serve(
     host: &Host,
     state: &State,
     warned: &mut HashSet<String>,
-    open_checks: &mut BTreeMap<(String, u64), (bool, DateTime<Utc>)>,
+    open_checks: &mut Checks,
+) {
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    serve_with(host, state, warned, open_checks, (&gh, Utc::now())).await;
+}
+
+/// `serve` with its `gh` binary and its clock given.
+async fn serve_with(
+    host: &Host,
+    state: &State,
+    warned: &mut HashSet<String>,
+    open_checks: &mut Checks,
+    (gh, now): (&str, DateTime<Utc>),
 ) {
     let checkouts = match host.cfg.checkouts_now() {
         Ok(c) => c,
@@ -1323,7 +1496,6 @@ pub async fn serve(
             }
         }
     }
-    let now = Utc::now();
     // The reviewer of the last attempt, still up, gets the new sha as a delta (#454): its tell
     // first, then the event that moves the lifecycle, so a lost event only repeats the tell. A
     // PR it is not owed for falls through to the cold spawn below.
@@ -1344,7 +1516,19 @@ pub async fn serve(
             open_checks,
             warned,
             now,
-            || pr_open(&h.event.repo, h.event.pr),
+            || pr_open(gh, &h.event.repo, h.event.pr),
+        )
+        .await
+        {
+            continue;
+        }
+        if !held(
+            host,
+            state,
+            warned,
+            open_checks,
+            (gh, now),
+            (&h.event.repo, h.event.pr, &h.event.sha),
         )
         .await
         {
@@ -1374,7 +1558,7 @@ pub async fn serve(
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
         // A skip already said once says nothing new: no GitHub call for it.
         if let Err(e) = &w
-            && warned.contains(&e.why)
+            && warned.contains(&e.said())
         {
             continue;
         }
@@ -1390,7 +1574,10 @@ pub async fn serve(
             continue;
         }
         if let Some(key) = key
-            && !still_open(&key, open_checks, warned, now, || pr_open(&key.0, key.1)).await
+            && !still_open(&key, open_checks, warned, now, || {
+                pr_open(gh, &key.0, key.1)
+            })
+            .await
         {
             continue;
         }
@@ -1398,10 +1585,12 @@ pub async fn serve(
             Ok(w) => w,
             Err(e) => {
                 // Told once, like the log line: no spawn is written, so nothing else shows it.
-                if warn_once(warned, e.why.clone())
-                    && let Some(lead) = e.tell
-                {
-                    let why = e.why.clone();
+                let Some(text) = e.first(warned) else {
+                    continue;
+                };
+                eprintln!("agent-fleet host: review: {text}");
+                let said = e.said();
+                if let Some(lead) = e.tell {
                     let reference = e
                         .trust
                         .map_or_else(|| "review".to_string(), |t| format!("{TRUST_REF}@{t}"));
@@ -1409,7 +1598,7 @@ pub async fn serve(
                         to: lead,
                         kind: "BLOCKED".into(),
                         reference,
-                        text: e.why,
+                        text,
                         closes: Vec::new(),
                         group: None,
                     });
@@ -1417,12 +1606,24 @@ pub async fn serve(
                         eprintln!(
                             "agent-fleet host: review: the lead was not told; asked again next tick"
                         );
-                        warned.remove(&why);
+                        warned.remove(&said);
                     }
                 }
                 continue;
             }
         };
+        if !held(
+            host,
+            state,
+            warned,
+            open_checks,
+            (gh, now),
+            (&w.repo, w.pr, &w.sha),
+        )
+        .await
+        {
+            continue;
+        }
         crate::spawn::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
@@ -1438,6 +1639,24 @@ pub async fn serve(
             continue;
         }
         eprintln!("agent-fleet host: review: {why}");
+        // The lead heard that none started: say that one does now (#1316).
+        let refused = refusal_key(&w.repo, w.pr, &w.sha);
+        if warned.iter().any(|k| k.starts_with(&refused))
+            && let Some(to) = lead.clone()
+        {
+            warned.retain(|k| !k.starts_with(&refused));
+            let started = Known::MsgSent(crate::event::MsgSent {
+                to,
+                kind: "INFO".into(),
+                reference: format!("{}#{}", w.repo, w.pr),
+                text: format!("the reviewer that waited is being started now: {agent}"),
+                closes: Vec::new(),
+                group: None,
+            });
+            if !host.publish(host.presence(started)).await {
+                eprintln!("agent-fleet host: review: the lead was not told that {agent} starts");
+            }
+        }
         let task_ok = host
             .publish(
                 ev(Known::TaskCreated(TaskCreated {
@@ -1560,7 +1779,7 @@ mod tests {
                 &format!("#!/bin/sh\nprintf '{{\"state\":\"{state}\"}}\\n'\n"),
             );
             assert_eq!(
-                pr_open_with(gh.to_str().unwrap(), "o/r", 7).await.unwrap(),
+                pr_open(gh.to_str().unwrap(), "o/r", 7).await.unwrap(),
                 open,
                 "{state}"
             );
@@ -1753,16 +1972,23 @@ mod tests {
             .collect()
     }
 
-    /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
-    /// reviewer that is gone, blocked, retiring, elsewhere or whose spawn record is pruned
-    /// leaves the cold spawn of `due` as it was.
-    #[test]
-    fn a_standing_reviewer_that_is_up_gets_the_delta_and_any_other_case_spawns_cold() {
-        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    /// `reviewer` up on h in `state`.
+    fn up(reviewer: &str, state: AgentState) -> Known {
+        Known::AgentUp(AgentUp {
+            agent: reviewer.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state,
+            pane: Some("w:1".into()),
+        })
+    }
+
+    /// `o/r#12` reviewed at `SHA` by a reviewer that is still up: the state, that reviewer and the
+    /// id of its spawn.
+    fn standing() -> (State, String, String) {
         let mut s = worker("devin");
         tell(&mut s, "READY", "o/r#12", SHA);
-        let r = repos(TOML, None);
-        let w = oks(&s, &r).remove(0);
+        let w = oks(&s, &repos(TOML, None)).remove(0);
         let reviewer = w.request.agent.clone();
         let host_actor = |body| {
             Envelope::new(
@@ -1789,16 +2015,12 @@ mod tests {
             .re(&spawn_id)
             .into_event(),
         );
-        let up = |state| {
-            Known::AgentUp(AgentUp {
-                agent: reviewer.clone(),
-                host: "h".into(),
-                kind: Some("claude".into()),
-                state,
-                pane: Some("w:1".into()),
-            })
-        };
-        apply(&mut s, ActorKind::Host, "host:h", up(AgentState::Idle));
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            up(&reviewer, AgentState::Idle),
+        );
         apply(
             &mut s,
             ActorKind::Agent,
@@ -1810,6 +2032,154 @@ mod tests {
                 findings: 1,
             }),
         );
+        (s, reviewer, spawn_id)
+    }
+
+    /// The host `h`, a checkout of `o/r` with `TOML`, and a `gh` that calls every PR open at the
+    /// commits last given to `holds`; `tick` runs the review pass at `min` minutes from now and
+    /// returns what it wrote: (type, tell kind or empty, text or sha).
+    struct Ticks {
+        dir: tempfile::TempDir,
+        host: std::sync::Arc<Host>,
+        gh: String,
+        warned: HashSet<String>,
+        checks: Checks,
+        start: DateTime<Utc>,
+        seen: usize,
+    }
+
+    impl Ticks {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let co = crate::spawn::tests::checkout(dir.path());
+            std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), TOML).unwrap();
+            let cfg = crate::spawn::tests::host_cfg(dir.path(), dir.path().join("sock"), false);
+            let host = crate::spawn::tests::host_of(dir.path(), cfg);
+            let gh = dir.path().join("gh");
+            let commits = dir.path().join("commits.json");
+            crate::write_script(
+                &gh,
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in\n*commits*) cat '{}' ;;\n*) echo '{{\"state\":\"OPEN\"}}' ;;\nesac\n",
+                    commits.display()
+                ),
+            );
+            Ticks {
+                gh: gh.to_str().unwrap().into(),
+                dir,
+                host,
+                warned: HashSet::new(),
+                checks: Checks::new(),
+                start: Utc::now(),
+                seen: 0,
+            }
+        }
+
+        fn holds(&self, sha: &str) {
+            let v = serde_json::json!({ "headRefOid": sha, "commits": [{ "oid": sha }] });
+            std::fs::write(self.dir.path().join("commits.json"), v.to_string()).unwrap();
+        }
+
+        async fn tick(&mut self, s: &State, min: i64) -> Vec<(&'static str, String, String)> {
+            let at = (self.gh.as_str(), self.start + Duration::minutes(min));
+            serve_with(&self.host, s, &mut self.warned, &mut self.checks, at).await;
+            let log = self.host.replica.lock().unwrap().all().unwrap();
+            let new = log[self.seen..]
+                .iter()
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(Known::MsgSent(m)) => {
+                        Some(("tell", m.kind.clone(), m.text.clone()))
+                    }
+                    crate::event::Body::Known(Known::SpawnRequested(r)) => {
+                        Some(("spawn", String::new(), r.brief.clone()))
+                    }
+                    crate::event::Body::Known(Known::ReviewHandoff(h)) => {
+                        Some(("handoff", String::new(), h.sha.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.seen = log.len();
+            new
+        }
+    }
+
+    /// The (type, tell kind) of what a tick wrote.
+    fn kinds<'a>(wrote: &'a [(&'static str, String, String)]) -> Vec<(&'a str, &'a str)> {
+        wrote.iter().map(|(t, k, _)| (*t, k.as_str())).collect()
+    }
+
+    /// #1316: the host's tick starts no reviewer at a sha the PR does not hold and says so once;
+    /// once the PR holds that same sha, the review starts.
+    #[tokio::test]
+    async fn a_foreign_sha_starts_no_reviewer_until_the_pr_holds_it() {
+        let mut t = Ticks::new();
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let head = "a".repeat(40);
+        t.holds(&head);
+        let wrote = t.tick(&s, 0).await;
+        assert_eq!(kinds(&wrote), [("tell", "BLOCKED")], "{wrote:?}");
+        assert!(wrote[0].2.contains(&head), "{wrote:?}");
+        assert!(t.tick(&s, 2).await.is_empty(), "asked again, told once");
+        t.holds(SHA);
+        let wrote = t.tick(&s, 4).await;
+        assert_eq!(kinds(&wrote), [("spawn", "")], "{wrote:?}");
+        assert!(wrote[0].2.contains(SHA), "{wrote:?}");
+    }
+
+    /// #1316: the same for the reviewer that is still up: neither the delta nor a cold spawn.
+    #[tokio::test]
+    async fn a_foreign_sha_is_not_handed_to_the_standing_reviewer_until_the_pr_holds_it() {
+        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let (mut s, _, _) = standing();
+        tell(&mut s, "READY", "o/r#12", NEW);
+        let mut t = Ticks::new();
+        t.holds(SHA);
+        let wrote = t.tick(&s, 0).await;
+        assert_eq!(kinds(&wrote), [("tell", "BLOCKED")], "{wrote:?}");
+        assert!(t.tick(&s, 2).await.is_empty());
+        t.holds(NEW);
+        let wrote = t.tick(&s, 4).await;
+        assert_eq!(
+            kinds(&wrote),
+            [("tell", "REVIEW"), ("handoff", "")],
+            "{wrote:?}"
+        );
+    }
+
+    /// #1316: a busy host is told once, whatever its load; when the reviewer starts, one `INFO`.
+    #[tokio::test]
+    async fn a_reviewer_that_waited_for_a_busy_host_is_announced_when_it_starts() {
+        let mut t = Ticks::new();
+        t.holds(SHA);
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let mut load = |l: f64| {
+            health(&mut s, "h", &["o/r"], &[]);
+            s.hosts.get_mut("h").unwrap().machine = crate::spawn::tests::machine_host(l).machine;
+            s.clone()
+        };
+        let wrote = t.tick(&load(100.0), 0).await;
+        assert_eq!(kinds(&wrote), [("tell", "BLOCKED")], "{wrote:?}");
+        assert!(t.tick(&load(120.0), 2).await.is_empty());
+        let wrote = t.tick(&load(0.1), 4).await;
+        assert_eq!(
+            kinds(&wrote),
+            [("spawn", ""), ("tell", "INFO")],
+            "{wrote:?}"
+        );
+    }
+
+    /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
+    /// reviewer that is gone, blocked, retiring, elsewhere or whose spawn record is pruned
+    /// leaves the cold spawn of `due` as it was.
+    #[test]
+    fn a_standing_reviewer_that_is_up_gets_the_delta_and_any_other_case_spawns_cold() {
+        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let (mut s, reviewer, spawn_id) = standing();
+        let r = repos(TOML, None);
         tell(&mut s, "READY", "o/r#12", NEW);
         let got = handoffs(&s, "h", "s");
         let [h] = got.as_slice() else {
@@ -1836,7 +2206,7 @@ mod tests {
             &mut blocked,
             ActorKind::Host,
             "host:h",
-            up(AgentState::Blocked),
+            up(&reviewer, AgentState::Blocked),
         );
         let mut pruned = s.clone();
         pruned.spawns.remove(&spawn_id);
@@ -2481,6 +2851,80 @@ mod tests {
         load(&mut s, "h", 0.1);
         let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
         assert_eq!(w.request.host, "h");
+    }
+
+    /// #1316: two busy refusals in a row are one tell, though the load in them differs; a refusal
+    /// of another kind, or at another sha, is told too.
+    #[test]
+    fn a_busy_refusal_is_told_once_per_pr_and_sha() {
+        let load = |s: &mut State, l: f64| {
+            health(s, "h", &["o/r"], &[]);
+            s.hosts.get_mut("h").unwrap().machine = crate::spawn::tests::machine_host(l).machine;
+        };
+        let refusal =
+            |s: &State, toml: &str| due(s, "h", "s", &repos(toml, None)).remove(0).unwrap_err();
+        let mut warned = HashSet::new();
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        load(&mut s, 100.0);
+        let one = refusal(&s, TOML);
+        load(&mut s, 120.0);
+        let two = refusal(&s, TOML);
+        assert_ne!(one.why, two.why, "the load is in the text");
+        let text = one.first(&mut warned).expect("the first is told");
+        assert!(text.contains("retries by itself"), "{text}");
+        assert_eq!(two.first(&mut warned), None, "the second is not");
+        assert!(
+            warned
+                .iter()
+                .all(|k| k.starts_with(&refusal_key("other/repo", 7, SHA))),
+            "the start of the reviewer finds it: {warned:?}"
+        );
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let other = refusal(&s, &pinned);
+        let text = other.first(&mut warned).expect("another reason is told");
+        assert!(!text.contains("retries by itself"), "{text}");
+        tell(&mut s, "READY", "other/repo#7", &SHA.replace('0', "f"));
+        assert!(
+            refusal(&s, TOML).first(&mut warned).is_some(),
+            "another sha is told"
+        );
+    }
+
+    /// #1316: a review starts only at a commit the PR holds; its head and an earlier commit are
+    /// both one, another repository's is not, and no answer decides nothing.
+    #[tokio::test]
+    async fn a_sha_the_pr_does_not_hold_is_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            crate::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
+            p.to_str().unwrap().to_string()
+        };
+        let (old, foreign) = ("a".repeat(40), "b".repeat(40));
+        let ok = gh(
+            "ok",
+            &format!(
+                "echo '{{\"headRefOid\":\"{SHA}\",\"commits\":[{{\"oid\":\"{old}\"}},{{\"oid\":\"{SHA}\"}}]}}'"
+            ),
+        );
+        for held in [SHA, old.as_str()] {
+            assert_eq!(foreign_sha(&ok, "o/r", 7, held).await.unwrap(), None);
+        }
+        assert_eq!(
+            foreign_sha(&ok, "o/r", 7, &foreign).await.unwrap(),
+            Some(SHA.to_string())
+        );
+        for (name, body) in [("fails", "exit 1"), ("empty", "echo '{}'")] {
+            assert!(
+                foreign_sha(&gh(name, body), "o/r", 7, SHA).await.is_err(),
+                "{name}"
+            );
+        }
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#7", &foreign);
+        let m = foreign_tell(&s, "o/r", 7, &foreign, SHA).expect("somebody is told");
+        assert!(m.text.contains(&format!("Its head is {SHA}")), "{}", m.text);
     }
 
     /// #747: a pinned reviewer never leaves its pin: over the limits it is skipped.

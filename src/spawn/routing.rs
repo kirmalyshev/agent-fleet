@@ -483,7 +483,8 @@ pub fn decide(
     };
     let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
     // Review backlog (#565): queued like a load refusal, retried until a merge or review drains
-    // it. Reviewers never come through here; leads are not implementers.
+    // it. The host's reviewers never come through here, and `spawn --reviews` sets no `max_waiting`;
+    // leads are not implementers.
     if level == Level::Implementer
         && let Some(max) = cfg.review.max_waiting
         && let Some(w) =

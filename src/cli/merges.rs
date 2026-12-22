@@ -229,11 +229,22 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     };
     let reviewer = ctx.role_agent(agent).await?;
     let me = ctx.pane_pinned_me().await?;
+    write_naming(ctx, me, &repo, pr, reviewer).await
+}
+
+/// Write `me` naming `reviewer` and confirm that the fold keeps it.
+pub(crate) async fn write_naming(
+    ctx: &Ctx,
+    me: Actor,
+    repo: &str,
+    pr: u64,
+    reviewer: String,
+) -> Result<()> {
     ctx.write_unspooled(&Envelope::new(
         me.clone(),
         &ctx.cli.project,
         Known::ReviewerNamed(event::ReviewerNamed {
-            repo: repo.clone(),
+            repo: repo.to_string(),
             pr,
             reviewer: reviewer.clone(),
         }),
@@ -242,13 +253,13 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     let s = ctx.state().await.with_context(|| {
         format!("wrote the naming but cannot confirm the fold keeps it: {repo}#{pr}")
     })?;
-    if naming_counts(&s, &repo, pr, &reviewer, &me.id) {
+    if naming_counts(&s, repo, pr, &reviewer, &me.id) {
         eprintln!("{repo}#{pr}: {reviewer} reviews it, at this head and every later one");
         return Ok(());
     }
     bail!(
         "{repo}#{pr}: the naming does not count: {}",
-        naming_refusal(&s, &repo, pr, &reviewer, &me.id)
+        naming_refusal(&s, repo, pr, &reviewer, &me.id)
     )
 }
 

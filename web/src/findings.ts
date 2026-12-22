@@ -69,10 +69,10 @@ export function findingPlain(kind: string): Plain {
 export const codeParts = (text: string) => text.split(/`([^`]+)`/);
 
 /** A home directory reads as `~/`. */
-export const home = (path: string) => path.replace(/(^|[\s:+])\/(home|Users)\/[^/]+\//g, '$1~/');
+export const home = (path: string | null | undefined) => (path ?? '').replace(/(^|[\s:+])\/(home|Users)\/[^/]+\//g, '$1~/');
 
 /** `filter` is what was typed; it matches what the old tab matches. */
-export function matches(filter: string, ...parts: string[]): boolean {
+export function matches(filter: string, ...parts: unknown[]): boolean {
   const wanted = filter.trim().toLowerCase();
   return !wanted || parts.join(' ').toLowerCase().includes(wanted);
 }
@@ -100,7 +100,7 @@ export function findingsSummary(findings: Finding[]): string {
   return rest ? `${need} The fleet handles the other ${rest} itself.` : need;
 }
 
-export const shortId = (id: string) => id.split('/').pop()!;
+export const shortId = (id: string | null | undefined) => (id ?? '').split('/').pop()!;
 
 /**
  * Whom a waiting ask is for. The Inbox holds only asks from a host or an implementation lead or

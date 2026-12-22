@@ -813,9 +813,18 @@ note) when the hub is unreachable. `--force` goes before the text.
 
 `tell` refuses a `READY` that names no `<owner/repo>#<pr>` in its ref or text (`repo#12` lacks the
 owner): it would start no review and nobody would be told (#1268). The refusal gives the right form.
-It also refuses one that names an issue (#1215), and one whose text holds no full commit sha (40 hex
-digits; the review starts at that sha and takes no short one), giving the form with the PR's head on
-GitHub when `gh` can read it. `--force` lifts none of these.
+It also refuses one that names an issue (#1215), and one whose text does not name the PR's head on
+GitHub, in full or by its first 7 or more digits; the refusal gives the head. The review starts at the
+text's last full sha, so `tell` adds the head at the end when the text names it short or names another
+commit after it (#1316). When `gh` cannot read the head, a text with a full sha goes out and one without
+is refused. `--force` lifts none of these.
+
+The host starts a review only at a commit the PR holds, read from GitHub just before the spawn or the
+handoff. At any other sha it starts none and tells the worker (its lead when the worker is not up)
+`BLOCKED` once with the PR's head, and asks GitHub again after a minute: the review starts once the PR
+holds the sha. With no answer from GitHub it asks again next tick. A refusal that
+passes by itself (host over its limits, profile at its cap, quota) is told to the lead once per PR and sha,
+whatever the load in it, and the host tells `INFO` when it then starts the reviewer (#1316).
 
 Tells to the root coordinator are coalesced into at most one wake per five-minute window.
 Only `BLOCKED`, `ASK` and a human's tell (`human:` sender) go direct at once. Every other kind,
@@ -2845,7 +2854,19 @@ agent name starts `rv` (`rv` itself, or a non-letter next) or whose title's firs
 `review` (`review:` is not one), while the decided profile is not the legacy `reviewer` profile
 and no profile's `review` names it, is a hand-made reviewer: the dry run prints a `review` note
 and a real spawn warns on stderr that its verdict will not count, to set `review = "<profile>"`
-on the worker's profile, or that the lead gives the verdict. Before
+on the worker's profile, to start it with `--reviews`, or that the lead gives the verdict. A
+`--title` spawn whose title starts with the word `review` and names a PR (`#7`, `<owner/repo>#7`) is refused
+instead, unless its profile is `reviewer`, with the `--reviews` command to run (#1268); over the
+host's limits too, before it would be queued.
+`spawn <owner/repo> --reviews <owner/repo>#<pr>` starts the PR's reviewer: the profile defaults to
+`reviewer`, the title to `review <owner/repo>#<pr>`, the name to the prefix plus `rv<pr>`; the
+brief ends with what a reviewer does (not with `--brief`). Once the agent is up (at once with
+`--no-wait`) the CLI writes `review.named` for it as the spawner: in a herdr pane that is the
+pane's own agent, and a `--as` that disagrees is refused, as for `agent-fleet reviewer`. The host's
+retry of a queued one is written as its requester, and only when it is exactly the entry's
+command. The review backlog does not hold it. It is refused before anything is written, a
+`spawn.queued` included, when the spawner is no lead or root, the PR has ended, or the agent is the
+PR's author; and with `--branch` or `--in-place`, so its tree never holds the PR's head. Before
 anything is written, the agent name (`--name`, or the one derived from the profile prefix) must
 pass herdr's rule — a lowercase letter first, then only lowercase letters, digits, `-` or `_`,
 1-32 characters — or the spawn is refused with the rule and an example (`r-1154, not r-1.1.54`)
