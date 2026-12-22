@@ -526,6 +526,9 @@ enum ReviewDue {
     /// No reviewer can be placed: a pin or trust configuration mistake, not an unavailable
     /// reviewer, so the review is not waived (#629).
     Misplaced { sha: String, why: String },
+    /// `host` has not reported its repositories since it started, so nothing says yet whether a
+    /// reviewer can be placed: ask again shortly (#1332).
+    Unreported { sha: String, host: String },
     /// The reviewer wrote `review.posted` at this sha, with this findings count.
     Reviewed { sha: String, findings: u64 },
 }
@@ -617,15 +620,36 @@ fn reviewer_candidate(
         ))
     };
     let Some(route) = crate::review::route(state, (worker_host, worker_repo), repo, loaded) else {
+        let defined = |slug: &str| {
+            cfg.of(repo, slug)
+                .is_some_and(|p| p.contains_key(reviewer_profile))
+        };
+        let why = if !defined(repo) && !defined(worker_repo) {
+            format!("no reviewer profile {reviewer_profile:?} in {worker_repo}'s fleet.toml")
+        } else if !host.is_some_and(|h| h.repos_known()) {
+            return ReviewDue::Unreported {
+                sha: sha.into(),
+                host: worker_host.into(),
+            };
+        } else {
+            format!("{worker_host} does not connect {worker_repo}")
+        };
         return ReviewDue::Misplaced {
             sha: sha.into(),
-            why: format!(
-                "no reviewer profile {reviewer_profile:?} is loaded for {worker_repo} on {worker_host}"
-            ),
+            why,
         };
     };
     let name = crate::review::reviewer_name(state, &route.profile.prefix, worker, repo, pr, sha);
     let pin = route.profile.host.as_deref();
+    // A pin that never reported at all may be a wrong name: `reviewer_place` refuses that one.
+    if let Some(pin) = pin
+        && state.hosts.get(pin).is_some_and(|h| !h.repos_known())
+    {
+        return ReviewDue::Unreported {
+            sha: sha.into(),
+            host: pin.into(),
+        };
+    }
     let checkout_repo = route.repo.as_str();
     let borrowable_tree = if worker_repo.eq_ignore_ascii_case(repo) {
         tree.is_some()
@@ -831,6 +855,11 @@ async fn review_gate(
         }
         Some(ReviewDue::Misplaced { sha, why }) => bail!(
             "#{p}: review at {} cannot be placed: {why}; fix the configuration, or use --skip-review <reason>",
+            sha8(&sha),
+            p = a.pr
+        ),
+        Some(ReviewDue::Unreported { sha, host }) => bail!(
+            "#{p}: review at {} cannot be judged yet: host {host} has not reported its repositories since it started; try again shortly",
             sha8(&sha),
             p = a.pr
         ),
@@ -3351,6 +3380,68 @@ kind = \"devin\"
             "{e} {said:?}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #1332: a host that has not said which repositories it serves is asked again shortly; a
+    /// missing profile or a repository it does not connect is the configuration's.
+    #[tokio::test]
+    async fn a_host_that_has_not_reported_its_repos_is_no_missing_profile() {
+        const WORKER: &str = "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n";
+        const REVIEWER: &str = "[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n";
+        let both = format!("{WORKER}{REVIEWER}");
+        let pinned = format!("{both}host = \"h2\"\n");
+        let known = json!({ "repos": ["o/r"], "claude_untrusted": [] });
+        let silent = json!({});
+        for (toml, h, h2, says, later) in [
+            (
+                &both,
+                &silent,
+                None,
+                "host h has not reported its repositories",
+                true,
+            ),
+            (
+                &pinned,
+                &known,
+                Some(&silent),
+                "host h2 has not reported its repositories",
+                true,
+            ),
+            (
+                &WORKER.to_string(),
+                &silent,
+                None,
+                "no reviewer profile \"sonnet\" in o/r's fleet.toml",
+                false,
+            ),
+            (
+                &both,
+                &json!({ "claude_untrusted": [] }),
+                None,
+                "h does not connect o/r",
+                false,
+            ),
+        ] {
+            let (f, mut state) = worker_ready_state(toml);
+            for (name, more) in [("h", Some(h)), ("h2", h2)] {
+                let Some(more) = more else { continue };
+                let mut host = json!({
+                    "disk_free": 1, "disk_total": 1, "agents": 0, "ts": chrono::Utc::now(),
+                });
+                for (k, v) in more.as_object().unwrap() {
+                    host[k] = v.clone();
+                }
+                state
+                    .hosts
+                    .insert(name.into(), serde_json::from_value(host).unwrap());
+            }
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(says), "{says}: {e}");
+            assert_eq!(e.contains("try again shortly"), later, "{e}");
+            assert_eq!(e.contains("fix the configuration"), !later, "{e}");
+            assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        }
     }
 
     /// #616: when a cross-repository PR's own repository is connected and knows the reviewer,

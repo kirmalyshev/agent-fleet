@@ -1066,7 +1066,7 @@
               ]
             },
             "repos": {
-              "description": "Repositories this host serves (`[repos]` merged with its `--repo` flags), so routing can\ntell whether another host can take a spawn.",
+              "description": "Repositories this host serves (`[repos]` merged with its `--repo` flags), so routing can\ntell whether another host can take a spawn. Empty with no `claude_untrusted`: not known\nyet, so the ones reported before stand (#1332).",
               "items": {
                 "type": "string"
               },
