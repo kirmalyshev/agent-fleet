@@ -778,19 +778,20 @@ impl Host {
     /// load that sampling took over 5 min, `start_watchdog` stopped the host, and every restart
     /// began the sampling, and the replica's fold, again. Returns whether it was written.
     async fn first_health(&self) -> bool {
-        let s = match rustix::fs::statvfs(&self.worktree_volume()) {
+        let s = match rustix::fs::statvfs(self.worktree_volume()) {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("agent-fleet host: first host.health: statvfs: {err}");
                 return false;
             }
         };
+        let agents = self.panes.read().agents().count() as u32;
         let sent = self
             .publish(self.presence(Known::HostHealth(Box::new(HostHealth {
                 host: self.cfg.host.clone(),
                 disk_free: s.f_bavail * s.f_frsize,
                 disk_total: s.f_blocks * s.f_frsize,
-                agents: self.panes.read().agents().count() as u32,
+                agents,
                 machine: Some(crate::stats::machine_usage()),
                 disk: None,
                 repos: Vec::new(),
