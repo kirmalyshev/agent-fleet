@@ -818,7 +818,8 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskReport>,
     /// Repositories this host serves (`[repos]` merged with its `--repo` flags), so routing can
-    /// tell whether another host can take a spawn.
+    /// tell whether another host can take a spawn. Empty with no `claude_untrusted`: not known
+    /// yet, so the ones reported before stand (#1332).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
     /// Of those, the ones whose checkout Claude Code would ask to trust ("Is this a project you

@@ -347,6 +347,12 @@ pub struct Host {
 }
 
 impl Host {
+    /// Whether the host has said which repositories it serves. One that could not read them, or
+    /// has only just started, lists none and leaves `claude_untrusted` out (#489, #1332).
+    pub fn repos_known(&self) -> bool {
+        !self.repos.is_empty() || self.claude_untrusted.is_some()
+    }
+
     /// The 5-minute load average divided by online cores; absent when the host cannot read it.
     pub fn load5_per_core(&self) -> Option<f64> {
         let m = self.machine.as_ref()?;
@@ -2047,16 +2053,29 @@ impl State {
             // The record is the newest heartbeat only: one folded late rewinds nothing.
             Known::HostHealth(d) if self.hosts.get(&d.host).is_some_and(|h| h.ts >= ts) => {}
             Known::HostHealth(d) => {
+                // A report that does not know the repositories keeps the ones reported before,
+                // and the report a host sends as it starts keeps the agent count too (#1332).
+                let before = self.hosts.get(&d.host);
+                let known = !d.repos.is_empty() || d.claude_untrusted.is_some();
+                let (repos, claude_untrusted) = match before {
+                    Some(h) if !known => (h.repos.clone(), h.claude_untrusted.clone()),
+                    _ => (d.repos.clone(), d.claude_untrusted.clone()),
+                };
+                let starting = !known && d.disk.is_none() && d.stats.is_none();
+                let agents = match before {
+                    Some(h) if starting => h.agents,
+                    _ => d.agents,
+                };
                 self.hosts.insert(
                     d.host.clone(),
                     Host {
                         disk_free: d.disk_free,
                         disk_total: d.disk_total,
-                        agents: d.agents,
+                        agents,
                         machine: d.machine.clone(),
                         disk: d.disk.clone(),
-                        repos: d.repos.clone(),
-                        claude_untrusted: d.claude_untrusted.clone(),
+                        repos,
+                        claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
                         renames: d.renames == Some(true),
@@ -6168,6 +6187,56 @@ mod tests {
         );
         s.apply(&health(None));
         assert_eq!(s.hosts["h"].started, None, "an old host says nothing");
+    }
+
+    /// #1332: the report of a host that has not read its repositories yet keeps the earlier ones;
+    /// one that has read them replaces them, also with none.
+    #[test]
+    fn a_startup_health_keeps_the_repos_and_agents_reported_before() {
+        let mut s = State::default();
+        let mut secs = 0;
+        let mut report = |s: &mut State, mut data: serde_json::Value| {
+            data["host"] = "h".into();
+            data["disk_free"] = 1.into();
+            data["disk_total"] = 2.into();
+            let d: HostHealth = serde_json::from_value(data).unwrap();
+            let mut e = ev(ActorKind::Host, Known::HostHealth(Box::new(d)));
+            secs += 10;
+            e.ts += chrono::Duration::seconds(secs);
+            s.apply(&e.into_event());
+        };
+        let start = serde_json::json!({ "agents": 0, "commit": "new" });
+        report(&mut s, start.clone());
+        assert!(!s.hosts["h"].repos_known(), "never reported");
+        let sampled = serde_json::json!({ "sampled_at": Utc::now(), "breakdown": [] });
+        report(
+            &mut s,
+            serde_json::json!({
+                "agents": 3, "repos": ["o/r"], "claude_untrusted": ["o/r"], "disk": sampled,
+            }),
+        );
+        report(&mut s, start);
+        let h = &s.hosts["h"];
+        assert_eq!(
+            (h.repos.as_slice(), h.agents),
+            (&["o/r".to_string()][..], 3)
+        );
+        assert_eq!(h.claude_untrusted, Some(vec!["o/r".to_string()]));
+        assert_eq!(
+            h.commit.as_deref(),
+            Some("new"),
+            "the rest is the new report's"
+        );
+        // Running, but its repositories unreadable: the agents are counted.
+        report(&mut s, serde_json::json!({ "agents": 1, "disk": sampled }));
+        let h = &s.hosts["h"];
+        assert_eq!((h.repos.len(), h.agents), (1, 1));
+        report(
+            &mut s,
+            serde_json::json!({ "agents": 0, "claude_untrusted": [], "disk": sampled }),
+        );
+        let h = &s.hosts["h"];
+        assert!(h.repos.is_empty() && h.repos_known(), "it serves none now");
     }
 
     #[test]
