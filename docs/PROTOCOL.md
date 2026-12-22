@@ -3021,7 +3021,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
    `merge.result` (75 min); that host runs every step below itself, each request in its own
    task, and writes `merge.done`. A request it first sees more than 15 min old is answered
-   `expired` (or ok, when the PR is already merged at that head). The rest of this list runs on the host that merges.
+   `expired` (or ok, when the PR is already merged, or in GitHub's merge queue, at that head; a run that fails a check while the PR is queued there answers ok too, #1225). The rest of this list runs on the host that merges.
 3. The PR is open and its head starts with `sha` (7 to 40 hex digits). Already `MERGED` at that
    head (a repeated request) reports the merge and does nothing.
 4. The hub's kept `review.verdict` for the PR is `ready` at the head's full sha; `merge` prints

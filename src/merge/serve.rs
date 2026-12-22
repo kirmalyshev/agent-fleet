@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use super::{
-    Ask, Config, Merged, NotOpen, Pr, checkout, head_matches, machine_config, merged_line, pr_view,
-    run, terminal_done,
+    Ask, Config, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config, merged_line,
+    pr_view, run, terminal_done,
 };
 use crate::event::Envelope;
 
@@ -54,6 +54,36 @@ fn terminal_watch_due(state: &crate::state::State, host: &str) -> Vec<String> {
         })
         .map(|(id, _)| id.clone())
         .collect()
+}
+
+/// The answer for a merge GitHub already holds in its queue at the asked head, issued by a run
+/// whose answer never went out (#1225); `None` otherwise, and when GitHub cannot say. The
+/// terminal watch then writes its `merge.done`.
+async fn queued_answer(a: &Ask<'_>) -> Option<String> {
+    let (owner, name) = a.repo.split_once('/')?;
+    let out = gh(
+        a.gh,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isInMergeQueue headRefOid}}}",
+            "-f",
+            &format!("o={owner}"),
+            "-f",
+            &format!("r={name}"),
+            "-F",
+            &format!("n={}", a.pr),
+        ],
+        &[],
+    )
+    .await
+    .ok()?;
+    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+    let pr = &v["data"]["repository"]["pullRequest"];
+    let queued =
+        pr["isInMergeQueue"].as_bool()? && head_matches(pr["headRefOid"].as_str()?, a.sha).is_ok();
+    queued.then(|| format!("#{} is in the merge queue at {}", a.pr, a.sha))
 }
 
 /// The terminal decision of one GitHub read for a merge watch: `Some` is the `merge.done` to
@@ -234,11 +264,14 @@ pub fn serve(
                     let terminal = terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref());
                     (true, text, terminal)
                 }
-                _ => (
-                    false,
-                    "expired: not picked up within 15 min, so not run here".to_string(),
-                    None,
-                ),
+                _ => match queued_answer(&ask).await {
+                    Some(queued) => (true, queued, None),
+                    None => (
+                        false,
+                        "expired: not picked up within 15 min, so not run here".to_string(),
+                        None,
+                    ),
+                },
             };
             if let Some(done) = terminal {
                 host.publish(Envelope::new(
@@ -307,6 +340,15 @@ pub fn serve(
             let out = run(&ask, &|l| said.lock().unwrap().push(l)).await;
             let mut text = said.into_inner().unwrap();
             let ok = match out {
+                // A check of a repeated run fails while the first run's merge is queued.
+                Err(e)
+                    if e.downcast_ref::<NotOpen>().is_none()
+                        && let Some(queued) = queued_answer(&ask).await =>
+                {
+                    text.push(format!("{e:#}"));
+                    text.push(queued);
+                    true
+                }
                 Ok(merged) => {
                     text.push(merged_line(&r.repo, r.pr, &merged));
                     if let Some(done) =
@@ -356,6 +398,37 @@ mod tests {
     use chrono::Utc;
 
     use crate::merge::tests::H;
+
+    /// #1225: a PR in GitHub's queue at the asked head is a merge under way, not one not run.
+    #[tokio::test]
+    async fn a_queued_pr_is_answered_as_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        for (queued, head, want) in [(true, H, true), (false, H, false), (true, "0000000", false)] {
+            crate::write_script(
+                &gh,
+                &format!(
+                    "#!/bin/sh\necho '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"isInMergeQueue\":{queued},\"headRefOid\":\"{head}\"}}}}}}}}'\n"
+                ),
+            );
+            let none = || bail!("no checkout");
+            let ask = Ask {
+                gh: gh.to_str().unwrap(),
+                repo: "o/r",
+                pr: 7,
+                sha: H,
+                allow_pin_rewind: None,
+                skip_review: None,
+                caller: None,
+                hub: None,
+                hub_now: None,
+                machine: &Config::default(),
+                checkout: &none,
+                tick: Duration::from_secs(1),
+            };
+            assert_eq!(queued_answer(&ask).await.is_some(), want, "{queued} {head}");
+        }
+    }
 
     #[test]
     fn a_host_runs_only_its_own_fresh_unanswered_merges_once() {
