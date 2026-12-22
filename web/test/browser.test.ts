@@ -306,7 +306,7 @@ test('at 1440 px a host name stays on one line', async () => {
   }
 });
 
-test('on a phone a task title is in view without scrolling, with its code under it', async () => {
+test('on a phone a task title and its state are in view without scrolling, the code under the title', async () => {
   serve(TABLES);
   try {
     await open('#tab=tasks&token=good', {viewport: {width: 390, height: 844}}, async tab => {
@@ -315,6 +315,10 @@ test('on a phone a task title is in view without scrolling, with its code under 
       const [above, below] = [(await title.boundingBox())!, (await code.boundingBox())!];
       assert.ok(above.x >= 0 && above.x + above.width <= 390, `title at ${above.x}, ${above.width} wide`);
       assert.ok(below.y > above.y, 'the code is under the title');
+      for (const word of ['working', 'submitted']) {
+        const state = (await tab.getByRole('table').last().getByText(word, {exact: true}).boundingBox())!;
+        assert.ok(state.x + state.width <= 390, `${word} ends at ${state.x + state.width}`);
+      }
       assert.ok(!(await tab.getByRole('columnheader').allInnerTexts()).includes('Title'));
     });
   } finally {

@@ -50,7 +50,8 @@ const PHONE_COLUMNS: TableColumn<Row>[] = [
   {
     key: 'id',
     header: 'Task',
-    width: proportional(3, {minWidth: 270}),
+    // No wider: the state beside it must be in view too.
+    width: proportional(2, {minWidth: 240}),
     renderCell: t => (
       <VStack>
         {titleOf(t)}
