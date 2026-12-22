@@ -196,6 +196,10 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
   useBoardTruth(board, askedAt);
   const fleet = board.state as unknown as Fleet;
   const {filter, open} = useKept();
+  const mine = useAnswers();
+  // As the Inbox's number: a question that is answered, or whose answer is on its way, waits no more.
+  const inbox = board.inbox ?? [];
+  const onTheWay = new Set(inbox.filter(i => i.answer || folded(i, mine[i.id])).map(i => i.id));
   const all = useMemo(() => kanbanCards(fleet, Date.now()), [fleet]);
   const cards = matching(all, fleet, filter);
   const agents = Object.values(fleet.agents);
@@ -232,7 +236,7 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
         <>
           <Grid columns={{minWidth: 320, repeat: 'fill'}} gap={4} align="start">
             {COLUMNS.map(([col, label]) => {
-              const you = col === 'you' ? yoursFirst(column(cards, col), new Set(board.inbox?.map(i => i.id))) : undefined;
+              const you = col === 'you' ? yoursFirst(column(cards, col), new Set(inbox.map(i => i.id)), onTheWay) : undefined;
               return <Group key={col} id={col} label={label} cards={you?.cards ?? column(cards, col)} yours={you?.yours} isOpenAtFirst={col !== 'done'} card={draw} />;
             })}
           </Grid>

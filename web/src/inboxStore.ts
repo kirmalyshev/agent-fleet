@@ -34,9 +34,8 @@ async function call(path: string, body: object): Promise<{status: number; said: 
 const refusal = (status: number, said: Said) => new Error(said.error || `The hub answered ${status}.`);
 
 async function post(press: Press): Promise<Reply> {
-  // No `hold` yet: a held answer is written as `answer.held`, which a hub without #1276 cannot read,
-  // so asking for it waits until #1276 runs on the hub and every host (the wire rule, AGENTS.md).
-  const {status, said} = await call('/board/answer', press);
+  // The hub holds it for Undo; one that does not (a rollback past #1276) sends it at once.
+  const {status, said} = await call('/board/answer', {...press, hold: true});
   if (status === 409 && said.pending) return {kind: 'other', pending: said.pending};
   if (status !== 200) throw refusal(status, said);
   return said.held && said.until ? {kind: 'held', held: said.held, until: said.until} : {kind: 'sent'};
