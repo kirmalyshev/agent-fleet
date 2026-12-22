@@ -464,6 +464,56 @@
           ],
           "type": "object"
         },
+        "AnswerHeld": {
+          "additionalProperties": false,
+          "description": "An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet\n(#1269): the hub sends it at `until`, unless an `answer.undone` names this event first.",
+          "properties": {
+            "answer": {
+              "description": "A chosen option or free text.",
+              "type": "string"
+            },
+            "approve": {
+              "description": "An approval, not just an answer.",
+              "type": "boolean"
+            },
+            "press": {
+              "description": "The page's own id of the press: the same one again is the same press.",
+              "type": "string"
+            },
+            "replaces": {
+              "description": "For a change of an answer already given: the answer it replaces.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "until": {
+              "description": "When the hub sends it, by the hub's clock.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer",
+            "press",
+            "until"
+          ],
+          "type": "object"
+        },
+        "AnswerUndone": {
+          "additionalProperties": false,
+          "description": "The operator took back the held answer `held` of the ask named by `re` before it was sent\n(#1269): the ask is open again, or has the answer it had before.",
+          "properties": {
+            "held": {
+              "description": "The id of the `answer.held`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "held"
+          ],
+          "type": "object"
+        },
         "AskAnswered": {
           "additionalProperties": false,
           "description": "An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches\nthe asker as the `msg.sent` named by `msg`, written in the same step.",
@@ -511,6 +561,13 @@
                 "null"
               ]
             },
+            "lead": {
+              "description": "The lead who runs the work the question is about (#1252), an agent id: most asks are\nraised by the root coordinator for somebody else. Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "not_urgent": {
               "description": "The asker's mark that the answer can wait (#1239): the card sits under \"Not urgent\".\nRead now, written once every host reads it.",
               "type": "boolean"
@@ -532,6 +589,13 @@
               "type": "string"
             },
             "recommendation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reference": {
+              "description": "The work the question is about (#1252), `owner/repo#n`: its task names the lead when\n`lead` does not. Read now, written once every host reads it.",
               "type": [
                 "string",
                 "null"
@@ -4058,6 +4122,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/AnswerHeld"
+            },
+            "type": {
+              "const": "answer.held",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AnswerUndone"
+            },
+            "type": {
+              "const": "answer.undone",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/MsgSent"
             },
             "type": {
@@ -4951,6 +5047,30 @@
           ],
           "type": "object"
         },
+        "AnswerHold": {
+          "description": "The identity of a held answer (#1269).",
+          "properties": {
+            "held": {
+              "description": "The `answer.held` id: what an Undo names.",
+              "type": "string"
+            },
+            "press": {
+              "description": "The page's id of the press.",
+              "type": "string"
+            },
+            "until": {
+              "description": "When the hub sends it, by the hub's clock.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "held",
+            "press",
+            "until"
+          ],
+          "type": "object"
+        },
         "Answered": {
           "description": "An ask the operator answered on the board, and how far the answer got.",
           "properties": {
@@ -4981,6 +5101,17 @@
             "at": {
               "format": "date-time",
               "type": "string"
+            },
+            "hold": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AnswerHold"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The hold it was sent from (#1269); `None` for an answer sent at once."
             },
             "msg": {
               "description": "The `msg.sent` that carries the answer to the asker.",
@@ -5014,6 +5145,13 @@
                 "null"
               ]
             },
+            "lead": {
+              "description": "`ask.raised`'s `lead` (#1252).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "not_urgent": {
               "description": "`ask.raised`'s `not_urgent` (#1239).",
               "type": "boolean"
@@ -5039,6 +5177,13 @@
               "type": "string"
             },
             "recommendation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reference": {
+              "description": "`ask.raised`'s `reference` (#1252).",
               "type": [
                 "string",
                 "null"
@@ -7167,6 +7312,70 @@
             "why",
             "since",
             "started"
+          ],
+          "type": "object"
+        },
+        "Pending": {
+          "description": "An answer the operator pressed that the hub has not sent yet (#1269).",
+          "properties": {
+            "answer": {
+              "type": "string"
+            },
+            "approve": {
+              "type": "boolean"
+            },
+            "ask": {
+              "$ref": "#/$defs/Ask"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "description": "The actor that pressed.",
+              "type": "string"
+            },
+            "held": {
+              "description": "The `answer.held` id: what an Undo names.",
+              "type": "string"
+            },
+            "press": {
+              "description": "The page's id of the press.",
+              "type": "string"
+            },
+            "prior": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Answered"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The answer in force until this one is sent: an Undo goes back to it."
+            },
+            "replaces": {
+              "description": "The answer the card held at the press, on a change.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "until": {
+              "description": "When the hub sends it, by the hub's clock.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ask",
+            "held",
+            "press",
+            "until",
+            "answer",
+            "approve",
+            "by",
+            "at"
           ],
           "type": "object"
         },
@@ -10968,6 +11177,13 @@
           "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
           "type": "object"
         },
+        "pending": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Pending"
+          },
+          "description": "Asks with an answer pressed and not sent yet (#1269).",
+          "type": "object"
+        },
         "pr_states": {
           "additionalProperties": {
             "$ref": "#/$defs/PrObserved"
@@ -11167,6 +11383,13 @@
           },
           "default": {},
           "description": "`episodes` in the shape served before it, so an older `ps`, `tui` or board still reads\nthis hub. Written by `episode_move` only; nothing here reads them.",
+          "type": "object"
+        },
+        "successors": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Agents a handoff replaced, old id -> the agent that runs its work now (#1252). The spawn\nrecords that prove the handoff prune with the old agent; this stays while the successor\nis known. An id that is spawned again leaves it.",
           "type": "object"
         },
         "sweep_kept": {
