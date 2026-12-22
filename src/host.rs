@@ -170,10 +170,9 @@ pub(crate) struct Host {
     run: Mutex<crate::run_mode::Run>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
-    /// Whether the first `host.health` write came back (written or spooled), and the health
-    /// loop's current step: what the start-up watchdog checks and names (#1064).
-    /// When the last `host.health` was written: `health_watchdog` reads it for the whole life
-    /// of the process (#1064, #1245).
+    /// When a `host.health` last went out or a health pass last finished (its report written,
+    /// spooled or refused: a restart repairs no refusal). `health_watchdog` reads it for the
+    /// whole life of the process (#1064, #1245); `health_step` is what it names.
     health_at: Mutex<Option<tokio::time::Instant>>,
     health_step: Mutex<&'static str>,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
@@ -893,30 +892,29 @@ impl Host {
                     )
                 })
             });
-            let written = self
-                .publish(self.presence(Known::HostHealth(Box::new(HostHealth {
-                    host: self.cfg.host.clone(),
-                    disk_free,
-                    disk_total,
-                    agents,
-                    machine: Some(crate::stats::machine_usage()),
-                    disk: Some(DiskReport {
-                        sampled_at,
-                        breakdown_at: cached.as_ref().map(|(ts, _)| *ts),
-                        breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
-                    }),
-                    repos,
-                    claude_untrusted,
-                    stats: Some(self.stats()),
-                    commit: crate::update::COMMIT.map(str::to_string),
-                    behind_since,
-                    renames: Some(self.cfg.mux.renames()),
-                    scanned_at,
-                }))))
-                .await;
-            if written {
-                self.health_written();
-            }
+            self.publish(self.presence(Known::HostHealth(Box::new(HostHealth {
+                host: self.cfg.host.clone(),
+                disk_free,
+                disk_total,
+                agents,
+                machine: Some(crate::stats::machine_usage()),
+                disk: Some(DiskReport {
+                    sampled_at,
+                    breakdown_at: cached.as_ref().map(|(ts, _)| *ts),
+                    breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
+                }),
+                repos,
+                claude_untrusted,
+                stats: Some(self.stats()),
+                commit: crate::update::COMMIT.map(str::to_string),
+                behind_since,
+                renames: Some(self.cfg.mux.renames()),
+                scanned_at,
+            }))))
+            .await;
+            // `publish` logs a refusal. The loop runs, so the pass counts: only a hang, never a
+            // refused write, ends the host (#1246).
+            self.health_written();
         }
     }
 
@@ -2530,7 +2528,12 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         r = tokio::spawn(crate::spawn::spawn_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
         r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
-        why = health_watchdog(START_LIMIT, QUIET_LIMIT, &host.health_at, &host.health_step) => bail!("{why}"),
+        why = health_watchdog(START_LIMIT, QUIET_LIMIT, &host.health_at, &host.health_step) => {
+            // Not `bail!`: returning drops the runtime, which waits for a thread stuck in a
+            // blocking call (a `statvfs` that never returns), so the host would not end (#1246).
+            eprintln!("Error: {why}");
+            std::process::exit(1)
+        }
     }
 }
 
