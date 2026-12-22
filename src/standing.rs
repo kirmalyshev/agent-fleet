@@ -351,6 +351,125 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The repository an up agent works in: its latest spawn's.
+fn repo_of<'a>(s: &'a State, agent: &str) -> Option<&'a str> {
+    s.spawn_entry_of(agent)
+        .map(|(_, sp)| sp.request.repo.as_str())
+}
+
+/// Repositories with agents up and no declared standing lead, with those agents (#1265): what
+/// today's incident was. The root itself is no repository's worker.
+pub fn unled(s: &State) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, _) in s.agents.iter() {
+        if s.is_root(id) {
+            continue;
+        }
+        let Some(repo) = repo_of(s, id) else {
+            continue;
+        };
+        if !s.standing_leads.contains_key(&repo.to_ascii_lowercase()) {
+            out.entry(repo.to_string()).or_default().push(id.clone());
+        }
+    }
+    out
+}
+
+fn status_word(st: &Status) -> String {
+    match st {
+        Status::Up { agent } => format!("up as {agent}"),
+        Status::HandingOver { agent } => format!("up as {agent}, handing over"),
+        Status::Starting => "starting".into(),
+        Status::Missing { why } => format!("MISSING: {why}"),
+    }
+}
+
+/// The part of a coordinator's handover the hub knows (#1265, point 4): `coordinator rotate`
+/// appends it, so a rotation cannot lose or skip it. Facts only, from the state.
+pub fn handover_facts(s: &State, now: DateTime<Utc>) -> String {
+    let mut o = String::from(
+        "## What the hub knows (written by `coordinator rotate`, not by hand)\n\n### Standing leads\n",
+    );
+    if s.standing_leads.is_empty() {
+        o.push_str("- none declared (fleet.toml `[leads]`)\n");
+    }
+    for l in s.standing_leads.values() {
+        o.push_str(&format!(
+            "- {}: {} on {}, {}\n",
+            l.repo,
+            l.agent,
+            l.host,
+            status_word(&status(s, &l.agent, now))
+        ));
+    }
+    for (repo, agents) in unled(s) {
+        o.push_str(&format!(
+            "- {repo}: NO declared lead, while {} work there: route through a lead, declare one\n",
+            agents.join(", ")
+        ));
+    }
+    o.push_str("\n### Agents up\n");
+    for (id, a) in s.agents.iter() {
+        let role = s.roles.get(id);
+        o.push_str(&format!(
+            "- {id}: {:?}{}{}{}\n",
+            a.state,
+            role.map(|r| format!(", {:?}", r.level)).unwrap_or_default(),
+            role.and_then(|r| r.lead.as_deref())
+                .map(|l| format!(", lead {l}"))
+                .unwrap_or_default(),
+            repo_of(s, id).map(|r| format!(", {r}")).unwrap_or_default(),
+        ));
+    }
+    o.push_str("\n### Queue (spawns not yet answered)\n");
+    let mut pending: Vec<_> = s
+        .spawns
+        .values()
+        .filter(|sp| sp.result().is_none())
+        .collect();
+    pending.sort_by_key(|sp| sp.since);
+    if pending.is_empty() {
+        o.push_str("- empty\n");
+    }
+    for sp in pending {
+        o.push_str(&format!(
+            "- {} in {} on {}, asked {} ago\n",
+            sp.request.agent,
+            sp.request.repo,
+            sp.request.host,
+            ago(now, sp.since)
+        ));
+    }
+    o.push_str("\n### Open asks on the board\n");
+    let open: Vec<_> = s
+        .asks
+        .iter()
+        .filter(|(_, a)| matches!(a, crate::state::AskState::Open(_)))
+        .collect();
+    if open.is_empty() {
+        o.push_str("- none\n");
+    }
+    for (id, a) in open {
+        let ask = a.ask();
+        let q: String = ask.question.chars().take(120).collect();
+        o.push_str(&format!("- {id} by {}: {q}\n", ask.by));
+    }
+    o.push_str("\n### Held: agents waiting on an answer\n");
+    if s.waiting.is_empty() {
+        o.push_str("- none\n");
+    }
+    for (agent, w) in &s.waiting {
+        let t: String = w.text.chars().take(120).collect();
+        o.push_str(&format!(
+            "- {agent}: {} to {} {} ago: {t}\n",
+            w.kind,
+            w.to,
+            ago(now, w.since)
+        ));
+    }
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +785,101 @@ mod tests {
         let t1 = t0 + EVERY * 2;
         assert_eq!(status(&s, ME, t1), Status::HandingOver { agent: ME.into() });
         assert!(pass(&mut s, &mut seen, &[], t1).is_empty());
+    }
+
+    /// A worker in another repository, spawned and up.
+    fn worker(s: &mut State, agent: &str, repo: &str, at: DateTime<Utc>) {
+        let mut r = request(
+            s,
+            &DeclaredLead {
+                repo: repo.into(),
+                agent: agent.into(),
+                profile: "claude".into(),
+                brief: "b".into(),
+            },
+            &decls()["o/r"],
+            &me(&[]),
+            "b".into(),
+            "work",
+        );
+        r.level = Some(Level::Implementer);
+        r.name = agent.rsplit('/').next().unwrap().into();
+        fold(s, host_ev(Known::SpawnRequested(Box::new(r))), at);
+        let body = Known::AgentUp(AgentUp {
+            agent: agent.into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Working,
+            pane: None,
+        });
+        fold(s, host_ev(body), at);
+    }
+
+    #[test]
+    fn the_handover_names_each_declared_lead_and_each_repository_worked_in_with_none() {
+        let mut s = State::default();
+        let t0 = Utc::now();
+        fold(&mut s, host_ev(declared("h")), t0);
+        worker(&mut s, "agent:h/s/w-1", "o/unled", t0);
+        let text = handover_facts(&s, t0);
+        assert!(
+            text.contains("- o/r: agent:h/s/lead-x on h, MISSING: never started"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- o/unled: NO declared lead, while agent:h/s/w-1 work there"),
+            "{text}"
+        );
+        assert!(
+            text.contains("### Agents up\n- agent:h/s/w-1: Working"),
+            "{text}"
+        );
+        assert!(
+            text.contains("### Open asks on the board\n- none"),
+            "{text}"
+        );
+        up(&mut s, t0);
+        let text = handover_facts(&s, t0);
+        assert!(
+            text.contains("- o/r: agent:h/s/lead-x on h, up as agent:h/s/lead-x"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_tick_wakes_on_a_missing_lead_and_a_new_root_session_hears_it_again() {
+        use crate::tick::{Change, Snapshot};
+        let mut s = State::default();
+        let t0 = Utc::now();
+        fold(&mut s, host_ev(declared("h")), t0);
+        worker(&mut s, "agent:h/s/w-1", "o/unled", t0);
+        let mut snap = Snapshot::default();
+        snap.add_leads(&s, t0);
+        assert_eq!(snap.entries["lead.o/r"], "missing=agent:h/s/lead-x");
+        assert_eq!(snap.entries["unled.o/unled"], "lead=none-declared");
+        // The same root session: nothing new.
+        let mut before = snap.clone();
+        before.entries.insert("root.session".into(), "s1".into());
+        let mut now = snap.clone();
+        now.entries.insert("root.session".into(), "s1".into());
+        now.new_root_session(&mut before);
+        assert!(now.diff(&before).is_empty());
+        // A rotation: the new session's first tick reports both again.
+        now.entries.insert("root.session".into(), "s2".into());
+        now.new_root_session(&mut before);
+        let added: Vec<_> = now
+            .diff(&before)
+            .into_iter()
+            .filter_map(|c| match c {
+                Change::Added { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(added, vec!["lead.o/r", "unled.o/unled"]);
+        // Up again: the entry goes.
+        up(&mut s, t0);
+        let mut snap = Snapshot::default();
+        snap.add_leads(&s, t0);
+        assert!(!snap.entries.contains_key("lead.o/r"), "{:?}", snap.entries);
     }
 }

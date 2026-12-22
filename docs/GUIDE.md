@@ -601,7 +601,9 @@ It also tells it after 3 automatic compactions in one session, once its turn is 
 coordinator that does not rotate, or whose rotation failed and left it in place, is told again
 after its next compaction or 6 h; the fresh session a rotation starts counts anew. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to
-`coordinator-handover.md` in the config dir; rotate refuses one that is missing, empty or over 30
+`coordinator-handover.md` in the config dir, and rotate appends what the hub knows itself:
+each standing lead and whether it is up, each repository worked in with no declared lead, the
+agents up, the queue, the open asks and the agents waiting on an answer (#1265). Rotate refuses one that is missing, empty or over 30
 minutes old, any caller that does not hold the role, a holder whose reported kind is not `claude`
 (an omp or unidentified coordinator is never replaced with Claude), and a coordinator with no
 herdr name (`agent-fleet adopt <pane> coordinator` names it). Then the coordinator ends its turn. Once

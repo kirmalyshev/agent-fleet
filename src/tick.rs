@@ -96,6 +96,41 @@ impl Snapshot {
         Self { entries }
     }
 
+    /// #1265: `lead.<repo>` while a declared standing lead is missing, `unled.<repo>` while
+    /// agents work in a repository with no declared lead, and `root.session`, the root's session.
+    pub fn add_leads(&mut self, s: &crate::state::State, now: chrono::DateTime<chrono::Utc>) {
+        for l in s.standing_leads.values() {
+            if let crate::standing::Status::Missing { .. } =
+                crate::standing::status(s, &l.agent, now)
+            {
+                self.entries
+                    .insert(format!("lead.{}", l.repo), format!("missing={}", l.agent));
+            }
+        }
+        for repo in crate::standing::unled(s).keys() {
+            self.entries
+                .insert(format!("unled.{repo}"), "lead=none-declared".into());
+        }
+        if let Some(session) = s.coordinator().and_then(|c| s.session_of(c)) {
+            self.entries.insert("root.session".into(), session);
+        }
+    }
+
+    /// A new root session (a rotation) has seen none of the lead entries: they are dropped from
+    /// `before`, so its first tick reports each as added.
+    pub fn new_root_session(&self, before: &mut Snapshot) {
+        let key = "root.session";
+        if before
+            .entries
+            .get(key)
+            .is_some_and(|old| self.entries.get(key) != Some(old))
+        {
+            before
+                .entries
+                .retain(|k, _| !k.starts_with("lead.") && !k.starts_with("unled."));
+        }
+    }
+
     /// Add one open PR while it is red (#803). A green PR's heads, opening and merge are its
     /// agent's to report (`READY`, `DONE`) and wake nobody here; a draft is work in progress. So
     /// the entry is there only while the PR fails a check or conflicts, whoever's PR it is: a

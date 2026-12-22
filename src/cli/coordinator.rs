@@ -270,6 +270,12 @@ async fn rotation_start(
         bail!("{} is not up in the fleet state; not rotating", me.id);
     };
     let handover = rotate::read_handover(dir, std::time::SystemTime::now())?;
+    // What the hub knows goes in by itself; the written part keeps the judgement (#1265).
+    let handover = format!(
+        "{}\n\n{}",
+        handover.trim_end(),
+        crate::standing::handover_facts(&state, Utc::now())
+    );
     let before = rotate::read_rotation(dir).await?;
     if rotate::is_replacement_incarnation(&before, &session) {
         complete_replacement_incarnation(dir, &session).await?;
@@ -444,6 +450,11 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Err(e) => return Err(e).context("read fleet.toml"),
     };
     let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
+    // #1265: a missing standing lead, or a repository worked in with none, wakes the root; a
+    // new root session sees each of them again on its first tick.
+    snap.add_leads(&state, chrono::Utc::now());
+    let mut before = before;
+    snap.new_root_session(&mut before);
     // #456: what each open PR looks like, for the log; only a changed one is written.
     let mut observed = (Vec::new(), Vec::new());
     // #848: the agents whose PR's checks ended while they wait.

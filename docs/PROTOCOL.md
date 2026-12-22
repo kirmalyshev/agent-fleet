@@ -814,7 +814,11 @@ the coordinator role, a changed run sends nothing and leaves the snapshot alone,
 diff cannot become the baseline silently. `TICK` joins the coordinator digest, and the folded
 tick still counts as pending until that digest is read. The snapshot holds only what is the root's to
 act on: per host, whether it is under its disk floor (`pressure=disk`, else `-`; load, memory and
-swap are left out), each quota's exhaustion, probes, and each open PR while it is red: not a
+swap are left out), each quota's exhaustion, probes, each declared standing lead while it is
+missing (`lead.<repo>`: `missing=<agent>`), each repository agents work in with no declared lead
+(`unled.<repo>`: `lead=none-declared`), and the root's session (`root.session`): when that
+changes (a rotation), the `lead.`/`unled.` entries are dropped from the previous snapshot, so
+the new session's first tick reports each of them again (#1265). And each open PR while it is red: not a
 draft, and failing a check or conflicting (`branch=<b> health=failing|conflict title=<t>`),
 whoever's PR it is, since a lead has no tick of its own. A green PR's new heads, its opening and
 its merge are its agent's to report and are not in the snapshot, unless no live agent of this
