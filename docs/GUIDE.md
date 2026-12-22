@@ -1041,11 +1041,22 @@ host = "<this machine's host name>"
 brief = "~/<path of the lead's brief>"
 ```
 
-`[leads]` is named by `doctor`; started by the host in a later release. `agent-fleet doctor` on
-that machine shows a `lead` finding while the declared lead is not up. A lead that a rename or a
-handoff gave another name counts as up when its spawn, its domain or its directory names the
-repository. Add the table only once every program on the machine that reads its fleet.toml runs a
-build that knows it: an older one refuses the whole file.
+That host declares it to the hub each minute. The hub keeps what each lead is now: who holds it
+(after a handoff or a rename, the new agent), its last starts, and whether it is up, starting,
+handing over, being retired, missing or stopped. When the lead has been missing for 2 minutes, its
+host starts it again, at most once in 10 minutes, and not while the host is over its limits or out
+of quota; the root coordinator hears each cause once. A lead that is missing again after 3 starts
+in an hour or 6 in a day is stopped: the root coordinator is told, `agent-fleet doctor` shows a
+`lead` finding, and nothing starts it until it comes up by hand or its `[leads]` entry changes.
+`retire --replace-lead` stops it the same way once the retire has removed the agent.
+
+The host never starts a lead while another domain lead of the repository is up: it tells the root.
+If the repository already has a lead when you add the entry, give that agent's name. Change the name while
+the lead runs, and that agent keeps the lead until it goes down for good or is retired; then the
+new name is started, not the old one. An entry removed from the file is withdrawn after 5 minutes.
+Two hosts declaring the same repository: the first keeps it until it has been silent for a day,
+the second starts none and says so. Add the table only once the host runs a build that knows it:
+an older one refuses the whole fleet.toml.
 
 ## Glossary
 

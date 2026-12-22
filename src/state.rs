@@ -21,7 +21,9 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
-pub use leads::LeadSlot;
+#[cfg(test)]
+pub(crate) use leads::CLAIM_LAPSE;
+pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 pub use restarts::Restart;
 
 mod asks;

@@ -3092,6 +3092,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut review_warned: HashSet<String> = HashSet::new();
     let mut review_open_checks = std::collections::BTreeMap::new();
     let mut chores_seen = crate::chores::Seen::default();
+    let mut leads_seen = crate::standing::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
     // Names this process in every `spawn.started` it writes, so a restart can tell them apart.
     let run = ulid::Ulid::new().to_string();
@@ -3192,6 +3193,8 @@ pub async fn spawn_loop(host: Arc<Host>) {
         still_waiting(&host, state).await;
         idle(&host, state).await;
         slow(&host, state, events).await;
+        // A missing standing lead goes ahead of reviewers and the queue (#1265).
+        crate::standing::serve(&host, state, &mut leads_seen).await;
         crate::review::serve(&host, state, &mut review_warned, &mut review_open_checks).await;
         crate::chores::serve(&host, state, &mut chores_seen).await;
         crate::queued::serve(&host, state, &mut queued_seen).await;
