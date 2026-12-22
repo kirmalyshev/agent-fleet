@@ -2411,17 +2411,20 @@ mod tests {
     /// first and whether it gives its verdict before or after its own tell.
     #[test]
     fn a_lead_that_relays_its_workers_ready_may_approve_it() {
-        let tell = |who: &str| ready_by(who, "o/r", 7, PR_SHA);
-        let verdict = || verdict_by("agent:h/s/lead", crate::event::Verdict::Ready, PR_SHA);
         let (dv, lead) = ("agent:h/s/dv", "agent:h/s/lead");
-        for events in [
-            [tell(dv), tell(lead), verdict()],
-            [tell(lead), tell(dv), verdict()],
-            [tell(dv), verdict(), tell(lead)],
+        for order in [
+            ["worker", "relay", "verdict"],
+            ["relay", "worker", "verdict"],
+            ["worker", "verdict", "relay"],
         ] {
+            // The roles first: a verdict counts by the rank its writer held when it wrote it.
             let mut s = leads();
-            for e in &events {
-                s.apply(e);
+            for step in order {
+                s.apply(&match step {
+                    "worker" => ready_by(dv, "o/r", 7, PR_SHA),
+                    "relay" => ready_by(lead, "o/r", 7, PR_SHA),
+                    _ => verdict_by(lead, crate::event::Verdict::Ready, PR_SHA),
+                });
             }
             assert_eq!(s.implementer_of("o/r", 7), Some(dv));
             assert!(
