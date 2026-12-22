@@ -30,3 +30,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "0.9"
 tempfile = "3"
 ulid = "1"
+
+[dev-dependencies]
+# Paused-clock tests (`start_paused`, `time::advance`): exact on a loaded machine (#1246).
+tokio = { version = "1", features = ["test-util"] }

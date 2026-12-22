@@ -172,7 +172,9 @@ pub(crate) struct Host {
     rotation_wait_logged: Mutex<Option<u32>>,
     /// Whether the first `host.health` write came back (written or spooled), and the health
     /// loop's current step: what the start-up watchdog checks and names (#1064).
-    health_sent: std::sync::atomic::AtomicBool,
+    /// When the last `host.health` was written: `health_watchdog` reads it for the whole life
+    /// of the process (#1064, #1245).
+    health_at: Mutex<Option<tokio::time::Instant>>,
     health_step: Mutex<&'static str>,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
@@ -419,7 +421,7 @@ impl Host {
             n: Counters::default(),
             run: Mutex::default(),
             rotation_wait_logged: Mutex::default(),
-            health_sent: Default::default(),
+            health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
@@ -766,14 +768,62 @@ impl Host {
         sent
     }
 
+    /// The volume whose free space `host.health` reports: the worktrees' own, else the data dir's.
+    fn worktree_volume(&self) -> PathBuf {
+        crate::scan::herdr_worktrees()
+            .and_then(|p| p.ancestors().find(|a| a.exists()).map(Path::to_path_buf))
+            .unwrap_or_else(|| self.cfg.data_dir.clone())
+    }
+
+    /// The first `host.health`, sent as its own task beside the loops (#1245): one `statvfs` and the
+    /// load, nothing the health loop samples (no disk breakdown, no checkouts, no stats). Under
+    /// load that sampling took over 5 min, the watchdog stopped the host, and every restart
+    /// began the sampling, and the replica's fold, again. Returns whether it was written.
+    async fn first_health(&self) -> bool {
+        let s = match rustix::fs::statvfs(self.worktree_volume()) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("agent-fleet host: first host.health: statvfs: {err}");
+                return false;
+            }
+        };
+        let agents = self.panes.read().agents().count() as u32;
+        let sent = self
+            .publish(self.presence(Known::HostHealth(Box::new(HostHealth {
+                host: self.cfg.host.clone(),
+                disk_free: s.f_bavail * s.f_frsize,
+                disk_total: s.f_blocks * s.f_frsize,
+                agents,
+                machine: Some(crate::stats::machine_usage()),
+                disk: None,
+                repos: Vec::new(),
+                claude_untrusted: None,
+                stats: None,
+                commit: crate::update::COMMIT.map(str::to_string),
+                behind_since: None,
+                // Free to read, and the hub replaces the whole record: without it `rename`
+                // is refused until the first full report.
+                renames: Some(self.cfg.mux.renames()),
+                scanned_at: None,
+            }))))
+            .await;
+        if sent {
+            self.health_written();
+        }
+        sent
+    }
+
+    fn health_written(&self) {
+        *self.health_at.lock().unwrap() = Some(tokio::time::Instant::now());
+    }
+
     async fn health_loop(self: Arc<Self>) {
-        // First report once the inventory has had a moment, then every minute.
+        // `first_health` reported at start; the full report once the inventory has had a
+        // moment, then every minute.
         let start = tokio::time::Instant::now() + Duration::from_secs(5);
         let every = Duration::from_secs(crate::stats::HEALTH_EVERY_S as u64);
         let mut tick = tokio::time::interval_at(start, every);
-        let worktree_volume = crate::scan::herdr_worktrees()
-            .and_then(|p| p.ancestors().find(|a| a.exists()).map(Path::to_path_buf))
-            .unwrap_or_else(|| self.cfg.data_dir.clone());
+        let worktree_volume = self.worktree_volume();
         let mut disk: Option<(u64, u64, DateTime<Utc>)> = None;
         let breakdown = Arc::new(Mutex::new(None::<(DateTime<Utc>, Vec<DiskEntry>)>));
         let sizes = Arc::new(Mutex::new(Sizes::new()));
@@ -783,7 +833,7 @@ impl Host {
         loop {
             *self.health_step.lock().unwrap() = "waiting for its tick";
             tick.tick().await;
-            *self.health_step.lock().unwrap() = "sampling disk and checkouts";
+            *self.health_step.lock().unwrap() = "sampling the disk";
             match rustix::fs::statvfs(&worktree_volume) {
                 Ok(s) => {
                     disk = Some((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize, Utc::now()));
@@ -795,6 +845,7 @@ impl Host {
             {
                 eprintln!("agent-fleet host: disk breakdown task: {e}");
             }
+            *self.health_step.lock().unwrap() = "starting the disk breakdown";
             if !dust.running() && dust.last().is_none_or(|t| t.elapsed() >= DUST_EVERY) {
                 let cache = breakdown.clone();
                 let volume = worktree_volume.clone();
@@ -823,6 +874,7 @@ impl Host {
             let Some((disk_free, disk_total, sampled_at)) = disk else {
                 continue;
             };
+            *self.health_step.lock().unwrap() = "reading panes and checkouts";
             let cached = breakdown.lock().unwrap().clone();
             let agents = self.panes.read().agents().count() as u32;
             let behind_since = self.behind_since();
@@ -841,28 +893,30 @@ impl Host {
                     )
                 })
             });
-            self.publish(self.presence(Known::HostHealth(Box::new(HostHealth {
-                host: self.cfg.host.clone(),
-                disk_free,
-                disk_total,
-                agents,
-                machine: Some(crate::stats::machine_usage()),
-                disk: Some(DiskReport {
-                    sampled_at,
-                    breakdown_at: cached.as_ref().map(|(ts, _)| *ts),
-                    breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
-                }),
-                repos,
-                claude_untrusted,
-                stats: Some(self.stats()),
-                commit: crate::update::COMMIT.map(str::to_string),
-                behind_since,
-                renames: Some(self.cfg.mux.renames()),
-                scanned_at,
-            }))))
-            .await;
-            self.health_sent
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let written = self
+                .publish(self.presence(Known::HostHealth(Box::new(HostHealth {
+                    host: self.cfg.host.clone(),
+                    disk_free,
+                    disk_total,
+                    agents,
+                    machine: Some(crate::stats::machine_usage()),
+                    disk: Some(DiskReport {
+                        sampled_at,
+                        breakdown_at: cached.as_ref().map(|(ts, _)| *ts),
+                        breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
+                    }),
+                    repos,
+                    claude_untrusted,
+                    stats: Some(self.stats()),
+                    commit: crate::update::COMMIT.map(str::to_string),
+                    behind_since,
+                    renames: Some(self.cfg.mux.renames()),
+                    scanned_at,
+                }))))
+                .await;
+            if written {
+                self.health_written();
+            }
         }
     }
 
@@ -2456,6 +2510,15 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         replica.len()?
     );
     let host = Arc::new(Host::new(cfg, client, replica));
+    // Beside the loops, not before them: the watchdog is armed while it runs (#1245).
+    let first = host.clone();
+    tokio::spawn(async move {
+        if !first.first_health().await {
+            eprintln!(
+                "agent-fleet host: the first host.health was not written; the health loop retries"
+            );
+        }
+    });
     tokio::select! {
         r = tokio::spawn(host.clone().sync_loop()) => bail!("replica sync stopped: {r:?}"),
         r = tokio::spawn(host.clone().health_loop()) => bail!("health reports stopped: {r:?}"),
@@ -2467,30 +2530,49 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         r = tokio::spawn(crate::spawn::spawn_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
         r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
-        why = start_watchdog(START_LIMIT, &host.health_sent, &host.health_step) => bail!("{why}"),
+        why = health_watchdog(START_LIMIT, QUIET_LIMIT, &host.health_at, &host.health_step) => bail!("{why}"),
     }
 }
 
 /// How long a started host may go without its first `host.health` before it exits (#1064).
 const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-/// Pending while the host is healthy: once `limit` passes with no first `host.health` it returns
-/// what the host waits on, so `run` exits non-zero and the supervisor restarts it. A host that
-/// hung silently after a self-update restart stayed down for 12 minutes.
-async fn start_watchdog(
-    limit: Duration,
-    sent: &std::sync::atomic::AtomicBool,
+/// How long after a written `host.health` the next may take (#1245): a report is due each
+/// minute, and a slow pass under load is tolerated; a hung loop still ends the host.
+const QUIET_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// Pending while the host reports: `first` with no `host.health` since start, or `quiet` since
+/// the last one written (`at`), and it returns what the health loop waits on, so `run` exits
+/// non-zero and the supervisor restarts it. A host that hung silently after a self-update
+/// restart stayed down for 12 minutes (#1064); one hung later must not stay up either (#1245).
+async fn health_watchdog(
+    first: Duration,
+    quiet: Duration,
+    at: &Mutex<Option<tokio::time::Instant>>,
     step: &Mutex<&'static str>,
 ) -> String {
-    tokio::time::sleep(limit).await;
-    if sent.load(std::sync::atomic::Ordering::Relaxed) {
-        return std::future::pending().await;
+    let start = tokio::time::Instant::now();
+    loop {
+        let last = *at.lock().unwrap();
+        let due = match last {
+            None => start + first,
+            Some(t) => t + quiet,
+        };
+        if tokio::time::Instant::now() >= due {
+            let step = *step.lock().unwrap();
+            return match last {
+                None => format!(
+                    "no host.health {} s after start; the health loop is {step}",
+                    first.as_secs()
+                ),
+                Some(_) => format!(
+                    "no host.health for {} s; the health loop is {step}",
+                    quiet.as_secs()
+                ),
+            };
+        }
+        tokio::time::sleep_until(due).await;
     }
-    format!(
-        "no host.health {} s after start; the health loop is {}",
-        limit.as_secs(),
-        step.lock().unwrap()
-    )
 }
 
 /// The system dirs a host's hooks need (`lsof` lives in `/usr/sbin`), appended to `PATH` once.
@@ -2626,22 +2708,67 @@ pub(crate) mod tests {
     use tokio::net::UnixListener;
     use tokio::net::unix::OwnedWriteHalf;
 
-    /// #1064: a host with no first `host.health` after the limit exits naming its step; one
-    /// that reported stays up.
+    /// #1064, #1245: with no first `host.health` the host exits at `first`, naming its step;
+    /// after a report, a pass slower than a minute but under `quiet` stops nothing, and a loop
+    /// that hangs after its report still exits at `quiet`.
+    #[tokio::test(start_paused = true)]
+    async fn the_health_watchdog_stops_a_hang_at_start_and_later_but_not_a_slow_pass() {
+        use tokio::time::{Instant, advance};
+        let (first, quiet) = (Duration::from_secs(300), Duration::from_secs(900));
+        let step = Mutex::new("sampling the disk");
+        let never: Mutex<Option<Instant>> = Mutex::default();
+        let t0 = Instant::now();
+        let why = health_watchdog(first, quiet, &never, &step).await;
+        assert!(
+            why.contains("after start") && why.contains("sampling the disk"),
+            "{why}"
+        );
+        assert_eq!(Instant::now() - t0, first);
+
+        let at = Arc::new(Mutex::new(Some(Instant::now())));
+        let step = Arc::new(Mutex::new("reading panes and checkouts"));
+        let (a, st) = (at.clone(), step.clone());
+        let dog = tokio::spawn(async move { health_watchdog(first, quiet, &a, &st).await });
+        // A slow pass: the next report comes 10 min later, under `quiet`.
+        advance(Duration::from_secs(600)).await;
+        *at.lock().unwrap() = Some(Instant::now());
+        advance(Duration::from_secs(600)).await;
+        tokio::task::yield_now().await;
+        assert!(!dog.is_finished(), "a slow pass stops nothing");
+        // Then the loop hangs: `quiet` after its last report, the host exits.
+        let t1 = Instant::now();
+        let why = dog.await.unwrap();
+        assert!(why.contains("no host.health for 900 s"), "{why}");
+        assert!(why.contains("reading panes and checkouts"), "{why}");
+        assert_eq!(Instant::now() - t1, Duration::from_secs(300));
+    }
+
+    /// #1245: the first `host.health` needs none of the health loop's sampling, carries the
+    /// free renames, and is what the watchdog's clock counts from.
     #[tokio::test]
-    async fn a_host_that_never_reports_health_exits_naming_its_step() {
-        use std::sync::atomic::AtomicBool;
-        let step = Mutex::new("writing host.health");
-        let sent = AtomicBool::new(false);
-        let why = start_watchdog(Duration::from_millis(50), &sent, &step).await;
-        assert!(why.contains("writing host.health"), "{why}");
-        sent.store(true, std::sync::atomic::Ordering::Relaxed);
-        let quiet = tokio::time::timeout(
-            Duration::from_millis(300),
-            start_watchdog(Duration::from_millis(50), &sent, &step),
-        )
-        .await;
-        assert!(quiet.is_err(), "a reporting host is never stopped");
+    async fn the_first_report_samples_nothing_and_starts_the_watchdog_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        // The health loop is never started: its sampling never returns.
+        assert!(host.health_at.lock().unwrap().is_none());
+        assert!(host.first_health().await, "written at once");
+        assert!(
+            host.health_at.lock().unwrap().is_some(),
+            "the watchdog counts from it"
+        );
+        let events = host.replica.lock().unwrap().all().unwrap();
+        let first = events
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::HostHealth(h)) => Some(h.clone()),
+                _ => None,
+            })
+            .expect("a host.health in the replica");
+        assert!(
+            first.disk.is_none() && first.stats.is_none(),
+            "nothing sampled"
+        );
+        assert!(first.renames.is_some(), "renames sent at once");
     }
 
     /// `Job`: at most one task runs, `take_finished` collects it once, and a panicked task
