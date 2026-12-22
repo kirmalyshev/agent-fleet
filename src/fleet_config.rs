@@ -118,6 +118,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[leads."owner/repo"]`: the repository's standing lead (#1265). Read only from the
+    /// machine's own fleet.toml, by `doctor` through `setup::leads`; ignored in a checkout's.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub leads: BTreeMap<String, LeadDecl>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
     /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
     /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
@@ -384,6 +389,20 @@ pub struct Rule {
     /// The `agent.role` level declared for the new agent [default: implementer].
     #[serde(default)]
     pub level: Option<Level>,
+}
+
+/// One `[leads."owner/repo"]` entry (#1265).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadDecl {
+    /// The agent's name; its id is `agent:<host>/<session>/<name>`.
+    pub name: String,
+    /// The profile it starts with.
+    pub profile: String,
+    /// The host it runs on.
+    pub host: String,
+    /// The brief file it is given, `~/…` allowed.
+    pub brief: String,
 }
 
 pub(crate) fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -1061,6 +1080,13 @@ digest_sec = 0
         assert!(cfg(&format!("{CFG}\n[chores.sweep]\nrun = [\"x\"]\n")).is_ok());
         let ok = format!("{CFG}\n[chores.queue]\nfile = \"q\"\nprofile = \"devin\"\n");
         assert!(cfg(&ok).is_ok());
+    }
+
+    #[test]
+    fn a_config_with_a_leads_table_is_accepted_and_a_misspelled_key_in_it_is_not() {
+        let lead = "\n[leads.\"o/r\"]\nname = \"lead-x\"\nprofile = \"claude\"\nhost = \"h\"\nbrief = \"~/b.md\"\n";
+        assert_eq!(cfg(&format!("{CFG}{lead}")).unwrap().leads.len(), 1);
+        assert!(cfg(&format!("{CFG}{lead}hosts = \"h\"\n")).is_err());
     }
 
     #[test]

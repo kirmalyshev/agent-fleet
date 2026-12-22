@@ -256,7 +256,7 @@ const RESTART_WAIT: std::time::Duration =
     std::time::Duration::from_secs((crate::restart::IDLE_BOUND_MIN + 15) * 60);
 
 pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
-    let Cmd::Restart { agent, all } = &ctx.cli.cmd else {
+    let Cmd::Restart { agent, all, mcp } = &ctx.cli.cmd else {
         unreachable!()
     };
     let state = ctx.state().await?;
@@ -309,7 +309,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
         let body = Known::RestartRequested(crate::event::RestartRequested {
             agent: id.clone(),
             host: up.host.clone(),
-            mcp: Vec::new(),
+            mcp: mcp.clone(),
         });
         let e = Envelope::new(by.clone(), &ctx.cli.project, body);
         let request = e.id.clone();

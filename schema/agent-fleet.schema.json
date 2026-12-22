@@ -703,6 +703,31 @@
           ],
           "type": "object"
         },
+        "DeclaredLead": {
+          "additionalProperties": false,
+          "description": "One standing lead: the repository it leads, its agent id on the declaring host, the profile\nit starts with and the brief file it is given there.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "brief": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "agent",
+            "profile",
+            "brief"
+          ],
+          "type": "object"
+        },
         "Dep": {
           "additionalProperties": false,
           "description": "`task` is blocked by `on`.",
@@ -1201,6 +1226,47 @@
               "type": "string"
             }
           ]
+        },
+        "LeadDeclared": {
+          "additionalProperties": false,
+          "description": "A host's whole set of standing leads, as its machine fleet.toml `[leads]` declares them\n(#1265). It replaces that host's earlier set, so a removed declaration goes with it.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "leads": {
+              "items": {
+                "$ref": "#/$defs/DeclaredLead"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "host",
+            "leads"
+          ],
+          "type": "object"
+        },
+        "LeadStopped": {
+          "additionalProperties": false,
+          "description": "The declaring host stops starting a standing lead (#1265): it kept going down, so a person\nlooks first. It holds until the lead comes up or its declaration changes.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "repo",
+            "why"
+          ],
+          "type": "object"
         },
         "Level": {
           "description": "An agent's declared level of responsibility, low to high.",
@@ -2161,7 +2227,7 @@
               "type": "string"
             },
             "mcp": {
-              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No\nwriter sets it before every host reads it.",
+              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271).",
               "items": {
                 "type": "string"
               },
@@ -2625,7 +2691,7 @@
               "description": "The `agent.role` level declared once the agent is up."
             },
             "mcp": {
-              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up. No writer sets it before every host reads it.",
+              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up.",
               "items": {
                 "type": "string"
               },
@@ -3859,6 +3925,38 @@
             },
             "type": {
               "const": "watch.reported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/LeadDeclared"
+            },
+            "type": {
+              "const": "lead.declared",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/LeadStopped"
+            },
+            "type": {
+              "const": "lead.stopped",
               "type": "string"
             }
           },
@@ -6394,6 +6492,240 @@
             }
           ]
         },
+        "LeadPhase": {
+          "description": "What a declared lead is now. Data of one phase lives on that phase.",
+          "oneOf": [
+            {
+              "description": "Not up and not starting, since `since`; `why` says what is known.",
+              "properties": {
+                "phase": {
+                  "const": "missing",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "since",
+                "why"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The host asked for `request`; `answered` once its result came back ok.",
+              "properties": {
+                "answered": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "phase": {
+                  "const": "starting",
+                  "type": "string"
+                },
+                "request": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "request"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The holder is up.",
+              "properties": {
+                "phase": {
+                  "const": "up",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "since"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A handoff of the holder to `to` (spawn `request`) is in flight; `answered` once its\nresult came back ok, `holder_down` while the old holder is down before `to` came up,\n`stopped` when the lead was stopped, and why: a handoff that fails leaves it so.",
+              "properties": {
+                "answered": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "holder_down": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "phase": {
+                  "const": "handing_over",
+                  "type": "string"
+                },
+                "request": {
+                  "type": "string"
+                },
+                "stopped": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "to": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "request",
+                "to"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`retire --replace-lead` of the holder (`request`) waits for its result: up or down, it\nis not started.",
+              "properties": {
+                "phase": {
+                  "const": "retiring",
+                  "type": "string"
+                },
+                "request": {
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "request",
+                "since"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Not started again until a person starts it or the declaration changes.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "phase": {
+                  "const": "stopped",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "why",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "LeadSlot": {
+          "description": "One declared standing lead.",
+          "properties": {
+            "agent": {
+              "description": "The agent the declaration names. It is the file's: no rename moves it (`State::rename`).",
+              "type": "string"
+            },
+            "brief": {
+              "type": "string"
+            },
+            "holder": {
+              "description": "Who holds the lead now: the declared agent, or whom a handoff or a rename moved it to.",
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "name_due": {
+              "default": false,
+              "description": "The entry's agent name changed while another agent held the lead: that one keeps it\nwhile it runs, and `agent` is started, or takes it, once it is gone.",
+              "type": "boolean"
+            },
+            "phase": {
+              "$ref": "#/$defs/LeadPhase"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "since": {
+              "description": "When this declaration was first folded.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "starts": {
+              "description": "The host's last starts of it, oldest first, at most `DAY_CAP`.",
+              "items": {
+                "$ref": "#/$defs/LeadStart"
+              },
+              "type": "array"
+            },
+            "was_up": {
+              "description": "A holder has been up in this slot. Until then an up lead of which nothing says what it\nleads may be the one.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "host",
+            "repo",
+            "agent",
+            "profile",
+            "brief",
+            "since",
+            "holder",
+            "starts",
+            "was_up",
+            "phase"
+          ],
+          "type": "object"
+        },
+        "LeadStart": {
+          "description": "One start the host wrote for a lead: its `spawn.requested` id and time.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "request": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "at"
+          ],
+          "type": "object"
+        },
         "Level": {
           "description": "An agent's declared level of responsibility, low to high.",
           "enum": [
@@ -8467,7 +8799,7 @@
               "type": "string"
             },
             "mcp": {
-              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No\nwriter sets it before every host reads it.",
+              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271).",
               "items": {
                 "type": "string"
               },
@@ -9366,7 +9698,7 @@
               "description": "The `agent.role` level declared once the agent is up."
             },
             "mcp": {
-              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up. No writer sets it before every host reads it.",
+              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up.",
               "items": {
                 "type": "string"
               },
@@ -11189,6 +11521,14 @@
           },
           "default": {},
           "description": "Each up agent's stall push/escalation ladder (`Classified -> Pushed -> Escalated`),\nkeyed by full agent id and guarded by its `agent.up` session; absent is `Ladder::None`.\n`crate::stall::next_ladder` is its only transition table (#659).",
+          "type": "object"
+        },
+        "standing_leads": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LeadSlot"
+          },
+          "default": {},
+          "description": "The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:\neach one's holder, its last starts and its phase (`leads::LeadPhase`).",
           "type": "object"
         },
         "stuck": {

@@ -1600,6 +1600,12 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
 
 /// Whether `sha` is the PR's head on GitHub right now. Err: why the head could not be read.
 pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Result<bool, String> {
+    let head = live_head(gh_bin, repo, pr).await?;
+    Ok(head.eq_ignore_ascii_case(sha))
+}
+
+/// The PR's head sha on GitHub right now. Err: why it could not be read.
+pub async fn live_head(gh_bin: &str, repo: &str, pr: u64) -> Result<String, String> {
     let n = pr.to_string();
     let args = [
         "pr",
@@ -1614,7 +1620,7 @@ pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Resul
     ];
     // Well inside the client's 10 s write timeout.
     match tokio::time::timeout(std::time::Duration::from_secs(5), gh(gh_bin, &args, &[])).await {
-        Ok(Ok(head)) if !head.trim().is_empty() => Ok(head.trim().eq_ignore_ascii_case(sha)),
+        Ok(Ok(head)) if !head.trim().is_empty() => Ok(head.trim().to_string()),
         Ok(Ok(_)) => Err("gh answered no head sha".into()),
         Ok(Err(e)) => Err(format!("{e:#}")),
         Err(_) => Err("gh pr view timed out".into()),
