@@ -21,11 +21,13 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+pub use leads::{LeadPhase, LeadSlot, START_CAP};
 pub use restarts::Restart;
 
 mod asks;
 mod episodes;
 mod gates;
+mod leads;
 mod mail;
 mod org;
 pub(crate) mod pr;
@@ -131,6 +133,10 @@ pub struct State {
     /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
+    /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:
+    /// each one's holder, its last starts and its phase (`leads::LeadPhase`).
+    #[serde(default)]
+    pub standing_leads: BTreeMap<String, LeadSlot>,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -1860,6 +1866,8 @@ impl State {
                 );
             }
             Known::WatchReported(_) => {}
+            // Folded by `apply_leads` after this match (#1265).
+            Known::LeadDeclared(_) | Known::LeadStopped(_) => {}
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 self.worktrees.remove(&key);
@@ -2767,6 +2775,7 @@ impl State {
             }
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
+        self.apply_leads(e, k, agent_down_counted);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);

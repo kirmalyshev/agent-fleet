@@ -104,6 +104,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | | `watch.reported` | host, name, ok, line (a host's latest read of a watched log or unit; the newest per host and name wins; folded only when the actor is `host:<host>`; written by `[chores.watch]`) | | host |
+| | `lead.declared` | host, leads (each: repo, agent, profile, brief) (#1265: the standing leads the machine fleet.toml `[leads]` of `host` declares; the whole set replaces that host's earlier one; a repository another host already declared stays that host's (the first claim); an unchanged lead keeps its slot, a changed profile or brief keeps its holder and ends a stop, another agent starts a new slot; folded only when the actor is `host:<host>`; written when the hub's set, compared by repository, differs from the file) | | host |
+| | `lead.stopped` | host, repo, why (#1265: the declaring host stops starting a lead that was started 3 times in 60 min and is missing again; it holds until the lead comes up or its declaration changes; folded only when the actor is `host:<host>`) | | host |
 | task | `task.created` | title, url? | task | agent, host |
 | | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses it while no host, or not every host that reported in the week before the event, has said `renames: true` (an older replica skips the event and keeps the old slug), a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
@@ -1258,6 +1260,7 @@ how many worktrees may hold any of a set of resources at once.
 | `waiting` | a `heavy` ticket 30 min in the machine's queue, with its scope and its place |
 | `refused` | `agent-fleet kill` refused a pid in the last hour, with the reason; a pid already gone (`no such process`) is no finding. Also a herdr write into another agent's pane `hook bash` refused in the last hour (`pane.refused`), with the command |
 | `watch` | a host's latest `watch.reported` for a name says not ok (a watched log's last refusal line, a unit's failed state), until a later report says ok |
+| `lead` | a declared standing lead (`lead.declared`) is missing for 2 min or more (with why: never up, went down, its last start failed, its handoff failed), its start was answered ok 3 min ago and it never came up, or it is stopped (`lead.stopped`, `retire --replace-lead`) (#1265) |
 | `role` | an agent's declared lead is down, the lead's level is not above its own, or a second root coordinator is up |
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
@@ -1595,6 +1598,20 @@ the host re-reads it each minute.
   systemd user unit) alone; `on`: only that host reports it. Checked each minute; the host writes only a change of
   (ok, line). A log is not ok while its last non-empty line holds `bad` (a missing log is ok); a unit while its
   ActiveState is `failed`. A failed read reports nothing. Set it only after every host serving the repo runs this build: an older host refuses the whole fleet.toml (`[chores]` refuses unknown fields). Doctor shows a not-ok watch as a `watch` finding.
+- `[leads."<owner/repo>"]` (the machine's fleet.toml only; #1265): the repository's standing lead,
+  `name`, `profile`, `host` and `brief` (a file, `~/…` ok). Only the named host acts on it. Each
+  minute it declares its set (`lead.declared`). The fold keeps one slot per lead in the state
+  (`standing_leads`): its holder (the declared agent, or whom a handoff or `rename` moved it to),
+  its last 3 starts, and one phase, `missing`, `starting`, `up`, `handing_over` or `stopped`, moved
+  only by its transition table (`state::leads::LeadPhase::next`). The host starts the holder as a
+  `domain-lead` under the root, in its checkout, ahead of reviewers and the queue, when it has been
+  missing 2 min (a herdr resume comes first) or its ok-answered start never came up in 3 min; at
+  most once in 10 min, and not over its spawn limits, out of quota, with an unknown profile, or
+  with an empty or unreadable brief (the root is told once per host run). Missing again after 3
+  starts in 60 min, it writes `lead.stopped` and tells the root `BLOCKED`; `retire --replace-lead`
+  stops it too. A stop holds until the lead comes up or its entry changes. A repository another
+  host declared first stays that host's: the second starts none and tells the root. Add the table
+  only after the host runs this build: an older one refuses the whole fleet.toml.
 - `[sweep]` (the machine's fleet.toml only; #428): standing cargo target caches under `~/.cache`.
   While the host's free disk is under `target_cache_free_gb` (default 15), the disk sweep
   removes each direct child directory of the cache root whose name matches `target_cache_globs`
