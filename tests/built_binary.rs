@@ -1207,6 +1207,109 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
     assert!(state.contains(r#""kind":"GO""#), "broadcast as GO: {state}");
 }
 
+/// #1268, #1313: a READY that would start no review exits non-zero with the right form and writes no
+/// `msg.sent`, `--force` or not; one with the PR in full and a full sha is sent.
+#[test]
+fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
+    use std::time::{Duration, Instant};
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let now = chrono::Utc::now().to_rfc3339();
+    let up = format!(
+        r#"{{"id":"01J0000000000000000000000A","v":1,"type":"agent.up","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{{"agent":"agent:h/s/t-1","host":"h","state":"idle"}}}}"#
+    );
+    let db = h.join("hub.db");
+    log(&db, &[("01J0000000000000000000000A", "agent.up", &up)]);
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let gh = h.join("gh");
+    write_script(
+        &gh,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*headRefOid*) echo {head} ;;\n*) echo '{{\"state\":\"OPEN\"}}' ;;\nesac\n"
+        ),
+    );
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let token = h.join("token");
+    let bin = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["--token-file", token.to_str().unwrap()])
+            .args(args)
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_GH", &gh)
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV");
+        c
+    };
+    let _hub = Kill(
+        bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::net::TcpStream::connect(&addr).is_err() || !token.exists() {
+        assert!(Instant::now() < until, "the hub did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let hub = format!("http://{addr}");
+    let cli = |args: &[&str]| {
+        let mut all = vec!["--hub", &hub, "--host-name", "h", "--as", "agent:h/s/me"];
+        all.extend(args);
+        bin(&all).output().unwrap()
+    };
+    let state = || {
+        let token = std::fs::read_to_string(&token).unwrap();
+        http(&addr, "GET", token.trim(), "").1
+    };
+    let with_head = format!("READY o/r#7 <what is done> {head}");
+    let short = format!("done at {}", &head[..8]);
+    let full = format!("done at {head}");
+    for (reference, text, form) in [
+        ("o/r#7", "done", with_head.as_str()),
+        ("o/r#7", &short, &with_head),
+        ("r#7", &full, "<owner/repo>#7"),
+    ] {
+        for force in [&[][..], &["--force"]] {
+            let mut args = vec!["tell"];
+            args.extend(force);
+            args.extend(["t-1", "READY", reference, text]);
+            let out = cli(&args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?}: {err}");
+            assert!(
+                err.contains("READY refused") && err.contains(form),
+                "{args:?}: {err}"
+            );
+            let state = state();
+            assert!(!state.contains("READY"), "{args:?} wrote: {state}");
+        }
+    }
+    let out = cli(&["tell", "t-1", "READY", "o/r#7", &full]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = state();
+    assert!(state.contains(r#""kind":"READY""#), "{state}");
+    assert!(state.contains(r#""o/r#7""#), "its PR is open: {state}");
+}
+
 /// #608: offline, `dep add` on a task the replica and the spool both lack is refused up front
 /// (the hub would reject it on replay). A task the spool creates counts: see `spool_creates`.
 #[test]
