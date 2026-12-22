@@ -1276,7 +1276,13 @@ impl Host {
                 return None;
             }
         };
-        let (others, attribution) = (self.others)(self.cfg.data_dir.clone()).await;
+        let (others, attribution, connected) = (self.others)(self.cfg.data_dir.clone()).await;
+        // And this host's own: its `[repos]` and `--repo` flags.
+        let checkouts = self.cfg.checkouts_now().and_then(|own| {
+            let mut all = connected?;
+            all.extend(own.into_values());
+            Ok(all)
+        });
         let attribution = attribution.map(|mut all| {
             for (agent, trees) in seen_here {
                 all.entry(agent.clone())
@@ -1285,7 +1291,12 @@ impl Host {
             }
             all
         });
-        Some(crate::worktree::Ownership::new(state, others, attribution))
+        Some(crate::worktree::Ownership::new(
+            state,
+            others,
+            attribution,
+            checkouts,
+        ))
     }
 
     /// The connected repos' own `[sweep] clean` commands (#430), on their own task so a long
@@ -1384,6 +1395,45 @@ mod tests {
         };
         assert_eq!(path, &new.display().to_string());
         assert!(crate::sweep::quiet_keep(why), "{why}");
+    }
+
+    #[tokio::test]
+    async fn the_idle_pass_keeps_a_connected_linked_checkout_and_a_tree_over_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (co, linked) = repo_tree(&root, "r");
+        let outer = root.join("outer");
+        let inner = outer.join("in/x");
+        std::fs::write(co.join(".git/info/exclude"), "in/\n").unwrap();
+        for tree in [&outer, &inner] {
+            let added = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(["worktree", "add", "-q", "--detach"])
+                .arg(tree)
+                .status()
+                .unwrap();
+            assert!(added.success());
+        }
+        let config = root.join("config");
+        std::fs::create_dir(&config).unwrap();
+        let repos = format!("[repos]\n\"o/r\" = \"{}\"\n", linked.display());
+        std::fs::write(config.join("fleet.toml"), repos).unwrap();
+        let (host, _fake, _) =
+            fake_host_cfg(&root, "idle", "claude", ("", false), Some(config)).await;
+        let made: Vec<(PathBuf, String)> = [&linked, &outer]
+            .map(|t| (t.clone(), co.display().to_string()))
+            .into();
+        let mut rep = crate::sweep::Report::default();
+        host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+            .await;
+        assert!(linked.exists() && inner.exists(), "{rep:?}");
+        let why: Vec<&str> = rep.kept.iter().map(|(.., why)| why.as_str()).collect();
+        assert!(
+            why[0].contains("connected repository's checkout"),
+            "{why:?}"
+        );
+        assert!(why[1].ends_with("lies below it"), "{why:?}");
     }
 
     #[tokio::test]

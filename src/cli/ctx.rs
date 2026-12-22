@@ -95,6 +95,10 @@ impl tui::Fleet for Ctx {
         attributions(&self.paths.dir)
     }
 
+    fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
+        connected(&self.cli.instance)
+    }
+
     fn never_had_fleet(&self) -> bool {
         let c = &self.cli;
         // Nothing names a hub, and no instance on this machine has a fleet's file.
@@ -442,6 +446,19 @@ pub(crate) fn attributions(own: &std::path::Path) -> Result<crate::sweep::Attrib
     for dir in dirs.chain([own.to_path_buf()]) {
         for (agent, trees) in crate::sweep::read(&dir)? {
             all.entry(agent).or_default().extend(trees);
+        }
+    }
+    Ok(all)
+}
+
+/// The checkout of every repository connected on this machine: the `[repos]` of `own`'s
+/// fleet.toml and of every other instance's.
+pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
+    let dirs = Paths::instance_dirs().context("the instances cannot be listed")?;
+    let mut all = Vec::new();
+    for name in dirs.iter().map(|(name, _)| name.as_str()).chain([own]) {
+        if let Some(dir) = crate::fleet_config::machine_dir(name) {
+            all.extend(crate::setup::registered(&dir)?.into_values());
         }
     }
     Ok(all)

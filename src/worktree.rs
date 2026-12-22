@@ -59,6 +59,8 @@ pub(crate) struct Ownership {
     others: Result<Vec<(String, Result<State>)>>,
     /// The extra trees any instance attributes to an agent.
     attribution: Result<crate::sweep::Attribution>,
+    /// The checkout of every connected repository, of any instance.
+    checkouts: Result<Vec<PathBuf>>,
 }
 
 impl Ownership {
@@ -66,11 +68,13 @@ impl Ownership {
         state: State,
         others: Result<Vec<(String, Result<State>)>>,
         attribution: Result<crate::sweep::Attribution>,
+        checkouts: Result<Vec<PathBuf>>,
     ) -> Self {
         Self {
             state,
             others,
             attribution,
+            checkouts,
         }
     }
 }
@@ -83,7 +87,10 @@ pub(crate) async fn ownership(fleet: &impl Fleet) -> Result<(Ownership, Option<S
         read => read?,
     };
     let others = fleet.other_states().await;
-    Ok((Ownership::new(state, others, fleet.attribution()), note))
+    Ok((
+        Ownership::new(state, others, fleet.attribution(), fleet.checkouts()),
+        note,
+    ))
 }
 
 /// Whether none of `dirs` holds any file a hub, a host or a join leaves. A stat error is no proof.
@@ -395,8 +402,8 @@ pub(crate) enum Idle {
 }
 
 /// The one rule for removing a linked worktree nobody owns, whatever its branch (#1229), shared
-/// by the disk sweep and `dev ls`/`clean`: listed and linked, not locked, no owner in any
-/// instance, no process in it, no unique work, idle for `IDLE`. What cannot be read keeps it.
+/// by the disk sweep and `dev ls`/`clean`: listed and linked, not a checkout the fleet needs, no
+/// other worktree below it, not locked, no owner in any instance, no process in it, no unique work, idle for `IDLE`. What cannot be read keeps it.
 pub(crate) async fn idle_tree(
     repo: &Path,
     path: &str,
@@ -417,6 +424,17 @@ pub(crate) async fn idle_tree(
         Some(0) => return Idle::Keep("main checkout".into()),
         Some(_) if !crate::sweep::is_linked(tree) => return Idle::Keep("main checkout".into()),
         Some(_) => {}
+    }
+    if let Err(why) = needed(own, tree) {
+        return Idle::Keep(why);
+    }
+    // It would go with this one, unjudged; it goes first, by its own rule.
+    let real = crate::scan::real(path);
+    if let Some((inner, ..)) = trees
+        .iter()
+        .find(|(p, ..)| p != path && Path::new(&crate::scan::real(p)).starts_with(&real))
+    {
+        return Idle::Keep(format!("worktree {inner} lies below it"));
     }
     if let Some(reason) = locks(&list).get(path) {
         return Idle::Keep(lock_note(reason, repo, path, crate::scan::alive));
@@ -470,6 +488,24 @@ pub(crate) async fn idle_tree(
             unseen: seen.unseen,
         }
     }
+}
+
+/// Keeps a linked tree the fleet itself runs from: a connected repository's checkout, or the
+/// clone it updates itself from (`update::CLONE`). Either may be a linked worktree.
+fn needed(own: &Ownership, tree: &Path) -> Result<(), String> {
+    let real = |p: &Path| crate::scan::real(&p.to_string_lossy());
+    let checkouts = own
+        .checkouts
+        .as_ref()
+        .map_err(|e| format!("unproven: the connected repositories are unreadable: {e:#}"))?;
+    let what = if real(tree) == real(Path::new(crate::update::CLONE)) {
+        "the clone it updates itself from"
+    } else if checkouts.iter().any(|c| real(c) == real(tree)) {
+        "a connected repository's checkout"
+    } else {
+        return Ok(());
+    };
+    Err(format!("{}: {what}", crate::sweep::Phrase::FleetNeeds))
 }
 
 /// `Ok` only when no instance on this machine knows an owner of the tree at `path`: no agent in
@@ -1802,7 +1838,7 @@ mod tests {
     struct Stub(std::sync::Mutex<Option<State>>, bool);
 
     fn alone(state: State) -> Ownership {
-        Ownership::new(state, Ok(vec![]), Ok(Default::default()))
+        Ownership::new(state, Ok(vec![]), Ok(Default::default()), Ok(vec![]))
     }
 
     impl Fleet for Stub {
@@ -1923,6 +1959,7 @@ mod tests {
                 State::default(),
                 Ok(vec![("two".into(), state)]),
                 Ok(Default::default()),
+                Ok(vec![]),
             )
         };
         let mut up = state_with("/w/x", "/w/x");
@@ -2100,6 +2137,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_linked_tree_the_fleet_runs_from_stays() {
+        let (_dir, repo, tree, _) = pushed();
+        let with = |checkouts: Result<Vec<PathBuf>>| {
+            Ownership::new(
+                State::default(),
+                Ok(vec![]),
+                Ok(Default::default()),
+                checkouts,
+            )
+        };
+        let own = with(Ok(vec![PathBuf::from(&tree)]));
+        keeps(
+            ruled(&repo, &tree, &own, 4).await,
+            "a connected repository's checkout",
+        );
+        let own = with(Err(anyhow::anyhow!("bad toml")));
+        keeps(ruled(&repo, &tree, &own, 4).await, "unreadable");
+        let clone = Path::new(crate::update::CLONE);
+        assert!(needed(&no_owner(), clone).is_err());
+        assert!(needed(&no_owner(), Path::new(&tree)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_outer_tree_stays_while_a_fresh_or_locked_one_lies_below_it() {
+        let (_dir, repo, tree, _) = pushed();
+        std::fs::write(repo.join(".git/info/exclude"), "in/\n").unwrap();
+        let inner = format!("{tree}/in/x");
+        git(&repo, &["worktree", "add", "-q", "--detach", &inner]).unwrap();
+        let below = format!("worktree {inner} lies below it");
+        keeps(ruled(&repo, &tree, &no_owner(), 4).await, &below);
+        git(&repo, &["worktree", "lock", &inner]).unwrap();
+        keeps(ruled(&repo, &tree, &no_owner(), 4).await, &below);
+        git(&repo, &["worktree", "unlock", &inner]).unwrap();
+        git(&repo, &["worktree", "remove", &inner]).unwrap();
+        assert!(matches!(
+            ruled(&repo, &tree, &no_owner(), 4).await,
+            Idle::Ready { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn any_owner_in_any_instance_or_an_unreadable_one_keeps_the_tree() {
         let (_dir, repo, tree, _) = pushed();
         let owned = || spawned(None, &tree, vec![]);
@@ -2113,7 +2191,7 @@ mod tests {
             })],
         );
         let with = |others: Result<Vec<(String, Result<State>)>>| {
-            Ownership::new(State::default(), others, Ok(Default::default()))
+            Ownership::new(State::default(), others, Ok(Default::default()), Ok(vec![]))
         };
         for (own, want) in [
             (alone(owned()), "it has an owner"),
@@ -2129,7 +2207,12 @@ mod tests {
             ),
             (with(Err(anyhow::anyhow!("no dir"))), "cannot be listed"),
             (
-                Ownership::new(State::default(), Ok(vec![]), Err(anyhow::anyhow!("bad"))),
+                Ownership::new(
+                    State::default(),
+                    Ok(vec![]),
+                    Err(anyhow::anyhow!("bad")),
+                    Ok(vec![]),
+                ),
                 "attributed trees unreadable",
             ),
         ] {
@@ -2139,7 +2222,7 @@ mod tests {
         let attributed = |state: State, agent: &str| {
             let trees = BTreeSet::from([tree.clone()]);
             let attr = BTreeMap::from([(agent.to_string(), trees)]);
-            Ownership::new(state, Ok(vec![]), Ok(attr))
+            Ownership::new(state, Ok(vec![]), Ok(attr), Ok(vec![]))
         };
         let up = state_with("/w/x", "/w/x");
         let own = attributed(up, "agent:h/s/c-1");

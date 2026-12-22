@@ -52,6 +52,10 @@ pub trait Fleet {
     fn attribution(&self) -> Result<crate::sweep::Attribution> {
         Ok(Default::default())
     }
+    /// The checkout of every repository connected on this machine, by any instance.
+    fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
     /// Positive proof this machine never had a fleet, so an unreadable state hides no agent.
     fn never_had_fleet(&self) -> bool {
         false

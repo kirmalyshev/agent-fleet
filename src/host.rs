@@ -125,12 +125,13 @@ fn dedupe_worthy(e: &Event) -> bool {
 }
 
 /// What the instances on this machine say, for the idle-tree proof: the others' states and
-/// every one's attributed trees. A plain `fn` for the same reason `sweep::Prober` is one.
+/// every one's attributed trees and connected checkouts. A plain `fn` for the same reason `sweep::Prober` is one.
 pub(crate) type OthersReader =
     fn(std::path::PathBuf) -> std::pin::Pin<Box<dyn std::future::Future<Output = Others> + Send>>;
 pub(crate) type Others = (
     anyhow::Result<Vec<(String, anyhow::Result<crate::state::State>)>>,
     anyhow::Result<crate::sweep::Attribution>,
+    anyhow::Result<Vec<std::path::PathBuf>>,
 );
 
 pub(crate) struct Host {
@@ -423,13 +424,15 @@ impl Host {
                 crate::sweep::real_probe
             },
             others: if cfg!(test) {
-                |_| Box::pin(async { (Ok(Vec::new()), Ok(Default::default())) })
+                |_| Box::pin(async { (Ok(Vec::new()), Ok(Default::default()), Ok(Vec::new())) })
             } else {
                 |dir| {
                     Box::pin(async move {
                         let own = crate::scan::real(&dir.to_string_lossy());
                         let others = crate::cli::ctx::other_instances(Some(own)).await;
-                        (others, crate::cli::ctx::attributions(&dir))
+                        // The host's own instance is among the listed ones.
+                        let connected = crate::cli::ctx::connected("default");
+                        (others, crate::cli::ctx::attributions(&dir), connected)
                     })
                 }
             },

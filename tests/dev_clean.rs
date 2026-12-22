@@ -279,6 +279,32 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
     assert!(!idle.exists() && !t.join("open").exists(), "{out}");
     assert!(!has(&a, "in-main") && has(&a, "open"), "{out}");
     assert!(t.join("dirty").exists() && t.join("locked").exists() && a.exists());
+
+    // A connected checkout that is itself a linked worktree stays, and so does a tree while
+    // another lies below it, here a locked one.
+    let (linked, outer) = (t.join("linked-co"), t.join("outer"));
+    let inner = outer.join("in");
+    std::fs::write(a.join(".git/info/exclude"), "in/\n").unwrap();
+    for (name, dir) in [("linked-co", &linked), ("outer", &outer), ("inner", &inner)] {
+        git(
+            &a,
+            &["worktree", "add", "-q", "-b", name, dir.to_str().unwrap()],
+        );
+    }
+    git(&a, &["worktree", "lock", inner.to_str().unwrap()]);
+    let toml = std::fs::read_to_string(config.join("fleet.toml")).unwrap();
+    std::fs::write(
+        config.join("fleet.toml"),
+        format!("{toml}\"owner/c\" = \"{}\"\n", linked.display()),
+    )
+    .unwrap();
+    backdate(&linked);
+    backdate(&outer);
+    let out = fleet(&["dev", "clean"]);
+    assert!(linked.exists() && outer.exists() && inner.exists(), "{out}");
+    let ls = fleet(&["dev", "ls"]);
+    assert!(ls.contains("a connected repository's checkout"), "{ls}");
+    assert!(ls.contains("lies below it"), "{ls}");
 }
 
 /// Makes every time the idle rule reads in `tree` ten days old.

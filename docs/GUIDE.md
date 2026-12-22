@@ -218,7 +218,9 @@ that fails or cannot be read keeps the tree:
 - no instance on this machine knows an owner: no agent in it, no spawn or retire naming it, no
   attributed or marked agent that is not proven gone (a dead owner still on record is one);
 - no process has its cwd, an open file or a mapped one in it, or names it on its command line;
-- it is not locked, and is not the main checkout;
+- it is not locked, and is not the main checkout, a connected repository's checkout or the clone
+  `agent-fleet` updates itself from, even when that is a linked worktree;
+- no other worktree of the repository lies below it (the inner one goes first, by this rule);
 - it is clean, every commit is on a remote (or heads a closed PR), and so is every commit of a
   repository nested in it;
 - nobody worked in it for 3 days, by the latest of its creation, its root directory's mtime, its

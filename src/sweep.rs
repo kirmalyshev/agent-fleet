@@ -632,6 +632,7 @@ pub(crate) enum Phrase {
     ScratchSkipped,
     Unreadable,
     NotIdle,
+    FleetNeeds,
 }
 
 impl Phrase {
@@ -655,6 +656,7 @@ impl Phrase {
             Self::ScratchSkipped => "scratch targets skipped:",
             Self::Unreadable => "unproven: unreadable ",
             Self::NotIdle => "idle too short",
+            Self::FleetNeeds => "the fleet needs it",
         }
     }
 }
@@ -672,6 +674,7 @@ pub fn quiet_keep(why: &str) -> bool {
         || why.starts_with(Phrase::DownOnly.text())
         || why.starts_with(Phrase::LiveUses.text())
         || why.starts_with(Phrase::NotIdle.text())
+        || why.starts_with(Phrase::FleetNeeds.text())
         || why
             .split("; its work is in ")
             .next()
