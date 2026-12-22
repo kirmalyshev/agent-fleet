@@ -68,6 +68,27 @@ test('the worktrees table: paths under ~/, quiet ones built only when opened, op
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
   }));
 
+test('a tree and a worktrees table show red only for what a person must act on', () =>
+  open('#token=good', {}, async tab => {
+    const red = () => tab.locator('main .astryx-token[data-color="red"]').allTextContents();
+    await tab.getByRole('link', row(/^Tree\b/)).click();
+    await tab.getByText('payments-reviewer').waitFor();
+    assert.deepEqual(await red(), ['bug']);
+    await tab.getByRole('link', row(/^Worktrees\b/)).click();
+    await tab.getByText('worktree deleted').waitFor();
+    assert.deepEqual(await red(), []);
+  }));
+
+test('#tree and #worktrees are addresses of their own, kept across a reload', () =>
+  open('#token=good', {}, async tab => {
+    for (const [hash, title] of [['#tree', 'Tree'], ['#worktrees', 'Worktrees']]) {
+      await tab.goto(tab.url().replace(/#.*/, hash));
+      await tab.reload();
+      await tab.getByRole('heading', {level: 1, name: title}).waitFor();
+      assert.equal(new URL(tab.url()).hash, hash);
+    }
+  }));
+
 for (const width of [390, 1440, 2529]) {
   test(`Tree and Worktrees: nothing is cut off or runs over an edge at ${width} px`, () =>
     open('#token=good', {viewport: {width, height: 900}}, async tab => {
