@@ -1289,6 +1289,8 @@ mod tests {
         s.asks.insert(
             "ask1".into(),
             crate::state::AskState::Open(Ask {
+                note_options: vec![],
+                not_urgent: false,
                 project: "p".into(),
                 task: None,
                 by: "agent:h/s/a".into(),
@@ -1324,6 +1326,8 @@ mod tests {
             s.asks.insert(
                 id.into(),
                 crate::state::AskState::Open(crate::state::Ask {
+                    note_options: vec![],
+                    not_urgent: false,
                     project: "p".into(),
                     task: task.map(str::to_string),
                     by: "agent:h/s/a".into(),
@@ -1342,6 +1346,8 @@ mod tests {
             "a0".into(),
             crate::state::AskState::Withdrawn(crate::state::Withdrawn {
                 ask: crate::state::Ask {
+                    note_options: vec![],
+                    not_urgent: false,
                     project: "p".into(),
                     task: None,
                     by: "agent:h/s/a".into(),

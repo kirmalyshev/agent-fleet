@@ -4860,6 +4860,8 @@ console.log("ok");
         h.state.asks.insert(
             "ask".into(),
             crate::state::AskState::Open(crate::state::Ask {
+                note_options: vec![],
+                not_urgent: false,
                 project: "p".into(),
                 task: Some("task:p/open".into()),
                 by: "agent:h/s/up".into(),
