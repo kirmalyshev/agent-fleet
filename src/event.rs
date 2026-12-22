@@ -256,6 +256,10 @@ pub enum Known {
     PaneRefused(PaneRefused),
     #[serde(rename = "watch.reported")]
     WatchReported(WatchReported),
+    #[serde(rename = "lead.declared")]
+    LeadDeclared(LeadDeclared),
+    #[serde(rename = "lead.stopped")]
+    LeadStopped(LeadStopped),
     #[serde(rename = "task.created")]
     TaskCreated(TaskCreated),
     #[serde(rename = "task.assigned")]
@@ -1133,6 +1137,36 @@ pub struct WatchReported {
     pub name: String,
     pub ok: bool,
     pub line: String,
+}
+
+/// A host's whole set of standing leads, as its machine fleet.toml `[leads]` declares them
+/// (#1265). It replaces that host's earlier set, so a removed declaration goes with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadDeclared {
+    pub host: String,
+    pub leads: Vec<DeclaredLead>,
+}
+
+/// The declaring host stops starting a standing lead (#1265): it kept going down, so a person
+/// looks first. It holds until the lead comes up or its declaration changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadStopped {
+    pub host: String,
+    pub repo: String,
+    pub why: String,
+}
+
+/// One standing lead: the repository it leads, its agent id on the declaring host, the profile
+/// it starts with and the brief file it is given there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredLead {
+    pub repo: String,
+    pub agent: String,
+    pub profile: String,
+    pub brief: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2335,6 +2369,8 @@ impl Known {
             Self::KillRefused(_) => "kill.refused",
             Self::PaneRefused(_) => "pane.refused",
             Self::WatchReported(_) => "watch.reported",
+            Self::LeadDeclared(_) => "lead.declared",
+            Self::LeadStopped(_) => "lead.stopped",
             Self::TaskCreated(_) => "task.created",
             Self::TaskRenamed(_) => "task.renamed",
             Self::TaskAssigned(_) => "task.assigned",
@@ -2428,6 +2464,8 @@ impl Known {
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
             | Self::WatchReported(_)
+            | Self::LeadDeclared(_)
+            | Self::LeadStopped(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)
             | Self::SpawnStarted(_)
