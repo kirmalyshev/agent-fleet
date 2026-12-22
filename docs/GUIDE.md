@@ -302,6 +302,21 @@ A host started by hand stays down after an update. The hub follows a replaced bi
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
 
+To hold updates on one machine (say a release must not reach it until a fix is merged), hold
+the update lock of the clone its binary was built from. One update runs per clone, under an
+`flock` on `agent-fleet-update.lock` in the clone's git dir. While another process holds it,
+the 5-minute check asks for nothing, and a `self-update` there waits and then answers "another
+update is running", keeping the binary it runs:
+
+```sh
+systemd-run --user --unit=af-update-hold \
+  flock "$(git -C <clone> rev-parse --absolute-git-dir)/agent-fleet-update.lock" sleep infinity
+systemctl --user stop af-update-hold   # release: the next check updates
+```
+
+On macOS, run the same `flock … sleep infinity` in a session that stays open (`flock` comes
+from Homebrew's `flock` formula), and end it to release.
+
 When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
 a new writer's `re` is accepted by an old hub, while an old writer that omits it is refused by a
 new hub even for a task it already owns. The hub refolds the log on startup and keeps pre-attempt
