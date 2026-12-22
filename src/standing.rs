@@ -312,11 +312,12 @@ pub fn plan(
             continue;
         }
         let ready = || -> Result<String, (Cause, String)> {
+            // Whatever the phase says: never a second lead beside one that is up.
             if let Some(other) = s.other_lead(slot, now) {
                 return Err((
                     Cause::OtherLead,
                     format!(
-                        "{other} is up as a domain lead and may lead it already. Name it in [leads], or retire it"
+                        "{other} is up as a domain lead and leads it already, or may. Name it in [leads], or retire it"
                     ),
                 ));
             }

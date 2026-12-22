@@ -1637,17 +1637,18 @@ the host re-reads it each minute.
   `name`, `profile`, `host` and `brief` (a file, `~/…` ok). Only the named host acts on it. Each
   minute it declares its set (`lead.declared`); an entry gone from the file, or a file gone, is
   withdrawn only after 5 min. The fold keeps one slot per lead in the state (`standing_leads`):
-  the declared agent (no rename moves it), its holder (the declared agent, or whom a handoff or
-  `rename` moved it to), its last 6 starts, and one phase, `missing`, `starting`, `up`,
+  the declared agent (no rename moves it), its holder (the declared agent, or
+  whom a `rename` moved it to, or a handoff once its replacement is up and its spawn answered
+  ok), its last 6 starts, and one phase, `missing`, `starting`, `up`,
   `handing_over`, `retiring` or `stopped`, moved only by its transition table
   (`state::leads::LeadPhase::next`). The host starts the holder as a `domain-lead` under the
   root, in its checkout, ahead of reviewers and the queue, when it has been missing 2 min (a
   herdr resume comes first), its ok-answered start never came up in 3 min, or it is down and its
   handoff's ok-answered replacement never came up in 3 min; at most once in 10 min, and not over
   its spawn limits, out of quota, with an unknown profile, or with an empty or unreadable brief.
-  A slot whose holder was never up starts nothing while another domain lead is up that leads the
-  repository (its spawn record, its domain or its directory says so) or of which nothing says
-  what it leads: name it in `[leads]` or retire it. The root is told each of these causes once
+  It starts none, whatever the phase, while another domain lead of the repository is up (its
+  spawn record, its domain or its directory says so); until a holder of the slot was up, also
+  while one is up of which nothing says what it leads: name it in `[leads]` or retire it. The root is told each of these causes once
   while the lead is missing (once per host run). Missing again after 3 starts in 60 min or 6 in
   24 h, it writes `lead.stopped` and tells the root `BLOCKED`. `retire --replace-lead` holds the
   start from its request on and stops the lead when its `retire.result` removed the agent; any

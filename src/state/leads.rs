@@ -114,7 +114,8 @@ pub enum LeadInput {
         holder_up: bool,
         at: DateTime<Utc>,
     },
-    /// The replacement's `agent.up`: it holds the lead now.
+    /// The replacement is up and its spawn was answered ok, in either order: it holds the lead
+    /// now.
     ReplacementUp {
         to: String,
         at: DateTime<Utc>,
@@ -324,9 +325,16 @@ impl LeadPhase {
                 holder_down: *holder_down,
                 stopped: stopped.clone(),
             }),
-            (P::HandingOver { to, .. }, I::ReplacementUp { to: t, at }) if to == t => {
-                Some(P::Up { since: *at })
-            }
+            // Up is not enough: a spawn that fails after its agent came up (a startup screen, a
+            // brief not taken) closes it again, and the old holder leads on.
+            (
+                P::HandingOver {
+                    to,
+                    answered: Some(_),
+                    ..
+                },
+                I::ReplacementUp { to: t, at },
+            ) if to == t => Some(P::Up { since: *at }),
             (
                 P::HandingOver {
                     request, stopped, ..
@@ -437,8 +445,8 @@ pub struct LeadSlot {
     pub holder: String,
     /// The host's last starts of it, oldest first, at most `DAY_CAP`.
     pub starts: Vec<LeadStart>,
-    /// A holder has been up in this slot. Until then another lead of the repository, from
-    /// before the declaration, may be the one (`State::other_lead`).
+    /// A holder has been up in this slot. Until then an up lead of which nothing says what it
+    /// leads may be the one (`State::other_lead`).
     pub was_up: bool,
     /// The entry's agent name changed while another agent held the lead: that one keeps it
     /// while it runs, and `agent` is started, or takes it, once it is gone.
@@ -509,20 +517,20 @@ impl State {
         now - heard.map_or(slot.since, |h| h.max(slot.since)) > CLAIM_LAPSE
     }
 
-    /// The up domain leads that hold no slot and that no handoff replaced.
-    fn free_leads(&self) -> impl Iterator<Item = &String> {
+    fn up_leads(&self) -> impl Iterator<Item = &String> {
         self.roles
             .iter()
-            .filter(|(id, r)| {
-                r.level == Level::DomainLead
-                    && self.agents.contains_key(id)
-                    && self.superseded(id).is_none()
-                    && !self.standing_leads.values().any(|s| {
-                        s.holder == **id
-                            || matches!(&s.phase, LeadPhase::HandingOver { to, .. } if to == *id)
-                    })
-            })
+            .filter(|(id, r)| r.level == Level::DomainLead && self.agents.contains_key(id))
             .map(|(id, _)| id)
+    }
+
+    /// Whether `agent` holds, or is to take, the lead of a repository `of` accepts.
+    fn holds_slot(&self, agent: &str, of: impl Fn(&LeadSlot) -> bool) -> bool {
+        self.standing_leads.values().any(|s| {
+            of(s)
+                && (s.holder == agent
+                    || matches!(&s.phase, LeadPhase::HandingOver { to, .. } if to == agent))
+        })
     }
 
     /// Whether `agent` works for `repo`, as far as the hub knows: by its spawn (kept 24 h), the
@@ -545,13 +553,12 @@ impl State {
         Some(cwd.split('/').any(|c| c.eq_ignore_ascii_case(short)))
     }
 
-    /// An up domain lead that leads, or for all the hub knows may lead, the slot's repository
-    /// already. Asked only of a slot whose holder was never up: later the holder is known.
+    /// The invariant behind every start (`standing::plan`), whatever the phase says: a domain
+    /// lead of the slot's repository that is up, so none may be started. Until a holder was up
+    /// in this slot, one of which nothing says what it leads counts too.
     pub fn other_lead(&self, slot: &LeadSlot, now: DateTime<Utc>) -> Option<&str> {
-        if slot.was_up {
-            return None;
-        }
-        self.free_leads()
+        self.up_leads()
+            .filter(|id| !self.holds_slot(id, |s| !s.repo.eq_ignore_ascii_case(&slot.repo)))
             // One on a host silent for a day proves nothing; a host never heard of may run it.
             .filter(|id| {
                 self.agents
@@ -559,7 +566,7 @@ impl State {
                     .and_then(|a| self.hosts.get(&a.host))
                     .is_none_or(|h| now - h.ts <= CLAIM_LAPSE)
             })
-            .find(|id| self.leads_repo(id, &slot.repo) != Some(false))
+            .find(|id| self.leads_repo(id, &slot.repo).unwrap_or(!slot.was_up))
             .map(String::as_str)
     }
 
@@ -574,7 +581,8 @@ impl State {
         {
             return now.clone();
         }
-        self.free_leads()
+        self.up_leads()
+            .filter(|id| self.superseded(id).is_none() && !self.holds_slot(id, |_| true))
             .filter(|id| self.agents.get(id).is_some_and(|a| a.host == host))
             .find(|id| {
                 self.spawn_of(id)
@@ -853,9 +861,16 @@ impl State {
             let Some(slot) = self.standing_leads.get_mut(&key) else {
                 continue;
             };
-            if slot.step(&i)
-                && let LeadInput::Started { request, .. } = &i
+            let moved = slot.step(&i);
+            // The ok answer of a handoff whose replacement came up before it.
+            if let (LeadInput::Answered { at, .. }, LeadPhase::HandingOver { to, .. }) =
+                (&i, &slot.phase)
+                && self.agents.contains_key(to)
             {
+                let (to, at) = (to.clone(), *at);
+                slot.step(&LeadInput::ReplacementUp { to, at });
+            }
+            if moved && let LeadInput::Started { request, .. } = &i {
                 slot.starts.push(LeadStart {
                     request: request.clone(),
                     at: e.ts,
@@ -1102,7 +1117,6 @@ mod tests {
             ("handing-over-lost", "replacement-up"),
             ("handing-over-lost", "handoff-failed"),
             ("handing-over-lost", "renamed"),
-            ("handing-over", "replacement-up"),
             ("handing-over", "handoff-failed"),
             ("handing-over", "holder-down"),
             ("handing-over", "renamed"),

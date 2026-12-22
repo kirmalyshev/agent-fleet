@@ -844,6 +844,168 @@ fn a_lead_handed_off_while_down_and_held_is_not_started_beside_its_replacement()
     }
 }
 
+/// A handoff of `ME` to `NEXT`, not answered. Returns its id.
+fn ask_handoff(s: &mut State, at: DateTime<Utc>) -> String {
+    let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
+        "name": "lead-x-2", "agent": NEXT, "host": "h", "session": "s", "repo": "o/r",
+        "branch": "lead-x-2", "profile": "claude", "brief": "b", "why": "handoff",
+        "level": "domain-lead"
+    }))
+    .unwrap();
+    r.replaces = slot(s).starts.last().map(|l| l.request.clone());
+    fold(s, ev_as("host:h", Known::SpawnRequested(Box::new(r))), at)
+}
+
+#[test]
+fn a_replacement_that_comes_up_and_then_fails_its_spawn_leaves_the_lead_with_the_old_one() {
+    // Host review of #1266 at f87d0d09: a startup screen, or a brief that is not taken.
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now()) + Duration::hours(1);
+    let id = ask_handoff(&mut s, t);
+    up(&mut s, NEXT, t + EVERY);
+    assert_eq!(slot(&s).holder, ME, "up, not answered");
+    down(&mut s, NEXT, t + EVERY * 2);
+    let mut e = ev_as(
+        "host:h",
+        Known::SpawnResult(SpawnResult {
+            agent: NEXT.into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("the brief was not taken".into()),
+            branch: None,
+        }),
+    );
+    e.re = Some(id);
+    fold(&mut s, e, t + EVERY * 2);
+    for m in 2..60 {
+        let at = t + Duration::minutes(m);
+        let acts = pass(&mut s, &mut seen, at);
+        assert!(acts.is_empty(), "minute {m}: {acts:?}");
+        assert!(findings(&s, at).is_empty(), "minute {m}");
+    }
+    assert_eq!(slot(&s).holder, ME);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+}
+
+#[test]
+fn a_replacement_up_before_its_ok_answer_takes_the_lead_at_the_answer() {
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now()) + Duration::hours(1);
+    let id = ask_handoff(&mut s, t);
+    up(&mut s, NEXT, t);
+    assert_eq!(slot(&s).holder, ME);
+    spawn_answer(&mut s, &id, NEXT, t + EVERY);
+    assert_eq!(slot(&s).holder, NEXT);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+}
+
+/// Every phase by name; a new one does not compile until it is listed here.
+fn phase_name(p: &LeadPhase) -> &'static str {
+    match p {
+        LeadPhase::Missing { .. } => "missing",
+        LeadPhase::Starting { .. } => "starting",
+        LeadPhase::Up { .. } => "up",
+        LeadPhase::HandingOver { .. } => "handing over",
+        LeadPhase::Retiring { .. } => "retiring",
+        LeadPhase::Stopped { .. } => "stopped",
+    }
+}
+
+#[test]
+fn in_no_phase_is_a_lead_started_while_another_up_lead_of_the_repository_is_known() {
+    // The invariant, asked of each phase and not of each order of events.
+    type Setup = fn(&mut State, &mut Seen, DateTime<Utc>);
+    let up_first: Setup = |s, seen, t| {
+        started_and_up(s, seen, t);
+    };
+    // Each phase: whether the host starts a lead when it is alone, and how it comes about by
+    // an hour after `t`.
+    let cases: [(&str, bool, Setup); 10] = [
+        ("missing", true, |s, seen, t| {
+            started_and_up(s, seen, t);
+            down(s, ME, t + Duration::hours(1));
+        }),
+        // Never up yet.
+        ("missing", true, |s, seen, t| {
+            pass(s, seen, t);
+        }),
+        // The entry names another agent now.
+        ("missing", true, |s, seen, t| {
+            started_and_up(s, seen, t);
+            let mut l = declared_of(slot(s));
+            l.agent = NAMED.into();
+            let body = Known::LeadDeclared(LeadDeclared {
+                host: "h".into(),
+                leads: vec![l],
+            });
+            fold(s, ev_as("host:h", body), t + EVERY * 3);
+            down(s, ME, t + Duration::hours(1));
+        }),
+        ("starting", false, |s, seen, t| {
+            pass(s, seen, t);
+            assert_eq!(starts(&pass(s, seen, t + DOWN_WAIT)), 1);
+        }),
+        ("starting", true, |s, seen, t| {
+            pass(s, seen, t);
+            assert_eq!(starts(&pass(s, seen, t + DOWN_WAIT)), 1);
+            answer(s, true, None, t + DOWN_WAIT);
+        }),
+        ("up", false, up_first),
+        ("handing over", false, |s, seen, t| {
+            started_and_up(s, seen, t);
+            ask_handoff(s, t + Duration::hours(1));
+            down(s, ME, t + Duration::hours(1));
+        }),
+        // Lost: answered ok, the replacement never up, the old lead down.
+        ("handing over", true, |s, seen, t| {
+            started_and_up(s, seen, t);
+            hand_over(s, t + Duration::minutes(50));
+            down(s, ME, t + Duration::minutes(50));
+        }),
+        ("retiring", false, |s, seen, t| {
+            started_and_up(s, seen, t);
+            ask_retire(s, t + Duration::hours(1));
+            down(s, ME, t + Duration::hours(1));
+        }),
+        ("stopped", false, |s, seen, t| {
+            started_and_up(s, seen, t);
+            let re = ask_retire(s, t + Duration::hours(1));
+            down(s, ME, t + Duration::hours(1));
+            answer_retire(s, &re, RetireOutcome::Retired, t + Duration::hours(1));
+        }),
+    ];
+    let mut covered = std::collections::BTreeSet::new();
+    for (i, (phase, starts_alone, setup)) in cases.iter().enumerate() {
+        for other in [false, true] {
+            let mut s = State::default();
+            let mut seen = Seen::default();
+            let t0 = Utc::now();
+            setup(&mut s, &mut seen, t0);
+            let t = t0 + Duration::hours(1);
+            assert_eq!(phase_name(slot(&s).phase()), *phase, "case {i}");
+            covered.insert(*phase);
+            if other {
+                role(&mut s, "agent:h/s/other-lead", Some("o/r"), t);
+                up(&mut s, "agent:h/s/other-lead", t);
+            }
+            let mut d = decls();
+            d.get_mut("o/r").unwrap().name = crate::agent_id::short(&slot(&s).agent).into();
+            let n: usize = (0..30)
+                .map(|m| {
+                    let at = t + Duration::minutes(m);
+                    starts(&pass_with(&mut s, &d, &mut seen, &free, at))
+                })
+                .sum();
+            let want = usize::from(*starts_alone && !other);
+            assert_eq!(n, want, "case {i}, {phase}, another lead up: {other}");
+        }
+    }
+    assert_eq!(covered.len(), 6, "every phase: {covered:?}");
+}
+
 /// A person spawns `ME` by hand and it comes up. Returns the spawn's id.
 fn spawned_by_hand(s: &mut State, at: DateTime<Utc>) -> String {
     let r: SpawnRequested = serde_json::from_value(serde_json::json!({

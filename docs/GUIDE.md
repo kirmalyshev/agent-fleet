@@ -1048,8 +1048,8 @@ in an hour or 6 in a day is stopped: the root coordinator is told, `agent-fleet 
 `lead` finding, and nothing starts it until it comes up by hand or its `[leads]` entry changes.
 `retire --replace-lead` stops it the same way once the retire has removed the agent.
 
-If the repository already has a lead when you add the entry, give that agent's name; while a domain
-lead that may be this one is up, the host starts none and tells the root. Change the name while
+The host never starts a lead while another domain lead of the repository is up: it tells the root.
+If the repository already has a lead when you add the entry, give that agent's name. Change the name while
 the lead runs, and that agent keeps the lead until it goes down for good or is retired; then the
 new name is started, not the old one. An entry removed from the file is withdrawn after 5 minutes.
 Two hosts declaring the same repository: the first keeps it until it has been silent for a day,
