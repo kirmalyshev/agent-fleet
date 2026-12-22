@@ -800,7 +800,8 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
         }
     }
     if bound {
-        refuse_verdict(&mut open.verdict, key, &evidence.worker);
+        let why = implementer_refusal(key, &evidence.worker);
+        refuse_verdict(&mut open.verdict, &evidence.worker, why);
     }
 }
 

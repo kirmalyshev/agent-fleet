@@ -2517,6 +2517,40 @@ mod tests {
         assert!(refusal(&s, "agent:h/s/lead").is_some());
     }
 
+    /// #1265: a reviewer whose READY tell binds it as the implementer loses the verdict it gave
+    /// before: the refusal is of the writer, not of the PR.
+    #[test]
+    fn a_ready_verdict_falls_when_its_writer_binds_as_the_implementer() {
+        use crate::pr_lifecycle::VerdictState;
+        let v = "agent:h/s/v";
+        let mut s = leads();
+        s.apply(&naming("agent:h/s/root", v));
+        s.apply(&verdict_by(v, crate::event::Verdict::Ready, PR_SHA));
+        assert!(
+            matches!(s.verdict_of("o/r", 7), Some(VerdictState::Ready { by, .. }) if by == v),
+            "{:?}",
+            s.verdict_of("o/r", 7)
+        );
+        // Another worker's binding leaves it alone.
+        let mut other = s.clone();
+        other.apply(&ready_by("agent:h/s/dv", "o/r", 7, PR_SHA));
+        assert!(matches!(
+            other.verdict_of("o/r", 7),
+            Some(VerdictState::Ready { .. })
+        ));
+        s.apply(&ready_by(v, "o/r", 7, PR_SHA));
+        assert_eq!(s.implementer_of("o/r", 7), Some(v));
+        assert!(
+            matches!(
+                s.verdict_of("o/r", 7),
+                Some(VerdictState::Refused { by, why, .. })
+                    if by == v && why.contains("is o/r#7's implementer")
+            ),
+            "{:?}",
+            s.verdict_of("o/r", 7)
+        );
+    }
+
     /// A state from before `lead_authors` loads, and one with it keeps it.
     #[test]
     fn an_open_pr_from_before_the_lead_authors_loads() {
