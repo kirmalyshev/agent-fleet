@@ -35,7 +35,7 @@ const COLUMNS: Column<Row>[] = [
       {!!h.ringFailures && <Hint color="orange" label={`${h.ringFailures} failed`} />}
     </HStack>
   )},
-  {key: 'errors', header: 'herdr errors', width: 90, end: true, cell: h => <Count value={h.herdrErrors} />},
+  {key: 'errors', header: 'herdr errors', width: 120, end: true, cell: h => <Count value={h.herdrErrors} />},
   {key: 'spooled', header: 'Spooled', width: 70, end: true, cell: h => <Count value={h.spooled} />},
 ];
 
