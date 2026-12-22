@@ -2343,15 +2343,18 @@ mod tests {
         );
         named.actor.id = "agent:h/s/root".into();
         let named = at(named.into_event(), 20);
-        let ready_after = |vetoed_by: &str, by: &str, secs: i64| {
+        let after = |vetoed_by: &str, by: &str, secs: i64| {
             let mut s = State::default();
             s.apply(&role("agent:h/s/root", Level::RootCoordinator));
             s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 0));
             s.apply(&at(verdict_by(vetoed_by, Changes, sha), 5));
             s.apply(&named);
             s.apply(&at(verdict_by(by, Ready, sha), secs));
+            s
+        };
+        let ready_after = |vetoed_by: &str, by: &str, secs: i64| {
             matches!(
-                s.verdict_of("o/r", 7),
+                after(vetoed_by, by, secs).verdict_of("o/r", 7),
                 Some(crate::pr_lifecycle::VerdictState::Ready { by: kept, .. }) if kept == by
             )
         };
@@ -2360,6 +2363,13 @@ mod tests {
         assert!(!ready_after("agent:h/s/old", "agent:h/s/v", 10), "unnamed");
         assert!(!ready_after("agent:h/s/old", "agent:h/s/w", 30));
         assert!(!ready_after("agent:h/s/old", "agent:h/s/x", 30), "author");
+        // A CHANGES written after that READY blocks again, whoever writes it.
+        let mut s = after("agent:h/s/old", "agent:h/s/v", 30);
+        s.apply(&at(verdict_by("agent:h/s/old", Changes, sha), 40));
+        assert!(matches!(
+            s.verdict_of("o/r", 7),
+            Some(crate::pr_lifecycle::VerdictState::Changes { by, .. }) if by == "agent:h/s/old"
+        ));
     }
 
     /// #1268: a naming counts for a verdict written after it, in whichever order the two fold; a

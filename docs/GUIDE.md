@@ -961,7 +961,10 @@ branch, so a PR cannot change the rules that route it).
    A lead or the root can name the reviewer itself with `agent-fleet reviewer
    <owner/repo>#<pr> <agent>`: logged, never the PR's author or the one naming, and it holds
    for every later head of that PR. That agent's `review-posted` settles the review owed and
-   its verdict counts.
+   its verdict counts. A `CHANGES` from anyone blocks the merge at that sha. The `READY` of the
+   root, or of a reviewer spawned or named for the PR, replaces every `CHANGES` written before it
+   at the same sha, also one by somebody else (another lead's veto, for example). A `CHANGES`
+   written after that `READY` blocks again.
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
    step 3.
