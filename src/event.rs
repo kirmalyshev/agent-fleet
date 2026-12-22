@@ -1749,6 +1749,10 @@ pub struct SpawnRequested {
     /// change does not rewrite history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
+    /// MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host
+    /// looks them up. No writer sets it before every host reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
     /// Every step of the routing decision, for the views.
     pub why: String,
 }
@@ -1947,6 +1951,10 @@ pub struct RestartRequested {
     pub agent: String,
     /// The host that runs it: the agent's.
     pub host: String,
+    /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No
+    /// writer sets it before every host reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
 }
 
 /// How a restart ended.
@@ -3290,6 +3298,26 @@ mod tests {
             Err(Reject::BadRequest(_))
         ));
         assert!(parse_strict(&verdict("abcdef1")).is_ok());
+    }
+
+    /// #1271, wire phase 1: `mcp` is read, and an empty one is not written.
+    #[test]
+    fn a_spawn_and_a_restart_request_without_mcp_keep_the_old_shape() {
+        let old = serde_json::json!({ "agent": "agent:h/s/a", "host": "h" });
+        let mut r: RestartRequested = serde_json::from_value(old.clone()).unwrap();
+        assert!(r.mcp.is_empty());
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
+        r.mcp = vec!["db".into()];
+        let new = serde_json::to_value(&r).unwrap();
+        assert_eq!(new["mcp"], serde_json::json!(["db"]));
+        assert_eq!(serde_json::from_value::<RestartRequested>(new).unwrap(), r);
+
+        let old = serde_json::json!({ "name": "a", "agent": "agent:h/s/a", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "b", "profile": "p", "brief": "x",
+            "why": "w" });
+        let r: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
+        assert!(r.mcp.is_empty());
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
     }
 
     #[test]

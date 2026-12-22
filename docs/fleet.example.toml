@@ -148,6 +148,10 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               servers of its .claude.json (--strict-mcp-config), codex with each browser
 #               server of its config.toml disabled; other kinds as is. With false, args may
 #               not set those switches
+#   mcp         claude only: the MCP servers its agents keep, by exact name, from the user scope
+#               or the local scope of the worktree or the main checkout; the others are dropped
+#               (browser ones aside). An unknown name fails the spawn. An older build refuses
+#               the key: set it only once every host runs one that reads it
 #
 # The chain below is devin → sonnet → haiku → codex → agy: the implementer a quota-out or a
 # handoff steps down to. opus stands aside — nothing substitutes for it but itself.

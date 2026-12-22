@@ -837,6 +837,7 @@ mod tests {
                     replaces: None,
                     handoff: None,
                     in_place: false,
+                    mcp: Vec::new(),
                     why: String::new(),
                 },
                 "x".into(),
