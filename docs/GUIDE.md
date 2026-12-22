@@ -476,8 +476,11 @@ show each tell twice.
   settings and user configs lack the `PostToolUse` `hook mail`: a devin there hears a tell only
   when its turn ends.
 - `hook unread` hands a Claude Code agent its unread tells at its next tool call, whatever the
-  turn is doing, and marks them read (as `agent-fleet read` does), so a tell sent during a long
-  turn is not left waiting for the turn to end. Silent with none, with the hub down, outside
+  turn is doing, so a tell sent during a long turn is not left waiting for the turn to end. It
+  marks one read only when the session's transcript shows its text: a tell the harness dropped
+  (it moved the call to the background) or cut is shown again, at most 3 times in all, and then
+  marked read with a line in the host's log. With no transcript to read, a tell is marked read as
+  it is printed. Silent with none, with the hub down, outside
   herdr, for subagents and for any other program. The host's typed doorbell still reaches the
   agent at the turn boundary; `agent-fleet read` then finds nothing. Devin CLI gets its tells by
   `hook mail`; Codex and Antigravity (`agy`) have no tool-call hook that adds context for the

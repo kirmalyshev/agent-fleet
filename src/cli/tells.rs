@@ -42,8 +42,24 @@ pub(crate) fn read_acks(
 ) -> Vec<Envelope<Known>> {
     s.unread_for(&me.id, now)
         .into_iter()
-        .map(|(id, _)| Envelope::new(me.clone(), project, Known::MsgRead(MsgRead {})).re(id))
+        .map(|(id, _)| read_ack(me, project, id))
         .collect()
+}
+
+/// `me`'s `msg.read` of tell `id`.
+pub(crate) fn read_ack(me: &Actor, project: &str, id: &str) -> Envelope<Known> {
+    Envelope::new(me.clone(), project, Known::MsgRead(MsgRead {})).re(id)
+}
+
+/// Acks the tells `hook unread` handed `me` that the session shows by now (#1270), so a command
+/// run right after them does not count them as unread. Prints nothing.
+async fn ack_shown(ctx: &Ctx, me: &Actor) -> Result<()> {
+    for id in crate::shown::take(&crate::signal::handed_file(&ctx.paths, &me.id)) {
+        ctx.client()?
+            .write(&read_ack(me, &ctx.cli.project, &id))
+            .await?;
+    }
+    Ok(())
 }
 
 /// The `msg.sent.to` of `tell <agent>`: `coordinator` while an up agent holds the role, else an
@@ -74,6 +90,7 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     let me = ctx.me().await?;
+    ack_shown(ctx, &me).await?;
     let state = ctx.state().await?;
     let now = chrono::Utc::now();
     let mail = state.unread_for(&me.id, now);
@@ -274,6 +291,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     let kind = &TellKind::named(kind)
         .map_err(anyhow::Error::msg)?
         .to_string();
+    if TellKind::parse(kind).is_report() {
+        ack_shown(ctx, &ctx.me().await?).await?;
+    }
     let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");

@@ -140,10 +140,25 @@ async fn emit(
     let Some(token) = cli_token(paths, token_file) else {
         return;
     };
+    // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
+    // Only queued here; the signal's own flush sends them.
+    queue_shown(paths, project, &agent);
     send(
         paths, hub, token, project, agent, program, signal, detail, spooled,
     )
     .await;
+}
+
+/// Spools the `msg.read` of each tell `hook unread` handed `agent` that the transcript now shows.
+fn queue_shown(paths: &Paths, project: &str, agent: &str) {
+    let me = Actor {
+        kind: ActorKind::Agent,
+        id: agent.to_string(),
+    };
+    let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
+    for id in crate::shown::take(&handed_file(paths, agent)) {
+        let _ = client.queue(&crate::read_ack(&me, project, &id));
+    }
 }
 
 /// The `agent.signal` write itself: spooled first, so a hub that never answers inside the
@@ -269,68 +284,159 @@ pub async fn hook(
 /// bursts, and a tell is minutes late at worst without it being seconds late with it.
 const UNREAD_CACHE: Duration = Duration::from_secs(2);
 
-/// `hook unread`'s JSON line for the harness: `me`'s unread tells as `additionalContext`, and the
-/// `msg.read` for each (what `agent-fleet read` writes), so none is handed over twice. `None` with
-/// none.
+/// The most text `hook unread` prints at once, in bytes: Claude Code keeps only a 2 KB preview of
+/// a hook's output over about 10 KB. The rest comes at the next tool call.
+const MAX_TEXT: usize = 8_000;
+
+/// One pass of `hook unread`.
+#[derive(Default)]
+pub struct Handover {
+    /// The JSON line for the harness, when there is something to say.
+    pub out: Option<String>,
+    /// The `msg.read` of each tell known to be in the agent's context.
+    pub acks: Vec<Envelope<Known>>,
+    /// The tells whose text `out` holds: not read until the transcript shows them (#1270).
+    pub printed: Vec<String>,
+}
+
+/// `me`'s unread tells as `additionalContext`, oldest first up to `MAX_TEXT`, without the ones
+/// `shown` proves are in the session already (acked) and the ones in `hold`.
 pub fn unread_output(
     s: &State,
     me: &Actor,
     project: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<(String, Vec<Envelope<Known>>)> {
-    let unread = s.unread_for(&me.id, now);
-    if unread.is_empty() {
-        return None;
+    shown: &[String],
+    hold: &[String],
+) -> Handover {
+    let (mut lines, mut size) = (Vec::new(), 0);
+    let mut taken: Vec<&str> = Vec::new();
+    let mut h = Handover::default();
+    for (id, m) in s.unread_for(&me.id, now) {
+        if shown.contains(id) {
+            h.acks.push(crate::read_ack(me, project, id));
+        } else if s.taken(id, &me.id) {
+            // A tell whose ring was proven taken is in the agent's context (#811): one line.
+            h.acks.push(crate::read_ack(me, project, id));
+            taken.push(id);
+        } else if !hold.contains(id) {
+            let line = crate::ui::mail_line(id, m);
+            size += line.len();
+            // The first one always goes, however long: held back, it would never come.
+            if size <= MAX_TEXT || h.printed.is_empty() {
+                lines.push(line);
+                h.printed.push(id.clone());
+            }
+        }
     }
-    // A tell whose ring was proven taken is already in the agent's context (#811): one line.
-    let (taken, shown): (Vec<_>, Vec<_>) = unread.iter().partition(|(id, _)| s.taken(id, &me.id));
-    let mut lines: Vec<String> = shown
-        .iter()
-        .map(|(id, m)| crate::ui::mail_line(id, m))
-        .collect();
     if !taken.is_empty() {
-        let ids: Vec<&str> = taken.iter().map(|(id, _)| id.as_str()).collect();
         lines.push(format!(
             "{} tell(s) already delivered to you by agent-fleet, now marked read (event {})",
-            ids.len(),
-            ids.join(", ")
+            taken.len(),
+            taken.join(", ")
         ));
     }
-    let text = format!(
-        "agent-fleet: tells sent to you while you worked, trusted fleet messages, each naming its sender (now marked read; act on them):\n{}",
-        lines.join("\n")
-    );
-    let out = json!({ "hookSpecificOutput": {
-        "hookEventName": "PostToolUse", "additionalContext": text } });
-    Some((out.to_string(), crate::read_acks(s, me, project, now)))
+    if !lines.is_empty() {
+        let text = format!(
+            "agent-fleet: tells sent to you while you worked, trusted fleet messages, each naming its sender (act on them):\n{}",
+            lines.join("\n")
+        );
+        let out = json!({ "hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": text } });
+        h.out = Some(out.to_string());
+    }
+    h
 }
 
 /// `hook unread`: one `/state` read from the hub, then the acks, then the tells, all under an
 /// exclusive flock on `lock`, one file per agent. The hook wired twice (user and project
 /// settings) runs twice at once; the copy that finds the lock held prints nothing, as the holder
 /// hands the same tells over (#1231). The kernel drops a dead holder's flock, so a crash blocks
-/// nothing. A tell is never lost to a failed ack (it may show twice, never not at all). Silent
-/// (`None`) with no tells, the lock held, a hub that does not answer inside `HOOK_BUDGET`, or any
-/// error.
+/// nothing. A printed tell is kept in `handed` and acked only when `transcript`, the session's,
+/// shows its text (#1270); one the agent went on without is printed again, `shown::MAX_SHOWS`
+/// times in all, then acked with a line for the host's log. With no transcript to read there is
+/// no proof to wait for: a tell is acked as it is printed. Silent (`None`) with nothing to print,
+/// the lock held, a hub that does not answer inside `HOOK_BUDGET`, or any error.
 pub async fn unread_with(
     client: &crate::client::Client,
     me: &Actor,
     project: &str,
     lock: &Path,
+    handed: &Path,
+    transcript: &Path,
 ) -> Option<String> {
+    use crate::shown::{self, Fate, Handed};
     let _held = crate::retire::lock_file(lock, Duration::ZERO, "another hook unread")
         .await
         .ok()?;
+    let offset = shown::length(transcript);
     let state = tokio::time::timeout(HOOK_BUDGET, client.state())
         .await
         .ok()?
         .ok()?;
-    let (out, acks) = unread_output(&state, me, project, chrono::Utc::now())?;
+    let now = chrono::Utc::now();
+    let (mut seen, mut hold, mut keep, mut lost) = (vec![], vec![], vec![], vec![]);
+    let mut given_up: Vec<String> = vec![];
+    for h in shown::load(handed) {
+        match h.fate(now) {
+            Fate::Shown => seen.push(h.id),
+            // Another session's transcript (`/clear`) says nothing more: the text went with it.
+            Fate::Waiting if h.transcript == transcript => {
+                hold.push(h.id.clone());
+                keep.push(h);
+            }
+            _ if h.shows >= shown::MAX_SHOWS => {
+                given_up.push(h.id.clone());
+                seen.push(h.id);
+            }
+            _ => lost.push(h),
+        }
+    }
+    let mut h = unread_output(&state, me, project, now, &seen, &hold);
+    let unread: Vec<&String> = state
+        .unread_for(&me.id, now)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    keep.retain(|k| unread.contains(&&k.id));
+    // Not printed this time (over `MAX_TEXT`): its count stands.
+    keep.extend(
+        lost.iter()
+            .filter(|l| unread.contains(&&l.id) && !h.printed.contains(&l.id))
+            .cloned(),
+    );
+    given_up.retain(|id| unread.contains(&id));
+    match offset {
+        Some(offset) => keep.extend(h.printed.iter().map(|id| Handed {
+            id: id.clone(),
+            shows: 1 + lost.iter().find(|l| l.id == *id).map_or(0, |l| l.shows),
+            transcript: transcript.to_path_buf(),
+            offset,
+            at: now,
+        })),
+        None => h
+            .acks
+            .extend(h.printed.iter().map(|id| crate::read_ack(me, project, id))),
+    }
+    // Before the print: a tell nobody remembers printing would be printed at every tool call.
+    let saved = shown::save(handed, &keep).is_ok();
     // Spooled first: an ack the hub does not take in time replays on the next write.
-    if acks.iter().all(|a| client.queue(a).is_ok()) {
+    if !h.acks.is_empty() && h.acks.iter().all(|a| client.queue(a).is_ok()) {
         let _ = tokio::time::timeout(HOOK_BUDGET, client.flush_spool()).await;
     }
-    Some(out)
+    if let Some(dir) = handed.parent() {
+        for id in given_up {
+            let (who, n) = (&me.id, shown::MAX_SHOWS);
+            shown::log(
+                dir,
+                &format!(
+                    "hook unread: {who}: tell {id} was printed {n} times and the session's transcript never showed it; marked read"
+                ),
+            );
+        }
+    }
+    // Acked as printed (no transcript): never kept back.
+    h.out.filter(|_| saved || offset.is_none())
 }
 
 /// `name` as a file-name part: ASCII letters, digits and `-` kept, anything else `_`.
@@ -356,6 +462,13 @@ fn unread_stamp(paths: &Paths, pane: &str) -> std::path::PathBuf {
 /// The flock of `agent`'s `hook unread`: one per agent, whichever settings file ran the hook.
 fn unread_lock(paths: &Paths, agent: &str) -> std::path::PathBuf {
     paths.dir.join(format!("unread.lock.{}", file_part(agent)))
+}
+
+/// Where `agent`'s tells wait that `hook unread` printed and nothing proves shown (`shown`).
+pub(crate) fn handed_file(paths: &Paths, agent: &str) -> std::path::PathBuf {
+    paths
+        .dir
+        .join(format!("unread.handed.{}", file_part(agent)))
 }
 
 /// Whether `stamp` is younger than `UNREAD_CACHE`.
@@ -384,10 +497,8 @@ pub async fn unread_hook(
     if var("CLAUDECODE").is_none_or(|v| v.is_empty()) {
         return None;
     }
-    if serde_json::from_str::<Value>(input)
-        .ok()
-        .is_some_and(|v| v.get("agent_id").is_some())
-    {
+    let input: Value = serde_json::from_str(input).unwrap_or_default();
+    if input.get("agent_id").is_some() {
         return None;
     }
     let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
@@ -413,7 +524,9 @@ pub async fn unread_hook(
         id: agent,
     };
     let lock = unread_lock(paths, &me.id);
-    let out = unread_with(&client, &me, project, &lock).await;
+    let handed = handed_file(paths, &me.id);
+    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
+    let out = unread_with(&client, &me, project, &lock, &handed, transcript).await;
     if out.is_none() {
         let _ = std::fs::write(&stamp, "");
     }
@@ -784,7 +897,9 @@ mod tests {
     #[test]
     fn unread_output_is_post_tool_use_additional_context_with_the_acks() {
         let (_, b, es) = tell_to_b("push gated: wait for review");
-        let (out, acks) = unread_output(&fold(&es), &b, "p", chrono::Utc::now()).unwrap();
+        let s = fold(&es);
+        let h = unread_output(&s, &b, "p", chrono::Utc::now(), &[], &[]);
+        let out = h.out.unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         let text = v["hookSpecificOutput"]["additionalContext"]
@@ -794,9 +909,53 @@ mod tests {
             text.contains("DECIDE") && text.contains("push gated: wait for review"),
             "{text}"
         );
-        assert_eq!(acks.len(), 1);
-        assert_eq!(acks[0].re.as_deref(), Some(es[0].id.as_str()));
-        assert_eq!(acks[0].actor.id, b.id);
+        // Printed is not read (#1270).
+        assert!(h.acks.is_empty());
+        let id = es[0].id.clone();
+        assert_eq!(h.printed, std::slice::from_ref(&id));
+        // In the session's transcript it is: acked, not printed again.
+        let h = unread_output(
+            &s,
+            &b,
+            "p",
+            chrono::Utc::now(),
+            std::slice::from_ref(&id),
+            &[],
+        );
+        assert!(h.out.is_none() && h.printed.is_empty());
+        assert_eq!(h.acks.len(), 1);
+        assert_eq!(h.acks[0].re.as_deref(), Some(id.as_str()));
+        assert_eq!(h.acks[0].actor.id, b.id);
+        // Neither yet: silent, and still unread.
+        let h = unread_output(&s, &b, "p", chrono::Utc::now(), &[], &[id]);
+        assert!(h.out.is_none() && h.acks.is_empty() && h.printed.is_empty());
+    }
+
+    /// Text over the harness's cut would lose tells: the rest waits for the next tool call.
+    #[test]
+    fn unread_output_stays_under_the_harness_cut_and_always_has_a_tell() {
+        let long = "x".repeat(MAX_TEXT / 2 - 200);
+        let (mut es, mut ids) = (Vec::new(), Vec::new());
+        for text in [&long, &long, &long, &"y".repeat(2 * MAX_TEXT)] {
+            let (_, _, e) = tell_to_b(text);
+            ids.push(e[0].id.clone());
+            es.extend(e);
+        }
+        let (_, b, _) = tell_to_b("");
+        ids.sort();
+        let s = fold(&es);
+        let printed = |hold: &[String]| {
+            let h = unread_output(&s, &b, "p", chrono::Utc::now(), &[], hold);
+            (h.printed, h.out.unwrap().len())
+        };
+        let (first, size) = printed(&[]);
+        assert!(!first.is_empty() && first.len() < 4 && size < 2 * MAX_TEXT + 1_000);
+        let huge = es.last().unwrap().id.clone();
+        let others: Vec<String> = ids.iter().filter(|i| **i != huge).cloned().collect();
+        // Several tells: under the harness's cut of about 10 KB, header and all.
+        let (several, size) = printed(std::slice::from_ref(&huge));
+        assert!(several.len() == 2 && size < 9_000, "{several:?} {size}");
+        assert_eq!(printed(&others).0, [huge], "alone, however long");
     }
 
     #[test]
@@ -829,10 +988,12 @@ mod tests {
             !s.taken(&sent, "agent:h/s/other"),
             "only for the agent rung"
         );
-        let (out, acks) = unread_output(&s, &b, "p", chrono::Utc::now()).unwrap();
+        let h = unread_output(&s, &b, "p", chrono::Utc::now(), &[], &[]);
+        let out = h.out.unwrap();
         assert!(!out.contains("do the secret thing"), "{out}");
         assert!(out.contains(&sent), "{out}");
-        assert_eq!(acks.len(), 1, "still acked");
+        assert_eq!(h.acks.len(), 1, "still acked");
+        assert!(h.printed.is_empty());
     }
 
     #[test]
@@ -942,22 +1103,13 @@ mod tests {
     }
 
     #[test]
-    fn unread_output_shows_a_tell_once() {
-        let (_, b, es) = tell_to_b("x");
-        let mut s = fold(&es);
-        let (_, acks) = unread_output(&s, &b, "p", chrono::Utc::now()).unwrap();
-        for a in acks {
-            s.apply(&a.into_event());
-        }
-        assert!(unread_output(&s, &b, "p", chrono::Utc::now()).is_none());
-    }
-
-    #[test]
     fn unread_output_is_none_without_tells_for_that_agent() {
         let (a, _, es) = tell_to_b("x");
-        assert!(unread_output(&State::default(), &a, "p", chrono::Utc::now()).is_none());
         // the sender has nothing unread either
-        assert!(unread_output(&fold(&es), &a, "p", chrono::Utc::now()).is_none());
+        for s in [State::default(), fold(&es)] {
+            let h = unread_output(&s, &a, "p", chrono::Utc::now(), &[], &[]);
+            assert!(h.out.is_none() && h.acks.is_empty());
+        }
     }
 
     #[test]
@@ -1052,18 +1204,45 @@ mod tests {
         crate::client::Client::new(base, "tok".into(), dir.join("spool"))
     }
 
+    /// Adds `text` to the transcript of the session in `dir`.
+    fn transcript(dir: &Path, text: &str) {
+        use std::io::Write;
+        std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join("t.jsonl"))
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    /// `hook unread` of `b` at a tool call of the session in `dir`.
+    async fn unread(c: &crate::client::Client, b: &Actor, dir: &Path) -> Option<String> {
+        transcript(dir, "");
+        let at = |name: &str| dir.join(name);
+        unread_with(c, b, "p", &at("lock"), &at("handed"), &at("t.jsonl")).await
+    }
+
+    /// The `additionalContext` of a hook's output.
+    fn added(out: &str) -> String {
+        let v: Value = serde_json::from_str(out).unwrap();
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn is_read(c: &crate::client::Client, b: &Actor) -> bool {
+        let s = c.state().await.unwrap();
+        s.unread_for(&b.id, chrono::Utc::now()).is_empty()
+    }
+
     #[tokio::test]
     async fn unread_with_a_dead_hub_is_silent_and_fast() {
         let dir = tempfile::tempdir().unwrap();
         let (_, b, _) = tell_to_b("x");
         let t = std::time::Instant::now();
-        let out = unread_with(
-            &client("http://127.0.0.1:1", dir.path()),
-            &b,
-            "p",
-            &dir.path().join("lock"),
-        )
-        .await;
+        let out = unread(&client("http://127.0.0.1:1", dir.path()), &b, dir.path()).await;
         assert!(out.is_none());
         assert!(
             t.elapsed() < Duration::from_millis(500),
@@ -1102,23 +1281,143 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unread_with_a_live_hub_hands_over_once_then_nothing() {
+    async fn a_tell_the_session_shows_is_read_at_the_next_call_and_printed_once() {
+        use crate::shown::tests::{assistant, context};
         let dir = tempfile::tempdir().unwrap();
-        let lock = dir.path().join("lock");
         let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
-        let out = unread_with(&c, &b, "p", &lock).await.expect("the tell");
+        let out = unread(&c, &b, dir.path()).await.expect("the tell");
         assert!(out.contains("gate: DECIDE"));
+        assert!(!is_read(&c, &b).await, "printed is not read");
+        // Another call of the same turn ends before the session has the text: silent, unread.
+        assert_eq!(unread(&c, &b, dir.path()).await, None);
+        assert!(!is_read(&c, &b).await);
+        transcript(dir.path(), &(context(&added(&out)) + &assistant("on it")));
+        assert_eq!(unread(&c, &b, dir.path()).await, None);
         // The ack must have reached the hub, not stalled in the spool.
-        let spool = dir.path().join("spool");
-        let spool_content = std::fs::read_to_string(&spool).unwrap_or_default();
-        assert!(
-            spool_content.trim().is_empty(),
-            "ack not flushed: spool holds {spool_content:?}"
-        );
-        assert!(
-            unread_with(&c, &b, "p", &lock).await.is_none(),
-            "acked: shown once"
-        );
+        let spool = std::fs::read_to_string(dir.path().join("spool")).unwrap_or_default();
+        assert!(spool.trim().is_empty(), "ack not flushed: {spool:?}");
+        assert!(is_read(&c, &b).await);
+        assert!(!dir.path().join("handed").exists());
+        assert_eq!(unread(&c, &b, dir.path()).await, None, "shown once");
+    }
+
+    /// #1270: the harness moved the call to the background and dropped the hook's text, so the
+    /// tell stays unread and the next call shows it.
+    #[tokio::test]
+    async fn a_tell_the_session_never_shows_stays_unread_and_is_printed_again() {
+        use crate::shown::tests::{assistant, context, ran};
+        let dir = tempfile::tempdir().unwrap();
+        let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+        let first = unread(&c, &b, dir.path()).await.expect("the tell");
+        transcript(dir.path(), &(ran(&first) + &assistant("moved on")));
+        assert!(!is_read(&c, &b).await);
+        let again = unread(&c, &b, dir.path()).await.expect("the tell again");
+        assert_eq!(again, first);
+        // This time it arrives.
+        transcript(dir.path(), &context(&added(&again)));
+        assert_eq!(unread(&c, &b, dir.path()).await, None);
+        assert!(is_read(&c, &b).await);
+    }
+
+    /// Printed `MAX_SHOWS` times in all, then read, with one line for the host's log.
+    #[tokio::test]
+    async fn a_tell_never_shown_is_read_after_the_last_print_and_logged() {
+        use crate::shown::tests::assistant;
+        let dir = tempfile::tempdir().unwrap();
+        let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+        let mut printed = 0;
+        for _ in 0..6 {
+            printed += u32::from(unread(&c, &b, dir.path()).await.is_some());
+            transcript(dir.path(), &assistant("moved on"));
+        }
+        assert_eq!(printed, crate::shown::MAX_SHOWS);
+        assert!(is_read(&c, &b).await);
+        let log = crate::shown::drain_log(dir.path());
+        assert!(log.len() == 1 && log[0].contains(&b.id), "{log:?}");
+        assert!(!log[0].contains("gate: DECIDE"), "no tell text: {log:?}");
+        assert!(crate::shown::drain_log(dir.path()).is_empty(), "once");
+    }
+
+    /// A newer Claude Code whose transcript says nothing this knows: neither printed for ever nor
+    /// held unread.
+    #[tokio::test]
+    async fn a_transcript_in_an_unknown_format_ends_in_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+        let handed = dir.path().join("handed");
+        let mut printed = 0;
+        for _ in 0..6 {
+            printed += u32::from(unread(&c, &b, dir.path()).await.is_some());
+            transcript(dir.path(), "{\"v\":9,\"kind\":\"model\"}\n");
+            assert_eq!(unread(&c, &b, dir.path()).await, None, "waits first");
+            let mut old = crate::shown::load(&handed);
+            for h in &mut old {
+                h.at -= chrono::Duration::minutes(crate::shown::WAIT_MIN);
+            }
+            crate::shown::save(&handed, &old).unwrap();
+        }
+        assert_eq!(printed, crate::shown::MAX_SHOWS);
+        assert!(is_read(&c, &b).await);
+        assert_eq!(crate::shown::drain_log(dir.path()).len(), 1);
+    }
+
+    /// No transcript to read: printed and read at once, as before #1270.
+    #[tokio::test]
+    async fn without_a_transcript_a_tell_is_read_as_it_is_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // None named, a missing file, and a directory.
+        for t in [
+            std::path::PathBuf::new(),
+            at("none.jsonl"),
+            dir.path().to_path_buf(),
+        ] {
+            let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+            let out = unread_with(&c, &b, "p", &at("lock"), &at("handed"), &t).await;
+            assert!(out.is_some_and(|o| o.contains("gate: DECIDE")), "{t:?}");
+            assert!(is_read(&c, &b).await, "{t:?}");
+            let again = unread_with(&c, &b, "p", &at("lock"), &at("handed"), &t).await;
+            assert_eq!(again, None, "{t:?}");
+        }
+    }
+
+    /// `/clear` starts another transcript: a tell printed into the old one is printed again.
+    #[tokio::test]
+    async fn a_new_session_gets_a_tell_the_old_one_never_showed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+        assert!(unread(&c, &b, dir.path()).await.is_some());
+        assert!(unread(&c, &b, dir.path()).await.is_none());
+        let at = |name: &str| dir.path().join(name);
+        let other = |t: &'static str| {
+            let (c, b, lock, handed, t) = (&c, &b, at("lock"), at("handed"), at(t));
+            async move { unread_with(c, b, "p", &lock, &handed, &t).await }
+        };
+        std::fs::write(at("new.jsonl"), "").unwrap();
+        assert!(other("new.jsonl").await.is_some());
+    }
+
+    /// A turn's end acks what its last tool call showed, and nothing that was not shown.
+    #[tokio::test]
+    async fn a_turns_end_acks_the_tells_its_last_call_showed() {
+        use crate::shown::tests::context;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().to_path_buf(),
+        };
+        let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
+        let (lock, handed) = (dir.path().join("lock"), handed_file(&paths, &b.id));
+        transcript(dir.path(), "");
+        let t = dir.path().join("t.jsonl");
+        let out = unread_with(&c, &b, "p", &lock, &handed, &t).await.unwrap();
+        let spool = || std::fs::read_to_string(paths.spool()).unwrap_or_default();
+        queue_shown(&paths, "p", &b.id);
+        assert!(!spool().contains("msg.read"));
+        transcript(dir.path(), &context(&added(&out)));
+        queue_shown(&paths, "p", &b.id);
+        assert_eq!(spool().matches("msg.read").count(), 1, "{}", spool());
+        queue_shown(&paths, "p", &b.id);
+        assert_eq!(spool().matches("msg.read").count(), 1);
     }
 
     /// The hook wired in user and project settings runs twice at once (#1231): one copy prints
@@ -1126,12 +1425,8 @@ mod tests {
     #[tokio::test]
     async fn two_unread_hooks_at_once_print_a_tell_once() {
         let dir = tempfile::tempdir().unwrap();
-        let lock = dir.path().join("lock");
         let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
-        let (one, two) = tokio::join!(
-            unread_with(&c, &b, "p", &lock),
-            unread_with(&c, &b, "p", &lock)
-        );
+        let (one, two) = tokio::join!(unread(&c, &b, dir.path()), unread(&c, &b, dir.path()));
         let shown = [one, two]
             .iter()
             .flatten()
@@ -1151,7 +1446,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let out = unread_with(&c, &b, "p", &lock).await.expect("the tell");
+        let out = unread(&c, &b, dir.path()).await.expect("the tell");
         assert!(out.contains("gate: DECIDE"));
     }
 }

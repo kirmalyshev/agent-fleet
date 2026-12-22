@@ -985,8 +985,9 @@ pub(crate) enum HookCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// PostToolUse hook for Claude Code: when the agent has unread tells, prints them and marks them read, so a tell sent during a
-    /// long turn arrives at the next tool call. Silent with none. Always exits 0.
+    /// PostToolUse hook for Claude Code: when the agent has unread tells, prints them, so a tell sent during a
+    /// long turn arrives at the next tool call. It marks them read once the session's transcript
+    /// shows their text, and prints again what the harness dropped or cut. Silent with none. Always exits 0.
     Unread {
         /// Ignored: a hook exits 0 on any error, argument errors included.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
