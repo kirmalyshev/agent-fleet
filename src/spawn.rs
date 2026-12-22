@@ -2080,16 +2080,70 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     }
 }
 
+/// The lead a spawn gives its agent: the one the request names, else the agent that asked.
+fn spawned_lead(sp: &Spawn) -> Option<String> {
+    sp.request
+        .lead
+        .clone()
+        .filter(|l| is_agent_id(l))
+        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
+}
+
+/// How long before this process started an ok answer may be and still be finished by it.
+const FINISH_LOST_FOR: chrono::Duration = chrono::Duration::minutes(10);
+
+/// #1225: a host that died right after answering a spawn ok left the agent with no role and no
+/// task, and an answered request is never adopted. Once per process: fill what is missing for
+/// the spawns answered just before it started. A handoff's task moves need the proof of the
+/// close, so only its role is filled. `false` when the hub could not be read: asked again.
+async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
+    let Ok(state) = host.client.state().await else {
+        return false;
+    };
+    for sp in state.spawns.values() {
+        let r = &sp.request;
+        let lost = sp.result().is_some_and(|res| res.ok)
+            && r.host == host.cfg.host
+            && r.session == host.cfg.session
+            && sp
+                .answered()
+                .is_some_and(|at| at < booted && booted - at < FINISH_LOST_FOR)
+            && state.agents.contains_key(&r.agent);
+        if !lost {
+            continue;
+        }
+        if let Some(level) = r.level
+            && !state.roles.contains_key(&r.agent)
+        {
+            host.publish(host.presence(Known::AgentRole(AgentRole {
+                agent: r.agent.clone(),
+                level: Some(level),
+                lead: spawned_lead(sp),
+                domain: None,
+            })))
+            .await;
+        }
+        let unowned = |task: &String| {
+            state
+                .tasks
+                .get(task)
+                .is_none_or(|t| !t.state().is_terminal() && t.owner_or_last_owner().is_none())
+        };
+        if let Some(task) = spawn_task(r).filter(|t| r.replaces.is_none() && unowned(t))
+            && let Err(e) = assign_task(host, sp, &task, None).await
+        {
+            eprintln!("agent-fleet host: {task} of {}: {e:#}", r.agent);
+        }
+    }
+    true
+}
+
 /// What an ok answer does next: the role the request asked for, the tasks, and the close of a
 /// replaced agent. Shared by a fresh start and an adopted one (#573). `landed` is whether the
 /// log is known to hold the success.
 async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     let r = &sp.request;
-    let lead = r
-        .lead
-        .clone()
-        .filter(|l| is_agent_id(l))
-        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
+    let lead = spawned_lead(sp);
     if let Some(level) = r.level {
         host.publish(host.presence(Known::AgentRole(AgentRole {
             agent: r.agent.clone(),
@@ -2933,6 +2987,8 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut queued_seen = crate::queued::Seen::default();
     // Names this process in every `spawn.started` it writes, so a restart can tell them apart.
     let run = ulid::Ulid::new().to_string();
+    let booted = Utc::now();
+    let mut finished_lost = false;
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         // A self-update restart is waiting for the work in flight: start none.
@@ -2947,6 +3003,9 @@ pub async fn spawn_loop(host: Arc<Host>) {
             }
         };
         let (state, events) = (&view.state, &view.events);
+        if !finished_lost {
+            finished_lost = finish_lost(&host, booted).await;
+        }
         seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
         host.reject_rings
             .lock()
@@ -7098,6 +7157,51 @@ profile = "devin"
         assert_eq!(fresh.roles[&r.agent].domain.as_deref(), Some("payments"));
         // No `agent.down` was ever written, though the pane closed.
         assert_eq!(move_after_down(&host, &spawn_of(r)).await, None);
+    }
+
+    /// #1225: an ok answer whose role and task were never written is finished by the next
+    /// host process; an answer older than the window is left alone.
+    #[tokio::test]
+    async fn a_new_host_process_finishes_a_spawn_the_old_one_only_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_hubbed(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.level = Some(Level::Implementer);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let answered = replacement_answered(&asked, &r);
+        let up = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: r.agent.clone(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            }),
+        )
+        .into_event();
+        for e in [asked, up, answered] {
+            write_replayed(&host, &e).await;
+        }
+        let task = spawn_task(&r).unwrap();
+        let later = Utc::now() + FINISH_LOST_FOR + chrono::Duration::minutes(1);
+        assert!(finish_lost(&host, later).await);
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .roles
+                .contains_key(&r.agent)
+        );
+
+        assert!(finish_lost(&host, Utc::now()).await);
+        let fresh = host.client.state().await.unwrap();
+        assert_eq!(fresh.roles[&r.agent].level, Level::Implementer);
+        assert_eq!(fresh.owner_of(&task), Some(r.agent.as_str()));
     }
 
     /// #743: once the handoff lands, the replaced agent's sub-agents report to the new agent.
