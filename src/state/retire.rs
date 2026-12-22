@@ -176,6 +176,8 @@ impl State {
     // A `match`, as every fold has: the dispatch test reads its arms.
     #[allow(clippy::single_match)]
     pub(super) fn fold_retire(&mut self, e: &Event, k: &Known) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("fold_retire");
         match k {
             Known::TreeClaim(c) => {
                 if e.actor.kind == crate::event::ActorKind::Agent && e.actor.id == c.agent {

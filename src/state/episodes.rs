@@ -831,6 +831,8 @@ impl State {
     /// Move one agent's rotation projection if the table lists the move; otherwise change
     /// nothing. Every rotation event writer in this fold goes through here.
     pub(super) fn rotation_move(&mut self, agent: &str, input: RotationInput) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("rotation_move");
         if let Some(to) = self
             .rotations
             .get(agent)
@@ -864,6 +866,8 @@ impl State {
     /// move changes nothing. `Ladder::None` with no floor (`Gone`) drops the row; one with a
     /// floor stays in `stalls` for the incarnation so a late `agent.stuck` is refused.
     pub(super) fn stall_move(&mut self, agent: &str, input: crate::stall::LadderInput) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("stall_move");
         let from = self
             .stalls
             .get(agent)
@@ -890,6 +894,8 @@ impl State {
         was_started: Option<bool>,
         input: crate::stall::NeverStartedInput,
     ) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("never_started_move");
         use crate::stall::{NeverStarted, NeverStartedInput};
         let seeded = !self.never_started.contains_key(agent);
         let from = self.never_started.get(agent).cloned().or_else(|| {
@@ -1124,6 +1130,8 @@ impl State {
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_episodes(&mut self, e: &Event, k: &Known) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("fold_episodes");
         let ts = e.ts;
         match k {
             // A stuck record of an agent that is not up names no live episode (#455), nor does
