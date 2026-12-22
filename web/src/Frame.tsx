@@ -30,8 +30,12 @@ import {
   Sun,
   type LucideIcon,
 } from 'lucide-react';
-import {TABS, type Tab} from './address.ts';
+import {TABS, type Address, type Tab} from './address.ts';
 import {age, tabCounts} from './board.ts';
+import {folded} from './answers.ts';
+import {useAnswers} from './inboxStore.ts';
+import {useTabScroll} from './scroll.ts';
+import {InboxTab} from './tabs/Inbox.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
@@ -85,7 +89,7 @@ function AppearanceToggle({onChoose}: {onChoose: (mode: 'light' | 'dark') => voi
   );
 }
 
-function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
+function View({tab, token, address, live: {data, skew, error}}: {tab: Tab; token: string; address: {card: string | null}; live: Live}) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
   if (!data) {
     return (
@@ -96,6 +100,7 @@ function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
       </VStack>
     );
   }
+  if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} address={address} />;
   const {label, icon} = VIEWS[tab];
   return (
     <EmptyState
@@ -103,27 +108,34 @@ function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
       headingLevel={2}
       title={`${label} is not in the new design yet`}
       description="It moves here in one of the next updates. Until then it is on the current board."
-      actions={<Button label={`Open ${label} on the current board`} href={`/#${tab}`} />}
+      actions={<Button label={`Open ${label} on the current board`} href={`/#${tab}`} target="_blank" rel="noopener" />}
     />
   );
 }
 
 /** The library's side-nav shell. Every tab is a link, so Back, Forward, reload and Cmd-click work. */
 export function Frame({
-  tab,
+  address,
   token,
   onRefused,
   onSignOut,
   onAppearance,
 }: {
-  tab: Tab;
+  address: Address;
   token: string;
   onRefused: () => void;
   onSignOut: () => void;
   onAppearance: (mode: 'light' | 'dark') => void;
 }) {
+  const {tab} = address;
   const live = useBoard(token, onRefused);
+  const mine = useAnswers();
   const counts = live.data ? tabCounts(live.data) : {};
+  // A question with an answer on its way no longer waits for the person.
+  const open = (live.data?.inbox ?? []).filter(i => !i.answer);
+  if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
+  const scroller = useTabScroll(tab, live.data !== null, address.card !== null);
+  const isInbox = tab === 'inbox' && live.data !== null;
   const {label} = VIEWS[tab];
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
@@ -163,12 +175,13 @@ export function Frame({
       }>
       <Layout
         height="fill"
+        contentWidth={tab === 'inbox' ? 760 : undefined}
         content={
-          <LayoutContent padding={4}>
+          <LayoutContent ref={scroller} padding={4}>
             <VStack gap={6}>
-              <Heading level={1}>{label}</Heading>
+              {!isInbox && <Heading level={1}>{label}</Heading>}
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-              <View tab={tab} live={live} />
+              <View tab={tab} token={token} address={address} live={live} />
             </VStack>
           </LayoutContent>
         }

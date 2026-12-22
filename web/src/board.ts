@@ -1,4 +1,5 @@
 import type {Tab} from './address.ts';
+import type {Item} from './inbox.ts';
 
 /** The parts of the hub's `/board` answer the page reads. */
 export type Task = {phase?: {kind: string; outcome?: string; sub?: string}; state?: string};
@@ -12,7 +13,8 @@ export type Board = {
     hosts: Record<string, unknown>;
   };
   findings: unknown[];
-  inbox?: {answer?: unknown}[];
+  inbox?: Item[];
+  images?: Record<string, string[]>;
 };
 
 const TERMINAL = ['completed', 'failed', 'canceled'];
