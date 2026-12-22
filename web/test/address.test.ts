@@ -23,6 +23,10 @@ test('an unknown or damaged address opens Inbox', () => {
   }
 });
 
+test('a token link that names an unknown tab opens Inbox', () => {
+  assert.deepEqual(readAddress('#tab=nonsense', 'hosts'), {tab: 'inbox', card: null, token: null, replace: '#inbox'});
+});
+
 test('no address: the tab shown last, or Tree', () => {
   assert.deepEqual(readAddress('', 'hosts'), {tab: 'hosts', card: null, token: null, replace: '#hosts'});
   assert.equal(readAddress('', 'gone').tab, 'tree');

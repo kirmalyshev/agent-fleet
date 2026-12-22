@@ -19,7 +19,7 @@ export function readAddress(hash: string, saved: string | null): Address {
   if (/(^|&)(token|tab)=/.test(raw)) {
     const params = new URLSearchParams(raw);
     const named = params.get('tab');
-    const tab = named === null ? last : isTab(named) ? named : 'inbox';
+    const tab = isTab(named) ? named : named === null ? last : 'inbox';
     return {tab, card: null, token: params.get('token') || null, replace: `#${tab}`};
   }
   let text = '';

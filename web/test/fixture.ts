@@ -21,7 +21,10 @@ export const BOARD: Board = {
     {kind: 'stale', subject: 'agent:mini/acme/export', detail: 'done for 2h 33m; 1 open task'},
     {kind: 'host', subject: 'mini', detail: '5-minute load 36.0 on 8 cores'},
   ],
-  inbox: [{id: 'ask-1'}, {id: 'ask-2', answer: {}}],
+  inbox: [
+    {id: 'q1', ask: {by: 'agent:studio/acme/cart', question: 'Ship the cart?', since: '2026-01-01T00:00:00Z'}},
+    {id: 'q2', ask: {by: 'agent:mini/acme/export', question: 'Keep the export?', since: '2026-01-01T00:00:00Z'}, answer: {answer: 'yes'}},
+  ],
 };
 
 const finding = (kind: string, subject: string, detail: string) => ({kind, subject, detail});

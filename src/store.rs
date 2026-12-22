@@ -153,14 +153,14 @@ impl Store {
         self.insert(e, Standing::Accepted)
     }
 
-    /// `append` for a batch, in one transaction: seeding a log is not a per-row commit.
-    #[cfg(test)]
+    /// `append` for a batch, in one transaction: all of it is in the log, or none.
     pub fn bulk(&self, events: &[Event]) -> Result<()> {
-        self.conn.execute_batch("BEGIN")?;
+        // Dropped without a commit, it rolls back.
+        let tx = self.conn.unchecked_transaction()?;
         for e in events {
             self.append(e)?;
         }
-        self.conn.execute_batch("COMMIT")?;
+        tx.commit()?;
         Ok(())
     }
 

@@ -60,7 +60,7 @@ const board: Board = {
     hosts: {},
   },
   findings: [finding('duplicate'), finding('rotate', 'c1'), finding('bug', 'c2'), finding('rotate', 'c3'), finding('bug', 'c4')],
-  inbox: [{id: 'carded'}],
+  inbox: [{id: 'carded', ask: {by: 'lead', question: 'on a card', since: '2026-01-01T00:00:00Z'}}],
 };
 
 test('the Inbox has no bars, and an ask with its card is no second one', () => {

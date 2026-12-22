@@ -1,11 +1,12 @@
 import {useEffect, useState, type ComponentType} from 'react';
-import {AppShell} from '@astryxdesign/core/AppShell';
+import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
+import {Link} from '@astryxdesign/core/Link';
 import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
@@ -30,13 +31,16 @@ import {
   Sun,
   type LucideIcon,
 } from 'lucide-react';
-import {TABS, type Tab} from './address.ts';
+import {TABS, type Address, type Tab} from './address.ts';
 import {Alerts} from './Alerts.tsx';
 import {age, tabCounts} from './board.ts';
+import {folded} from './answers.ts';
+import {setFilter, useAnswers, useKept} from './inboxStore.ts';
+import {useTabScroll} from './scroll.ts';
 import {Findings} from './tabs/Findings.tsx';
+import {InboxTab} from './tabs/Inbox.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {useBoard, type Live} from './useBoard.ts';
-import {useTabScroll} from './useTabScroll.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
@@ -94,7 +98,32 @@ function AppearanceToggle({onChoose}: {onChoose: (mode: 'light' | 'dark') => voi
   );
 }
 
-function NotMoved({tab}: {tab: Tab}) {
+function View({
+  tab,
+  token,
+  address,
+  filter,
+  live: {data, skew, askedAt, error},
+}: {
+  tab: Tab;
+  token: string;
+  address: {card: string | null};
+  filter: string;
+  live: Live;
+}) {
+  if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
+  if (!data) {
+    return (
+      <VStack gap={3}>
+        {[0, 1, 2, 3].map(index => (
+          <Skeleton key={index} height={20} width="100%" index={index} />
+        ))}
+      </VStack>
+    );
+  }
+  if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
+  const moved = MOVED[tab];
+  if (moved) return <moved.View title={VIEWS[tab].label} board={data} filter={filter} onFilter={setFilter} />;
   const {label, icon} = VIEWS[tab];
   return (
     <EmptyState
@@ -102,42 +131,48 @@ function NotMoved({tab}: {tab: Tab}) {
       headingLevel={2}
       title={`${label} is not in the new design yet`}
       description="It moves here in one of the next updates. Until then it is on the current board."
-      actions={<Button label={`Open ${label} on the current board`} href={`/#${tab}`} />}
+      actions={<Button label={`Open ${label} on the current board`} href={`/#tab=${tab}`} target="_blank" rel="noopener" />}
     />
   );
 }
 
-function Waiting({error}: {error: string | null}) {
-  if (error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
+/** A phone hides the menu, so what waits is counted in its one top row. */
+function Waiting({count}: {count: number}) {
+  const {isMobile} = useAppShellMobile();
+  if (!isMobile || !count) return null;
   return (
-    <VStack gap={3}>
-      {[0, 1, 2, 3].map(index => (
-        <Skeleton key={index} height={20} width="100%" index={index} />
-      ))}
-    </VStack>
+    <Link href="#inbox" label={`Inbox: ${count} waiting`}>
+      <Badge label={count} variant="warning" />
+    </Link>
   );
 }
 
 /** The library's side-nav shell. Every tab is a link, so Back, Forward, reload and Cmd-click work. */
 export function Frame({
-  tab,
+  address,
   token,
   onRefused,
   onSignOut,
   onAppearance,
 }: {
-  tab: Tab;
+  address: Address;
   token: string;
   onRefused: () => void;
   onSignOut: () => void;
   onAppearance: (mode: 'light' | 'dark') => void;
 }) {
+  const {tab} = address;
   const live = useBoard(token, onRefused);
+  const mine = useAnswers();
   const counts = live.data ? tabCounts(live.data) : {};
+  // A question with an answer on its way no longer waits for the person.
+  const open = (live.data?.inbox ?? []).filter(i => !i.answer);
+  if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
+  const scroller = useTabScroll(tab, live.data !== null, address.card !== null);
+  // A tab that has moved draws its own header, once there is a board to draw.
+  const hasOwnHeading = live.data !== null && (tab === 'inbox' || !!MOVED[tab]);
+  const {filter} = useKept();
   const {label} = VIEWS[tab];
-  const moved = MOVED[tab];
-  const [filter, setFilter] = useState('');
-  const scroller = useTabScroll(tab, !!live.data);
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
   }, [label]);
@@ -152,6 +187,7 @@ export function Frame({
           header={<SideNavHeading heading="agent-fleet" headingHref="#inbox" icon={<Icon icon={Ship} size="lg" />} />}
           footerIcons={
             <>
+              <Waiting count={counts.inbox ?? 0} />
               <IconButton label="Sign out" tooltip="Sign out: forget the token in this browser" variant="ghost" size="sm" icon={<Icon icon={LogOut} />} onClick={onSignOut} />
               <AppearanceToggle onChoose={onAppearance} />
             </>
@@ -176,20 +212,14 @@ export function Frame({
       }>
       <Layout
         height="fill"
-        contentWidth={moved?.width}
+        contentWidth={tab === 'inbox' ? 760 : MOVED[tab]?.width}
         content={
           <LayoutContent ref={scroller} padding={4}>
             <VStack gap={6}>
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
               {live.data && <Alerts board={live.data} tab={tab} />}
-              {moved && live.data ? (
-                <moved.View title={label} board={live.data} filter={filter} onFilter={setFilter} />
-              ) : (
-                <>
-                  <Heading level={1}>{label}</Heading>
-                  {live.data ? <NotMoved tab={tab} /> : <Waiting error={live.error} />}
-                </>
-              )}
+              {!hasOwnHeading && <Heading level={1}>{label}</Heading>}
+              <View tab={tab} token={token} address={address} filter={filter} live={live} />
             </VStack>
           </LayoutContent>
         }

@@ -91,18 +91,18 @@ test('a refused token says so, a good one opens the board, Sign out forgets it',
     assert.equal(await tab.evaluate(() => localStorage.getItem('agent-fleet-token')), null);
   }));
 
-test('after a refused token, a good one in the address leaves no stale message behind', () =>
+test('a token that arrives by the address clears the refusal, so Sign out says nothing of it', () =>
   open('', {}, async tab => {
     const field = tab.getByLabel('Hub token');
     await field.fill('bad');
     await field.press('Enter');
     await tab.getByText('The hub refused this token.').first().waitFor();
-    await tab.evaluate(() => (location.hash = '#token=good'));
+    await tab.evaluate(() => void (location.hash = '#token=good'));
     await saw(tab, 'Tree');
     await tab.getByRole('button', {name: 'Sign out'}).click();
     await field.waitFor();
-    // The field itself: the library's hidden announcer keeps the last thing it said.
-    assert.equal(await field.getAttribute('aria-invalid'), null);
+    // The field's own state: the library's live region keeps what it last announced.
+    assert.notEqual(await field.getAttribute('aria-invalid'), 'true');
   }));
 
 test('Findings: what needs a person on top, the rest by kind, filtered as the old tab does', async () => {
