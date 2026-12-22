@@ -23,7 +23,7 @@ pub use crate::retire_state::Retire;
 pub use gates::GateRun;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
-pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP};
+pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 pub use restarts::Restart;
 
 mod asks;
@@ -1882,8 +1882,7 @@ impl State {
                 );
             }
             Known::WatchReported(_) => {}
-            // Folded by `apply_leads` after this match (#1265).
-            Known::LeadDeclared(_) | Known::LeadStopped(_) => {}
+            Known::LeadDeclared(_) | Known::LeadStopped(_) => self.fold_leads(e, k),
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 self.worktrees.remove(&key);
@@ -7415,6 +7414,7 @@ mod tests {
             include_str!("state/asks.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
+            include_str!("state/leads.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
             include_str!("state/restarts.rs"),

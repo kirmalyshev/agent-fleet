@@ -844,6 +844,166 @@ fn a_lead_handed_off_while_down_and_held_is_not_started_beside_its_replacement()
     }
 }
 
+/// A person spawns `ME` by hand and it comes up. Returns the spawn's id.
+fn spawned_by_hand(s: &mut State, at: DateTime<Utc>) -> String {
+    let r: SpawnRequested = serde_json::from_value(serde_json::json!({
+        "name": "lead-x", "agent": ME, "host": "h", "session": "s", "repo": "o/r",
+        "branch": "lead-x", "profile": "claude", "brief": "b", "why": "by hand",
+        "level": "domain-lead"
+    }))
+    .unwrap();
+    let e = ev_as("agent:h/s/coordinator", Known::SpawnRequested(Box::new(r)));
+    let id = fold(s, e, at);
+    spawn_answer(s, &id, ME, at);
+    up(s, ME, at);
+    id
+}
+
+fn spawn_answer(s: &mut State, re: &str, agent: &str, at: DateTime<Utc>) {
+    let mut e = ev_as(
+        "host:h",
+        Known::SpawnResult(SpawnResult {
+            agent: agent.into(),
+            ok: true,
+            pane: None,
+            worktree: None,
+            error: None,
+            branch: None,
+        }),
+    );
+    e.re = Some(re.into());
+    fold(s, e, at);
+}
+
+/// The lead is handed to `NEXT`, answered ok, and goes down; `NEXT` never comes up. After
+/// `wait` a person spawns the old lead by hand. Returns that spawn's id and its time.
+fn back_after_a_lost_handoff(
+    s: &mut State,
+    seen: &mut Seen,
+    wait: Duration,
+) -> (String, DateTime<Utc>) {
+    let t = started_and_up(s, seen, Utc::now()) + Duration::hours(1);
+    hand_over(s, t);
+    down(s, ME, t);
+    let held = |_: &LeadDecl| Some((Cause::Limits, "load".to_string()));
+    let mut at = t;
+    while at < t + wait {
+        assert_eq!(starts(&pass_with(s, &decls(), seen, &held, at)), 0);
+        at += EVERY;
+    }
+    (spawned_by_hand(s, at), at)
+}
+
+#[test]
+fn a_lead_back_after_a_lost_handoff_and_handed_off_again_is_not_started_beside_the_new_one() {
+    // Host review of #1266 at 6d80d783. Back after the handoff was lost, or while it may
+    // still land.
+    let third = "agent:h/s/lead-x-3";
+    for wait in [Duration::minutes(20), EVERY] {
+        let mut s = State::default();
+        let mut seen = Seen::default();
+        let (spawn, t) = back_after_a_lost_handoff(&mut s, &mut seen, wait);
+        if wait > START_GRACE {
+            assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+            assert!(findings(&s, t + Duration::hours(1)).is_empty());
+        }
+        let t = t + Duration::hours(2);
+        let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "lead-x-3", "agent": third, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "lead-x-3", "profile": "claude", "brief": "b", "why": "handoff"
+        }))
+        .unwrap();
+        r.replaces = Some(spawn);
+        let id = fold(
+            &mut s,
+            ev_as("host:h", Known::SpawnRequested(Box::new(r))),
+            t,
+        );
+        assert!(
+            matches!(slot(&s).phase(), LeadPhase::HandingOver { to, .. } if to == third),
+            "{:?}",
+            slot(&s).phase()
+        );
+        spawn_answer(&mut s, &id, third, t);
+        up(&mut s, third, t);
+        down(&mut s, ME, t + EVERY);
+        assert_eq!(slot(&s).holder, third);
+        for m in 1..60 {
+            let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+            assert!(acts.is_empty(), "minute {m}: {acts:?}");
+        }
+    }
+}
+
+#[test]
+fn a_lead_back_after_a_lost_handoff_and_then_retired_is_not_started() {
+    for wait in [Duration::minutes(20), EVERY] {
+        let mut s = State::default();
+        let mut seen = Seen::default();
+        let (_, t) = back_after_a_lost_handoff(&mut s, &mut seen, wait);
+        let t = t + Duration::hours(2);
+        let re = ask_retire(&mut s, t);
+        down(&mut s, ME, t);
+        // The answer takes longer than a handoff's grace.
+        for m in 0..10 {
+            let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+            assert_eq!(starts(&acts), 0, "minute {m}: {acts:?}");
+        }
+        answer_retire(
+            &mut s,
+            &re,
+            RetireOutcome::Retired,
+            t + Duration::minutes(10),
+        );
+        assert!(matches!(slot(&s).phase(), LeadPhase::Stopped { .. }));
+        for m in 11..90 {
+            let acts = pass(&mut s, &mut seen, t + Duration::minutes(m));
+            assert!(acts.is_empty(), "minute {m}: {acts:?}");
+        }
+    }
+}
+
+#[test]
+fn a_live_handoff_survives_a_re_up_a_refused_second_handoff_and_a_retire_of_the_old_lead() {
+    let mut s = State::default();
+    let mut seen = Seen::default();
+    let t = started_and_up(&mut s, &mut seen, Utc::now()) + Duration::hours(1);
+    hand_over(&mut s, t);
+    let awaits_next =
+        |s: &State| matches!(slot(s).phase(), LeadPhase::HandingOver { to, .. } if to == NEXT);
+    // A host restart.
+    up(&mut s, ME, t + EVERY);
+    assert!(awaits_next(&s));
+    // The spawn already has its handoff: another one for it is refused.
+    let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
+        "name": "lead-x-3", "agent": "agent:h/s/lead-x-3", "host": "h", "session": "s",
+        "repo": "o/r", "branch": "lead-x-3", "profile": "claude", "brief": "b", "why": "handoff"
+    }))
+    .unwrap();
+    r.replaces = slot(&s).starts.last().map(|l| l.request.clone());
+    fold(
+        &mut s,
+        ev_as("host:h", Known::SpawnRequested(Box::new(r))),
+        t + EVERY,
+    );
+    assert!(awaits_next(&s));
+    let re = ask_retire(&mut s, t + EVERY);
+    down(&mut s, ME, t + EVERY);
+    answer_retire(&mut s, &re, RetireOutcome::Retired, t + EVERY);
+    assert!(awaits_next(&s));
+    // Not up within the grace: the retired one is not started for it.
+    for m in 1..30 {
+        assert_eq!(
+            starts(&pass(&mut s, &mut seen, t + Duration::minutes(m))),
+            0
+        );
+    }
+    assert_eq!(findings(&s, t + Duration::minutes(30)).len(), 1);
+    up(&mut s, NEXT, t + Duration::minutes(30));
+    assert_eq!(slot(&s).holder, NEXT);
+    assert!(matches!(slot(&s).phase(), LeadPhase::Up { .. }));
+}
+
 #[test]
 fn a_stopped_lead_is_handed_off_and_a_handoff_that_fails_leaves_it_stopped() {
     for ok in [true, false] {

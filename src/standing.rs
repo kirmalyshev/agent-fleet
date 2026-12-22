@@ -16,14 +16,12 @@ use crate::event::{
 };
 use crate::fleet_config::LeadDecl;
 use crate::host::{Host, PublishOutcome};
-use crate::state::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, State};
+use crate::state::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE, State};
 
 /// How often the host reads its declarations and acts on them.
 const EVERY: Duration = Duration::seconds(60);
 /// A lead down this long is missing: a herdr restart offers its old session back first.
 pub const DOWN_WAIT: Duration = Duration::minutes(2);
-/// After an ok `spawn.result` the agent's `agent.up` may still be on its way.
-pub const START_GRACE: Duration = Duration::minutes(3);
 /// At most one start in this long.
 pub const RETRY: Duration = Duration::minutes(10);
 /// `START_CAP` starts in this long and it is missing again: stopped.

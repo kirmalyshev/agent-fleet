@@ -16,6 +16,10 @@ pub const DAY_CAP: usize = 6;
 /// repository then.
 pub const CLAIM_LAPSE: chrono::Duration = chrono::Duration::hours(24);
 
+/// After an ok answer to a start or a handoff the `agent.up` may still be on its way: past this
+/// it is lost.
+pub const START_GRACE: chrono::Duration = chrono::Duration::minutes(3);
+
 /// One start the host wrote for a lead: its `spawn.requested` id and time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LeadStart {
@@ -142,6 +146,12 @@ impl LeadPhase {
         }
     }
 
+    /// Whether this is a handoff that was answered ok and whose replacement is not up
+    /// `START_GRACE` later. It binds nobody any more; a live one still decides who leads.
+    fn lost_handoff(&self, now: DateTime<Utc>) -> bool {
+        matches!(self, Self::HandingOver { answered: Some(a), .. } if now - *a >= START_GRACE)
+    }
+
     /// The transition table. `None`: refused, the phase stays.
     pub fn next(&self, i: &LeadInput) -> Option<LeadPhase> {
         use LeadInput as I;
@@ -208,8 +218,6 @@ impl LeadPhase {
                 since: *at,
                 why: "it went down".into(),
             }),
-            // A handoff in flight is not listed here: whoever retires the old holder then wants
-            // the replacement, so the handoff decides.
             (
                 P::Missing { .. } | P::Starting { .. } | P::Up { .. },
                 I::RetireAsked { request, at },
@@ -217,6 +225,15 @@ impl LeadPhase {
                 request: request.clone(),
                 since: *at,
             }),
+            // A live handoff still decides; there only the retire's result counts, below.
+            (P::HandingOver { stopped: None, .. }, I::RetireAsked { request, at })
+                if self.lost_handoff(*at) =>
+            {
+                Some(P::Retiring {
+                    request: request.clone(),
+                    since: *at,
+                })
+            }
             // A host restart re-ups it, and the retire itself takes it down: the result decides.
             (P::Retiring { .. }, I::HolderUp { .. } | I::HolderDown { .. }) => Some(self.clone()),
             (
@@ -239,17 +256,36 @@ impl LeadPhase {
                 P::Missing { .. } | P::Starting { .. } | P::Up { .. } | P::Retiring { .. },
                 I::Retired { reason, at },
             ) => Some(P::Stopped {
-                why: format!("retired with --replace-lead: {reason}"),
+                why: retired_why(reason),
                 at: *at,
             }),
-            // From any phase but a handoff: of a lead that is down too, or the host would start
-            // the old holder beside the replacement.
+            (P::HandingOver { .. }, I::Retired { reason, at }) if self.lost_handoff(*at) => {
+                Some(P::Stopped {
+                    why: retired_why(reason),
+                    at: *at,
+                })
+            }
+            // The live handoff goes on, but the retired holder is not started if it fails.
             (
-                P::Missing { .. }
-                | P::Starting { .. }
-                | P::Up { .. }
-                | P::Retiring { .. }
-                | P::Stopped { .. },
+                P::HandingOver {
+                    request,
+                    to,
+                    answered,
+                    ..
+                },
+                I::Retired { reason, at },
+            ) => Some(P::HandingOver {
+                request: request.clone(),
+                to: to.clone(),
+                answered: *answered,
+                holder_down: Some(*at),
+                stopped: Some(retired_why(reason)),
+            }),
+            // From any phase: of a lead that is down too, or the host would start the old holder
+            // beside the replacement. A newer handoff replaces the older one, whose late events
+            // are refused by its request and its replacement's name.
+            (
+                _,
                 I::HandoffAsked {
                     request,
                     to,
@@ -263,6 +299,7 @@ impl LeadPhase {
                 holder_down: (!holder_up).then_some(*at),
                 stopped: match self {
                     P::Stopped { why, .. } => Some(why.clone()),
+                    P::HandingOver { stopped, .. } => stopped.clone(),
                     _ => None,
                 },
             }),
@@ -312,8 +349,16 @@ impl LeadPhase {
                     why: "its handoff failed and it is down".into(),
                 }
             }),
-            // The old holder closes once its replacement is up, or just before: the handoff
-            // still stands.
+            // The holder was down and is back, and the handoff is lost: it leads on.
+            (
+                P::HandingOver {
+                    holder_down: Some(_),
+                    ..
+                },
+                I::HolderUp { at },
+            ) if self.lost_handoff(*at) => Some(P::Up { since: *at }),
+            // The old holder closes once its replacement is up, or just before, and a host
+            // restart re-ups it: the handoff still stands.
             (
                 P::HandingOver {
                     request,
@@ -371,6 +416,10 @@ impl LeadPhase {
             _ => None,
         }
     }
+}
+
+fn retired_why(reason: &str) -> String {
+    format!("retired with --replace-lead: {reason}")
 }
 
 /// One declared standing lead.
@@ -437,7 +486,14 @@ impl LeadSlot {
         if matches!(next, LeadPhase::Up { .. }) {
             self.was_up = true;
             // Up by hand after a stop: a person looked, so the caps count anew.
-            if matches!(self.phase, LeadPhase::Stopped { .. }) {
+            if matches!(
+                self.phase,
+                LeadPhase::Stopped { .. }
+                    | LeadPhase::HandingOver {
+                        stopped: Some(_),
+                        ..
+                    }
+            ) {
                 self.starts.clear();
             }
         }
@@ -619,6 +675,17 @@ impl State {
         let host_actor = e.actor.id == format!("host:{}", slot.host);
         match k {
             Known::SpawnRequested(d) => match d.replaces.as_deref() {
+                // A second handoff counts only if the replaced spawn took it: one that was
+                // refused must not end a live handoff.
+                Some(_)
+                    if matches!(slot.phase, LeadPhase::HandingOver { .. })
+                        && !self
+                            .spawns
+                            .values()
+                            .any(|t| crate::handoff::requests(&t.handoff, &e.id)) =>
+                {
+                    None
+                }
                 Some(r) if self.replaced_agent(r) == slot.holder => Some(LeadInput::HandoffAsked {
                     request: e.id.clone(),
                     to: d.agent.clone(),
@@ -735,17 +802,35 @@ impl State {
                     to: d.agent.clone(),
                 })
             }
-            Known::LeadStopped(d) if host_actor && d.repo.eq_ignore_ascii_case(&slot.repo) => {
-                Some(LeadInput::Stopped {
-                    why: d.why.clone(),
-                    at: e.ts,
-                })
-            }
             _ => None,
         }
     }
 
-    /// The leads' fold, after the main match (the holder's `agent.up` or `down` is folded).
+    /// The fold of the events only the leads read. `fold_one` calls it for these variants only;
+    /// only the host a set or a slot is of may write them.
+    pub(super) fn fold_leads(&mut self, e: &Event, k: &Known) {
+        match k {
+            Known::LeadDeclared(d) => {
+                if e.actor.id == format!("host:{}", d.host) {
+                    self.declare_leads(d, e.ts);
+                }
+            }
+            Known::LeadStopped(d) => {
+                if let Some(slot) = self.standing_leads.get_mut(&d.repo.to_ascii_lowercase())
+                    && e.actor.id == format!("host:{}", slot.host)
+                {
+                    slot.step(&LeadInput::Stopped {
+                        why: d.why.clone(),
+                        at: e.ts,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The events other contexts read too, after the main match: the holder's `agent.up` or
+    /// `down`, the spawn and the retire are folded.
     pub(super) fn apply_leads(
         &mut self,
         e: &Event,
@@ -753,13 +838,6 @@ impl State {
         down_counted: bool,
         retire_was: Option<RetireOutcome>,
     ) {
-        if let Known::LeadDeclared(d) = k {
-            // Only the named host declares its own leads.
-            if e.actor.id == format!("host:{}", d.host) {
-                self.declare_leads(d, e.ts);
-            }
-            return;
-        }
         if self.standing_leads.is_empty() {
             return;
         }
@@ -845,7 +923,7 @@ mod tests {
                 LeadPhase::HandingOver {
                     request: "r1".into(),
                     to: "n".into(),
-                    answered: Some(t),
+                    answered: Some(t - START_GRACE),
                     holder_down: Some(t),
                     stopped: None,
                 },
@@ -1008,6 +1086,13 @@ mod tests {
             ("handing-over-stopped", "handoff-failed"),
             ("handing-over-stopped", "renamed"),
             ("retiring", "renamed"),
+            ("handing-over", "retired"),
+            ("handing-over", "handoff-asked"),
+            ("handing-over-stopped", "retired"),
+            ("handing-over-stopped", "handoff-asked"),
+            ("handing-over-lost", "retire-asked"),
+            ("handing-over-lost", "retired"),
+            ("handing-over-lost", "handoff-asked"),
             ("handing-over", "answered-ok"),
             ("handing-over", "holder-up"),
             ("handing-over-lost", "started"),

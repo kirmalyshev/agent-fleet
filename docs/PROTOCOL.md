@@ -1647,7 +1647,9 @@ the host re-reads it each minute.
   while the lead is missing (once per host run). Missing again after 3 starts in 60 min or 6 in
   24 h, it writes `lead.stopped` and tells the root `BLOCKED`. `retire --replace-lead` holds the
   start from its request on and stops the lead when its `retire.result` removed the agent; any
-  other result leaves it as it was. A stop holds until the lead comes up or its entry changes. A
+  other result leaves it as it was. A handoff decides who leads until 3 min after its ok answer;
+  later, with no replacement up, it is lost, and the old lead coming back up ends it. A newer
+  handoff replaces an older one. A stop holds until the lead comes up or its entry changes. A
   repository another host declared first stays that host's until that host is silent for 24 h:
   the second starts none and tells the root. Add the table only after the host runs this build:
   an older one refuses the whole fleet.toml.
