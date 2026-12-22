@@ -70,12 +70,14 @@ test('the worktrees table: paths under ~/, quiet ones built only when opened, op
 
 test('a tree and a worktrees table show red only for what a person must act on', () =>
   open('#token=good', {}, async tab => {
-    const red = () => tab.locator('main .astryx-token[data-color="red"]').allTextContents();
+    const red = () => tab.getByRole('main').locator('.astryx-token[data-color="red"]').allTextContents();
     await tab.getByRole('link', row(/^Tree\b/)).click();
     await tab.getByText('payments-reviewer').waitFor();
     assert.deepEqual(await red(), ['bug']);
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
     await tab.getByText('worktree deleted').waitFor();
+    // The marks are there to be looked at, and none of them is red.
+    assert.ok((await tab.getByRole('main').locator('.astryx-token').count()) > 0);
     assert.deepEqual(await red(), []);
   }));
 

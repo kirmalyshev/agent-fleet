@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {home, matches} from '../src/fleet.ts';
-import {webUrl} from '../src/links.ts';
+import {webUrl} from '../src/inbox.ts';
 import {treeRows} from '../src/tree.ts';
 import {worktreeRows} from '../src/worktrees.ts';
 import {fleet} from './fleetFixture.ts';

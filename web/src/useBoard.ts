@@ -4,8 +4,9 @@ import type {Board} from './board.ts';
 const POLL_MS = 3000;
 const ANSWER_MS = 30_000;
 
-export type Live = {data: Board | null; loadedAt: number; error: string | null};
-const NOTHING: Live = {data: null, loadedAt: 0, error: null};
+/** `askedAt` is when the last answered poll began; `skew` is the hub's clock less this one's, for the deadlines it names. */
+export type Live = {data: Board | null; loadedAt: number; askedAt: number; error: string | null; skew: number};
+const NOTHING: Live = {data: null, loadedAt: 0, askedAt: 0, error: null, skew: 0};
 
 /**
  * The hub's board, asked again 3 seconds after each answer. An unchanged board is a 304, or the
@@ -23,6 +24,7 @@ export function useBoard(token: string, onRefused: () => void): Live {
         const headers: Record<string, string> = {Authorization: `Bearer ${token}`};
         if (etag) headers['If-None-Match'] = etag;
         const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(ANSWER_MS)]);
+        const askedAt = Date.now();
         const reply = await fetch('/board', {headers, cache: 'no-store', signal});
         if (reply.status === 401) return onRefused();
         if (!reply.ok && reply.status !== 304) throw new Error(`The hub answered ${reply.status}.`);
@@ -30,7 +32,13 @@ export function useBoard(token: string, onRefused: () => void): Live {
         const fresh = text !== null && text !== body ? (JSON.parse(text) as Board) : null;
         if (stop.signal.aborted) return;
         if (reply.status !== 304) [body, etag] = [text, reply.headers.get('ETag')];
-        setLive(was => ({data: fresh ?? was.data, loadedAt: Date.now(), error: null}));
+        // The reply's own date, not the body's `now`: the hub caches a body for up to a minute.
+        const sent = Date.parse(reply.headers.get('Date') ?? '');
+        setLive(was => {
+          const skew = Number.isNaN(sent) ? was.skew : sent - Date.now();
+          // The date has no fraction of a second: a small difference is none.
+          return {data: fresh ?? was.data, loadedAt: Date.now(), askedAt, error: null, skew: Math.abs(skew) < 2000 ? 0 : skew};
+        });
       } catch (error) {
         if (stop.signal.aborted) return;
         const said = error instanceof Error && error.message.startsWith('The hub') ? error.message : 'The hub is unreachable.';

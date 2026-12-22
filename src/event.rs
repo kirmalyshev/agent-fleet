@@ -280,6 +280,10 @@ pub enum Known {
     AskAnswered(AskAnswered),
     #[serde(rename = "ask.withdrawn")]
     AskWithdrawn(AskWithdrawn),
+    #[serde(rename = "answer.held")]
+    AnswerHeld(AnswerHeld),
+    #[serde(rename = "answer.undone")]
+    AnswerUndone(AnswerUndone),
     #[serde(rename = "msg.sent")]
     MsgSent(MsgSent),
     #[serde(rename = "msg.delivered")]
@@ -1309,6 +1313,34 @@ pub struct AskWithdrawn {
     pub reason: String,
 }
 
+/// An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet
+/// (#1269): the hub sends it at `until`, unless an `answer.undone` names this event first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerHeld {
+    /// A chosen option or free text.
+    pub answer: String,
+    /// An approval, not just an answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approve: bool,
+    /// For a change of an answer already given: the answer it replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    /// The page's own id of the press: the same one again is the same press.
+    pub press: String,
+    /// When the hub sends it, by the hub's clock.
+    pub until: DateTime<Utc>,
+}
+
+/// The operator took back the held answer `held` of the ask named by `re` before it was sent
+/// (#1269): the ask is open again, or has the answer it had before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerUndone {
+    /// The id of the `answer.held`.
+    pub held: String,
+}
+
 /// A doorbell: a short prompt pointing at an event or a task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1717,6 +1749,10 @@ pub struct SpawnRequested {
     /// change does not rewrite history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
+    /// MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host
+    /// looks them up. No writer sets it before every host reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
     /// Every step of the routing decision, for the views.
     pub why: String,
 }
@@ -1915,6 +1951,10 @@ pub struct RestartRequested {
     pub agent: String,
     /// The host that runs it: the agent's.
     pub host: String,
+    /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No
+    /// writer sets it before every host reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
 }
 
 /// How a restart ended.
@@ -2293,6 +2333,8 @@ impl Known {
             Self::AskRaised(_) => "ask.raised",
             Self::AskAnswered(_) => "ask.answered",
             Self::AskWithdrawn(_) => "ask.withdrawn",
+            Self::AnswerHeld(_) => "answer.held",
+            Self::AnswerUndone(_) => "answer.undone",
             Self::MsgSent(_) => "msg.sent",
             Self::MsgDelivered(_) => "msg.delivered",
             Self::MsgRead(_) => "msg.read",
@@ -2343,8 +2385,8 @@ impl Known {
     }
 
     /// Actor kinds allowed to write this type. `human` appears only where the board's answer
-    /// channel writes it (`ask.answered`, and the `msg.sent` that carries it); `POST /events`
-    /// refuses every human actor.
+    /// channel writes it (`ask.answered`, the `msg.sent` that carries it, `answer.held` and
+    /// `answer.undone`); `POST /events` refuses every human actor.
     pub fn writers(&self) -> &'static [ActorKind] {
         use ActorKind::*;
         match self {
@@ -2404,7 +2446,7 @@ impl Known {
             Self::PrState(_) => &[Agent, Host],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
-            Self::AskAnswered(_) => &[Human],
+            Self::AskAnswered(_) | Self::AnswerHeld(_) | Self::AnswerUndone(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
             Self::TaskRenamed(_) => &[Agent],
             _ => &[Agent, Host],
@@ -2433,6 +2475,8 @@ impl Known {
             Self::BlockerResolved(_)
                 | Self::AskAnswered(_)
                 | Self::AskWithdrawn(_)
+                | Self::AnswerHeld(_)
+                | Self::AnswerUndone(_)
                 | Self::MsgDelivered(_)
                 | Self::MsgRead(_)
                 | Self::SpawnStarted(_)
@@ -3254,6 +3298,26 @@ mod tests {
             Err(Reject::BadRequest(_))
         ));
         assert!(parse_strict(&verdict("abcdef1")).is_ok());
+    }
+
+    /// #1271, wire phase 1: `mcp` is read, and an empty one is not written.
+    #[test]
+    fn a_spawn_and_a_restart_request_without_mcp_keep_the_old_shape() {
+        let old = serde_json::json!({ "agent": "agent:h/s/a", "host": "h" });
+        let mut r: RestartRequested = serde_json::from_value(old.clone()).unwrap();
+        assert!(r.mcp.is_empty());
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
+        r.mcp = vec!["db".into()];
+        let new = serde_json::to_value(&r).unwrap();
+        assert_eq!(new["mcp"], serde_json::json!(["db"]));
+        assert_eq!(serde_json::from_value::<RestartRequested>(new).unwrap(), r);
+
+        let old = serde_json::json!({ "name": "a", "agent": "agent:h/s/a", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "b", "profile": "p", "brief": "x",
+            "why": "w" });
+        let r: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
+        assert!(r.mcp.is_empty());
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
     }
 
     #[test]

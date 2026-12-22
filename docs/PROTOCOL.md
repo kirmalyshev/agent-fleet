@@ -12,8 +12,8 @@ Three rules carry the design:
    be lost. So the message is an event first (`msg.sent`), and delivery is a second event
    (`msg.delivered`). A lost doorbell is visible as sent and not delivered, and it is retried.
 3. **Humans are authenticated, agents do not speak for them.** An event whose actor is a human
-   may only enter through a human-only channel. The one channel is the board's answer route,
-   `POST /board/answer`, behind the shared hub token; `POST /events` refuses `actor.kind = human` outright.
+   may only enter through a human-only channel. The one channel is the board's answer routes,
+   `POST /board/answer` and `POST /board/undo`, behind the shared hub token; `POST /events` refuses `actor.kind = human` outright.
 
 ## Topology
 
@@ -116,10 +116,12 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, TICK, the tick's CHECKS, the hub's APPROVED, `orphan-pr`) only the fleet writes. STOP and HOLD, the merge brake, bypass the root's digest like BLOCKED and ASK, and `agent-fleet merge` refuses a PR while one to the caller (or a role it holds) whose ref is `<repo>#<pr>` is unread (#855). The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before. The hub refuses (409) a host's `IDLE`, `HELD` or `UNMANAGED` ring, and a rule-made `retire.requested` (`auto`, `task_ended`, `review.recorded`), for an agent that is not up, or (not `UNMANAGED`) that works or is past the stretch the event's `re` names — the fold's own guards, run before the append (#742) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`), when the post names the held one in `replaces` — a repeat of the held answer and `approve` is a duplicate (the held tell's id back, nothing appended) and a different `replaces` is `409` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
+| | `answer.held` | answer, approve?, replaces?, press (the page's id of the press), until — **`human:board` only**, via `POST /board/answer` with `hold` (#1269): the answer is saved and not sent; at `until` the hub writes the tell and `ask.answered`. Folds onto an open ask, or an answered one whose answer `replaces` names; refused while another is pending | re = the ask | human |
+| | `answer.undone` | held (the `answer.held` id) — **`human:board` only**, via `POST /board/undo`: the ask is open again, or has the answer it had before. Folds only for the pending answer it names and only before its `until` | re = the ask | human |
 | | `msg.delivered` | to, observed, rung?, attempts?, session?, taken? (the ring is proven taken, so `hook unread` acks the tell and names it in one line; set by the host for a mailbox doorbell read at a tool call, and for a ring typed into a pane that was not busy whose program then reported a `prompt` naming the doorbell; never for a queued ring. The fold ignores it when a compaction, a `context_reset` or a new `agent.up` came after `rung`, #811) | re = the send | host |
 | | `msg.read` | — (a second one for a tell already read is acknowledged as a duplicate and not logged, #456) | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
-| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
+| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), mcp? (MCP servers to keep, by exact name; #1271, no writer yet), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
 | | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr; its worktree from the request, else the one tree this start marked, else the request branch's; `branch` from that fresh tree when it is on another than the requested one, and none when it cannot be read), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. With no agent up, and only once the start is older than the longest spawn step — the ready hook's 15-minute cap, with margin; a younger one could still be a live overlapping host process inside it, nothing stopping two host processes running at once — it is handed back what the cut-off attempt took, through the same undo a spawn that failed in process uses and never anything not proved the attempt's own: the pane only when the mux shows it named for the agent with no agent running in it (a live agent is adoption's or the operator's), the workspace only the one the spawn's label names or, on a proved fresh tree, the mux's window on that tree, and the tree and branch only for the one tree whose spawn marker names the agent and was written since the start, with the branch that tree is on (no start recorded, or two such trees, proves none) and no up agent works inside, under the ordinary uncommitted-work guards — a handoff's branch is the replaced agent's work and is never deleted, a borrowed or in-place tree never touched. What cannot be proved stays, the answer naming it, and the request is answered `host restarted`, never run again (an unfolded reject answer is retried as `spawn.result` says); one no process started is run. A host that dies after its ok answer and before the role and task writes leaves them to its next process, which fills, once, what is missing for spawns answered in the 10 minutes before it started (a handoff: the role only, #1225). | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error?, branch? — `branch` is the one the spawn used when not the requested one; readers prefer it to the request's; `None` when it is the requested one and on a failed answer (#1219). folds only from the host the request names, for the agent it names, except that a failed answer from any other host folds when the named host's last `host.health` is older than the request and more than 3 minutes older than the answer (the host is down and cannot answer; its own later ok still corrects it to up; a live host writes it for an unstarted request whose host has sent no health since before the request and for 10 minutes, #109); the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands. A failed answer is one recorded attempt in the host process's memory: its first send rings `SPAWN-FAILED` whether or not the answer is written, and while no result for the request folds the host re-sends it after 1 min, then 2, 4, 8 and every 15 min after that, ending after the 8th send with one log line. A capped reject leaves the request open; the cap is seen only in the host log. A hub verdict that refuses the answer itself is logged once and ends that request's retries. A restart loses the attempt count and ring marker, so a restarted process may ring once again; `spawn_next` still refuses a duplicate answer | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
@@ -127,7 +129,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`, `idle.task_ended` or `review.recorded`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
-| | `restart.requested` | agent, host — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell) | | agent, host |
+| | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271, no writer yet) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell) | | agent, host |
 | | `restart.result` | agent, outcome (`restarted`; `refused`: the agent was left as it was; `failed`: it did not come back), text — folds only from the host the request names, once. A restart writes no `agent.down` or `agent.up`, so the agent's session, role, lead, tasks and keeps are untouched | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
@@ -177,6 +179,33 @@ Answering an already-answered ask is a re-answer: the fold replaces the answer, 
 its time, and the ack restarts on the new tell (a late `msg.delivered` of the replaced tell
 folds nothing). The new `msg.sent` says what it replaces ("(replaces: <old answer>)"). A
 withdrawn ask still refuses one.
+
+**A held answer** (#1269). With `hold: true` an answer is saved at the press and sent 10 seconds
+later, so a reload, a closed page or a lost connection loses nothing and the operator can still
+take it back. An ask is one `AskState`; `AskState::next` is its only transition table:
+
+| From | Input | To |
+|---|---|---|
+| open | `answer.held` | pending |
+| open | `ask.answered` / `ask.withdrawn` | answered / withdrawn |
+| pending | `answer.undone` naming it, before `until` | open, or the earlier answer when it was a change |
+| pending | `ask.answered` with the same answer and `approve` | answered |
+| pending | `ask.withdrawn` | withdrawn; nothing is sent at the deadline |
+| pending (a change) | `msg.delivered` of the earlier answer's tell | pending, the earlier answer acked |
+| answered | `answer.held` whose `replaces` names the answer | pending |
+| answered | `ask.answered`, or `msg.delivered` of its tell | answered |
+
+Everything else is refused: another press while one is pending (the first device wins), a late
+Undo, an Undo of another press. The asker is told only at the send; until then the ask counts as
+open for everyone but the board. The hub looks for due answers four times a second, and at its
+start before it serves a request, so a restart keeps the deadline. The tell and `ask.answered`
+are one transaction, so an answer is sent once. In `/state` a pending ask stays where older
+readers look for it (`asks`, or `answers` with the earlier answer when it is a change) and is also
+in `pending`.
+
+A hub older than these two types does not start on a log that holds one (`hub --check` says so),
+so the hub cannot roll back past them once a page has sent `hold: true`. No page does until every
+hub and host runs a build that reads them.
 
 An ask can carry pictures (`agent-fleet ask --image <file>`, repeatable). They are not in the
 event: the client sends the ask unspooled, then uploads each picture to `POST
@@ -387,7 +416,7 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   an ask outside the Inbox (an asker with no declared role); on one already answered a post that repeats the held answer and
   `approve` is a duplicate (the held tell's id back, nothing appended), a differing answer is a
   re-answer only when `replaces` names the held one (`409` otherwise, so a stale tab cannot
-  silently replace a newer answer). Clients apply the same rules before sending,
+  silently replace a newer answer), and one with a pending answer is `409`. Clients apply the same rules before sending,
   so an invalid event is refused locally and never spooled.
 - **Exclusive assignment and ownership writes.** `task.assigned` for a task that already has
   an owner is `409`. The check and the append happen under one lock. Release with
@@ -580,8 +609,9 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox, `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
-| `POST` | `/board/answer` | `{ask, answer, approve?}`: the operator answers an Inbox ask; shared token only |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
+| `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
+| `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
 | `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open Inbox ask; `200 {"name"}`, `400` (not a picture, not a canonical ask id, no such ask), `403` (a token that may not post as the asker, or an ask outside the Inbox), `409` (closed, already 8, or all pictures at 512 MiB), `413` (a body over 5 MiB) |
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given |
@@ -2981,7 +3011,7 @@ out of the browser (their tabs are not attributed). With `browser = false` the h
   server's `env` may hold tokens), and appends `--no-chrome --strict-mcp-config --mcp-config
   <file>`. A checkout's `.mcp.json` is not carried over (claude asks before running those, and
   `--mcp-config` would skip the ask), and plugin servers do not load under
-  `--strict-mcp-config`.
+  `--strict-mcp-config`. The servers named by `mcp` (below) are written too.
 - **codex**: appends `-c mcp_servers.<name>.enabled=false` for each browser server in its
   `config.toml`. codex splits a `-c` key at every dot and reads no quotes in it, so a browser
   server whose name is not made of letters, digits, `_` and `-` fails the spawn with its name.
@@ -3001,6 +3031,35 @@ with `browser = false` may not pass the switches the host sets (claude's `--mcp-
 fails to load, naming the profile. For claude and codex the brief ends with the line
 `browser tools: off (profile)`. `browser = true`, the default, starts the agent unchanged, with
 no line.
+
+### MCP servers by name
+
+A claude agent starts with only its browser servers (#1162); its other MCP servers are dropped,
+though `claude mcp list` in the worktree, which reads the config and not the session, still lists
+them. `mcp = ["name"]` on a claude profile keeps servers by exact name (#1271), as does `mcp` of
+the `spawn.requested`, which adds to the profile's. Each is taken from the first scope of the
+agent's `.claude.json` that has it: the local scope of the worktree, the local scope of the
+repository's main checkout (claude keys that scope by path, so a worktree never sees it), the user
+scope. A name none of them has fails the spawn, naming the scopes searched; `mcp` on another
+program's profile does not load, and on its spawn fails it.
+
+A restart adds the servers the agent's profile and spawn name by then, and those in `mcp` of the
+`restart.requested`: the same lookup, written before `/exit` to the `mcp.json` it was started with.
+So a name put on a profile reaches a running agent with a plain `agent-fleet restart`; one taken off
+stays until a new spawn. An unknown name is refused, as is a request for servers of an agent started
+without the fleet's `mcp.json`, and the agent is left as it was. With a fleet.toml that does not
+load, a restart that asks for no server goes on with the file as it is.
+
+A restart resumes the session herdr names; for a claude herdr has none of, the one the agent's
+statusline wrote in the last 3 minutes, in this life and not cleared; else the last one saved. A
+lean start carries herdr's own `SessionStart` hook (`herdr-agent-state`) from the operator's
+settings: without it herdr never learns the session, and a restart was refused with "no session id
+is known".
+
+Rollout (#1271): `mcp` on a profile is refused by an older binary, so it goes into a fleet.toml
+only once every host that reads the file runs this build. The `mcp` fields of `spawn.requested`
+and `restart.requested` are read from this build on and written by none; the `--mcp` flags follow
+once the hub and every host run it.
 
 ## Merging
 

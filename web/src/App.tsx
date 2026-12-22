@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useState} from 'react';
 import {readAddress, type Address} from './address.ts';
 import {Frame} from './Frame.tsx';
+import {forget} from './inboxStore.ts';
 import {SignIn} from './SignIn.tsx';
 import {LAST_TAB, TOKEN, load, save} from './storage.ts';
 
@@ -25,7 +26,10 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
     const onHashChange = () => {
       const next = takeAddress();
       setAddress(next);
-      if (next.token) setToken(next.token);
+      if (next.token) {
+        setRefused(false);
+        setToken(next.token);
+      }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -38,6 +42,7 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
   };
   const signOut = useCallback(() => {
     save(TOKEN, null);
+    forget();
     setToken(null);
   }, []);
   const onRefused = useCallback(() => {
@@ -46,5 +51,5 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
   }, [signOut]);
 
   if (!token) return <SignIn isRefused={refused} onSignIn={signIn} />;
-  return <Frame tab={address.tab} token={token} onRefused={onRefused} onSignOut={signOut} onAppearance={onAppearance} />;
+  return <Frame address={address} token={token} onRefused={onRefused} onSignOut={signOut} onAppearance={onAppearance} />;
 }

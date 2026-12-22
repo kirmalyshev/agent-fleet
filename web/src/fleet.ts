@@ -36,7 +36,7 @@ export const isOpenTask = (task: FleetTask) => !TERMINAL.includes(taskState(task
 export const taskOwner = (task: FleetTask): string | null | undefined =>
   !task.phase ? task.owner : task.phase.kind === 'owned' ? (task.phase as {owner?: string}).owner : null;
 
-export const short = (id: string) => id.split('/').pop() ?? id;
+export const short = (id: string | null | undefined) => (id ?? '').split('/').pop() ?? '';
 export const home = (path: string | null | undefined) => (path ?? '').replace(/(^|[\s:+])\/(home|Users)\/[^/]+\//g, '$1~/');
 export const mb = (kb: number) => (kb >= 1048576 ? `${(kb / 1048576).toFixed(1)} GB` : `${Math.round(kb / 1024)} MB`);
 export const ago = (ts: string | null | undefined, now = Date.now()) => (ts ? age(now - Date.parse(ts)) : '');

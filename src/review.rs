@@ -1069,6 +1069,7 @@ After posting the review comment and before closing the task, record its evidenc
             replaces: None,
             handoff: None,
             expect: None,
+            mcp: Vec::new(),
             why: format!(
                 "{worker} READY {slug}#{pr} at {sha}; profile {}{MADE}{rv:?}",
                 w.profile

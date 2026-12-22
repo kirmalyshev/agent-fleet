@@ -1150,9 +1150,10 @@ pub fn coordinator_argv(
 /// settings and MCP files in `<cfg_dir>/lean`.
 pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     let c = coordinator_config(cfg_dir)?;
-    let keep = crate::spawn::Root {
+    let keep = crate::spawn::Keep {
         mcp: &c.mcp,
         connectors: c.connectors,
+        checkout: None,
     };
     crate::spawn::lean_claude_args(&cfg_dir.join("lean"), &keep).context("lean start")
 }

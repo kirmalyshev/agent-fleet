@@ -4,7 +4,7 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {TreeList, type TreeListItemData} from '@astryxdesign/core/TreeList';
 import {ago, mb, plural, type Fleet} from '../fleet.ts';
-import {webUrl} from '../links.ts';
+import {webUrl} from '../inbox.ts';
 import {opened} from '../opened.ts';
 import {treeRows, type AgentRow, type RepoRow, type TaskRow, type WorktreeRow} from '../tree.ts';
 import {Flags, Hint, Path, State} from './marks.tsx';
