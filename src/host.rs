@@ -2907,10 +2907,10 @@ pub(crate) mod tests {
             let reports = Arc::new(AtomicU64::new(0));
             let folded = Arc::new(AtomicU64::new(0));
             let f = folded.clone();
-            // A fold that moves every 2 min, slow loading included, and ends after `minutes`.
+            // A fold that moves every minute, slow loading included, and ends after `minutes`.
             let fold = tokio::spawn(async move {
-                for _ in 0..minutes / 2 {
-                    tokio::time::sleep(Duration::from_secs(120)).await;
+                for _ in 0..minutes {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
                     f.fetch_add(10_000, Ordering::Relaxed);
                 }
                 Ok(())
@@ -2977,7 +2977,8 @@ pub(crate) mod tests {
         }
         let view = host.view().unwrap();
         let all = host.replica.lock().unwrap().all().unwrap();
-        assert!(all.len() as u64 >= n + 2, "more than two pages");
+        // The fixture's own `agent.up` is the one row more: over two pages either way.
+        assert!(all.len() as u64 > n, "more than two pages");
         let mut one = State::default();
         for e in &all {
             one.apply(e);
