@@ -6691,7 +6691,7 @@
               "type": "array"
             },
             "was_up": {
-              "description": "A holder has been up in this slot. Until then another lead of the repository, from\nbefore the declaration, may be the one (`State::other_lead`).",
+              "description": "A holder has been up in this slot. Until then an up lead of which nothing says what it\nleads may be the one (`State::other_lead`).",
               "type": "boolean"
             }
           },
