@@ -284,7 +284,11 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
                 }
             })
             .unwrap_or_else(|_| " (owner unproven)".to_string());
-        format!("unproven: unreadable {}{owner}: {e}", p.display())
+        format!(
+            "{}{}{owner}: {e}",
+            crate::sweep::Phrase::Unreadable,
+            p.display()
+        )
     };
     let at = [
         "rev-parse",
@@ -509,21 +513,23 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
         let s = |n: u64| if n == 1 { "" } else { "s" };
         return Err(if on_refs == 0 {
             format!(
-                "{all} commit{} of {} only a reflog holds (made on a detached HEAD, or reset \
+                "{all} commit{} of {} {} (made on a detached HEAD, or reset \
                  away): {shown}; check them (`git -C {} show <sha>`), put what you need on a \
                  branch and push it, then drop the rest with `git -C {} reflog expire \
                  --expire-unreachable=now --all`",
                 s(all),
                 g.display(),
+                crate::sweep::Phrase::Reflog,
                 g.display(),
                 g.display()
             )
         } else {
             format!(
-                "{on_refs} commit{} of {} on no remote: {shown} (all: `git -C {} log --all \
+                "{on_refs} commit{} of {} {}: {shown} (all: `git -C {} log --all \
                  --reflog --not --remotes`); push {}",
                 s(on_refs),
                 g.display(),
+                crate::sweep::Phrase::NoRemote,
                 g.display(),
                 if on_refs == 1 { "it" } else { "them" }
             )
@@ -580,9 +586,10 @@ pub fn changes(wt: &Path, base: &str, branch: &str, reviewer: bool) -> Result<Ve
 /// What a refused retire says: each change, the diff stat, and the command that decides.
 pub fn report(wt: &Path, changes: &[Change], decide_cmd: &str) -> String {
     let mut s = format!(
-        "{} has {} uncommitted change{}; nothing removed.\n",
+        "{} has {} {}{}; nothing removed.\n",
         wt.display(),
         changes.len(),
+        crate::sweep::Phrase::Uncommitted,
         if changes.len() == 1 { "" } else { "s" }
     );
     for c in changes {
@@ -607,8 +614,9 @@ pub fn report(wt: &Path, changes: &[Change], decide_cmd: &str) -> String {
 pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Result<PathBuf> {
     if let Some(c) = changes.iter().find(|c| is_gitlink(wt, &c.path)) {
         bail!(
-            "{} holds work inside the submodule, which a patch cannot carry",
-            c.path
+            "{} holds work inside the submodule, which a {}",
+            c.path,
+            crate::sweep::Phrase::CannotPatch
         );
     }
     const PIN: [&str; 6] = [
@@ -627,7 +635,10 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
         .context("git ls-files failed")?;
     for f in others.split('\0').filter(|f| !f.is_empty()) {
         if f.ends_with('/') {
-            bail!("{f} is a repository of its own, which a patch cannot carry");
+            bail!(
+                "{f} is a repository of its own, which a {}",
+                crate::sweep::Phrase::CannotPatch
+            );
         }
         // `--no-index` exits 1 when the two differ, which against /dev/null is always.
         let o = Command::new("git")
@@ -796,7 +807,8 @@ pub async fn run_hook(
                 Some(true) => true,
                 None => accepted,
                 Some(false) => bail!(
-                    "{wt} has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed"
+                    "{wt} has a submodule with uncommitted or {} work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
+                    crate::sweep::Phrase::Unpushed
                 ),
             };
             if force {
@@ -1125,14 +1137,19 @@ async fn take_extra(
     let ahead = ahead.trim();
     if ahead != "0" && !(plan.merged)(head.trim()) {
         let s = if ahead == "1" { "" } else { "s" };
-        return Err(format!("{ahead} commit{s} on no remote"));
+        return Err(format!(
+            "{ahead} commit{s} {}",
+            crate::sweep::Phrase::NoRemote
+        ));
     }
     let found =
         changes(x, plan.base, &branch_of(x), plan.reviewer).map_err(|e| format!("{e:#}"))?;
     let mut stashed = None;
     if !found.is_empty() {
         match decide {
-            None | Some(Decide::Keep) => return Err("uncommitted changes".into()),
+            None | Some(Decide::Keep) => {
+                return Err(format!("{}s", crate::sweep::Phrase::Uncommitted));
+            }
             Some(Decide::Stash) => {
                 let name = x.file_name().unwrap_or_default().to_string_lossy();
                 stashed =
@@ -1142,7 +1159,10 @@ async fn take_extra(
         }
     }
     if submodules_pushed(x, plan.reviewer) == Some(false) {
-        return Err("a submodule with uncommitted or unpushed work".into());
+        return Err(format!(
+            "a submodule with uncommitted or {} work",
+            crate::sweep::Phrase::Unpushed
+        ));
     }
     // `--force` below deletes every repository inside the tree, however laid out (#520).
     repos_pushed(x, plan.reviewer)?;
@@ -1191,8 +1211,9 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
             .is_some_and(|n| n.trim() != "0")
         {
             bail!(
-                "{} has commits on no branch (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; branch them, or add a `retire` hook",
-                tree.display()
+                "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; branch them, or add a `retire` hook",
+                tree.display(),
+                crate::sweep::Phrase::NoBranch
             );
         }
         changes(tree, plan.base, &branch_of(tree), plan.reviewer)
@@ -2824,8 +2845,9 @@ fn live_work(tree: &Path, merged: &(dyn Fn(&str) -> bool + Sync)) -> Option<Stri
         (Some(h), Some(n)) if n.trim() != "0" && !merged(h.trim()) => {
             let n = n.trim();
             return Some(format!(
-                "{n} commit{} on no remote",
-                if n == "1" { "" } else { "s" }
+                "{n} commit{} {}",
+                if n == "1" { "" } else { "s" },
+                crate::sweep::Phrase::NoRemote
             ));
         }
         (Some(_), Some(_)) => {}
@@ -2834,8 +2856,9 @@ fn live_work(tree: &Path, merged: &(dyn Fn(&str) -> bool + Sync)) -> Option<Stri
     match changes(tree, "origin/main", &branch_of(tree), false) {
         Ok(found) if found.is_empty() => None,
         Ok(found) => Some(format!(
-            "{} uncommitted change{}",
+            "{} {}{}",
             found.len(),
+            crate::sweep::Phrase::Uncommitted,
             if found.len() == 1 { "" } else { "s" }
         )),
         Err(e) => Some(format!("{e:#}")),

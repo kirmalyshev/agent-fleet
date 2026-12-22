@@ -1017,7 +1017,10 @@ impl Host {
                     repo,
                     claim,
                     Some(ahead),
-                    "unproven: commits on no remote and its repo's slug is unknown".into(),
+                    format!(
+                        "unproven: commits {} and its repo's slug is unknown",
+                        crate::sweep::Phrase::NoRemote
+                    ),
                 )
                 .await;
                 return;
@@ -1040,7 +1043,7 @@ impl Host {
                         repo,
                         claim,
                         Some(ahead),
-                        format!("unproven: its PRs are unreadable: {e}"),
+                        format!("{}: {e}", crate::sweep::Phrase::PrsUnreadable),
                     )
                     .await;
                     return;
@@ -1567,7 +1570,7 @@ impl Host {
                 reps.entry(lead).or_default().kept.push((
                     t.clone(),
                     0,
-                    format!("{} is up in it", att.holders.join(", ")),
+                    format!("{}{}", att.holders.join(", "), crate::sweep::Phrase::UpInIt),
                 ));
                 continue;
             }
@@ -1736,7 +1739,8 @@ impl Host {
                 .iter()
                 .any(|(a, s)| a != agent && live.contains(a) && s.contains(p))
             {
-                rep.kept.push((t, 0, "a live agent uses it too".into()));
+                rep.kept
+                    .push((t, 0, crate::sweep::Phrase::LiveUses.to_string()));
                 continue;
             }
             if spawned.contains(&t) {

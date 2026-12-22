@@ -602,17 +602,70 @@ impl Report {
 /// Work at risk, an unreadable path and an operational problem are never plain bytes.
 pub const KEPT_TELL_FLOOR: u64 = 100_000_000;
 
+/// The words of a keep reason that decide who hears of it. A producer renders the variant into
+/// its reason and the classifiers below ask the same variant, so a wording edit moves both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phrase {
+    UpOrUnproven,
+    DownOnly,
+    LiveUses,
+    UpInIt,
+    Dirty,
+    Uncommitted,
+    Rebase,
+    Unpushed,
+    Reflog,
+    CannotPatch,
+    PrsUnreadable,
+    NoBranch,
+    NoRemote,
+    FreeSpace,
+    CachesSkipped,
+    ScratchSkipped,
+    Unreadable,
+}
+
+impl Phrase {
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::UpOrUnproven => "its agent is up or unproven",
+            Self::DownOnly => "down only ",
+            Self::LiveUses => "a live agent uses it too",
+            Self::UpInIt => " is up in it",
+            Self::Dirty => "dirty",
+            Self::Uncommitted => "uncommitted change",
+            Self::Rebase => "a rebase or bisect in progress",
+            Self::Unpushed => "unpushed",
+            Self::Reflog => "only a reflog holds",
+            Self::CannotPatch => "patch cannot carry",
+            Self::PrsUnreadable => "unproven: its PRs are unreadable",
+            Self::NoBranch => "on no branch",
+            Self::NoRemote => "on no remote",
+            Self::FreeSpace => "unproven: free space unreadable",
+            Self::CachesSkipped => "target caches skipped:",
+            Self::ScratchSkipped => "scratch targets skipped:",
+            Self::Unreadable => "unproven: unreadable ",
+        }
+    }
+}
+
+impl std::fmt::Display for Phrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
 /// Whether a keep reason is expected state rather than news: a live agent holds the
 /// tree, or time alone — the dead-tree dwell — will retire it. Nobody can act on either.
 pub fn quiet_keep(why: &str) -> bool {
-    why.starts_with("its agent is up or unproven")
-        || why.starts_with("down only ")
-        || why.starts_with("a live agent uses it too")
+    why.starts_with(Phrase::UpOrUnproven.text())
+        || why.starts_with(Phrase::DownOnly.text())
+        || why.starts_with(Phrase::LiveUses.text())
         || why
             .split("; its work is in ")
             .next()
             .unwrap_or(why)
-            .ends_with(" is up in it")
+            .ends_with(Phrase::UpInIt.text())
 }
 
 /// Whether a keep reason means unprotected work may exist there: uncommitted or unpushed
@@ -621,15 +674,15 @@ pub fn quiet_keep(why: &str) -> bool {
 fn unique_work_keep(why: &str) -> bool {
     let core = why.split("; its work is in ").next().unwrap_or(why);
     let core = core.strip_prefix("remove failed: ").unwrap_or(core);
-    core == "dirty"
-        || core.contains("uncommitted change")
-        || core == "a rebase or bisect in progress"
-        || core.contains("unpushed")
-        || core.contains("only a reflog holds")
-        || core.contains("patch cannot carry")
-        || core.starts_with("unproven: its PRs are unreadable")
-        || (core.contains("commit") && core.contains("on no branch"))
-        || (core.contains("commit") && core.contains("on no remote"))
+    core == Phrase::Dirty.text()
+        || core.contains(Phrase::Uncommitted.text())
+        || core == Phrase::Rebase.text()
+        || core.contains(Phrase::Unpushed.text())
+        || core.contains(Phrase::Reflog.text())
+        || core.contains(Phrase::CannotPatch.text())
+        || core.starts_with(Phrase::PrsUnreadable.text())
+        || (core.contains("commit") && core.contains(Phrase::NoBranch.text()))
+        || (core.contains("commit") && core.contains(Phrase::NoRemote.text()))
 }
 
 /// Whether a zero-size keep is really a sweep problem rather than a sized tree: a
@@ -641,9 +694,9 @@ fn problem_keep(path: &str, why: &str) -> bool {
         path,
         "docker" | "uv cache" | "target caches" | "dead worktrees" | "transcripts"
     ) || path.starts_with("clean ")
-        || why.starts_with("target caches skipped:")
-        || why.starts_with("scratch targets skipped:")
-        || why == "unproven: free space unreadable"
+        || why.starts_with(Phrase::CachesSkipped.text())
+        || why.starts_with(Phrase::ScratchSkipped.text())
+        || why == Phrase::FreeSpace.text()
 }
 
 /// The one BLOCKED tell a sweep problem becomes: small only because it has no tree
@@ -662,7 +715,7 @@ pub fn unreadable_keep(why: &str) -> bool {
 /// The unreadable-path proof inside a keep reason, without the removal or patch text
 /// around it: one path is one ask however the sweep reached it.
 fn unreadable_detail(why: &str) -> Option<&str> {
-    let at = why.find("unproven: unreadable ")?;
+    let at = why.find(Phrase::Unreadable.text())?;
     let detail = &why[at..];
     Some(detail.split("; its work is in ").next().unwrap_or(detail))
 }
@@ -701,10 +754,7 @@ fn stable_reason(path: &str, why: &str) -> String {
     {
         return format!("pid <pid> {rest}");
     }
-    for prefix in [
-        "unpushed; PR lookup failed",
-        "unproven: its PRs are unreadable",
-    ] {
+    for prefix in ["unpushed; PR lookup failed", Phrase::PrsUnreadable.text()] {
         if core.starts_with(prefix) {
             return prefix.into();
         }
@@ -917,14 +967,14 @@ pub async fn judge(
             .iter()
             .any(|f| g.join(f).exists())
     }) {
-        return Err("a rebase or bisect in progress".into());
+        return Err(Phrase::Rebase.to_string());
     }
     if !git(tree, &["status", "--porcelain"])
         .await?
         .trim()
         .is_empty()
     {
-        return Err("dirty".into());
+        return Err(Phrase::Dirty.to_string());
     }
     let tip = git(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
     if git(tree, &["branch", "-r", "--contains", &tip])
@@ -936,12 +986,15 @@ pub async fn judge(
         // GitHub keeps it under the PR: no work is lost.
         match pr_head(tree, &tip).await {
             Ok(true) => {}
-            Ok(false) => return Err("unpushed".into()),
-            Err(e) => return Err(format!("unpushed; PR lookup failed: {e}")),
+            Ok(false) => return Err(Phrase::Unpushed.to_string()),
+            Err(e) => return Err(format!("{}; PR lookup failed: {e}", Phrase::Unpushed)),
         }
     }
     if submodules_pushed_blocking(tree).await == Some(false) {
-        return Err("a submodule with uncommitted or unpushed work".into());
+        return Err(format!(
+            "a submodule with uncommitted or {} work",
+            Phrase::Unpushed
+        ));
     }
     Ok(tip)
 }
@@ -983,7 +1036,12 @@ async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
     let args: &[&str] = match submodules_pushed_blocking(tree).await {
         None => &["worktree", "remove", &t],
         Some(true) => &["worktree", "remove", "--force", &t],
-        Some(false) => return Err("a submodule with uncommitted or unpushed work".into()),
+        Some(false) => {
+            return Err(format!(
+                "a submodule with uncommitted or {} work",
+                Phrase::Unpushed
+            ));
+        }
     };
     git(&main, args).await.map(|_| ())
 }
@@ -1584,7 +1642,7 @@ async fn sweep_target_caches_with(
         rep.kept.push((
             cache.display().to_string(),
             0,
-            format!("target caches skipped: {why}"),
+            format!("{} {why}", Phrase::CachesSkipped),
         ));
     };
     let max_age = match cfg.max_age() {
@@ -1771,7 +1829,7 @@ async fn sweep_scratch_targets_with(
             rep.kept.push((
                 root.display().to_string(),
                 0,
-                format!("scratch targets skipped: {e}"),
+                format!("{} {e}", Phrase::ScratchSkipped),
             ));
             false
         }
@@ -1784,7 +1842,10 @@ async fn sweep_scratch_targets_with(
             rep.kept.push((
                 root.display().to_string(),
                 0,
-                "scratch targets skipped: not a private directory of this user".into(),
+                format!(
+                    "{} not a private directory of this user",
+                    Phrase::ScratchSkipped
+                ),
             ));
         }
         return;
@@ -1881,7 +1942,7 @@ async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
             let why = if l.starts_with("!! ") {
                 "has ignored files"
             } else {
-                "dirty"
+                Phrase::Dirty.text()
             };
             return Err(why.into());
         }
@@ -1912,8 +1973,8 @@ async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
             {
                 match pr_head(dir, tip).await {
                     Ok(true) => {}
-                    Ok(false) => return Err("unpushed".into()),
-                    Err(e) => return Err(format!("unpushed; PR lookup failed: {e}")),
+                    Ok(false) => return Err(Phrase::Unpushed.to_string()),
+                    Err(e) => return Err(format!("{}; PR lookup failed: {e}", Phrase::Unpushed)),
                 }
             }
         }
@@ -2310,27 +2371,30 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
     ) {
         return Err(match d.tree {
             crate::tree::Tree::Dead { since } => format!(
-                "down only {}",
+                "{}{}",
+                Phrase::DownOnly,
                 crate::ui::dur((d.now - *since).num_milliseconds().max(0) as u64)
             ),
             crate::tree::Tree::Claimed { .. } => "its spawn is claimed but unanswered".into(),
             crate::tree::Tree::Booting { .. } => "its agent is booting or never came up".into(),
             crate::tree::Tree::Retiring { .. } => "a retire still owns it".into(),
-            _ => "its agent is up or unproven".into(),
+            _ => Phrase::UpOrUnproven.to_string(),
         });
     }
     if !commits_safe(d.branch, d.tip, d.prs, d.ahead) {
         return Err(if d.branch.is_none() {
             format!(
-                "{} commit{} on no branch",
+                "{} commit{} {}",
                 d.ahead,
-                if d.ahead == 1 { "" } else { "s" }
+                if d.ahead == 1 { "" } else { "s" },
+                Phrase::NoBranch
             )
         } else {
             format!(
-                "{} commit{} on no remote and no merged or closed PR",
+                "{} commit{} {} and no merged or closed PR",
                 d.ahead,
-                if d.ahead == 1 { "" } else { "s" }
+                if d.ahead == 1 { "" } else { "s" },
+                Phrase::NoRemote
             )
         });
     }
@@ -2653,8 +2717,7 @@ pub async fn relieve(
             Some(f) if f >= floor => continue,
             Some(_) => {}
             None => {
-                rep.kept
-                    .push((path, 0, "unproven: free space unreadable".into()));
+                rep.kept.push((path, 0, Phrase::FreeSpace.to_string()));
                 continue;
             }
         }
