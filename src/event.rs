@@ -1750,7 +1750,7 @@ pub struct SpawnRequested {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
     /// MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host
-    /// looks them up. No writer sets it before every host reads it.
+    /// looks them up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
     /// Every step of the routing decision, for the views.
@@ -1951,8 +1951,7 @@ pub struct RestartRequested {
     pub agent: String,
     /// The host that runs it: the agent's.
     pub host: String,
-    /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No
-    /// writer sets it before every host reads it.
+    /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
 }

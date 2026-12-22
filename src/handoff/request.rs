@@ -355,7 +355,11 @@ pub fn handoff_request(
         replaces: Some(old.agent.clone()),
         handoff: None,
         in_place: old.in_place,
-        mcp: Vec::new(),
+        // The work still needs them; another program cannot take them by name.
+        mcp: match p.kind.as_str() {
+            "claude" => old.mcp.clone(),
+            _ => Vec::new(),
+        },
         why,
     })
 }

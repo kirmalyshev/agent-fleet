@@ -100,6 +100,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         set,
         dry_run,
         no_wait,
+        mcp,
         no_queue,
         queued,
     } = &ctx.cli.cmd
@@ -206,6 +207,13 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Err(e) => return Err(e),
     };
     let prof = &cfg.profiles[&d.profile];
+    if !mcp.is_empty() && prof.kind != "claude" {
+        bail!(
+            "--mcp: profile {:?} runs {}; only a claude agent keeps MCP servers by name",
+            d.profile,
+            prof.kind
+        );
+    }
     // A lead writes no code — it reads, routes and merges — so it runs in the host's
     // own checkout of the repo: --in-place asks for that outright, and --branch (which
     // conflicts with it) is a lead's opt-out back to a worktree.
@@ -374,7 +382,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         handoff: None,
         in_place,
         expect: Some(expect),
-        mcp: Vec::new(),
+        mcp: mcp.clone(),
         why: d.why.clone(),
     };
     let request = spawn_request(me, &ctx.cli.project, req, queued.as_deref());
