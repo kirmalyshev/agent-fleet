@@ -39,6 +39,9 @@ export type AgentRow = {
   findings: FindingTag[];
 };
 
+/** Why the agent stopped, as the host classified it. */
+const stuckOf = (stop?: {cause?: string; detail?: string}) => (stop?.cause ? {cause: stop.cause, detail: stop.detail} : undefined);
+
 export function agentRows({state: s, findings, worktree_of = {}}: Board, filter: string): AgentRow[] {
   const agents = s.agents as Record<string, Agent & {usage?: Usage | null}>;
   const owned: Record<string, string> = {};
@@ -56,7 +59,7 @@ export function agentRows({state: s, findings, worktree_of = {}}: Board, filter:
       return {
         id,
         state: a.state ?? 'unknown',
-        stuck: s.episodes?.[id] as AgentRow['stuck'],
+        stuck: stuckOf(s.episodes?.[id]),
         since: a.since,
         usage: a.usage,
         task: owned[id] ?? '',

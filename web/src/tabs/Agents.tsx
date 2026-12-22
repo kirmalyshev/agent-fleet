@@ -11,12 +11,14 @@ import type {TabProps} from './tab.ts';
 
 type Row = AgentRow & Record<string, unknown>;
 
+// The table is at least max(minWidth / weight) x the sum of weights wide: one floor per weight,
+// low enough that 1440 px beside the menu holds every column.
 const COLUMNS: TableColumn<Row>[] = [
   {key: 'id', header: 'Agent', width: proportional(2, {minWidth: 160}), renderCell: a => <Cell isCode>{shortId(a.id)}</Cell>},
   {
     key: 'state',
     header: 'State',
-    width: proportional(1, {minWidth: 110}),
+    width: proportional(1, {minWidth: 80}),
     renderCell: a => (
       <HStack gap={1} wrap="wrap" vAlign="center">
         <State state={a.state} />
@@ -24,18 +26,18 @@ const COLUMNS: TableColumn<Row>[] = [
       </HStack>
     ),
   },
-  {key: 'since', header: 'For', align: 'end', width: proportional(1, {minWidth: 70}), renderCell: a => age(Date.now() - Date.parse(a.since))},
-  {key: 'cpu', header: 'CPU', align: 'end', width: proportional(1, {minWidth: 60}), renderCell: a => (a.usage?.cpu_pct != null ? `${a.usage.cpu_pct}%` : '–')},
+  {key: 'since', header: 'For', align: 'end', width: proportional(1, {minWidth: 80}), renderCell: a => age(Date.now() - Date.parse(a.since))},
+  {key: 'cpu', header: 'CPU', align: 'end', width: proportional(1, {minWidth: 80}), renderCell: a => (a.usage?.cpu_pct != null ? `${a.usage.cpu_pct}%` : '–')},
   {key: 'memory', header: 'Memory', align: 'end', width: proportional(1, {minWidth: 80}), renderCell: a => (a.usage?.rss_kb != null ? megabytes(a.usage.rss_kb) : '–')},
   {key: 'task', header: 'Task', width: proportional(2, {minWidth: 160}), renderCell: a => <Cell isCode>{shortId(a.task)}</Cell>},
-  {key: 'role', header: 'Role', width: proportional(1, {minWidth: 120}), renderCell: a => <Cell isCode>{a.role}</Cell>},
-  {key: 'lead', header: 'Lead', width: proportional(1, {minWidth: 120}), renderCell: a => <Cell isCode>{shortId(a.lead)}</Cell>},
-  {key: 'branch', header: 'Branch', width: proportional(1, {minWidth: 120}), renderCell: a => <Cell isCode>{a.branch}</Cell>},
+  {key: 'role', header: 'Role', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell isCode>{a.role}</Cell>},
+  {key: 'lead', header: 'Lead', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell isCode>{shortId(a.lead)}</Cell>},
+  {key: 'branch', header: 'Branch', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell isCode>{a.branch}</Cell>},
   {key: 'host', header: 'Host', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell>{a.host}</Cell>},
   {
     key: 'findings',
     header: 'Findings',
-    width: proportional(1, {minWidth: 110}),
+    width: proportional(1, {minWidth: 80}),
     renderCell: a => (
       <HStack gap={1} wrap="wrap">
         {a.findings.map(f => (

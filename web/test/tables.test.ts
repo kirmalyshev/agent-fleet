@@ -16,7 +16,7 @@ const board: Board = {
       'agent:h/r/busy': {state: 'working', host: 'h', since: day(1)},
     },
     roles: {'agent:h/r/busy': {level: 'implementer', domain: 'web', lead: 'agent:h/r/idle'}},
-    episodes: {'agent:h/r/stopped': {program: {cause: 'question'}}},
+    episodes: {'agent:h/r/stopped': {cause: 'question', detail: 'y/n'}},
     tasks: {
       'task:r/1': {phase: owned('agent:h/r/busy'), since: day(30), title: 'Open and old'},
       'task:r/2': {phase: ended('agent:h/r/busy'), since: day(2), title: 'Ended this week'},
@@ -48,7 +48,7 @@ test('findings about a subject are one tag per kind, counted, also when two shar
 test('agents: blocked first, with their open task, role, lead and branch', () => {
   const rows = agentRows(board, '');
   assert.deepEqual(rows.map(r => r.id), ['agent:h/r/stopped', 'agent:h/r/busy', 'agent:h/r/idle']);
-  assert.deepEqual(rows[0].stuck, {cause: 'question'});
+  assert.deepEqual(rows[0].stuck, {cause: 'question', detail: 'y/n'});
   const busy = rows[1];
   assert.deepEqual([busy.task, busy.role, busy.lead, busy.branch], ['task:r/1', 'implementer · web', 'agent:h/r/idle', 'fix-cart']);
   assert.deepEqual(agentRows(board, 'WEB').map(r => r.id), ['agent:h/r/busy']);

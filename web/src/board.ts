@@ -7,7 +7,7 @@ export type Task = {phase?: {kind: string; outcome?: string; sub?: string}; stat
 export type Finding = {kind: string; subject: string; detail: string};
 export type Board = {
   state: {
-    episodes?: Record<string, {program?: {cause: string; since?: string; detail?: string}}>;
+    episodes?: Record<string, {cause?: string; detail?: string; program?: {cause: string; since?: string; detail?: string}}>;
     asks?: Record<string, {by?: string; since?: string; question: string}>;
     roles?: Record<string, {level?: string; lead?: string | null; domain?: string | null}>;
     blockers?: Record<string, {task?: string | null; what: string}>;

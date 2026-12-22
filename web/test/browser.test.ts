@@ -224,6 +224,24 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
   }
 });
 
+test('at 1440 and 2529 px every column of a table is in view', async () => {
+  serve(TABLES);
+  try {
+    for (const width of [1440, 2529]) {
+      for (const hash of ['#tab=agents&token=good', '#tab=tasks&token=good']) {
+        await open(hash, {viewport: {width, height: 900}}, async tab => {
+          await tab.getByRole('table').first().waitFor();
+          const scrolling = () =>
+            [...document.querySelectorAll('.astryx-table-scroll-wrapper')].filter(box => box.scrollWidth > box.clientWidth + 1).map(box => `${box.scrollWidth} in ${box.clientWidth}`);
+          assert.deepEqual(await tab.evaluate(scrolling), [], `${hash} at ${width}`);
+        });
+      }
+    }
+  } finally {
+    serve(BOARD);
+  }
+});
+
 test('the bars show above the other tabs, not above the Inbox', async () => {
   serve(LONG);
   try {
@@ -286,7 +304,8 @@ for (const width of [390, 1440, 2529]) {
     const over = () => {
       const wide = [...document.querySelectorAll('body *')].filter(node => {
         const box = node.getBoundingClientRect();
-        return box.width > 0 && box.height > 0 && box.left < innerWidth && box.right > innerWidth + 1;
+        const inTable = node.parentElement!.closest('.astryx-table-scroll-wrapper');
+        return !inTable && box.width > 0 && box.height > 0 && box.left < innerWidth && box.right > innerWidth + 1;
       });
       const spilled = [...document.querySelectorAll('[role=alert], [role=status], li, h1, h2')].flatMap(box => {
         const edge = box.getBoundingClientRect().right;

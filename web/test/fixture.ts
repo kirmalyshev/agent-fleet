@@ -58,6 +58,8 @@ export const TABLES: Board = {
   state: {
     ...BOARD.state,
     agents: {[builder]: {state: 'working', host: 'studio', since: ago(0.1), usage: {cpu_pct: 12, rss_kb: 524288}}},
+    roles: {[builder]: {level: 'implementer', domain: 'storefront', lead: 'agent:studio/acme/storefront-implementation-lead'}},
+    episodes: {[builder]: {cause: 'permission', detail: 'run the migration'}},
     tasks,
     gates: {g1: {gate: 'release', project: 'shop', sha: '0123456789abcdef', state: 'finished', verdict: 'green', since: ago(1), lanes: {tests: {result: 'green', secs: 90}}}},
   },

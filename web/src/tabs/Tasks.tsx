@@ -16,21 +16,21 @@ type Row = TaskRow & Record<string, unknown>;
 type Run = GateRow & Record<string, unknown>;
 
 const COLUMNS: TableColumn<Row>[] = [
-  {key: 'id', header: 'Task', width: proportional(2, {minWidth: 180}), renderCell: t => <Cell isCode>{t.id.replace(/^task:/, '')}</Cell>},
-  {key: 'state', header: 'State', width: proportional(1, {minWidth: 130}), renderCell: t => <State state={t.state} />},
-  {key: 'owner', header: 'Owner', width: proportional(1, {minWidth: 140}), renderCell: t => <Cell isCode>{shortId(t.owner) || '–'}</Cell>},
+  {key: 'id', header: 'Task', width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{t.id.replace(/^task:/, '')}</Cell>},
+  {key: 'state', header: 'State', width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
+  {key: 'owner', header: 'Owner', width: proportional(1, {minWidth: 120}), renderCell: t => <Cell isCode>{shortId(t.owner) || '–'}</Cell>},
   {
     key: 'blockers',
     header: 'Blockers',
     align: 'end',
-    width: proportional(1, {minWidth: 80}),
+    width: proportional(1, {minWidth: 120}),
     renderCell: t => (t.blockers.length ? <Tag label={String(t.blockers.length)} detail={t.blockers.join('\n')} color="yellow" /> : '0'),
   },
-  {key: 'since', header: 'For', align: 'end', width: proportional(1, {minWidth: 70}), renderCell: t => age(Date.now() - Date.parse(t.since))},
+  {key: 'since', header: 'For', align: 'end', width: proportional(1, {minWidth: 120}), renderCell: t => age(Date.now() - Date.parse(t.since))},
   {
     key: 'title',
     header: 'Title',
-    width: proportional(3, {minWidth: 220}),
+    width: proportional(3, {minWidth: 360}),
     // An address from data is a link only when it is a web address.
     renderCell: t =>
       webUrl(t.url) ? (
