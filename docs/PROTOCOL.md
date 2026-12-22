@@ -104,6 +104,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | | `watch.reported` | host, name, ok, line (a host's latest read of a watched log or unit; the newest per host and name wins; folded only when the actor is `host:<host>`; written by `[chores.watch]`) | | host |
+| | `lead.declared` | host, leads (each: repo, agent, profile, brief) (#1265: the standing leads the machine fleet.toml `[leads]` of `host` declares; the whole set replaces that host's earlier one, so an unchanged lead keeps its `since`; folded only when the actor is `host:<host>`; written when the hub's set differs from the file) | | host |
 | task | `task.created` | title, url? | task | agent, host |
 | | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses it while no host, or not every host that reported in the week before the event, has said `renames: true` (an older replica skips the event and keeps the old slug), a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
@@ -1258,6 +1259,7 @@ how many worktrees may hold any of a set of resources at once.
 | `waiting` | a `heavy` ticket 30 min in the machine's queue, with its scope and its place |
 | `refused` | `agent-fleet kill` refused a pid in the last hour, with the reason; a pid already gone (`no such process`) is no finding. Also a herdr write into another agent's pane `hook bash` refused in the last hour (`pane.refused`), with the command |
 | `watch` | a host's latest `watch.reported` for a name says not ok (a watched log's last refusal line, a unit's failed state), until a later report says ok |
+| `lead` | a declared standing lead (`lead.declared`) is neither up, nor starting, nor handing over: never started, went down, or its last start failed (with the error); its host starts it, or tells the root once why it cannot (#1265) |
 | `role` | an agent's declared lead is down, the lead's level is not above its own, or a second root coordinator is up |
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
@@ -1595,6 +1597,14 @@ the host re-reads it each minute.
   systemd user unit) alone; `on`: only that host reports it. Checked each minute; the host writes only a change of
   (ok, line). A log is not ok while its last non-empty line holds `bad` (a missing log is ok); a unit while its
   ActiveState is `failed`. A failed read reports nothing. Set it only after every host serving the repo runs this build: an older host refuses the whole fleet.toml (`[chores]` refuses unknown fields). Doctor shows a not-ok watch as a `watch` finding.
+- `[leads."<owner/repo>"]` (the machine's fleet.toml only; #1265): the repository's standing lead,
+  `name`, `profile`, `host` and `brief` (a file, `~/…` ok). Only the named host acts on it: each minute it
+  declares its set to the hub (`lead.declared`), and a lead of its own that is missing (not up, no spawn
+  pending, not handing over; an ok answer counts as starting for 3 min) it spawns as a `domain-lead`
+  under the root, in its checkout, ahead of reviewers and the queue. Over its spawn limits, or with an
+  unreadable brief, it does not spawn and tells the root `BLOCKED` once per episode; a failed start is
+  told once with its error. It tries again every 10 min. Add it only after the host runs this build:
+  an older one refuses the whole fleet.toml.
 - `[sweep]` (the machine's fleet.toml only; #428): standing cargo target caches under `~/.cache`.
   While the host's free disk is under `target_cache_free_gb` (default 15), the disk sweep
   removes each direct child directory of the cache root whose name matches `target_cache_globs`

@@ -1015,6 +1015,26 @@ reports the agent as not come back.
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
 
+### Standing leads
+
+A repository's lead is declared, not remembered by a coordinator session (#1265). In the
+fleet.toml of the machine the lead runs on:
+
+```toml
+[leads."<owner/repo>"]
+name = "<agent name>"
+profile = "<profile>"
+host = "<this machine's host name>"
+brief = "~/<path of the lead's brief>"
+```
+
+That host declares it to the hub each minute and starts it whenever it is missing: not up, no
+spawn pending, not handing over to a replacement. A lead that dies comes back once. Over its spawn
+limits, with an unreadable brief, or after a failed start, the host tells the root coordinator
+once why, retries every 10 minutes, and `agent-fleet doctor` shows a `lead` finding until the lead
+is up. Add the table only once the host runs a build that knows it: an older one refuses the
+whole fleet.toml.
+
 ## Glossary
 
 | Term | Meaning |

@@ -131,6 +131,10 @@ pub struct State {
     /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
+    /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case.
+    /// What each is now (up, starting, missing) is derived: `standing::status`.
+    #[serde(default)]
+    pub standing_leads: BTreeMap<String, StandingLead>,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -901,6 +905,18 @@ pub struct RefusedPane {
     pub agent: String,
     pub command: String,
     pub ts: DateTime<Utc>,
+}
+
+/// A standing lead one host declared (#1265): that host starts it when it is missing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StandingLead {
+    pub host: String,
+    pub repo: String,
+    pub agent: String,
+    pub profile: String,
+    pub brief: String,
+    /// The declaring event's `ts`.
+    pub since: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1860,6 +1876,35 @@ impl State {
                 );
             }
             Known::WatchReported(_) => {}
+            // A host's set replaces its earlier one; only the host itself declares its leads.
+            Known::LeadDeclared(d) if e.actor.id == format!("host:{}", d.host) => {
+                // A declaration that did not change keeps its `since`.
+                let before = std::mem::take(&mut self.standing_leads);
+                self.standing_leads = before
+                    .iter()
+                    .filter(|(_, l)| l.host != d.host)
+                    .map(|(k, l)| (k.clone(), l.clone()))
+                    .collect();
+                for l in &d.leads {
+                    let same = |o: &StandingLead| o.agent == l.agent && o.profile == l.profile;
+                    let since = before
+                        .get(&l.repo.to_ascii_lowercase())
+                        .filter(|o| same(o))
+                        .map_or(ts, |o| o.since);
+                    self.standing_leads.insert(
+                        l.repo.to_ascii_lowercase(),
+                        StandingLead {
+                            host: d.host.clone(),
+                            repo: l.repo.clone(),
+                            agent: l.agent.clone(),
+                            profile: l.profile.clone(),
+                            brief: l.brief.clone(),
+                            since,
+                        },
+                    );
+                }
+            }
+            Known::LeadDeclared(_) => {}
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 self.worktrees.remove(&key);
