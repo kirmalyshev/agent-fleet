@@ -3115,6 +3115,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: q.into(),
                 options: Vec::new(),
                 recommendation: None,

@@ -4971,6 +4971,8 @@ console.log("ok");
             crate::state::AskState::Open(crate::state::Ask {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 project: "p".into(),
                 task: Some("task:p/open".into()),
                 by: "agent:h/s/up".into(),
@@ -5157,6 +5159,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "which one?".into(),
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,
@@ -5363,6 +5367,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "q".into(),
                 options: vec![],
                 recommendation: None,
@@ -5450,6 +5456,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "which one?".into(),
                 options: vec![],
                 recommendation: None,
@@ -5485,6 +5493,8 @@ console.log("ok");
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
+                        lead: None,
+                        reference: None,
                         question: "which one?".into(),
                         options: vec![],
                         recommendation: None,
@@ -5521,6 +5531,50 @@ console.log("ok");
             Err(Reject::Conflict(_))
         ));
         assert!(h.state.asks[&ask].answered().is_some());
+    }
+
+    /// #1252: each `/board` inbox item carries `lead: {agent, title, url, reference}`; an old
+    /// ask's item has no `lead`.
+    #[test]
+    fn a_board_inbox_item_names_the_lead_of_its_work() {
+        let mut h = hub();
+        let old = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
+        let created = Envelope::new(
+            agent("agent:h/s/root"),
+            "r",
+            Known::TaskCreated(crate::event::TaskCreated {
+                title: "Fix the login".into(),
+                url: Some("https://github.com/o/r/issues/7".into()),
+            }),
+        )
+        .task("task:r/7");
+        h.submit(&serde_json::to_value(created).unwrap()).unwrap();
+        let mut ask = serde_json::to_value(
+            Envelope::new(
+                agent("agent:h/s/root"),
+                "r",
+                Known::AskRaised(serde_json::from_value(json!({ "question": "q" })).unwrap()),
+            )
+            .task("task:r/7"),
+        )
+        .unwrap();
+        ask["data"]["lead"] = "agent:h/s/lead".into();
+        ask["data"]["reference"] = "o/r#7".into();
+        h.submit(&ask).unwrap();
+        let b = super::board_json(&h, false, chrono::Utc::now());
+        let b: Value = serde_json::from_slice(&b.ok().unwrap()).unwrap();
+        let item = |id: &Value| {
+            let all = b["inbox"].as_array().unwrap();
+            all.iter().find(|i| i["id"] == *id).unwrap().clone()
+        };
+        assert_eq!(
+            item(&ask["id"])["lead"],
+            json!({
+                "agent": "agent:h/s/lead", "title": "Fix the login",
+                "url": "https://github.com/o/r/issues/7", "reference": "o/r#7"
+            })
+        );
+        assert!(item(&json!(old)).get("lead").is_none());
     }
 
     #[tokio::test]
@@ -5888,6 +5942,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "disk full?".into(),
                 options: vec![],
                 recommendation: None,
@@ -5911,6 +5967,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "q".into(),
                 options: vec![],
                 recommendation: None,
