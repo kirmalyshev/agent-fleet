@@ -279,6 +279,11 @@ pub struct State {
     /// now under the current one, so a queued tell or a late task write still lands.
     #[serde(default)]
     pub renamed: BTreeMap<String, String>,
+    /// Agents a handoff replaced, old id -> the agent that runs its work now (#1252). The spawn
+    /// records that prove the handoff prune with the old agent; this stays while the successor
+    /// is known. An id that is spawned again leaves it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub successors: BTreeMap<String, String>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -2901,6 +2906,13 @@ impl State {
             agents.contains_key(&s.request.agent)
                 || agents.returning(&s.request.agent)
                 || e.ts - s.answered().unwrap_or(s.since) <= SPAWN_KEPT
+        });
+        // A successor whose spawn is answered may not be up yet: its record counts too.
+        let spawns = &self.spawns;
+        self.successors.retain(|_, now| {
+            agents.contains_key(now)
+                || agents.away_since(now).is_some()
+                || spawns.values().any(|s| s.request.agent == *now)
         });
         self.spawn_started
             .retain(|id, _| self.spawns.contains_key(id));

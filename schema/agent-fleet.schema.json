@@ -561,6 +561,13 @@
                 "null"
               ]
             },
+            "lead": {
+              "description": "The lead who runs the work the question is about (#1252), an agent id: most asks are\nraised by the root coordinator for somebody else. Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "not_urgent": {
               "description": "The asker's mark that the answer can wait (#1239): the card sits under \"Not urgent\".\nRead now, written once every host reads it.",
               "type": "boolean"
@@ -582,6 +589,13 @@
               "type": "string"
             },
             "recommendation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reference": {
+              "description": "The work the question is about (#1252), `owner/repo#n`: its task names the lead when\n`lead` does not. Read now, written once every host reads it.",
               "type": [
                 "string",
                 "null"
@@ -5033,6 +5047,13 @@
                 "null"
               ]
             },
+            "lead": {
+              "description": "`ask.raised`'s `lead` (#1252).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "not_urgent": {
               "description": "`ask.raised`'s `not_urgent` (#1239).",
               "type": "boolean"
@@ -5058,6 +5079,13 @@
               "type": "string"
             },
             "recommendation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reference": {
+              "description": "`ask.raised`'s `reference` (#1252).",
               "type": [
                 "string",
                 "null"
@@ -11068,6 +11096,13 @@
           },
           "default": {},
           "description": "`episodes` in the shape served before it, so an older `ps`, `tui` or board still reads\nthis hub. Written by `episode_move` only; nothing here reads them.",
+          "type": "object"
+        },
+        "successors": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Agents a handoff replaced, old id -> the agent that runs its work now (#1252). The spawn\nrecords that prove the handoff prune with the old agent; this stays while the successor\nis known. An id that is spawned again leaves it.",
           "type": "object"
         },
         "sweep_kept": {
