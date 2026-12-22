@@ -4640,9 +4640,23 @@ assert(pickNext([c("a", true), c("b", false), c("c", false)], "c") === "a", "fir
 assert(pickNext([c("a", false), c("b", false)], "b") === null, "nothing left");
 // A folded (answered) card between is skipped.
 assert(pickNext([c("a", false), c("b", false), c("c", true)], "a") === "c", "skips folded cards");
+// #1254: no answer within SETTLE_MS of moving on, and never from a key repeat.
+assert(settling(1000, 900, false), "a click 100 ms after moving on is ignored");
+assert(!settling(1600, 900, false), "a click 700 ms after is taken");
+assert(settling(5000, 0, true), "a key repeat is ignored");
 console.log("ok");
 "#;
-        let script = format!("{}\n{}", board_fn("pickNext"), harness);
+        let script = format!(
+            "{}\n{}\n{}\n{}",
+            board_const("SETTLE_MS"),
+            board_const("settling"),
+            board_fn("pickNext"),
+            harness
+        );
+        let next = board_fn("nextCard");
+        assert!(
+            next.contains("next.focus({ preventScroll: true })") && !next.contains("[data-opt]")
+        );
         if let Some(stdout) = run_board_js(&script) {
             assert_eq!(stdout.trim(), "ok");
         }

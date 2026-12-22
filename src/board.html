@@ -169,6 +169,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .icard.fold .ic-q1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
 .icard.fold .ic-pending { padding: 0; background: none; }
 .ic-none { text-align: center; padding: 10px; }
+.icard:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ic-q { white-space: pre-wrap; overflow-wrap: anywhere; font-size: calc(var(--fs-ui) + 2px); font-weight: 650; line-height: 1.35; }
 .ic-who { color: var(--text-3); font-size: var(--fs-meta); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .ic-ctx { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--fs-body); line-height: 1.5; display: grid; gap: 8px; }
@@ -671,6 +672,11 @@ const UNDO_MS = 10000;
 let focusNote = null;
 // #1252: the card just answered; the next render moves the focus to the next open card, once.
 let advanceFrom = null;
+// When the focus last moved on to the next card: for SETTLE_MS after it no answer is taken, so a
+// held Enter or a double click never answers a card that was not read (#1254).
+let movedAt = 0;
+const SETTLE_MS = 500;
+const settling = (now, at, repeat) => repeat || now - at < SETTLE_MS;
 // An option that asks the operator to write something (changes, their own text, "none of
 // these", "other") needs a note: it is never sent bare. Askers mark one by ending its label
 // with "…" (or, once every host reads it, `note_options`); until they all do, its wording marks
@@ -798,9 +804,9 @@ function inboxCard(i) {
   const noteBox = nf != null ? `<div class="ic-note"><span><b>${esc(deurl(optParts(nf).label))}</b>: write what you want, then send. Esc goes back to the options.</span>
     <textarea data-draft="${id}" data-note="${id}" rows="3" placeholder="What should change?" aria-label="Your note">${esc(drafts[i.id] || "")}</textarea>
     <div class="row"><button class="send" data-note-send="${id}"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send with this note</button><button class="linkbtn" data-note-no="${id}">Back to the options</button></div></div>` : "";
-  if (nf != null) return `<article class="icard" data-card="${id}" data-open>${head}
+  if (nf != null) return `<article class="icard" data-card="${id}" data-open tabindex="-1">${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}${changeBar}${noteBox}${err1}</article>`;
-  return `<article class="icard" data-card="${id}" data-open>${head}
+  return `<article class="icard" data-card="${id}" data-open tabindex="-1">${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}
     ${changeBar}${opts ? `<div class="ic-opts">${opts}</div>` : ""}${rec}
     <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note with your pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}" data-fk="${id}:send"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send</button>${posting}</div>
@@ -877,15 +883,17 @@ async function sendAnswer(ask, answer, approve, opt, held) {
 }
 function bindInbox(app) {
   const on = (sel, f) => app.querySelectorAll(sel).forEach(el => el.onclick = () => f(el));
+  // An answer right after the focus moved on to the next card is not taken (#1254).
+  const answer = (sel, f) => on(sel, el => { if (!settling(Date.now(), movedAt, false)) f(el); });
   // A note in the box rides along with the option picked.
-  on("[data-opt]", b => {
+  answer("[data-opt]", b => {
     const ask = b.dataset.opt, pick = b.dataset.ans, note = (drafts[ask] || "").trim();
     // An option that needs a note and has none opens the field instead of sending (#1239).
     if (needsNote(pick, (data.inbox || []).find(i => i.id === ask)?.ask) && !note) { noteFor[ask] = pick; focusNote = ask; render(); return; }
     hold(ask, note ? `${pick} — ${note}` : pick, false, pick);
   });
-  on("[data-send]", b => { const t = (drafts[b.dataset.send] || "").trim(); if (t) hold(b.dataset.send, t, false, null); });
-  on("[data-note-send]", b => {
+  answer("[data-send]", b => { const t = (drafts[b.dataset.send] || "").trim(); if (t) hold(b.dataset.send, t, false, null); });
+  answer("[data-note-send]", b => {
     const ask = b.dataset.noteSend, pick = noteFor[ask], note = (drafts[ask] || "").trim();
     if (pick == null || !note) return;
     delete noteFor[ask];
@@ -896,7 +904,7 @@ function bindInbox(app) {
   app.querySelectorAll("[data-undo]").forEach(b => b.onpointerdown = b.onclick = e => { e.preventDefault(); unhold(b.dataset.undo); pointerHeld = false; render(); });
   on("[data-approve]", b => { confirming[b.dataset.approve] = true; render(); });
   on("[data-approve-no]", b => { delete confirming[b.dataset.approveNo]; render(); });
-  on("[data-approve-go]", b => hold(b.dataset.approveGo, (drafts[b.dataset.approveGo] || "").trim() || "approved", true, null));
+  answer("[data-approve-go]", b => hold(b.dataset.approveGo, (drafts[b.dataset.approveGo] || "").trim() || "approved", true, null));
   on("[data-change]", b => { changing[b.dataset.change] = true; render(); });
   on("[data-change-no]", b => { delete changing[b.dataset.changeNo]; delete sendErr[b.dataset.changeNo]; render(); });
   app.querySelectorAll("textarea[data-draft]").forEach(t => t.oninput = () => {
@@ -1227,6 +1235,10 @@ function keepAnchor(app, a) {
 const barBottom = () => document.querySelector(".bar")?.getBoundingClientRect().bottom || 0;
 // After an answer: the next open card below the answered one, else the first open one above, is
 // scrolled under the bar and takes the focus; never the answered card itself (#1252).
+// A held key's repeats never press a button on the Inbox (#1254).
+document.addEventListener("keydown", e => {
+  if (e.repeat && (e.key === "Enter" || e.key === " ") && e.target.closest?.("article[data-card] button")) e.preventDefault();
+}, true);
 function pickNext(cards, from) {
   const at = cards.findIndex(c => c.id === from);
   const open = c => c.open && c.id !== from;
@@ -1238,7 +1250,9 @@ function nextCard(app, from) {
   const next = cards.find(c => c.dataset.card === id);
   if (!next) return;
   window.scrollBy(0, next.getBoundingClientRect().top - barBottom() - 12);
-  (next.querySelector("[data-opt], textarea") || next).focus({ preventScroll: true });
+  // The card, not its first option: Enter on it answers nothing (#1254).
+  next.focus({ preventScroll: true });
+  movedAt = Date.now();
 }
 
 const liveText = () => loadedAt ? `${err || !loadedAt ? "last update" : "live"} · ${ago(new Date(loadedAt).toISOString())} ago` : "connecting";
