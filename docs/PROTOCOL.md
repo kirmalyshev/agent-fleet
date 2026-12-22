@@ -12,8 +12,8 @@ Three rules carry the design:
    be lost. So the message is an event first (`msg.sent`), and delivery is a second event
    (`msg.delivered`). A lost doorbell is visible as sent and not delivered, and it is retried.
 3. **Humans are authenticated, agents do not speak for them.** An event whose actor is a human
-   may only enter through a human-only channel. The one channel is the board's answer route,
-   `POST /board/answer`, behind the shared hub token; `POST /events` refuses `actor.kind = human` outright.
+   may only enter through a human-only channel. The one channel is the board's answer routes,
+   `POST /board/answer` and `POST /board/undo`, behind the shared hub token; `POST /events` refuses `actor.kind = human` outright.
 
 ## Topology
 
@@ -116,6 +116,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, TICK, the tick's CHECKS, the hub's APPROVED, `orphan-pr`) only the fleet writes. STOP and HOLD, the merge brake, bypass the root's digest like BLOCKED and ASK, and `agent-fleet merge` refuses a PR while one to the caller (or a role it holds) whose ref is `<repo>#<pr>` is unread (#855). The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before. The hub refuses (409) a host's `IDLE`, `HELD` or `UNMANAGED` ring, and a rule-made `retire.requested` (`auto`, `task_ended`, `review.recorded`), for an agent that is not up, or (not `UNMANAGED`) that works or is past the stretch the event's `re` names — the fold's own guards, run before the append (#742) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`), when the post names the held one in `replaces` — a repeat of the held answer and `approve` is a duplicate (the held tell's id back, nothing appended) and a different `replaces` is `409` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
+| | `answer.held` | answer, approve?, replaces?, press (the page's id of the press), until — **`human:board` only**, via `POST /board/answer` with `hold` (#1269): the answer is saved and not sent; at `until` the hub writes the tell and `ask.answered`. Folds onto an open ask, or an answered one whose answer `replaces` names; refused while another is pending | re = the ask | human |
+| | `answer.undone` | held (the `answer.held` id) — **`human:board` only**, via `POST /board/undo`: the ask is open again, or has the answer it had before. Folds only for the pending answer it names and only before its `until` | re = the ask | human |
 | | `msg.delivered` | to, observed, rung?, attempts?, session?, taken? (the ring is proven taken, so `hook unread` acks the tell and names it in one line; set by the host for a mailbox doorbell read at a tool call, and for a ring typed into a pane that was not busy whose program then reported a `prompt` naming the doorbell; never for a queued ring. The fold ignores it when a compaction, a `context_reset` or a new `agent.up` came after `rung`, #811) | re = the send | host |
 | | `msg.read` | — (a second one for a tell already read is acknowledged as a duplicate and not logged, #456) | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
@@ -177,6 +179,33 @@ Answering an already-answered ask is a re-answer: the fold replaces the answer, 
 its time, and the ack restarts on the new tell (a late `msg.delivered` of the replaced tell
 folds nothing). The new `msg.sent` says what it replaces ("(replaces: <old answer>)"). A
 withdrawn ask still refuses one.
+
+**A held answer** (#1269). With `hold: true` an answer is saved at the press and sent 10 seconds
+later, so a reload, a closed page or a lost connection loses nothing and the operator can still
+take it back. An ask is one `AskState`; `AskState::next` is its only transition table:
+
+| From | Input | To |
+|---|---|---|
+| open | `answer.held` | pending |
+| open | `ask.answered` / `ask.withdrawn` | answered / withdrawn |
+| pending | `answer.undone` naming it, before `until` | open, or the earlier answer when it was a change |
+| pending | `ask.answered` with the same answer and `approve` | answered |
+| pending | `ask.withdrawn` | withdrawn; nothing is sent at the deadline |
+| pending (a change) | `msg.delivered` of the earlier answer's tell | pending, the earlier answer acked |
+| answered | `answer.held` whose `replaces` names the answer | pending |
+| answered | `ask.answered`, or `msg.delivered` of its tell | answered |
+
+Everything else is refused: another press while one is pending (the first device wins), a late
+Undo, an Undo of another press. The asker is told only at the send; until then the ask counts as
+open for everyone but the board. The hub looks for due answers four times a second, and at its
+start before it serves a request, so a restart keeps the deadline. The tell and `ask.answered`
+are one transaction, so an answer is sent once. In `/state` a pending ask stays where older
+readers look for it (`asks`, or `answers` with the earlier answer when it is a change) and is also
+in `pending`.
+
+A hub older than these two types does not start on a log that holds one (`hub --check` says so),
+so the hub cannot roll back past them once a page has sent `hold: true`. No page does until every
+hub and host runs a build that reads them.
 
 An ask can carry pictures (`agent-fleet ask --image <file>`, repeatable). They are not in the
 event: the client sends the ask unspooled, then uploads each picture to `POST
@@ -387,7 +416,7 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   an ask outside the Inbox (an asker with no declared role); on one already answered a post that repeats the held answer and
   `approve` is a duplicate (the held tell's id back, nothing appended), a differing answer is a
   re-answer only when `replaces` names the held one (`409` otherwise, so a stale tab cannot
-  silently replace a newer answer). Clients apply the same rules before sending,
+  silently replace a newer answer), and one with a pending answer is `409`. Clients apply the same rules before sending,
   so an invalid event is refused locally and never spooled.
 - **Exclusive assignment and ownership writes.** `task.assigned` for a task that already has
   an owner is `409`. The check and the append happen under one lock. Release with
@@ -580,8 +609,9 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox, `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
-| `POST` | `/board/answer` | `{ask, answer, approve?}`: the operator answers an Inbox ask; shared token only |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
+| `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
+| `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
 | `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open Inbox ask; `200 {"name"}`, `400` (not a picture, not a canonical ask id, no such ask), `403` (a token that may not post as the asker, or an ask outside the Inbox), `409` (closed, already 8, or all pictures at 512 MiB), `413` (a body over 5 MiB) |
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given |
