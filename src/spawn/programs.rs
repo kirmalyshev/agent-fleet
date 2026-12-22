@@ -541,8 +541,8 @@ fn named_servers(
     checkout: Option<&Path>,
     names: &[String],
 ) -> Result<serde_json::Map<String, Value>> {
-    let locals: Vec<&Path> = Some(Path::new(wt))
-        .filter(|_| !wt.is_empty())
+    let locals: Vec<&Path> = (!wt.is_empty())
+        .then_some(Path::new(wt))
         .into_iter()
         .chain(checkout.filter(|c| *c != Path::new(wt)))
         .collect();
