@@ -3463,7 +3463,7 @@ mod tests {
                     repo: "o/r".into(),
                     pr,
                     sha: head(wt),
-                    commit: None,
+                    commit: Some("m".into()),
                     skip_review: None,
                 }),
             );
