@@ -17,7 +17,7 @@ import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {hostOf, optParts, refLabel, webUrl} from '../inbox.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, type Fleet, type KCard} from '../kanban.ts';
-import {Context, FailedPress, NoteBox, OnTheWay, Options, useActions} from './Inbox.tsx';
+import {Context, FailedPress, NoteBox, OnTheWay, Options, useActions, useBoardTruth} from './Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const since = (at: string) => age(Date.now() - Date.parse(at));
@@ -101,7 +101,7 @@ type Asked = {board: Board; fleet: Fleet; skew: number};
 function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; isOpen: boolean}) {
   const id = card.askId!;
   const ask = card.ask!;
-  const item = board.inbox?.find(i => i.id === id && !i.answer);
+  const item = board.inbox?.find(i => i.id === id);
   const mine = useAnswers()[id];
   const kept = useKept().cards[id] ?? {};
   const actions = useActions();
@@ -131,7 +131,8 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
               </>
             )}
             {item && going && <OnTheWay item={item} mine={mine} skew={skew} answer={going} />}
-            {item && !going && (
+            {item?.answer && !going && <Small>{`Answered: ${item.answer.answer}`}</Small>}
+            {item && !item.answer && !going && (
               <>
                 {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
                 {kept.note === undefined ? (
@@ -177,7 +178,8 @@ function Group({id, label, cards, isOpenAtFirst, isYours, card}: {id: string; la
   );
 }
 
-export function KanbanTab({board, skew}: {board: Board; skew: number}) {
+export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; askedAt: number}) {
+  useBoardTruth(board, askedAt);
   const fleet = board.state as unknown as Fleet;
   const {filter, open} = useKept();
   const all = useMemo(() => kanbanCards(fleet, Date.now()), [fleet]);

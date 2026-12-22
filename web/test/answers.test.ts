@@ -48,7 +48,9 @@ test('Undo withdraws a saved answer, and the card opens although the board still
   assert.equal(phase(made), 'withdrawn');
   const pending = {answer: 'No', approve: false, held: 'h1', until: HELD.kind === 'held' ? HELD.until : ''};
   assert.equal(folded(item({pending}), made.get().q), null);
-  made.seen([item()], 0);
+  made.seen([item({pending})], 0);
+  assert.equal(phase(made), 'withdrawn', 'a poll begun before the Undo still shows it');
+  made.seen([item()], Infinity);
   assert.equal(phase(made), undefined);
 });
 
@@ -67,6 +69,26 @@ test('after a reload Undo works from the board alone, and one that cannot reach 
   await settle();
   assert.equal(phase(made), 'saved');
   assert.equal(made.get().q.error, 'The hub is unreachable.');
+});
+
+test('after a failed Undo the board still has the last word', async () => {
+  const pending = {answer: 'No', approve: false, held: 'h1', until: '2026-01-01T00:00:10Z'};
+  // Sent after all, or taken back with the reply lost: each with and without the board ever showing it pending.
+  for (const last of [item({answer: {answer: 'No'}}), item()]) {
+    for (const wasShown of [true, false]) {
+      const {made} = store(HELD, new Error('The hub is unreachable.'));
+      made.press(PRESS);
+      await settle();
+      made.undo('q', made.get().q);
+      await settle();
+      made.seen([item()], 0);
+      assert.equal(phase(made), 'saved', 'a poll begun before the press says nothing');
+      if (wasShown) made.seen([item({pending})], Infinity);
+      assert.equal(made.get().q.error, 'The hub is unreachable.', 'said while it is pending');
+      made.seen([last], Infinity);
+      assert.equal(phase(made), undefined);
+    }
+  }
 });
 
 test('a press that cannot reach the hub keeps the choice across a reload, and retries as itself', async () => {
@@ -100,8 +122,8 @@ test('a hub without holding sends at once, and the card waits for the board to s
   made.press({...PRESS, replaces: 'Yes'});
   await settle();
   made.seen([item({answer: {answer: 'Yes'}})], 0);
-  assert.equal(phase(made), 'sent', 'the old answer is not the news');
-  made.seen([item({answer: {answer: 'No'}})], 0);
+  assert.equal(phase(made), 'sent', 'a poll begun before the press is not the news');
+  made.seen([item({answer: {answer: 'No'}})], Infinity);
   assert.equal(phase(made), undefined);
 });
 
