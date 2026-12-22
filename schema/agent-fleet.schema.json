@@ -6519,7 +6519,7 @@
               "type": "object"
             },
             {
-              "description": "A handoff of the holder to `to` (spawn `request`) is in flight; `answered` once its\nresult came back ok, `holder_down` once the old holder went down before `to` came up.",
+              "description": "A handoff of the holder to `to` (spawn `request`) is in flight; `answered` once its\nresult came back ok, `holder_down` while the old holder is down before `to` came up,\n`stopped` when the lead was stopped, and why: a handoff that fails leaves it so.",
               "properties": {
                 "answered": {
                   "format": "date-time",
@@ -6541,6 +6541,13 @@
                 },
                 "request": {
                   "type": "string"
+                },
+                "stopped": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "to": {
                   "type": "string"
@@ -6615,6 +6622,11 @@
             },
             "host": {
               "type": "string"
+            },
+            "name_due": {
+              "default": false,
+              "description": "The entry's agent name changed while another agent held the lead: that one keeps it\nwhile it runs, and `agent` is started, or takes it, once it is gone.",
+              "type": "boolean"
             },
             "phase": {
               "$ref": "#/$defs/LeadPhase"
