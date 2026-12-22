@@ -91,6 +91,19 @@ test('#tree and #worktrees are addresses of their own, kept across a reload', ()
     }
   }));
 
+test('on a phone the worktrees table shows the unsaved work without scrolling', () =>
+  open('#tab=worktrees&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+    await tab.getByText('fix/418-basket-survives-the-payment-redirect').waitFor();
+    const table = tab.getByRole('table').first();
+    const heads = await table.getByRole('columnheader').allTextContents();
+    assert.deepEqual(heads.slice(0, 3), ['Branch', 'Unpushed', 'Dirty']);
+    const seen = await table.evaluate(t => {
+      const box = t.parentElement!.getBoundingClientRect();
+      return [...t.querySelectorAll('tbody tr:first-child td')].slice(1, 3).map(cell => cell.getBoundingClientRect().right <= Math.min(box.right, innerWidth) + 1);
+    });
+    assert.deepEqual(seen, [true, true]);
+  }));
+
 for (const width of [390, 1440, 2529]) {
   test(`Tree and Worktrees: nothing is cut off or runs over an edge at ${width} px`, () =>
     open('#token=good', {viewport: {width, height: 900}}, async tab => {

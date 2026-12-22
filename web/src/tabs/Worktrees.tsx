@@ -44,10 +44,14 @@ const COLUMNS = [
 ];
 /** A phone has no room for these two. */
 const WIDE_ONLY = ['host', 'path'];
+/** A phone shows these first, beside the branch: the unsaved work is what the tab is for. */
+const UNSAVED = ['unpushed', 'dirty'];
+const [BRANCH, ...REST] = COLUMNS.filter(c => !WIDE_ONLY.includes(c.key));
+const NARROW = [BRANCH, ...REST.filter(c => UNSAVED.includes(c.key)), ...REST.filter(c => !UNSAVED.includes(c.key))];
 
 function Rows({rows}: {rows: Row[]}) {
   const isNarrow = useMediaQuery('(max-width: 640px)');
-  const columns = isNarrow ? COLUMNS.filter(c => !WIDE_ONLY.includes(c.key)) : COLUMNS;
+  const columns = isNarrow ? NARROW : COLUMNS;
   return (
     <Card padding={2}>
       <Table<Cells> density="compact" data={rows as Cells[]} idKey="key" columns={columns} />
