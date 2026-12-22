@@ -4453,6 +4453,12 @@ for (const o of [
   "Напишу свою — впишите её в заметку",
   "Other…",
   "Changes needed — say which",
+  "Нужны изменения",
+  "Changes requested",
+  "Request changes",
+  "Не так, переделать",
+  "Другое",
+  "Other",
 ]) assert(needsNote(o), "needs a note: " + o);
 for (const o of [
   "Да, делаем так — начинаем сборку",
@@ -4461,6 +4467,13 @@ for (const o of [
   "Пока никому — держим выключенным",
   "Сайт €9.99, США $9.99 — поднять сейчас",
   "Deploy — canary first",
+  "Да, отправка сейчас",
+  "Справка — оставить",
+  "Publish the release notes",
+  "Без комментариев — закрыть",
+  "Оставить без изменений",
+  "Не нравится само яблоко — другой фрукт",
+  "No other changes — ship",
 ]) assert(!needsNote(o), "a plain pick: " + o);
 console.log("ok");
 "#;
@@ -4468,6 +4481,7 @@ console.log("ok");
             "{}\n{}\n{}\n{}",
             board_const("optParts"),
             board_const("NOTE_WORDS"),
+            board_const("NO_NOTE"),
             board_const("needsNote"),
             harness
         );
@@ -4501,22 +4515,69 @@ console.log("ok");
         }
     }
 
-    /// #1239 items 7 and 8: a click on an option that needs a note and has none opens the field
-    /// and sends nothing; every answer goes through the undo window (`hold`), never straight to
-    /// `sendAnswer` from a click.
+    /// #1239 item 8, #1242: an answer waits `UNDO_MS` and Undo inside the window sends nothing;
+    /// past it, it is sent once, with the answer the card held at the CLICK as `replaces`, so an
+    /// answer given elsewhere meanwhile is refused (409), not overwritten; a second click while
+    /// one waits does nothing.
     #[test]
-    fn a_note_option_opens_the_field_and_every_click_can_be_undone() {
+    fn an_answer_waits_for_undo_and_replaces_what_the_click_saw() {
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const UNDO_MS = 30;
+const pending = {}, sending = {}, confirming = {}, changing = {};
+let data = { inbox: [{ id: "q", answer: { answer: "Yes" } }] };
+const render = () => {};
+const sent = [];
+const sendAnswer = (...a) => sent.push(a);
+const wait = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  hold("q", "No", false, "No");
+  hold("q", "No", false, "No");
+  await wait(10);
+  unhold("q");
+  await wait(60);
+  assert(sent.length === 0, "an undone answer was sent");
+  hold("q", "No", false, "No");
+  hold("q", "Again", false, "Again");
+  await wait(60);
+  assert(sent.length === 1 && sent[0][1] === "No", "sent once: " + JSON.stringify(sent));
+  assert(sent[0][4] === undefined, "a first answer replaces nothing");
+  changing.q = true;
+  hold("q", "Wait", false, "Wait");
+  data = { inbox: [{ id: "q", answer: { answer: "STOP, from my phone" } }] };
+  await wait(60);
+  assert(sent.length === 2 && sent[1][4] === "Yes", "replaces is what the click saw: " + JSON.stringify(sent[1]));
+  console.log("ok");
+})().catch(e => { console.error(e.message); process.exit(1); });
+"#;
+        let script = format!("{}\n{}\n{}", board_fn("hold"), board_fn("unhold"), harness);
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
+    /// #1242: nothing redraws the page between a button's press and its release. The countdown
+    /// writes only its own text, a redraw waits while a pointer is down, Undo acts on the press,
+    /// and a note option with no note opens the field instead of sending.
+    #[test]
+    fn no_redraw_swallows_a_click_and_a_note_option_opens_the_field() {
+        let tick = super::BOARD
+            .split("setInterval(() => {\n  for (const el of document.querySelectorAll(\"[data-left]\"))")
+            .nth(1)
+            .expect("the countdown ticks its own text");
+        let tick = &tick[..tick.find("}, 1000);").unwrap()];
+        assert!(!tick.contains("render("), "the countdown redraws the page");
+        assert!(board_fn("render").contains(
+            "if (pointerHeld && Date.now() - heldSince < 5000) { renderLater = true; return; }"
+        ));
+        assert!(super::BOARD.contains("document.addEventListener(\"pointerdown\""));
         let bind = board_fn("bindInbox");
+        assert!(bind.contains("b.onpointerdown = b.onclick"));
         assert!(bind.contains("if (needsNote(pick) && !note) { noteFor[ask] = pick;"));
-        assert!(bind.contains("data-undo"));
         assert!(
             !bind.contains("sendAnswer("),
             "a click sends past the undo window"
         );
-        let hold = board_fn("hold");
-        assert!(hold.contains("UNDO_MS") && hold.contains("sendAnswer("));
-        assert!(super::BOARD.contains("const UNDO_MS = 10000;"));
-        assert!(super::BOARD.contains("Escape"));
     }
 
     /// #1181: every open ask is one "Waiting on you" card, an idle agent that asked nothing is
