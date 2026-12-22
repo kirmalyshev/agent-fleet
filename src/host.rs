@@ -827,7 +827,8 @@ impl Host {
     /// The first `host.health`, sent as its own task beside the loops (#1245): one `statvfs` and the
     /// load, nothing the health loop samples (no disk breakdown, no checkouts, no stats). Under
     /// load that sampling took over 5 min, the watchdog stopped the host, and every restart
-    /// began the sampling, and the replica's fold, again. Returns whether it was written.
+    /// began the sampling, and the replica's fold, again. It says nothing of the repositories, so
+    /// the fold keeps the ones reported before (#1332). Returns whether it was written.
     async fn first_health(&self) -> bool {
         let s = match rustix::fs::statvfs(self.worktree_volume()) {
             Ok(s) => s,
@@ -3065,6 +3066,10 @@ pub(crate) mod tests {
             "nothing sampled"
         );
         assert!(first.renames.is_some(), "renames sent at once");
+        assert!(
+            first.repos.is_empty() && first.claude_untrusted.is_none(),
+            "its repositories are unknown, not none (#1332)"
+        );
     }
 
     /// `Job`: at most one task runs, `take_finished` collects it once, and a panicked task

@@ -1066,7 +1066,7 @@
               ]
             },
             "repos": {
-              "description": "Repositories this host serves (`[repos]` merged with its `--repo` flags), so routing can\ntell whether another host can take a spawn.",
+              "description": "Repositories this host serves (`[repos]` merged with its `--repo` flags), so routing can\ntell whether another host can take a spawn. Empty with no `claude_untrusted`: not known\nyet, so the ones reported before stand (#1332).",
               "items": {
                 "type": "string"
               },
@@ -6691,7 +6691,7 @@
               "type": "array"
             },
             "was_up": {
-              "description": "A holder has been up in this slot. Until then an up lead of which nothing says what it\nleads may be the one.",
+              "description": "A holder has been up in this slot. Until then an up lead of which nothing says what it\nleads may be the one (`State::other_lead`).",
               "type": "boolean"
             }
           },
@@ -7334,6 +7334,13 @@
                 "string",
                 "null"
               ]
+            },
+            "lead_authors": {
+              "description": "The PR's authors while no implementer is bound (#1265): each lead or root that sent a\nREADY tell on it (they never bind), and whoever a handoff put in the place of one. Kept\nhere because the spawn records that prove a handoff expire. Read through `lead_author`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "merge": {
               "$ref": "#/$defs/MergeState",

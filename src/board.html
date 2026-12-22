@@ -412,7 +412,7 @@ const FINDING_PLAIN = {
   build: ["the coordinator", "Hosts run different or old builds; a self-update brings them level."],
   update: ["the coordinator", "A self-update failed or got no answer; the coordinator looks and asks again."],
   watch: ["the host's owner", "One of the host's checks failed; the detail says which. Reported only."],
-  lead: ["the coordinator", "A standing lead that fleet.toml declares is not up; the detail says what is known about it."],
+  lead: ["the lead's host", "A declared standing lead is not up; its host starts it, or tells the coordinator once why it cannot and tries again. One that is stopped is not started again until it comes up by hand or its [leads] entry changes."],
   path: ["the host's owner", "The `agent-fleet` on this host's PATH is not the one it runs; the detail says which."],
   "fleet-toml": ["the repository's lead", "This checkout's fleet.toml lags the default branch, and the host reads the checkout: pull it."],
   hooks: ["the machine's owner", "A hook agent-fleet needs is missing; the detail names the file and the line to add."],
