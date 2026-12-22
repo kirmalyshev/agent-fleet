@@ -3695,8 +3695,8 @@ mod tests {
             "6 Asks",
             "open",
             "ship it?",
-            "1. yes",
-            "recommends: yes",
+            // #1239: the recommended option is marked on it, not repeated below.
+            "1. yes ← recommended",
             "A Approve",
         ] {
             assert!(screen(&term).contains(want), "missing {want:?}");

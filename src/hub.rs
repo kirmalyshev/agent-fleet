@@ -4637,7 +4637,9 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
         assert!(super::BOARD.contains("document.addEventListener(\"pointerdown\""));
         let bind = board_fn("bindInbox");
         assert!(bind.contains("b.onpointerdown = b.onclick"));
-        assert!(bind.contains("if (needsNote(pick) && !note) { noteFor[ask] = pick;"));
+        assert!(bind.contains(
+            "if (needsNote(pick, (data.inbox || []).find(i => i.id === ask)?.ask) && !note) { noteFor[ask] = pick;"
+        ));
         assert!(
             !bind.contains("sendAnswer("),
             "a click sends past the undo window"
