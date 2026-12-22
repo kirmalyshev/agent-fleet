@@ -1,0 +1,50 @@
+import {useCallback, useEffect, useState} from 'react';
+import {readAddress, type Address} from './address.ts';
+import {Frame} from './Frame.tsx';
+import {SignIn} from './SignIn.tsx';
+import {LAST_TAB, TOKEN, load, save} from './storage.ts';
+
+/** Reads the address, keeps what it brought, and wipes a token out of it. */
+function takeAddress(): Address {
+  const address = readAddress(location.hash, load(LAST_TAB));
+  if (address.token) save(TOKEN, address.token);
+  if (address.replace) history.replaceState(null, '', location.pathname + location.search + address.replace);
+  save(LAST_TAB, address.tab);
+  return address;
+}
+
+// Once, before the first render: the address may hold a token.
+const first = takeAddress();
+
+export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => void}) {
+  const [address, setAddress] = useState(first);
+  const [token, setToken] = useState(() => load(TOKEN));
+  const [refused, setRefused] = useState(false);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = takeAddress();
+      setAddress(next);
+      if (next.token) setToken(next.token);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const signIn = (next: string) => {
+    save(TOKEN, next);
+    setRefused(false);
+    setToken(next);
+  };
+  const signOut = useCallback(() => {
+    save(TOKEN, null);
+    setToken(null);
+  }, []);
+  const onRefused = useCallback(() => {
+    signOut();
+    setRefused(true);
+  }, [signOut]);
+
+  if (!token) return <SignIn isRefused={refused} onSignIn={signIn} />;
+  return <Frame tab={address.tab} token={token} onRefused={onRefused} onSignOut={signOut} onAppearance={onAppearance} />;
+}

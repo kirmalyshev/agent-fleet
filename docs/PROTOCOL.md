@@ -199,7 +199,7 @@ that lands there. With `[hub] open_asks = true` in the hub machine's fleet.toml 
 it also opens the board on that tab in the machine's browser (`$BROWSER`, else `open` on macOS
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
 local user: the browser has it from `agent-fleet ui`, or the page asks for it. The board page is
-served with a Content-Security-Policy that allows only its own inline script and refuses framing
+served with a Content-Security-Policy that allows only its own inline script and fonts and refuses framing
 (`frame-ancestors 'none'`); a picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release

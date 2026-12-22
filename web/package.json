@@ -1,0 +1,34 @@
+{
+  "name": "agent-fleet-board",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "astryx theme build src/theme/fleetTheme.ts --out src/theme/fleet.css && tsc && vite build",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@astryxdesign/core": "0.7.5",
+    "@astryxdesign/theme-stone": "0.7.5",
+    "@fontsource-variable/figtree": "5.3.1",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
+    "@stylexjs/stylex": "0.19.1",
+    "lucide-react": "1.66.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@astryxdesign/cli": "0.7.5",
+    "@types/node": "24.19.2",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.2.1",
+    "playwright": "1.64.1",
+    "typescript": "7.0.2",
+    "vite": "8.3.5"
+  }
+}
