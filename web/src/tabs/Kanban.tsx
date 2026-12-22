@@ -17,7 +17,7 @@ import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {hostOf, optParts, refLabel, webUrl} from '../inbox.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, type Fleet, type KCard} from '../kanban.ts';
-import {Context, FailedPress, NoteBox, OnTheWay, Options, useActions, useBoardTruth} from './Inbox.tsx';
+import {Context, FailedPress, NoteBox, OnTheWay, Options, Name, useActions, useBoardTruth} from './Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const since = (at: string) => age(Date.now() - Date.parse(at));
@@ -25,7 +25,6 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 /** A reason this short is a Token; a longer one is text that wraps. */
 const TOKEN_LENGTH = 40;
 
-const Name = ({children}: {children: string}) => <Text type="code" color="secondary" wordBreak="break-all">{children}</Text>;
 const Small = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">{children}</Text>;
 
 function Reason({text}: {text?: string}) {
@@ -80,10 +79,15 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
       <VStack gap={1}>
         <Head name={name} url={task?.url} at={card.since} />
         {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
-        <HStack gap={1} vAlign="center" wrap="wrap">
+        <HStack gap={1} vAlign="center">
           {task && (who ? <Name>{who}</Name> : <Small>no owner</Small>)}
-          <Small>{[where, lead && `lead ${short(lead)}`].filter(Boolean).map((part, i) => (task || i ? `· ${part}` : part)).join(' ')}</Small>
+          {where && (
+            <StackItem style={{flexShrink: 0}}>
+              <Small>{task ? `· ${where}` : where}</Small>
+            </StackItem>
+          )}
         </HStack>
+        {lead && <Small>{`lead ${short(lead)}`}</Small>}
         {outcome && outcome !== 'completed' && (
           <HStack>
             <Token size="sm" color="red" label={outcome} />

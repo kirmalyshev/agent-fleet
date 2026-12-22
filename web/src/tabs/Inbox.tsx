@@ -108,7 +108,7 @@ function Shot({ask, name, token}: {ask: string; name: string; token: string}) {
 }
 
 /** A long name keeps its start and its end; the tooltip has all of it. */
-function Name({children}: {children: string}) {
+export function Name({children}: {children: string}) {
   const cut = children.length > 20 ? children.length - 8 : children.length;
   const part = (text: string) => (
     <Text type="code" color="secondary" maxLines={1} hasTruncateTooltip={false}>{text}</Text>

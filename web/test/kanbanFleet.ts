@@ -26,8 +26,9 @@ export function fleet() {
     },
     asks: {
       ...asks,
-      low: {by: WRITER.replace('writer', 'reader'), task: 'task:acme/search#17', question: 'Rename the column or keep the name?', options: ['Rename it', 'Keep the name'], recommendation: 'Keep the name', since: ago(20)},
+      low: {by: WRITER.replace('writer', 'reader'), task: 'task:acme/shop#7', question: 'Rename the column or keep the name?', options: ['Rename it', 'Keep the name'], recommendation: 'Keep the name', since: ago(20)},
     },
+    blockers: {b1: {task: 'task:acme/search#17', what: 'quota: resets at 16:00', since: ago(41)}},
     queued: Object.fromEntries(
       Array.from({length: 60}, (_, i) => [`q${i}`, {by: 'agent:studio/acme/storefront-lead', since: ago(i), request: {target: `queued-${String(i).padStart(2, '0')}`, host: 'studio', reason: 'waits for a free slot'}}]),
     ),
