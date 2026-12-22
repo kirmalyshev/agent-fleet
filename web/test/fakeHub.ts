@@ -52,12 +52,13 @@ export function inbox(): Item[] {
   ];
 }
 
-/** A real hub's state has every map, and its task a `blocked_by`: the old page reads them all. */
+/** A real hub's state has every map, its task a `blocked_by` and its resource a `waiting`: the old page reads them all. */
 const MAPS = ['agents', 'asks', 'blockers', 'episodes', 'gates', 'hosts', 'limits', 'mail', 'queued', 'quotas', 'replace', 'resources', 'roles', 'tasks', 'worktree_procs', 'worktrees'];
 const whole = (state: Board['state']) => ({
   ...Object.fromEntries(MAPS.map(name => [name, {}])),
   ...state,
   tasks: Object.fromEntries(Object.entries(state.tasks ?? {}).map(([id, task]) => [id, {blocked_by: [], ...task}])),
+  resources: Object.fromEntries(Object.entries(state.resources ?? {}).map(([id, resource]) => [id, {waiting: [], ...resource}])),
 });
 
 /** As `doctor` sends them: the old page reads each finding's `subject`. */
