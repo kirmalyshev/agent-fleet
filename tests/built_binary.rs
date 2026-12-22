@@ -711,111 +711,163 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     assert!(err.contains("review = \"opus\""), "{err}");
 }
 
+/// A hub over a log where `agent:h/s/lead` is a domain lead, and a checkout with the profile `opus`.
+struct ReviewHub {
+    home: tempfile::TempDir,
+    addr: String,
+    hub: std::process::Child,
+}
+
+impl Drop for ReviewHub {
+    fn drop(&mut self) {
+        let _ = self.hub.kill();
+        let _ = self.hub.wait();
+    }
+}
+
+impl ReviewHub {
+    /// `more`: a (type, `data`) the host `h` wrote after the lead's role.
+    fn start(more: &[(&str, &str)]) -> Self {
+        use std::time::{Duration, Instant};
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let repo = h.join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        std::fs::write(
+            repo.join(".agent-fleet/fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.opus]\nkind = \"devin\"\nprefix = \"o-\"\n[[rules]]\nprofile = \"opus\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".agent-fleet/b.md"), "do @@TITLE@@").unwrap();
+        let ok = Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git init");
+        let role = r#"{"agent":"agent:h/s/lead","level":"domain-lead"}"#;
+        let now = chrono::Utc::now().to_rfc3339();
+        let rows: Vec<(String, &str, String)> = [("agent.role", role)]
+            .iter()
+            .chain(more)
+            .enumerate()
+            .map(|(i, (ty, data))| {
+                let id = format!("01J000000000000000000000{i:02}");
+                let json = format!(
+                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{data}}}"#
+                );
+                (id, *ty, json)
+            })
+            .collect();
+        let rows: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|(id, ty, json)| (id.as_str(), *ty, json.as_str()))
+            .collect();
+        let db = h.join("hub.db");
+        log(&db, &rows);
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let hub = Self::bin(h, &addr)
+            .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let fleet = Self { home, addr, hub };
+        let until = Instant::now() + Duration::from_secs(30);
+        while std::net::TcpStream::connect(&fleet.addr).is_err() || !fleet.token().exists() {
+            assert!(Instant::now() < until, "the hub did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        fleet
+    }
+
+    /// The hub is named by the environment, so a queued spawn keeps only its own arguments.
+    fn bin(h: &Path, addr: &str) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_CONFIG_DIR", h.join("cfg"))
+            .env("AGENT_FLEET_TOKEN_FILE", h.join("token"))
+            .env("AGENT_FLEET_HUB", format!("http://{addr}"))
+            .env("AGENT_FLEET_HOST", "h")
+            .env_remove("AGENT_FLEET_AGENT")
+            .env_remove("AGENT_FLEET_PROJECT")
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV")
+            .current_dir(h.join("repo"));
+        c
+    }
+
+    fn token(&self) -> std::path::PathBuf {
+        self.home.path().join("token")
+    }
+
+    fn cli(&self) -> Command {
+        Self::bin(self.home.path(), &self.addr)
+    }
+
+    fn spawn(&self, me: &str, args: &[&str]) -> std::process::Output {
+        self.cli()
+            .args(["--as", me, "spawn", "o/r", "--expect", "1h", "--no-wait"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn state(&self) -> serde_json::Value {
+        let token = std::fs::read_to_string(self.token()).unwrap();
+        serde_json::from_str(&http(&self.addr, "GET", token.trim(), "").1).unwrap()
+    }
+}
+
+/// The spawns a review never counts for, each with what its refusal says.
+const UNCOUNTED: [(&str, &[&str], &str); 3] = [
+    (
+        "agent:h/s/me",
+        &["--reviews", "o/r#7", "--profile", "opus"],
+        "is no lead or root",
+    ),
+    (
+        "agent:h/s/lead",
+        &["--reviews", "o/r#7"],
+        "name one with --profile",
+    ),
+    (
+        "agent:h/s/lead",
+        &["--title", "review #7", "--profile", "opus"],
+        "spawn o/r --reviews o/r#7 --profile opus",
+    ),
+];
+
 /// #1268: `spawn --reviews` starts the PR's reviewer and names it, for a lead only; a refused one, and
 /// a `review #7` title that would not count, exit non-zero with the fix and write no spawn.
 #[test]
 fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
-    use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let home = tempfile::tempdir().unwrap();
-    let h = home.path();
-    let repo = h.join("repo");
-    std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
-    std::fs::write(
-        repo.join(".agent-fleet/fleet.toml"),
-        "session = \"s\"\nbrief = \"b.md\"\n[profiles.opus]\nkind = \"devin\"\nprefix = \"o-\"\n[[rules]]\nprofile = \"opus\"\n",
-    )
-    .unwrap();
-    std::fs::write(repo.join(".agent-fleet/b.md"), "do @@TITLE@@").unwrap();
-    let ok = Command::new("git")
-        .args(["init"])
-        .current_dir(&repo)
-        .output()
-        .unwrap()
-        .status
-        .success();
-    assert!(ok, "git init");
-    let now = chrono::Utc::now().to_rfc3339();
-    let role = format!(
-        r#"{{"id":"01J0000000000000000000000A","v":1,"type":"agent.role","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{{"agent":"agent:h/s/lead","level":"domain-lead"}}}}"#
-    );
-    let db = h.join("hub.db");
-    log(&db, &[("01J0000000000000000000000A", "agent.role", &role)]);
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
-    let token = h.join("token");
-    let bin = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
-        c.args(["--token-file", token.to_str().unwrap()])
-            .args(args)
-            .env("HOME", h)
-            .env("XDG_DATA_HOME", h.join("data"))
-            .env("XDG_CONFIG_HOME", h.join("config"))
-            .env("AGENT_FLEET_CONFIG_DIR", h.join("cfg"))
-            .env_remove("AGENT_FLEET_INSTANCE")
-            .env_remove("AGENT_FLEET_HOME")
-            .env_remove("HERDR_ENV")
-            .current_dir(&repo);
-        c
-    };
-    let _hub = Kill(
-        bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let until = Instant::now() + Duration::from_secs(30);
-    while std::net::TcpStream::connect(&addr).is_err() || !token.exists() {
-        assert!(Instant::now() < until, "the hub did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let hub = format!("http://{addr}");
-    let spawn = |me: &str, args: &[&str]| {
-        let mut all = vec!["--hub", &hub, "--host-name", "h", "--as", me];
-        all.extend(["spawn", "o/r", "--expect", "1h", "--no-wait"]);
-        all.extend(args);
-        bin(&all).output().unwrap()
-    };
-    let state = || {
-        let token = std::fs::read_to_string(&token).unwrap();
-        http(&addr, "GET", token.trim(), "").1
-    };
-    let (lead, other) = ("agent:h/s/lead", "agent:h/s/me");
-    for (me, args, fix) in [
-        (
-            other,
-            &["--reviews", "o/r#7", "--profile", "opus"][..],
-            "is no lead or root",
-        ),
-        (lead, &["--reviews", "o/r#7"], "name one with --profile"),
-        (
-            lead,
-            &["--title", "review #7", "--profile", "opus"],
-            "spawn o/r --reviews o/r#7 --profile opus",
-        ),
-    ] {
-        let out = spawn(me, args);
+    let fleet = ReviewHub::start(&[]);
+    for (me, args, fix) in UNCOUNTED {
+        let out = fleet.spawn(me, args);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{args:?}: {err}");
         assert!(err.contains(fix), "{args:?}: {err}");
-        let state = state();
+        let state = fleet.state().to_string();
         assert!(!state.contains("agent:h/s/o-"), "{args:?} wrote: {state}");
     }
-    let out = spawn(lead, &["--reviews", "o/r#7", "--profile", "opus"]);
+    let out = fleet.spawn(
+        "agent:h/s/lead",
+        &["--reviews", "o/r#7", "--profile", "opus"],
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("warning:"), "{err}");
-    let state: serde_json::Value = serde_json::from_str(&state()).unwrap();
+    let state = fleet.state();
     assert!(
         state["spawns"]
             .as_object()
@@ -829,6 +881,82 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
         pr.contains("named_reviewer") && pr.contains("agent:h/s/o-rv7"),
         "{pr}"
     );
+}
+
+/// #1268: on a host over its limits the same spawns are refused, not queued. In a herdr pane
+/// `--reviews` is written as the pane's own agent: another `--as` is refused, and only the exact
+/// retry of a queued one runs as its requester.
+#[test]
+fn a_reviews_spawn_over_the_limits_is_checked_before_it_is_queued() {
+    use std::io::{BufRead, Write};
+    let full = r#"{"host":"h","disk_free":1,"disk_total":1000000000000,"agents":0}"#;
+    let fleet = ReviewHub::start(&[("host.health", full)]);
+    let none_queued = |what: &str| {
+        let state = fleet.state();
+        let queued = state["queued"].as_object();
+        assert!(queued.is_none_or(|q| q.is_empty()), "{what}: {state}");
+    };
+    for (me, args, fix) in UNCOUNTED {
+        let out = fleet.spawn(me, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains(fix), "{args:?}: {err}");
+        none_queued(&format!("{args:?}"));
+    }
+    // A herdr whose every pane holds `me`, an implementer.
+    let sock = fleet.home.path().join("herdr.sock");
+    let herdr = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for s in herdr.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let _ = s.write_all(b"{\"id\":\"fleet\",\"result\":{\"agent\":{\"name\":\"me\"}}}\n");
+        }
+    });
+    let in_pane = |args: &[&str]| {
+        fleet
+            .cli()
+            .args(args)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SESSION", "s")
+            .env("HERDR_SOCKET_PATH", &sock)
+            .output()
+            .unwrap()
+    };
+    let lead = "agent:h/s/lead";
+    let work = ["spawn", "o/r", "--reviews", "o/r#7", "--profile", "opus"];
+    let as_lead = [&["--as", lead][..], &work].concat();
+    let out = in_pane(&as_lead);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("disagrees with this pane's agent"), "{err}");
+    none_queued("another agent's --as");
+
+    // The lead's own is queued.
+    let out = fleet.cli().args(&as_lead).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+    assert_eq!(entry["by"], lead, "{state}");
+    let kept: Vec<&str> = entry["request"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+    // The host's retry, from a pane of another agent: still over the limits, not refused.
+    let out = in_pane(&[&["--as", lead][..], &kept, &end].concat());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{err}");
+    // The same entry named by any other command is no retry.
+    let out = in_pane(&[&["--as", lead][..], &kept, &["--name", "mine"], &end].concat());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("is not the retry of a queued"), "{err}");
 }
 
 /// Writes an executable script from a child process: a write descriptor held here would be

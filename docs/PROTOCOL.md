@@ -2817,12 +2817,16 @@ and no profile's `review` names it, is a hand-made reviewer: the dry run prints 
 and a real spawn warns on stderr that its verdict will not count, to set `review = "<profile>"`
 on the worker's profile, to start it with `--reviews`, or that the lead gives the verdict. A
 `--title` spawn whose title starts with the word `review` and names a PR (`#7`, `<owner/repo>#7`) is refused
-instead, unless its profile is `reviewer`, with the `--reviews` command to run (#1268).
+instead, unless its profile is `reviewer`, with the `--reviews` command to run (#1268); over the
+host's limits too, before it would be queued.
 `spawn <owner/repo> --reviews <owner/repo>#<pr>` starts the PR's reviewer: the profile defaults to
 `reviewer`, the title to `review <owner/repo>#<pr>`, the name to the prefix plus `rv<pr>`; the
 brief ends with what a reviewer does (not with `--brief`). Once the agent is up (at once with
-`--no-wait`) the CLI writes `review.named` for it as the spawner. It is refused before
-anything is written when the spawner is no lead or root, the PR has ended, or the agent is the
+`--no-wait`) the CLI writes `review.named` for it as the spawner: in a herdr pane that is the
+pane's own agent, and a `--as` that disagrees is refused, as for `agent-fleet reviewer`. The host's
+retry of a queued one is written as its requester, and only when it is exactly the entry's
+command. The review backlog does not hold it. It is refused before anything is written, a
+`spawn.queued` included, when the spawner is no lead or root, the PR has ended, or the agent is the
 PR's author; and with `--branch` or `--in-place`, so its tree never holds the PR's head. Before
 anything is written, the agent name (`--name`, or the one derived from the profile prefix) must
 pass herdr's rule — a lowercase letter first, then only lowercase letters, digits, `-` or `_`,
