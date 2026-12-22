@@ -230,6 +230,23 @@ fn ready_unmatched(reference: &str, repo: Option<&str>) -> String {
     )
 }
 
+/// Why a READY whose text holds no full sha is refused, with the right form (#1268): the fold
+/// starts no review for it. `head` is the PR's head on GitHub, when it could be read.
+fn ready_without_sha(slug: &str, pr: u64, head: Option<&str>) -> String {
+    let form = format!(
+        "`READY {slug}#{pr} <what is done> {}`",
+        head.unwrap_or("<full head sha>")
+    );
+    let check = if head.is_some() {
+        " (the PR's head on GitHub now: check that it is the commit you mean)"
+    } else {
+        ""
+    };
+    format!(
+        "READY refused: its text holds no full commit sha (40 hex digits), so no review would start; tell {form}{check}"
+    )
+}
+
 pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     let Cmd::Tell {
         agent,
@@ -321,6 +338,11 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
         if crate::tick::not_a_pr(&gh, &slug, n).await {
             anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR");
+        }
+        // The fold opens a review only at a full sha in the text; a short one starts none.
+        if state::sha_of(&said).is_none() {
+            let head = crate::merge::live_head(&gh, &slug, n).await.ok();
+            anyhow::bail!("{}", ready_without_sha(&slug, n, head.as_deref()));
         }
     }
     // The replica never sees the acks `read` spooled, so it cannot gate: let it through.
@@ -467,6 +489,52 @@ mod tests {
         // One named in full, in the reference or in the text, still goes out.
         assert!(state::pr_of("o/repo#4985", "").is_some());
         assert!(state::pr_of("task:repo/x", "PR o/repo#4985").is_some());
+    }
+
+    /// #1268: a READY without a full sha is refused, and only that: the test asks the fold itself
+    /// whether a review starts, so the refusal and the review start cannot drift apart.
+    #[test]
+    fn a_ready_is_refused_exactly_when_its_sha_starts_no_review() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for (said, starts) in [
+            ("done, tests green".to_string(), false),
+            (format!("done at {}", &sha[..8]), false),
+            (format!("done. Head: {sha}"), true),
+            (format!("`{}`, tests green", sha.to_uppercase()), true),
+        ] {
+            assert_eq!(state::sha_of(&said).is_some(), starts, "{said}");
+            let mut s = State::default();
+            s.apply(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: "agent:h/s/dv".into(),
+                    },
+                    "p",
+                    Known::MsgSent(MsgSent {
+                        to: "agent:h/s/lead".into(),
+                        kind: "READY".into(),
+                        reference: "o/r#7".into(),
+                        text: said.clone(),
+                        closes: Vec::new(),
+                        group: None,
+                    }),
+                )
+                .into_event(),
+            );
+            let due = s
+                .open_pr("o/r", 7)
+                .is_some_and(|o| matches!(o.review, ReviewState::Due { .. }));
+            assert_eq!(due, starts, "{said}");
+        }
+        let known = ready_without_sha("o/r", 7, Some(sha));
+        assert!(
+            known.contains(&format!("`READY o/r#7 <what is done> {sha}`")),
+            "{known}"
+        );
+        let unknown = ready_without_sha("o/r", 7, None);
+        assert!(unknown.contains("<full head sha>"), "{unknown}");
     }
 
     /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`

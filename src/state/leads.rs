@@ -570,6 +570,24 @@ impl State {
             .map(String::as_str)
     }
 
+    /// Whether the lead `name` on `host`, as a fleet.toml declares it for `repo`, is up: under
+    /// that name, under the one a rename gave it, or as another up domain lead known to lead
+    /// `repo` (a handoff's replacement).
+    pub fn declared_lead_up(&self, repo: &str, host: &str, name: &str) -> bool {
+        let is = |id: &str| {
+            crate::agent_id::short(id) == name
+                && crate::agent_id::agent_host(id).is_some_and(|h| h.eq_ignore_ascii_case(host))
+        };
+        self.agents.keys().any(|id| is(id))
+            || self
+                .renamed
+                .iter()
+                .any(|(old, now)| is(old) && self.agents.contains_key(now))
+            || self
+                .up_leads()
+                .any(|id| self.leads_repo(id, repo) == Some(true))
+    }
+
     /// Who holds a lead declared now for the first time: the declared agent, itself or as a
     /// rename left it, else a domain lead the host already runs for the repository.
     fn first_holder(&self, host: &str, l: &DeclaredLead) -> String {
@@ -1174,5 +1192,289 @@ mod tests {
             at: t,
         };
         assert_eq!(r.next(&late), None);
+    }
+
+    const ME: &str = "agent:h/s/lead-x";
+    const NEXT: &str = "agent:h/s/lead-x-2";
+    const ROOT: &str = "agent:h/s/coordinator";
+
+    /// Folds `data` as an event `ty` of `by`, written at `at` in answer to `re`; its id.
+    fn fold(
+        s: &mut State,
+        by: &str,
+        ty: &str,
+        data: serde_json::Value,
+        re: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> String {
+        let body: Known =
+            serde_json::from_value(serde_json::json!({ "type": ty, "data": data })).unwrap();
+        let kind = if by.starts_with("host:") {
+            crate::event::ActorKind::Host
+        } else {
+            crate::event::ActorKind::Agent
+        };
+        let actor = crate::event::Actor {
+            kind,
+            id: by.into(),
+        };
+        let mut e = crate::event::Envelope::new(actor, "p", body).into_event();
+        e.ts = at;
+        e.re = re.map(str::to_string);
+        s.apply(&e);
+        e.id
+    }
+
+    fn declare_as(s: &mut State, host: &str, name: &str, brief: &str, at: DateTime<Utc>) {
+        let data = serde_json::json!({ "host": host, "leads": [{
+            "repo": "o/r", "agent": format!("agent:{host}/s/{name}"), "profile": "claude",
+            "brief": brief }] });
+        fold(s, &format!("host:{host}"), "lead.declared", data, None, at);
+    }
+
+    fn up(s: &mut State, agent: &str, at: DateTime<Utc>) {
+        let data = serde_json::json!({ "agent": agent, "host": "h", "state": "idle",
+            "pane": "p1" });
+        fold(s, "host:h", "agent.up", data, None, at);
+    }
+
+    fn down(s: &mut State, agent: &str, at: DateTime<Utc>) {
+        let data = serde_json::json!({ "agent": agent });
+        fold(s, "host:h", "agent.down", data, None, at);
+    }
+
+    fn spawn(s: &mut State, agent: &str, replaces: Option<&str>, at: DateTime<Utc>) -> String {
+        let name = crate::agent_id::short(agent);
+        let mut data = serde_json::json!({ "name": name, "agent": agent, "host": "h",
+            "session": "s", "repo": "o/r", "branch": name, "profile": "claude", "brief": "b",
+            "why": "w", "level": "domain-lead" });
+        if let Some(r) = replaces {
+            data["replaces"] = r.into();
+        }
+        fold(s, "host:h", "spawn.requested", data, None, at)
+    }
+
+    fn answer(s: &mut State, re: &str, agent: &str, ok: bool, at: DateTime<Utc>) {
+        let data = serde_json::json!({ "agent": agent, "ok": ok });
+        fold(s, "host:h", "spawn.result", data, Some(re), at);
+    }
+
+    fn retire(s: &mut State, at: DateTime<Utc>) -> String {
+        let data = serde_json::json!({ "agent": ME, "host": "h", "replace_lead": "why" });
+        fold(s, ROOT, "retire.requested", data, None, at)
+    }
+
+    fn retired(s: &mut State, re: &str, outcome: &str, at: DateTime<Utc>) {
+        let data = serde_json::json!({ "agent": ME, "ok": outcome == "retired",
+            "outcome": outcome, "text": "t" });
+        fold(s, "host:h", "retire.result", data, Some(re), at);
+    }
+
+    fn slot(s: &State) -> &LeadSlot {
+        &s.standing_leads["o/r"]
+    }
+
+    fn min(m: i64) -> chrono::Duration {
+        chrono::Duration::minutes(m)
+    }
+
+    /// Declared, started by its host, answered ok and up. Returns the start's id.
+    fn led(s: &mut State, t: DateTime<Utc>) -> String {
+        declare_as(s, "h", "lead-x", "b", t);
+        let id = spawn(s, ME, None, t);
+        answer(s, &id, ME, true, t);
+        up(s, ME, t);
+        assert_eq!(slot(s).phase, LeadPhase::Up { since: t });
+        id
+    }
+
+    #[test]
+    fn a_declared_lead_is_missing_then_starting_then_up_and_missing_again() {
+        let (mut s, t) = (State::default(), Utc::now());
+        declare_as(&mut s, "h", "lead-x", "b", t);
+        assert_eq!(slot(&s).phase, LeadPhase::declared(t));
+        let id = spawn(&mut s, ME, None, t);
+        assert!(matches!(&slot(&s).phase,
+            LeadPhase::Starting { request, answered: None } if *request == id));
+        answer(&mut s, &id, ME, false, t);
+        assert!(matches!(slot(&s).phase, LeadPhase::Missing { .. }));
+        for m in 0..9 {
+            let id = spawn(&mut s, ME, None, t + min(m));
+            answer(&mut s, &id, ME, true, t + min(m));
+            up(&mut s, ME, t + min(m));
+            assert!(matches!(slot(&s).phase, LeadPhase::Up { .. }));
+            down(&mut s, ME, t + min(m));
+            assert!(matches!(slot(&s).phase, LeadPhase::Missing { .. }));
+        }
+        assert_eq!(slot(&s).starts.len(), DAY_CAP);
+        // The empty set withdraws it; the same one again changed nothing before.
+        let since = slot(&s).since;
+        declare_as(&mut s, "h", "lead-x", "b", t + min(10));
+        assert_eq!(slot(&s).since, since);
+        let none = serde_json::json!({ "host": "h", "leads": [] });
+        fold(&mut s, "host:h", "lead.declared", none, None, t + min(11));
+        assert!(s.standing_leads.is_empty());
+    }
+
+    #[test]
+    fn only_a_host_declares_and_stops_its_leads_and_the_first_claim_stands_for_a_silent_day() {
+        let (mut s, t) = (State::default(), Utc::now());
+        declare_as(&mut s, "h", "lead-x", "b", t);
+        declare_as(&mut s, "k", "lead-k", "b", t + min(1));
+        assert_eq!(slot(&s).host, "h");
+        let forged = serde_json::json!({ "host": "h", "leads": [] });
+        fold(&mut s, "host:k", "lead.declared", forged, None, t);
+        let stop = serde_json::json!({ "host": "h", "repo": "O/R", "why": "it keeps dying" });
+        fold(&mut s, "host:k", "lead.stopped", stop.clone(), None, t);
+        assert!(matches!(slot(&s).phase, LeadPhase::Missing { .. }));
+        fold(&mut s, "host:h", "lead.stopped", stop, None, t);
+        assert!(matches!(slot(&s).phase, LeadPhase::Stopped { .. }));
+        // Up by hand ends the stop.
+        up(&mut s, ME, t);
+        assert!(matches!(slot(&s).phase, LeadPhase::Up { .. }));
+        declare_as(&mut s, "k", "lead-k", "b", t + CLAIM_LAPSE + min(1));
+        assert_eq!(slot(&s).host, "k");
+    }
+
+    #[test]
+    fn a_replacement_leads_once_it_is_up_and_answered_ok_in_either_order() {
+        for up_first in [true, false] {
+            let (mut s, t) = (State::default(), Utc::now());
+            let start = led(&mut s, t);
+            let id = spawn(&mut s, NEXT, Some(&start), t + min(1));
+            if up_first {
+                up(&mut s, NEXT, t + min(1));
+                assert_eq!(slot(&s).holder, ME);
+                answer(&mut s, &id, NEXT, true, t + min(1));
+            } else {
+                answer(&mut s, &id, NEXT, true, t + min(1));
+                assert_eq!(slot(&s).holder, ME);
+                up(&mut s, NEXT, t + min(1));
+            }
+            down(&mut s, ME, t + min(2));
+            assert_eq!(slot(&s).holder, NEXT);
+            assert!(matches!(slot(&s).phase, LeadPhase::Up { .. }));
+        }
+    }
+
+    #[test]
+    fn a_handoff_that_fails_or_is_lost_leaves_the_lead_with_the_old_holder() {
+        // Failed after the replacement came up.
+        let (mut s, t) = (State::default(), Utc::now());
+        let start = led(&mut s, t);
+        let id = spawn(&mut s, NEXT, Some(&start), t + min(1));
+        up(&mut s, NEXT, t + min(1));
+        down(&mut s, NEXT, t + min(2));
+        answer(&mut s, &id, NEXT, false, t + min(2));
+        assert_eq!(slot(&s).holder, ME);
+        assert!(matches!(slot(&s).phase, LeadPhase::Up { .. }));
+        // Answered ok, never up: a live one stands when the old lead is back, a lost one ends.
+        for (back, ends) in [(min(2), false), (START_GRACE + min(1), true)] {
+            let (mut s, t) = (State::default(), Utc::now());
+            let start = led(&mut s, t);
+            let id = spawn(&mut s, NEXT, Some(&start), t);
+            answer(&mut s, &id, NEXT, true, t);
+            down(&mut s, ME, t + min(1));
+            up(&mut s, ME, t + back);
+            assert_eq!(slot(&s).holder, ME);
+            assert_eq!(matches!(slot(&s).phase, LeadPhase::Up { .. }), ends);
+        }
+    }
+
+    #[test]
+    fn a_retire_stops_the_lead_by_its_result_and_not_by_its_request() {
+        for (outcome, stops) in [("refused", false), ("expired", false), ("retired", true)] {
+            let (mut s, t) = (State::default(), Utc::now());
+            led(&mut s, t);
+            let re = retire(&mut s, t + min(1));
+            assert!(matches!(slot(&s).phase, LeadPhase::Retiring { .. }));
+            if stops {
+                down(&mut s, ME, t + min(2));
+                assert!(matches!(slot(&s).phase, LeadPhase::Retiring { .. }));
+            }
+            retired(&mut s, &re, outcome, t + min(2));
+            assert_eq!(matches!(slot(&s).phase, LeadPhase::Stopped { .. }), stops);
+            assert_eq!(matches!(slot(&s).phase, LeadPhase::Up { .. }), !stops);
+            if stops {
+                // The same answer again, after it came up by hand, stops nothing.
+                up(&mut s, ME, t + min(3));
+                retired(&mut s, &re, outcome, t + min(4));
+                assert!(matches!(slot(&s).phase, LeadPhase::Up { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn a_rename_moves_the_holder_and_never_the_declared_name() {
+        let new = "agent:h/s/af-lead";
+        for rule in ["pane-name-memory", org::RENAME] {
+            let (mut s, t) = (State::default(), Utc::now());
+            s.follows_renames("h");
+            led(&mut s, t);
+            let data = |from: &str, to: &str| serde_json::json!({ "agent": to, "pane": "p1", "from": from, "rule": rule });
+            fold(&mut s, ME, "agent.renamed", data(ME, new), None, t);
+            assert_eq!(slot(&s).agent, ME, "{rule}");
+            assert_eq!(slot(&s).holder, new, "{rule}");
+            // The host's set is unchanged, so the slot is.
+            declare_as(&mut s, "h", "lead-x", "b", t + min(1));
+            assert_eq!(slot(&s).holder, new, "{rule}");
+            if rule == org::RENAME {
+                // The declared name is no record of an agent: the lead may take it back.
+                fold(
+                    &mut s,
+                    new,
+                    "agent.renamed",
+                    data(new, ME),
+                    None,
+                    t + min(2),
+                );
+                assert_eq!(slot(&s).holder, ME);
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_entry_ends_a_stop_and_a_changed_name_waits_for_the_holder_to_go() {
+        let (mut s, t) = (State::default(), Utc::now());
+        led(&mut s, t);
+        declare_as(&mut s, "h", "lead-y", "b", t + min(1));
+        assert_eq!((slot(&s).holder.as_str(), slot(&s).name_due), (ME, true));
+        assert_eq!(slot(&s).next_agent(), "agent:h/s/lead-y");
+        let re = retire(&mut s, t + min(2));
+        down(&mut s, ME, t + min(2));
+        retired(&mut s, &re, "retired", t + min(2));
+        assert_eq!(slot(&s).holder, "agent:h/s/lead-y");
+        assert_eq!(slot(&s).phase, LeadPhase::declared(t + min(2)));
+
+        let stop = serde_json::json!({ "host": "h", "repo": "o/r", "why": "it keeps dying" });
+        fold(&mut s, "host:h", "lead.stopped", stop, None, t + min(3));
+        assert!(matches!(slot(&s).phase, LeadPhase::Stopped { .. }));
+        declare_as(&mut s, "h", "lead-y", "another", t + min(4));
+        assert_eq!(slot(&s).phase, LeadPhase::declared(t + min(4)));
+    }
+
+    #[test]
+    fn a_new_slot_takes_the_lead_its_host_spawned_for_the_repository_before() {
+        let (mut s, t) = (State::default(), Utc::now());
+        let id = spawn(&mut s, NEXT, None, t);
+        answer(&mut s, &id, NEXT, true, t);
+        up(&mut s, NEXT, t);
+        let role = serde_json::json!({ "agent": NEXT, "level": "domain-lead" });
+        fold(&mut s, ROOT, "agent.role", role, None, t);
+        declare_as(&mut s, "h", "lead-x", "b", t + min(1));
+        assert_eq!(slot(&s).holder, NEXT);
+        assert!(matches!(slot(&s).phase, LeadPhase::Up { .. }));
+    }
+
+    #[test]
+    fn a_state_from_before_the_leads_loads_and_one_with_a_slot_round_trips() {
+        let mut v = serde_json::to_value(State::default()).unwrap();
+        v.as_object_mut().unwrap().remove("standing_leads").unwrap();
+        let old: State = serde_json::from_value(v).unwrap();
+        assert!(old.standing_leads.is_empty());
+        let (mut s, t) = (State::default(), Utc::now());
+        led(&mut s, t);
+        let again: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(again.standing_leads, s.standing_leads);
     }
 }
