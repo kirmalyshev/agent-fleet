@@ -141,3 +141,17 @@ test('a question with no options says where to answer it', () =>
     await question(page, 'Publish the').click();
     await page.getByText('No options: write your answer in the Inbox.').waitFor();
   }));
+
+test('after a press both yellow numbers leave the question out, and Undo brings it back', () =>
+  open(async page => {
+    const column = async () => (await page.getByRole('button', {name: /^Waiting on you/}).innerText()).replace(/\s+/g, ' ');
+    const inbox = page.getByRole('link', {name: /^Inbox/});
+    await question(page, 'Which plan should').click();
+    await page.getByRole('button', {name: /Yearly first/}).click();
+    await page.getByRole('button', {name: 'Undo'}).waitFor();
+    assert.match(await column(), /Waiting on you 2$/);
+    assert.match((await inbox.innerText()).replace(/\s+/g, ' '), /Inbox 2$/);
+    await page.getByRole('button', {name: 'Undo'}).click();
+    await page.getByRole('button', {name: /Yearly first/}).waitFor();
+    assert.match(await column(), /Waiting on you 3$/);
+  }));
