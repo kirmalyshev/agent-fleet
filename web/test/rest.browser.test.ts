@@ -103,14 +103,14 @@ const breaks = (name: string) => {
 const NAMES = [
   ['doorbells', 1440, ['northwind/shop-web#1242', 'DEADLETTER']],
   ['doorbells', 390, ['northwind/shop-web#1242', 'DEADLETTER']],
-  ['resources', 390, ['lock:mini/browser', 'tower.local:agy', 's-4997']],
+  ['resources', 390, ['lock:mini/browser', 'tower.local:agy', 's-4997', 's-5003']],
   ['hosts', 390, ['tower.local']],
 ] as const;
 for (const [hash, width, names] of NAMES) {
   test(`#${hash} at ${width} px: a name breaks only after '/' or ':'`, () => {
     const {state} = data;
     Object.assign(state.mail.m1, {ref: 'northwind/shop-web#1242', kind: 'DEADLETTER'});
-    Object.assign(state.resources, {'lock:mini/browser': {holder: {scope: 's-4997', pid: 7, since: new Date().toISOString()}}});
+    Object.assign(state.resources, {'lock:mini/browser': {holder: {scope: 's-4997', pid: 7, since: new Date().toISOString()}, waiting: [{scope: 's-5003', pid: 8, since: new Date().toISOString()}]}});
     Object.assign((state.quotas ??= {}), {'tower.local:agy': {windows: [], read_at: new Date().toISOString()}});
     Object.assign(state.hosts, {'tower.local': {agents: 1, ts: new Date().toISOString(), disk_total: 5e11, disk_free: 2e11}});
     return open(`#tab=${hash}&token=good`, {viewport: {width, height: 900}}, async tab => {

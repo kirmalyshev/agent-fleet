@@ -6,7 +6,7 @@ import {Page} from '../Page.tsx';
 import {resourceRows, type Holder, type Rest} from '../rest.ts';
 import {Flags, Hint} from './marks.tsx';
 import type {TabProps} from './tab.ts';
-import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
+import {Dim, DimWords, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 
 const who = (h: Holder) => [h.scope || `pid ${h.pid}`, h.cwd ? shortId(h.cwd) : ''].filter(Boolean).join(' · ');
 const clock = (ts?: string | null) => (ts ? new Date(ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '');
@@ -22,7 +22,7 @@ export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
     {key: 'holder', header: 'Holder', width: 180, phoneWidth: 125, isFirstOnPhone: true, cell: r => (r.holder ? <Words>{who(r.holder)}</Words> : <Hint color="green" label="free" />)},
     {key: 'for', header: 'For', width: 80, end: true, cell: r => <Plain>{ago(r.holder?.since)}</Plain>},
     {key: 'queue', header: 'Queue', width: 220, phoneWidth: 100, isFirstOnPhone: true, cell: r => (r.waiting.length
-      ? <VStack gap={0.5}>{r.waiting.map((w, i) => <Dim key={i}>{`${i + 1}. ${who(w)} · ${ago(w.since)}`}</Dim>)}</VStack>
+      ? <VStack gap={0.5}>{r.waiting.map((w, i) => <DimWords key={i}>{`${i + 1}. ${who(w)} · ${ago(w.since)}`}</DimWords>)}</VStack>
       : <Dim>–</Dim>)},
     {key: 'findings', header: 'Findings', width: 120, cell: r => flags(r.key)},
   ];

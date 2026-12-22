@@ -12,23 +12,24 @@ export type Column<T> = {key: string; header: string; width: number; cell: (row:
 /** A piece this short fits the narrowest column a name has, so it is never split. */
 const WHOLE = 12;
 
-/** A name may break after `/` and `:` and at a space. A short piece of it stays whole. */
-export const Words = ({children}: {children: string}) => (
-  <Text type="code" wordBreak="break-word">
-    {children.split(/(?<=[/:])|(\s+)/).filter(Boolean).map((part, index) => (
-      <Fragment key={index}>
-        {part.length <= WHOLE && part.trim() ? (
-          <Text type="code" textWrap="nowrap">
-            {part}
-          </Text>
-        ) : (
-          part
-        )}
-        {/[/:]$/.test(part) && <wbr />}
-      </Fragment>
-    ))}
-  </Text>
-);
+/** Text with names in it: it may break after `/` and `:` and at a space, and a short piece stays whole. */
+const pieces = (text: string, type: 'code' | 'supporting') =>
+  text.split(/(?<=[/:])|(\s+)/).filter(Boolean).map((part, index) => (
+    <Fragment key={index}>
+      {part.length <= WHOLE && part.trim() ? (
+        <Text type={type} color={type === 'supporting' ? 'secondary' : undefined} textWrap="nowrap">
+          {part}
+        </Text>
+      ) : (
+        part
+      )}
+      {/[/:]$/.test(part) && <wbr />}
+    </Fragment>
+  ));
+
+export const Words = ({children}: {children: string}) => <Text type="code" wordBreak="break-word">{pieces(children, 'code')}</Text>;
+/** `Dim`, for a line that carries names. */
+export const DimWords = ({children}: {children: string}) => <Text type="supporting" color="secondary" wordBreak="break-word">{pieces(children, 'supporting')}</Text>;
 export const Plain = ({children}: {children: ReactNode}) => <Text type="supporting" hasTabularNumbers>{children}</Text>;
 export const Dim = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" wordBreak="break-word">{children}</Text>;
 
