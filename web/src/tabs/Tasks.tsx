@@ -1,3 +1,4 @@
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -15,8 +16,22 @@ import type {TabProps} from './tab.ts';
 type Row = TaskRow & Record<string, unknown>;
 type Run = GateRow & Record<string, unknown>;
 
+const code = (t: Row) => t.id.replace(/^task:/, '');
+
+// An address from data is a link only when it is a web address.
+const titleOf = (t: Row) =>
+  webUrl(t.url) ? (
+    <Text display="block" wordBreak="break-word">
+      <Link href={t.url!} isExternalLink>
+        {t.title}
+      </Link>
+    </Text>
+  ) : (
+    <Cell>{t.title}</Cell>
+  );
+
 const COLUMNS: TableColumn<Row>[] = [
-  {key: 'id', header: 'Task', width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{t.id.replace(/^task:/, '')}</Cell>},
+  {key: 'id', header: 'Task', width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
   {key: 'state', header: 'State', width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
   {key: 'owner', header: 'Owner', width: proportional(1, {minWidth: 120}), renderCell: t => <Cell isCode>{shortId(t.owner) || '–'}</Cell>},
   {
@@ -27,20 +42,23 @@ const COLUMNS: TableColumn<Row>[] = [
     renderCell: t => (t.blockers.length ? <Tag label={String(t.blockers.length)} detail={t.blockers.join('\n')} color="yellow" /> : '0'),
   },
   {key: 'since', header: 'For', align: 'end', width: proportional(1, {minWidth: 120}), renderCell: t => age(Date.now() - Date.parse(t.since))},
+  {key: 'title', header: 'Title', width: proportional(3, {minWidth: 360}), renderCell: titleOf},
+];
+
+/** A phone shows the first columns only: the title leads there, with the task's code under it. */
+const PHONE_COLUMNS: TableColumn<Row>[] = [
   {
-    key: 'title',
-    header: 'Title',
-    width: proportional(3, {minWidth: 360}),
-    // An address from data is a link only when it is a web address.
-    renderCell: t =>
-      webUrl(t.url) ? (
-        <Link href={t.url!} isExternalLink>
-          {t.title}
-        </Link>
-      ) : (
-        <Cell>{t.title}</Cell>
-      ),
+    key: 'id',
+    header: 'Task',
+    width: proportional(3, {minWidth: 270}),
+    renderCell: t => (
+      <VStack>
+        {titleOf(t)}
+        <Cell isCode>{code(t)}</Cell>
+      </VStack>
+    ),
   },
+  ...COLUMNS.filter(c => c.key !== 'id' && c.key !== 'title'),
 ];
 
 const LANES: Record<string, 'green' | 'red'> = {green: 'green', red: 'red'};
@@ -75,6 +93,7 @@ const GATE_COLUMNS: TableColumn<Run>[] = [
 ];
 
 export function Tasks({title, board, filter, onFilter, all}: TabProps) {
+  const {isMobile} = useAppShellMobile();
   const {rows, matched} = taskRows(board, filter, all.isShown, Date.now());
   const gates = gateRows(board, filter) as Run[];
   const total = board.task_window?.total ?? Object.keys(board.state.tasks).length;
@@ -91,7 +110,7 @@ export function Tasks({title, board, filter, onFilter, all}: TabProps) {
       {rows.length > 0 ? (
         <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
-          <Table density="compact" hasHover idKey="id" data={rows as Row[]} columns={COLUMNS} verticalAlign="top" />
+          <Table density="compact" hasHover idKey="id" data={rows as Row[]} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
         </VStack>
       ) : total === 0 ? (
         <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />

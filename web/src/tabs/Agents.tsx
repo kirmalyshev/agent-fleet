@@ -33,7 +33,7 @@ const COLUMNS: TableColumn<Row>[] = [
   {key: 'role', header: 'Role', width: proportional(1.3, {minWidth: 104}), renderCell: a => <Cell>{a.role}</Cell>},
   {key: 'lead', header: 'Lead', width: proportional(1.3, {minWidth: 104}), renderCell: a => <Cell>{shortId(a.lead)}</Cell>},
   {key: 'branch', header: 'Branch', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell isCode>{a.branch}</Cell>},
-  {key: 'host', header: 'Host', width: pixel(72), renderCell: a => <Cell>{a.host}</Cell>},
+  {key: 'host', header: 'Host', width: pixel(96), renderCell: a => <Cell>{a.host}</Cell>},
   {
     key: 'findings',
     header: 'Findings',

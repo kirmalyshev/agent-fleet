@@ -244,6 +244,38 @@ test('at 1440 and 2529 px every column of a table is in view', async () => {
   }
 });
 
+test('at 1440 px a host name stays on one line', async () => {
+  serve(TABLES);
+  try {
+    await open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+      const lines = await tab.getByText('Mill.local', {exact: true}).evaluate(node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size;
+      });
+      assert.equal(lines, 1);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('on a phone a task title is in view without scrolling, with its code under it', async () => {
+  serve(TABLES);
+  try {
+    await open('#tab=tasks&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+      const title = tab.getByRole('link', {name: /Cart totals/});
+      const code = tab.getByText('acme/shop#7', {exact: true});
+      const [above, below] = [(await title.boundingBox())!, (await code.boundingBox())!];
+      assert.ok(above.x >= 0 && above.x + above.width <= 390, `title at ${above.x}, ${above.width} wide`);
+      assert.ok(below.y > above.y, 'the code is under the title');
+      assert.ok(!(await tab.getByRole('columnheader').allInnerTexts()).includes('Title'));
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
 test('no tag or name in a table is cut off, also on a phone', async () => {
   serve(TABLES);
   try {
