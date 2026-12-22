@@ -293,18 +293,34 @@ function readHash() {
     return readHash();
   }
   const [t, card] = hashParts(raw);
+  // An address that names no tab, or a damaged one, opens Inbox (#1252 point 5).
+  if (raw && !t) { history.replaceState(null, "", location.pathname + location.search + "#inbox"); return readHash(); }
   if (t) { tab = t; cardAt = card; try { localStorage.setItem(KEY + "-tab", tab); } catch (_) {} }
 }
-// `inbox/01ABC` → ["inbox", "01ABC"]; an unknown tab → [null, null].
+// `inbox/01ABC` → ["inbox", "01ABC"]; an unknown tab, or a damaged address such as `%`, → [null, null].
 function hashParts(raw) {
-  const [t, ...rest] = decodeURIComponent(raw || "").split("/");
+  let text;
+  try { text = decodeURIComponent(raw || ""); } catch (_) { return [null, null]; }
+  const [t, ...rest] = text.split("/");
   return TABS.includes(t) ? [t, rest.join("/") || null] : [null, null];
 }
 readHash();
 if (!TABS.includes(tab)) tab = "tree";
 // No address yet (a bare /): the tab shown gets one, without a history entry.
 if (!hashParts(location.hash.slice(1))[0]) history.replaceState(null, "", location.pathname + location.search + "#" + tab);
-window.addEventListener("hashchange", () => { readHash(); render(); });
+// Each tab's scroll comes back with it (#1252 point 5): kept per tab for this browser tab.
+const scrollOf = (() => { try { return JSON.parse(sessionStorage.getItem(KEY + "-scroll")) || {}; } catch (_) { return {}; } })();
+const keepScroll = () => { scrollOf[tab] = window.scrollY; try { sessionStorage.setItem(KEY + "-scroll", JSON.stringify(scrollOf)); } catch (_) {} };
+if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+window.addEventListener("hashchange", () => {
+  const was = tab;
+  readHash();
+  if (tab === was) { render(); return; }
+  render();
+  if (!cardAt) window.scrollTo(0, scrollOf[tab] || 0);
+});
+window.addEventListener("scroll", () => keepScroll(), { passive: true });
+window.addEventListener("pagehide", keepScroll);
 
 const ICON = {
   chev: `<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>`,
@@ -500,7 +516,12 @@ async function refresh() {
   // only the "live · Ns ago" label moves (#774).
   if (quiet && !news && !err) { const l = document.getElementById("live-txt"); if (l) l.textContent = liveText(); }
   else render();
-  if (!firstRender && data) { firstRender = true; performance.mark("af-first-render"); }
+  if (!firstRender && data) {
+    firstRender = true;
+    performance.mark("af-first-render");
+    // A reload comes back to where this tab was (#1252 point 5).
+    if (!cardAt && scrollOf[tab]) window.scrollTo(0, scrollOf[tab]);
+  }
 }
 
 /* ---------- shared indexes ---------- */

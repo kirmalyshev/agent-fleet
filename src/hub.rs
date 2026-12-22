@@ -4666,6 +4666,10 @@ console.log("ok");
     /// wiped with replaceState (never a history entry or an address), landing on the named tab.
     #[test]
     fn a_tab_has_an_address_and_a_token_in_the_hash_never_stays() {
+        assert!(
+            super::BOARD.contains("window.scrollTo(0, scrollOf[tab] || 0)"),
+            "a tab's scroll comes back"
+        );
         let shell = board_fn("shell");
         assert!(shell.contains(r#"<a href="#${t}""#), "tabs are links");
         assert!(board_fn("inboxCard").contains(r##"href="#inbox/${encodeURIComponent(i.id)}""##));
@@ -4695,7 +4699,11 @@ assert(tab === "inbox" && cardAt === "01ABC" && calls.length === 0, "card addres
 go("#kanban");
 assert(tab === "kanban" && cardAt === null, "tab address");
 go("#nonsense");
-assert(tab === "tree", "an unknown address changes nothing");
+assert(tab === "inbox" && location.hash === "#inbox", "an unknown name opens Inbox");
+go("#%");
+assert(tab === "inbox" && location.hash === "#inbox", "a damaged address opens Inbox, no throw");
+go("", { [KEY + "-tab"]: "hosts" });
+assert(tab === "hosts", "no address: the saved tab");
 console.log("ok");
 "##;
         let script = format!(
