@@ -1738,8 +1738,8 @@ pub struct SpawnResult {
     pub worktree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The branch the spawn used, when the request's name was taken (`<branch>-2`). No writer
-    /// sets it yet (#1219): readers ship first.
+    /// The branch the spawn used, when not the requested one: the request's was taken
+    /// (`<branch>-2`, #1219). `None` otherwise, and on a failed answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
 }
