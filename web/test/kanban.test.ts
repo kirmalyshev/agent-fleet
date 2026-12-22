@@ -72,3 +72,10 @@ test('a lead’s question comes after the person’s and is not in their count',
   const drawn = yoursFirst(cards, new Set(['mine']));
   assert.deepEqual([drawn.cards.map(c => c.askId), drawn.yours], [['mine', 'low'], 1]);
 });
+
+test('a question whose answer is on its way keeps its card and leaves the count', () => {
+  const ask = (since: string) => ({by: 'a', question: '?', since});
+  const cards = column(kanbanCards(fleet({asks: {one: ask(AT), two: ask('2026-01-01T01:00:00Z')}}), NOW), 'you');
+  const drawn = yoursFirst(cards, new Set(['one', 'two']), new Set(['one']));
+  assert.deepEqual([drawn.cards.length, drawn.yours], [2, 1]);
+});
