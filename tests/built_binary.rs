@@ -1207,8 +1207,9 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
     assert!(state.contains(r#""kind":"GO""#), "broadcast as GO: {state}");
 }
 
-/// #1268, #1313: a READY that would start no review exits non-zero with the right form and writes no
-/// `msg.sent`, `--force` or not; one with the PR in full and a full sha is sent.
+/// #1268, #1313, #1316: a READY that would start no review, or one at a commit that is not the PR's
+/// head, exits non-zero with the right form and writes no `msg.sent`, `--force` or not. One that
+/// names the head is sent, and ends with it when it names another commit after it.
 #[test]
 fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     use std::time::{Duration, Instant};
@@ -1277,11 +1278,12 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
         http(&addr, "GET", token.trim(), "").1
     };
     let with_head = format!("READY o/r#7 <what is done> {head}");
-    let short = format!("done at {}", &head[..8]);
+    let foreign = "fedcba9876543210fedcba9876543210fedcba98";
+    let other = format!("done at {foreign}");
     let full = format!("done at {head}");
     for (reference, text, form) in [
         ("o/r#7", "done", with_head.as_str()),
-        ("o/r#7", &short, &with_head),
+        ("o/r#7", &other, &with_head),
         ("r#7", &full, "<owner/repo>#7"),
     ] {
         for force in [&[][..], &["--force"]] {
@@ -1299,7 +1301,8 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
             assert!(!state.contains("READY"), "{args:?} wrote: {state}");
         }
     }
-    let out = cli(&["tell", "t-1", "READY", "o/r#7", &full]);
+    let both = format!("{full}, after {foreign} of x/y");
+    let out = cli(&["tell", "t-1", "READY", "o/r#7", &both]);
     assert!(
         out.status.success(),
         "{}",
@@ -1308,6 +1311,7 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     let state = state();
     assert!(state.contains(r#""kind":"READY""#), "{state}");
     assert!(state.contains(r#""o/r#7""#), "its PR is open: {state}");
+    assert!(state.contains(&format!("{both} (head: {head})")), "{state}");
 }
 
 /// #608: offline, `dep add` on a task the replica and the spool both lack is refused up front

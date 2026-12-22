@@ -180,7 +180,7 @@ pub struct Skip {
     pub trust: Option<String>,
     /// What stays the same while the reason does, when `why` does not: it carries a load that
     /// changes every tick. One key is told once (#1316). `None`: `why` itself is.
-    pub key: Option<String>,
+    pub key: Option<Box<str>>,
 }
 
 /// The key of a refusal that passes by itself: a host over its limits, a full cap, a quota.
@@ -211,7 +211,7 @@ impl Skip {
 
     /// What `warned` keeps of it.
     fn said(&self) -> String {
-        self.key.clone().unwrap_or_else(|| self.why.clone())
+        self.key.as_deref().unwrap_or(&self.why).to_string()
     }
 }
 
@@ -483,7 +483,7 @@ pub fn due(
                 e.pr = Some((slug.clone(), pr));
                 e.key = e
                     .key
-                    .map(|k| format!("{}{k}", refusal_key(&slug, pr, &ready.sha)));
+                    .map(|k| format!("{}{k}", refusal_key(&slug, pr, &ready.sha)).into());
                 e
             }),
         );
@@ -886,7 +886,7 @@ fn pick(
         trust: last
             .and_then(|l| l.trust)
             .filter(|_| trusted_out == attempts),
-        key: (!keys.is_empty()).then(|| keys.join("; ")),
+        key: (!keys.is_empty()).then(|| keys.join("; ").into()),
     })
 }
 
