@@ -326,6 +326,8 @@ pub enum Known {
     ReviewVerdict(ReviewVerdict),
     #[serde(rename = "review.posted")]
     ReviewPosted(ReviewPosted),
+    #[serde(rename = "review.named")]
+    ReviewerNamed(ReviewerNamed),
     #[serde(rename = "review.handoff")]
     ReviewHandoff(ReviewHandoff),
     #[serde(rename = "agent.unmanaged")]
@@ -2090,6 +2092,20 @@ pub struct ReviewPosted {
     pub findings: u64,
 }
 
+/// A lead or the root names the reviewer of a PR (#1265). It holds for every later head of
+/// that PR until it ends; a later naming replaces it. The fold keeps it only from a lead or the
+/// root, and never names the PR's implementer, a predecessor of it, its READY writer or the
+/// namer itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerNamed {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The full agent id of the reviewer.
+    pub reviewer: String,
+}
+
 /// A host hands a PR's new sha to the reviewer that already reviewed it (#454): the reviewer is
 /// still up, so it reviews the delta instead of a cold spawn. The lifecycle moves a `Due`
 /// review at `sha` to `Running` naming `reviewer`; the earlier ok spawn `spawn` is its proof.
@@ -2356,6 +2372,7 @@ impl Known {
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
             Self::ReviewPosted(_) => "review.posted",
+            Self::ReviewerNamed(_) => "review.named",
             Self::ReviewHandoff(_) => "review.handoff",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
@@ -2436,6 +2453,7 @@ impl Known {
             | Self::ProcessKilled(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
+            | Self::ReviewerNamed(_)
             | Self::RotateStarted(_) => &[Agent],
             Self::RotateNudged(_) => &[Host],
             Self::GateStarted(_) | Self::GateLane(_) | Self::GateFinished(_) => &[Agent],
