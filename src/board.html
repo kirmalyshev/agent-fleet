@@ -315,9 +315,11 @@ if ("scrollRestoration" in history) history.scrollRestoration = "manual";
 window.addEventListener("hashchange", () => {
   const was = tab;
   readHash();
+  // render() goes to an asked-for card and clears `cardAt`: remember it first (#1255).
+  const toCard = cardAt;
   if (tab === was) { render(); return; }
   render();
-  if (!cardAt) window.scrollTo(0, scrollOf[tab] || 0);
+  if (!toCard) window.scrollTo(0, scrollOf[tab] || 0);
 });
 window.addEventListener("scroll", () => keepScroll(), { passive: true });
 window.addEventListener("pagehide", keepScroll);
@@ -514,13 +516,14 @@ async function refresh() {
   } catch (e) { err = e.message || "The hub is unreachable."; }
   // Nothing new: leave the DOM alone, so a scroll, a selection or an open details survives;
   // only the "live · Ns ago" label moves (#774).
+  const toCard = cardAt;
   if (quiet && !news && !err) { const l = document.getElementById("live-txt"); if (l) l.textContent = liveText(); }
   else render();
   if (!firstRender && data) {
     firstRender = true;
     performance.mark("af-first-render");
     // A reload comes back to where this tab was (#1252 point 5).
-    if (!cardAt && scrollOf[tab]) window.scrollTo(0, scrollOf[tab]);
+    if (!toCard && scrollOf[tab]) window.scrollTo(0, scrollOf[tab]);
   }
 }
 

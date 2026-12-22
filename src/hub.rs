@@ -4667,8 +4667,13 @@ console.log("ok");
     #[test]
     fn a_tab_has_an_address_and_a_token_in_the_hash_never_stays() {
         assert!(
-            super::BOARD.contains("window.scrollTo(0, scrollOf[tab] || 0)"),
-            "a tab's scroll comes back"
+            super::BOARD.contains("if (!toCard) window.scrollTo(0, scrollOf[tab] || 0);"),
+            "a tab's scroll comes back, but never over an asked-for card"
+        );
+        let refresh = board_fn("refresh");
+        assert!(
+            refresh.contains("const toCard = cardAt;")
+                && refresh.contains("if (!toCard && scrollOf[tab])")
         );
         let shell = board_fn("shell");
         assert!(shell.contains(r#"<a href="#${t}""#), "tabs are links");
