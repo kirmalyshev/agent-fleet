@@ -182,6 +182,7 @@ impl State {
             Known::AgentCleared(d) => swap(&mut d.agent),
             Known::AgentUsage(d) => swap(&mut d.agent),
             Known::Handoff(h) => swap(&mut h.to),
+            Known::ReviewerNamed(d) => swap(&mut d.reviewer),
             Known::TaskAssigned(a) => swap(&mut a.agent),
             Known::AgentRole(r) => {
                 swap(&mut r.agent);
@@ -509,7 +510,7 @@ impl State {
 
     /// Whether `id` holds a lead or root role (implementation-lead, domain-lead,
     /// root-coordinator).
-    pub(super) fn lead_or_root(&self, id: &str) -> bool {
+    pub(crate) fn lead_or_root(&self, id: &str) -> bool {
         matches!(
             self.roles.get(id).map(|r| r.level),
             Some(

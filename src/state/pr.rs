@@ -371,11 +371,18 @@ impl State {
             return None;
         }
         Some(format!(
-            "{writer} is no reviewer, lead or root for {}#{} at {}: {}; the lead or the root may give the verdict",
+            "{writer} is no reviewer, lead or root for {}#{} at {}: {}; the lead or the root may give the verdict{}",
             d.repo,
             d.pr,
             crate::pr_lifecycle::short_sha(&d.sha),
-            self.verdict_lifecycle_cause(d, at)
+            self.verdict_lifecycle_cause(d, at),
+            crate::pr_lifecycle::naming_hint(
+                self.open_pr(&d.repo, d.pr),
+                &d.repo,
+                d.pr,
+                &d.sha,
+                writer
+            )
         ))
     }
 
@@ -966,6 +973,7 @@ impl State {
                 | Known::TaskAssigned(_)
                 | Known::AgentUp(_)
                 | Known::ReviewPosted(_)
+                | Known::ReviewerNamed(_)
         ) || matches!(
             k,
             Known::MsgSent(d)
@@ -2289,6 +2297,13 @@ mod tests {
         s.apply(&name("agent:h/s/root", "agent:h/s/x"));
         assert_eq!(named(&s), None);
         assert!(!counts(&s, "agent:h/s/pal", sha));
+        // The refusal names the command that fixes it (#1268), but not to the author.
+        let why = |who: &str| s.verdict_refused(who, &ready_verdict(sha), Utc::now());
+        assert!(
+            why("agent:h/s/v")
+                .is_some_and(|w| w.contains("`agent-fleet reviewer o/r#7 agent:h/s/v`"))
+        );
+        assert!(why("agent:h/s/x").is_some_and(|w| !w.contains("agent-fleet reviewer")));
         s.apply(&name("agent:h/s/root", "agent:h/s/v"));
         assert_eq!(named(&s).as_deref(), Some("agent:h/s/v"));
         assert!(counts(&s, "agent:h/s/v", sha));
@@ -2297,6 +2312,45 @@ mod tests {
         assert!(counts(&s, "agent:h/s/v", later));
         // The author's own verdict is still refused.
         assert!(!counts(&s, "agent:h/s/x", later));
+    }
+
+    /// #1268: a naming counts for a verdict written after it, in whichever order the two fold; a
+    /// naming made after the verdict does not make that verdict count.
+    #[test]
+    fn a_naming_counts_only_for_a_verdict_written_after_it() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let t0 = Utc::now();
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+        let mut verdict = verdict_by("agent:h/s/v", crate::event::Verdict::Ready, sha);
+        verdict.ts = t0 + chrono::Duration::seconds(10);
+        s.apply(&verdict);
+        let named_at = |secs: i64| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: "agent:h/s/v".into(),
+                }),
+            );
+            e.actor.id = "agent:h/s/root".into();
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e.into_event()
+        };
+        let ready = |s: &State| {
+            matches!(
+                s.verdict_of("o/r", 7),
+                Some(crate::pr_lifecycle::VerdictState::Ready { .. })
+            )
+        };
+        assert!(!ready(&s));
+        let mut after = s.clone();
+        after.apply(&named_at(20));
+        assert!(!ready(&after));
+        s.apply(&named_at(5));
+        assert!(ready(&s));
     }
 
     #[test]

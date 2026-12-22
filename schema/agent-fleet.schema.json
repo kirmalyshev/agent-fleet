@@ -2401,6 +2401,31 @@
           ],
           "type": "object"
         },
+        "ReviewerNamed": {
+          "additionalProperties": false,
+          "description": "A lead or the root names the reviewer of a PR (#1265). It holds for every later head of\nthat PR until it ends; a later naming replaces it. The fold keeps it only from a lead or the\nroot, and never names the PR's implementer, a predecessor of it, its READY writer or the\nnamer itself.",
+          "properties": {
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "reviewer": {
+              "description": "The full agent id of the reviewer.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "reviewer"
+          ],
+          "type": "object"
+        },
         "RotateFailed": {
           "additionalProperties": false,
           "description": "session, for `reason`. The rotating coordinator writes its own; its host writes the one\nfailure the session cannot, a detached finish process already gone. `session` and `attempt`\nname the rotation they belong to; older writers omit them and the fold treats their reports\nas legacy, never as facts about a newer session.",
@@ -4380,6 +4405,22 @@
             },
             "type": {
               "const": "review.posted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ReviewerNamed"
+            },
+            "type": {
+              "const": "review.named",
               "type": "string"
             }
           },
@@ -6755,6 +6796,27 @@
             }
           ]
         },
+        "NamedReviewer": {
+          "description": "Who named the PR's reviewer, and when.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "reviewer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reviewer",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "NeverStarted": {
           "description": "One up agent's never-started lifecycle for its current incarnation.\n\n`Waiting` opens on a non-working `agent.up`; reaching `Working` moves to terminal\n`Started`. Notices move `Waiting` through `QuotaTold`, `RequesterTold`, `LeadTold`, and\n`Reported`, refusing duplicates, older sessions, and any notice after `Started`.",
           "oneOf": [
@@ -6930,6 +6992,17 @@
             "merge": {
               "$ref": "#/$defs/MergeState",
               "default": "none"
+            },
+            "named_reviewer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NamedReviewer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The reviewer a lead or the root named (`review.named`, #1265): its post settles the\nreview due at any later head, and its verdict counts, until the PR ends."
             },
             "ready": {
               "anyOf": [

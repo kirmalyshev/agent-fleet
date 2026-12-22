@@ -228,8 +228,8 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
         bail!("not <owner/repo>#<pr>: {target}");
     };
     let reviewer = ctx.role_agent(agent).await?;
-    let me = ctx.me().await?;
-    ctx.write(Envelope::new(
+    let me = ctx.pane_pinned_me().await?;
+    ctx.write_unspooled(&Envelope::new(
         me.clone(),
         &ctx.cli.project,
         Known::ReviewerNamed(event::ReviewerNamed {
@@ -250,12 +250,38 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
         eprintln!("{repo}#{pr}: {reviewer} reviews it, at this head and every later one");
         return Ok(());
     }
-    let why = match open.and_then(|o| crate::pr_lifecycle::naming_refused(o, &reviewer, &me.id)) {
-        Some(why) => why,
-        None if reviewer == me.id => format!("{} cannot name itself the reviewer", me.id),
-        None => format!("{} is no lead or root", me.id),
-    };
-    bail!("{repo}#{pr}: the naming does not count: {why}")
+    bail!(
+        "{repo}#{pr}: the naming does not count: {}",
+        naming_refusal(&s, &repo, pr, &reviewer, &me.id)
+    )
+}
+
+/// Why the fold did not keep `by` naming `reviewer`, and what to do instead (#1268).
+fn naming_refusal(s: &State, repo: &str, pr: u64, reviewer: &str, by: &str) -> String {
+    let command = format!("`agent-fleet reviewer {repo}#{pr} {reviewer}`");
+    if reviewer == by {
+        return format!(
+            "{by} cannot name itself the reviewer; another lead or the root runs {command}"
+        );
+    }
+    if s.pr_ended(&State::verdict_key(repo, pr)) {
+        return "the PR is merged or closed; a closed one takes a reviewer again after a new READY"
+            .into();
+    }
+    let open = s.open_pr(repo, pr);
+    if let Some(why) = open.and_then(|o| crate::pr_lifecycle::naming_refused(o, reviewer, by)) {
+        return format!("{why}; name an agent that wrote none of it");
+    }
+    if !s.lead_or_root(by) {
+        return format!("{by} is no lead or root; ask your lead or the root to run {command}");
+    }
+    match open.and_then(|o| o.named_reviewer.as_ref()) {
+        Some(n) => format!(
+            "a newer naming by {} stands: {}; run {command} again to replace it",
+            n.by, n.reviewer
+        ),
+        None => format!("the hub's fold does not hold it yet; run {command} again"),
+    }
 }
 
 pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
@@ -300,7 +326,10 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
     }) {
         Ok(None) => {}
         Ok(Some(note)) => eprintln!("{repo}#{pr}: {note}"),
-        Err(why) => bail!("{repo}#{pr}: {why}"),
+        Err(why) => bail!(
+            "{repo}#{pr}: {why}{}",
+            crate::pr_lifecycle::naming_hint(open, &repo, pr, sha, &me.id)
+        ),
     }
     Ok(())
 }
@@ -463,6 +492,49 @@ mod tests {
             e.contains(&format!("the lifecycle names {me} as reviewer at this sha")),
             "{e}"
         );
+    }
+
+    /// #1268: a naming that does not count says why and what to do instead.
+    #[test]
+    fn a_refused_naming_names_the_fix() {
+        use crate::pr_lifecycle::{OpenPr, PrEnded, PrLifecycle};
+        let (dv, nm, lead) = ("agent:h/s/dv", "agent:h/s/nm", "agent:h/s/lead");
+        let mut s = State::default();
+        s.prs.insert(
+            State::verdict_key("o/r", 7),
+            PrLifecycle::Open(Box::new(OpenPr {
+                implementer: Some(dv.into()),
+                ..Default::default()
+            })),
+        );
+        let why = |s: &State, reviewer: &str, by: &str| naming_refusal(s, "o/r", 7, reviewer, by);
+        let own = why(&s, lead, lead);
+        assert!(own.contains("cannot name itself"), "{own}");
+        assert!(own.contains("another lead or the root runs"), "{own}");
+        let author = why(&s, dv, lead);
+        assert!(
+            author.contains("is the PR's author; name an agent"),
+            "{author}"
+        );
+        let rank = why(&s, nm, dv);
+        assert!(rank.contains("is no lead or root; ask your lead"), "{rank}");
+        assert!(
+            rank.contains("`agent-fleet reviewer o/r#7 agent:h/s/nm`"),
+            "{rank}"
+        );
+        s.prs.insert(
+            State::verdict_key("o/r", 7),
+            PrLifecycle::Ended(PrEnded {
+                sha: String::new(),
+                commit: None,
+                skip_review: None,
+                recorded_reviews: Vec::new(),
+                closed: true,
+                at: chrono::Utc::now(),
+            }),
+        );
+        let ended = why(&s, nm, lead);
+        assert!(ended.contains("merged or closed"), "{ended}");
     }
 
     /// #704: a refusal says which reviewer the lifecycle names — or that none is owed because
