@@ -546,7 +546,7 @@ pub(crate) enum Cmd {
     /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
     /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
     /// The fold counts it when the writer is the reviewer the host spawned for the PR at this
-    /// sha, the one `agent-fleet reviewer` named, or a lead or root; the PR's own implementer's verdict is refused, naming its
+    /// sha, or a lead or root; the PR's own implementer's verdict is refused, naming its
     /// writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the
     /// pane's agent; a `--as` that disagrees is refused.
     Verdict {
@@ -557,19 +557,10 @@ pub(crate) enum Cmd {
         /// The reviewed head's full sha (40 hex digits).
         sha: String,
     },
-    /// Name the reviewer of a PR (`review.named`, #1265): a lead or the root only, never the PR's
-    /// author or yourself. It holds for every later head of the PR until it ends: that agent's
-    /// `review-posted` settles the review owed and its verdict counts. A later naming replaces it.
-    Reviewer {
-        /// `<owner/repo>#<pr>`.
-        target: String,
-        /// The reviewer: its short name while it is up, or its full agent id.
-        agent: String,
-    },
     /// Record the independent reviewer's posted review: the durable `review.posted` evidence
     /// `merge` reads. The reviewer still posts its findings on the PR as the human-readable
     /// trail; this event is what the fold keeps. Only the reviewer the lifecycle names for the
-    /// PR at this sha, or the one `agent-fleet reviewer` named, counts.
+    /// PR at this sha counts.
     ReviewPosted {
         /// `<owner/repo>#<pr>`.
         target: String,
