@@ -2467,6 +2467,7 @@ mod tests {
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {}; profile devin has review = \"sonnet\"",
                     &sha[..8]
@@ -2511,6 +2512,7 @@ mod tests {
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {}; profile devin has review = \"sonnet\"",
                     &sha[..8]
@@ -2573,6 +2575,7 @@ mod tests {
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
                 ),

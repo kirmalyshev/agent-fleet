@@ -407,7 +407,9 @@ impl Ctx {
     pub(crate) async fn ask_id(&self, ask: &str) -> Result<String> {
         let s = self.state().await?;
         match s.asks.get(ask) {
-            Some(crate::state::AskState::Open(_)) => return Ok(ask.to_string()),
+            Some(crate::state::AskState::Open(_) | crate::state::AskState::Pending(_)) => {
+                return Ok(ask.to_string());
+            }
             Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),
             Some(crate::state::AskState::Withdrawn(_)) => bail!("{ask} is already withdrawn"),
             None => {}

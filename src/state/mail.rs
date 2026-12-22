@@ -314,8 +314,9 @@ impl State {
             self.asks
                 .iter()
                 .find(|(_, a)| {
-                    matches!(a, AskState::Open(a)
-                        if a.by == by && on(&a.task) && a.question == said && from_tell(&a.context))
+                    a.open().is_some_and(|a| {
+                        a.by == by && on(&a.task) && a.question == said && from_tell(&a.context)
+                    })
                 })
                 .map(|(id, _)| id)
         } else {
