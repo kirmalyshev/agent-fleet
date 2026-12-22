@@ -3118,8 +3118,8 @@ profile = "work"
         running.bg_job = true;
         busy.agents.insert(a.into(), running);
         assert!(worn_out(&busy, &log, "h", "agent:h/s/", Utc::now()).is_empty());
-        // A job that never ends holds it no longer than `STALE_TELL` of idling.
-        let later = busy.agents[a].since + crate::idle::STALE_TELL;
+        // A job that never ends holds it no longer than `HELD_CAP` of idling.
+        let later = busy.agents[a].since + crate::idle::HELD_CAP;
         assert_eq!(worn_out(&busy, &log, "h", "agent:h/s/", later), [a]);
         // #651: devin's `PreCompact` fires for every background attempt, retries under a
         // rate limit included; only its `PostCompaction` is a compaction.
