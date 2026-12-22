@@ -825,6 +825,17 @@ async fn prompt(host: &Host, pane: &str, text: &str) -> bool {
     .is_ok()
 }
 
+/// Whether `id` waits for something the fleet can see: an open blocker or dependency, a
+/// resource held or queued for in its tree, a kept process, or a background shell.
+fn waits(s: &State, id: &str, a: &crate::state::Agent, screen: &str, now: DateTime<Utc>) -> bool {
+    use crate::recommend::Keep;
+    crate::doctor::held(s, id).is_some()
+        || crate::stuck::background_shell(screen)
+        || crate::recommend::keeps(s, id, a, now)
+            .iter()
+            .any(|k| matches!(k, Keep::Resource(_) | Keep::KeptProcess | Keep::BgJob))
+}
+
 pub(crate) async fn nudge(
     host: &Arc<Host>,
     s: &State,
@@ -869,6 +880,10 @@ pub(crate) async fn nudge(
         let Some(act) = n.step(&screen, &cfg.unsent_hints, now) else {
             continue;
         };
+        // An unmoving spinner over a wait is no hang: interrupt nothing (#1225).
+        if act == Act::Unhang && waits(s, id, a, &screen, now) {
+            continue;
+        }
         let name = short(id);
         let p = pane.as_str();
         let ok = match &act {
@@ -1525,6 +1540,57 @@ mod tests {
 
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    }
+
+    /// #1225: a spinner that does not move over a wait the fleet can see is no hang.
+    #[test]
+    fn a_held_agent_waits_and_is_not_unhung() {
+        let now = Utc::now();
+        let id = "agent:h/s/a";
+        let mut s = State::default();
+        s.agents.insert(
+            id.into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Working,
+                since: now,
+                worked: None,
+                finished: None,
+                usage: None,
+                session: String::new(),
+                life: String::new(),
+                bg_job: false,
+            },
+        );
+        let waiting = |s: &State| waits(s, id, &s.agents[id], "thinking (esc to interrupt)", now);
+        assert!(!waiting(&s));
+        s.tasks.insert(
+            "t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Working,
+                Some(id.into()),
+                now,
+            ),
+        );
+        s.blockers.insert(
+            "b".into(),
+            crate::state::Blocker {
+                task: Some("t".into()),
+                what: "the build".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+                by: id.into(),
+                since: now,
+            },
+        );
+        assert!(waiting(&s));
     }
 
     #[test]
