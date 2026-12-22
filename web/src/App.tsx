@@ -25,7 +25,10 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
     const onHashChange = () => {
       const next = takeAddress();
       setAddress(next);
-      if (next.token) setToken(next.token);
+      if (next.token) {
+        setRefused(false);
+        setToken(next.token);
+      }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);

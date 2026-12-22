@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import type {Board} from '../src/board.ts';
+import {boardAlerts, codeParts, findingPlain, findingsSummary, groupFindings, home, matches, waitsFor} from '../src/findings.ts';
+
+const finding = (kind: string, subject = 'x', detail = '') => ({kind, subject, detail});
+
+test('a finding says who handles it, and only a person’s job is red', () => {
+  assert.equal(findingPlain('stale').who, "the agent's lead");
+  assert.ok(findingPlain('bug').you && findingPlain('rotate').you);
+  assert.ok(!findingPlain('host').you && !findingPlain('duplicate').you);
+  for (const kind of ['never-heard-of-it', 'constructor']) {
+    assert.deepEqual(findingPlain(kind), {who: null, next: 'No rule for this kind yet; see the detail.', you: false});
+  }
+});
+
+test('the words’ backticks mark code', () => {
+  assert.deepEqual(codeParts('run `dev clean` now'), ['run ', 'dev clean', ' now']);
+});
+
+test('a home directory reads as ~/', () => {
+  assert.equal(home('mini:/home/someone/src/a+/Users/other/b'), 'mini:~/src/a+~/b');
+});
+
+test('the filter matches kind, subject and detail, in any case', () => {
+  assert.ok(matches('  SHOP ', 'stale', '/src/shop', ''));
+  assert.ok(matches('', 'stale'));
+  assert.ok(!matches('cart', 'stale', '/src/shop', ''));
+});
+
+test('what a person must act on is apart, the rest is by kind in the given order', () => {
+  const {you, kinds} = groupFindings([finding('hung', 'a'), finding('rotate'), finding('stale'), finding('hung', 'b')]);
+  assert.deepEqual(you.map(f => f.kind), ['rotate']);
+  assert.deepEqual(kinds.map(([kind, rows]) => [kind, rows.map(f => f.subject)]), [['hung', ['a', 'b']], ['stale', ['x']]]);
+});
+
+test('the line under the title', () => {
+  assert.equal(findingsSummary([]), 'Nothing needs you.');
+  assert.equal(findingsSummary([finding('stale')]), 'Nothing needs you. The fleet handles the one itself.');
+  assert.equal(findingsSummary([finding('stale'), finding('hung')]), 'Nothing needs you. The fleet handles all 2 itself.');
+  assert.equal(findingsSummary([finding('bug')]), 'One needs you.');
+  assert.equal(findingsSummary([finding('bug'), finding('rotate'), finding('hung')]), '2 need you. The fleet handles the other 1 itself.');
+});
+
+const board: Board = {
+  state: {
+    agents: {a1: {}, lead: {}},
+    episodes: {
+      a1: {program: {cause: 'question', since: '2026-01-01T00:00:00Z', detail: 'y/n?'}},
+      gone: {program: {cause: 'question', detail: 'from a retired agent'}},
+    },
+    asks: {
+      carded: {by: 'lead', question: 'on a card'},
+      loose: {by: 'impl', question: 'no card'},
+    },
+    tasks: {},
+    worktrees: {},
+    resources: {},
+    mail: {},
+    hosts: {},
+  },
+  findings: [finding('duplicate'), finding('rotate', 'c1'), finding('bug', 'c2'), finding('rotate', 'c3'), finding('bug', 'c4')],
+  inbox: [{id: 'carded'}],
+};
+
+test('the Inbox has no bars, and an ask with its card is no second one', () => {
+  assert.deepEqual(boardAlerts(board, 'inbox'), []);
+  const other = boardAlerts(board, 'agents');
+  assert.deepEqual(other.filter(a => a.wait).map(a => a.text), ['no card', 'y/n?']);
+  assert.deepEqual(other.filter(a => !a.wait).map(a => a.subject), ['c1', 'c2', 'c3']);
+});
+
+test('the Findings tab gets only the waiting bars: it lists the findings itself', () => {
+  assert.deepEqual(boardAlerts(board, 'findings').map(a => a.wait), [true, true]);
+});
+
+test('an implementer’s ask waits for its lead when up, else the root', () => {
+  const state = {
+    ...board.state,
+    agents: {'agent:h/r/lead': {}, 'agent:h/r/root': {}},
+    roles: {
+      'agent:h/r/impl': {level: 'implementer', lead: 'agent:h/r/lead'},
+      'agent:h/r/orphan': {level: 'implementer', lead: 'agent:h/r/down'},
+      'agent:h/r/lead': {level: 'implementation-lead'},
+      'agent:h/r/root': {level: 'root-coordinator'},
+    },
+  };
+  assert.equal(waitsFor(state, 'agent:h/r/impl'), 'lead');
+  assert.equal(waitsFor(state, 'agent:h/r/orphan'), 'root');
+  assert.equal(waitsFor(state, 'agent:h/r/lead'), 'the principal');
+  assert.equal(waitsFor(state, 'host:h'), 'the principal');
+  assert.equal(waitsFor({...state, agents: {}}, 'agent:h/r/impl'), 'the coordinator');
+});

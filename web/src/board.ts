@@ -2,8 +2,12 @@ import type {Tab} from './address.ts';
 
 /** The parts of the hub's `/board` answer the page reads. */
 export type Task = {phase?: {kind: string; outcome?: string; sub?: string}; state?: string};
+export type Finding = {kind: string; subject: string; detail: string};
 export type Board = {
   state: {
+    episodes?: Record<string, {program?: {cause: string; since?: string; detail?: string}}>;
+    asks?: Record<string, {by?: string; since?: string; question: string}>;
+    roles?: Record<string, {level: string; lead?: string | null}>;
     agents: Record<string, unknown>;
     tasks: Record<string, Task>;
     worktrees: Record<string, {state: {host: string; repo: string}}>;
@@ -11,8 +15,8 @@ export type Board = {
     mail: Record<string, {mail: {state: string}}>;
     hosts: Record<string, unknown>;
   };
-  findings: unknown[];
-  inbox?: {answer?: unknown}[];
+  findings: Finding[];
+  inbox?: {id: string; answer?: unknown}[];
 };
 
 const TERMINAL = ['completed', 'failed', 'canceled'];

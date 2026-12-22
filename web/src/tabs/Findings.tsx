@@ -1,0 +1,101 @@
+import {useState} from 'react';
+import {Badge} from '@astryxdesign/core/Badge';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Collapsible} from '@astryxdesign/core/Collapsible';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {StatusDot} from '@astryxdesign/core/StatusDot';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import type {Finding} from '../board.ts';
+import {FindingWords} from '../FindingWords.tsx';
+import {findingPlain, findingsSummary, groupFindings, home, matches} from '../findings.ts';
+import {Name} from '../Name.tsx';
+import {Page} from '../Page.tsx';
+import {PlainWords} from '../PlainWords.tsx';
+import type {TabProps} from './tab.ts';
+
+/** Kinds a person closed: they stay closed across refreshes and tab changes. */
+const closed = new Set<string>();
+
+function Kind({kind, rows}: {kind: string; rows: Finding[]}) {
+  const [isOpen, setOpen] = useState(!closed.has(kind));
+  const {who, next} = findingPlain(kind);
+  const onOpenChange = (open: boolean) => {
+    if (open) closed.delete(kind);
+    else closed.add(kind);
+    setOpen(open);
+  };
+  return (
+    <Collapsible
+      chevronPosition="start"
+      isOpen={isOpen}
+      onOpenChange={onOpenChange}
+      trigger={
+        <HStack gap={2} vAlign="center">
+          <Heading level={2}>{kind}</Heading>
+          <Badge label={rows.length} variant="neutral" />
+          {who && (
+            <Text type="supporting" color="secondary">
+              handled by {who}
+            </Text>
+          )}
+        </HStack>
+      }>
+      <VStack gap={2} paddingBlockStart={1}>
+        <Text color="secondary">
+          <PlainWords text={next} />
+        </Text>
+        <List density="compact" edge="flush" hasDividers>
+          {rows.map((row, index) => (
+            <ListItem
+              key={`${row.subject} ${index}`}
+              align="first-line"
+              startContent={<StatusDot variant="neutral" label={kind} />}
+              label={
+                <Text display="block" textWrap="wrap" wordBreak="break-word">
+                  {row.detail}
+                </Text>
+              }
+              description={<Name>{home(row.subject)}</Name>}
+            />
+          ))}
+        </List>
+      </VStack>
+    </Collapsible>
+  );
+}
+
+export function Findings({title, board, filter, onFilter}: TabProps) {
+  const shown = board.findings.filter(f => matches(filter, f.kind, f.subject, f.detail));
+  const {you, kinds} = groupFindings(shown);
+  return (
+    <Page title={title} summary={findingsSummary(board.findings)} filter={filter} onFilter={onFilter}>
+      {!board.findings.length ? (
+        <EmptyState
+          headingLevel={2}
+          title="Nothing needs a look"
+          description="Stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits and orphans show up here."
+        />
+      ) : !shown.length ? (
+        <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see everything." />
+      ) : (
+        <VStack gap={6}>
+          {you.map((finding, index) => (
+            <Banner
+              key={`${finding.kind} ${finding.subject} ${index}`}
+              status="error"
+              title={finding.detail}
+              description={<FindingWords finding={finding} />}
+            />
+          ))}
+          <VStack gap={5}>
+            {kinds.map(([kind, rows]) => (
+              <Kind key={kind} kind={kind} rows={rows} />
+            ))}
+          </VStack>
+        </VStack>
+      )}
+    </Page>
+  );
+}

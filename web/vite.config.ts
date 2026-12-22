@@ -53,6 +53,14 @@ const hub = process.env.AGENT_FLEET_HUB ?? 'http://127.0.0.1:7710';
 export default defineConfig({
   plugins: [react(), oneFile('board-next.html')],
   publicDir: false,
-  build: {outDir: '../src', emptyOutDir: false, assetsInlineLimit: () => true, chunkSizeWarningLimit: 4096, license: {fileName: LICENSES}},
+  build: {
+    outDir: '../src',
+    emptyOutDir: false,
+    assetsInlineLimit: () => true,
+    chunkSizeWarningLimit: 4096,
+    license: {fileName: LICENSES},
+    // The library loads some parts on first use; in one file they are all there from the start.
+    rolldownOptions: {output: {codeSplitting: false}},
+  },
   server: {proxy: Object.fromEntries(['/board', '/stats', '/flow', '/asks'].map(path => [path, hub]))},
 });

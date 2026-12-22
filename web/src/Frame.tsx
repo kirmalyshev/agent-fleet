@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useState, type ComponentType} from 'react';
 import {AppShell} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -31,8 +31,12 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import {TABS, type Tab} from './address.ts';
+import {Alerts} from './Alerts.tsx';
 import {age, tabCounts} from './board.ts';
+import {Findings} from './tabs/Findings.tsx';
+import type {TabProps} from './tabs/tab.ts';
 import {useBoard, type Live} from './useBoard.ts';
+import {useTabScroll} from './useTabScroll.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
@@ -46,6 +50,11 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   flow: {label: 'Flow', icon: Activity},
   doorbells: {label: 'Doorbells', icon: Bell},
   hosts: {label: 'Hosts', icon: Server},
+};
+
+/** The tabs that have moved to the new design, each with the width of its column. */
+const MOVED: Partial<Record<Tab, {View: ComponentType<TabProps>; width?: number}>> = {
+  findings: {View: Findings, width: 1000},
 };
 
 /** Milliseconds since `then`, counted on every second. */
@@ -85,17 +94,7 @@ function AppearanceToggle({onChoose}: {onChoose: (mode: 'light' | 'dark') => voi
   );
 }
 
-function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
-  if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
-  if (!data) {
-    return (
-      <VStack gap={3}>
-        {[0, 1, 2, 3].map(index => (
-          <Skeleton key={index} height={20} width="100%" index={index} />
-        ))}
-      </VStack>
-    );
-  }
+function NotMoved({tab}: {tab: Tab}) {
   const {label, icon} = VIEWS[tab];
   return (
     <EmptyState
@@ -105,6 +104,17 @@ function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
       description="It moves here in one of the next updates. Until then it is on the current board."
       actions={<Button label={`Open ${label} on the current board`} href={`/#${tab}`} />}
     />
+  );
+}
+
+function Waiting({error}: {error: string | null}) {
+  if (error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
+  return (
+    <VStack gap={3}>
+      {[0, 1, 2, 3].map(index => (
+        <Skeleton key={index} height={20} width="100%" index={index} />
+      ))}
+    </VStack>
   );
 }
 
@@ -125,6 +135,9 @@ export function Frame({
   const live = useBoard(token, onRefused);
   const counts = live.data ? tabCounts(live.data) : {};
   const {label} = VIEWS[tab];
+  const moved = MOVED[tab];
+  const [filter, setFilter] = useState('');
+  const scroller = useTabScroll(tab, !!live.data);
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
   }, [label]);
@@ -163,12 +176,20 @@ export function Frame({
       }>
       <Layout
         height="fill"
+        contentWidth={moved?.width}
         content={
-          <LayoutContent padding={4}>
+          <LayoutContent ref={scroller} padding={4}>
             <VStack gap={6}>
-              <Heading level={1}>{label}</Heading>
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-              <View tab={tab} live={live} />
+              {live.data && <Alerts board={live.data} tab={tab} />}
+              {moved && live.data ? (
+                <moved.View title={label} board={live.data} filter={filter} onFilter={setFilter} />
+              ) : (
+                <>
+                  <Heading level={1}>{label}</Heading>
+                  {live.data ? <NotMoved tab={tab} /> : <Waiting error={live.error} />}
+                </>
+              )}
             </VStack>
           </LayoutContent>
         }
