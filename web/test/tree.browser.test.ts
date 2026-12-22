@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {fleet} from './fleetFixture.ts';
-import {fakeHub, overflow} from './harness.ts';
+import {cutTables, fakeHub, overflow} from './harness.ts';
 
 let data = fleet();
 const {open} = fakeHub(path => (path === '/board' ? data : undefined));
@@ -103,9 +103,7 @@ for (const width of [390, 1440, 2529]) {
       assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       // A phone scrolls inside the table; a desktop shows every column.
       if (width > 390) {
-        const cut = () =>
-          [...document.querySelectorAll('table')].filter(table => table.getBoundingClientRect().right > table.parentElement!.getBoundingClientRect().right + 1).length;
-        assert.equal(await tab.evaluate(cut), 0);
+        assert.equal(await tab.evaluate(cutTables), 0);
       }
     }));
 }

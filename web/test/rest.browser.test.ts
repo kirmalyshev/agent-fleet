@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {FLOW, rest, STATS} from './fleetFixture.ts';
-import {fakeHub, overflow} from './harness.ts';
+import {cutTables, fakeHub, overflow} from './harness.ts';
 
 let data = rest();
 const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW})[path]);
@@ -43,6 +43,8 @@ for (const [hash, title, sign] of TABS) {
         await tab.getByText(sign).first().waitFor();
         assert.deepEqual(await overflow(tab), []);
         assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        // A phone scrolls inside a table; a desktop shows every column.
+        if (width > 390) assert.equal(await tab.evaluate(cutTables), 0);
       }));
   }
 }

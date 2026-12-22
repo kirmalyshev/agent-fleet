@@ -85,3 +85,7 @@ export const overflow = (page: Page) =>
     }
     return [...new Set(out)];
   });
+
+/** How many tables are wider than the box they are in. */
+export const cutTables = () =>
+  [...document.querySelectorAll('table')].filter(table => table.getBoundingClientRect().right > table.parentElement!.getBoundingClientRect().right + 1).length;

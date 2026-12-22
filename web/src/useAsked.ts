@@ -3,6 +3,8 @@
 import {useEffect, useState} from 'react';
 
 const TICK_MS = 3000;
+/** A request that hangs must not keep the next one from being made. */
+const ANSWER_MS = 120_000;
 type Kept = {data: unknown; at: number; isBusy: boolean; listeners: Set<() => void>};
 const kept = new Map<string, Kept>();
 
@@ -21,7 +23,7 @@ export function useAsked<T>(path: string, token: string, everyMs: number): T | n
       mine.isBusy = true;
       mine.at = Date.now();
       try {
-        const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store'});
+        const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(ANSWER_MS)});
         if (!reply.ok) throw new Error();
         mine.data = await reply.json();
         mine.listeners.forEach(listener => listener());
