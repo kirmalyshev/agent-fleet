@@ -1970,6 +1970,78 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 
 #[cfg(test)]
 mod tests {
+    /// #1265: a hand-opened PR (no READY tell, so no bound implementer) is refused when the
+    /// READY's writer is the agent whose worktree holds the head; another agent's READY passes.
+    #[test]
+    fn with_no_known_author_the_agent_holding_the_head_cannot_approve_it() {
+        use crate::event::{
+            Actor, ActorKind, AgentState, AgentUp, Envelope, Known, SpawnRequested, SpawnResult,
+            WorktreeState,
+        };
+        let mut s = crate::state::State::default();
+        let fold = |s: &mut crate::state::State, id: &str, re: Option<String>, body: Known| {
+            let kind = if id.starts_with("host:") {
+                ActorKind::Host
+            } else {
+                ActorKind::Agent
+            };
+            let mut e = Envelope::new(
+                Actor {
+                    kind,
+                    id: id.into(),
+                },
+                "p",
+                body,
+            );
+            e.re = re;
+            let e = e.into_event();
+            s.apply(&e);
+            e.id
+        };
+        let w = "agent:h/s/w";
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "w", "agent": w, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "w", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let id = fold(
+            &mut s,
+            "agent:h/s/lead",
+            None,
+            Known::SpawnRequested(Box::new(req)),
+        );
+        let ok = SpawnResult {
+            agent: w.into(),
+            ok: true,
+            pane: None,
+            worktree: Some("/t/w".into()),
+            error: None,
+            branch: None,
+        };
+        fold(&mut s, "host:h", Some(id), Known::SpawnResult(ok));
+        let up = AgentUp {
+            agent: w.into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Working,
+            pane: None,
+        };
+        fold(&mut s, "host:h", None, Known::AgentUp(up));
+        let tree: WorktreeState = serde_json::from_value(serde_json::json!({
+            "host": "h", "path": "/t/w", "repo": "/c/r", "branch": "w", "head": "abc123def",
+            "unpushed": 0, "dirty": 0, "files": [], "last_commit": "2026-12-22T10:00:00Z"
+        }))
+        .unwrap();
+        fold(&mut s, "host:h", None, Known::WorktreeState(tree));
+        let why = own_head(&s, "o/r", 7, w, &["ABC123DEF", "old"]).expect("refused");
+        assert!(why.contains("holds its head abc123de in h:/t/w"), "{why}");
+        assert_eq!(
+            own_head(&s, "o/r", 7, "agent:h/s/reviewer", &["abc123def"]),
+            None
+        );
+        assert_eq!(own_head(&s, "o/r", 7, w, &["fff000"]), None, "another head");
+    }
+
     use super::*;
 
     /// `review_due` as the writer would see it: the worker's repository is connected on the

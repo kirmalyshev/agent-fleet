@@ -953,7 +953,10 @@ branch, so a PR cannot change the rules that route it).
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
    (or another reviewer profile). Any other reviewer started by hand with `agent-fleet spawn`
    is an ordinary implementer, and its review and verdict do not count. Without the event,
-   or if the head has moved, `merge` refuses; the PR's own implementer cannot give it.
+   or if the head has moved, `merge` refuses; the PR's own implementer cannot give it. A PR
+   opened by hand has no implementer the hub knows (no `READY` tell bound one): then `merge`
+   refuses a READY whose writer holds the PR's head in its own worktree, since it pushed what
+   it approved (#1265).
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
    step 3.
