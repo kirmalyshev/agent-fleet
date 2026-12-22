@@ -64,6 +64,12 @@ test('tasks: open first, then ended; a week of ended ones unless all are shown',
   assert.deepEqual(taskRows(board, 'long ago', false, NOW), {rows: [], matched: 1});
 });
 
+test('two tasks of the same moment stay in the order of their ids', () => {
+  const at = day(1);
+  const tasks = {'task:r/b': {phase: {kind: 'queued'}, since: at}, 'task:r/a': {phase: {kind: 'queued'}, since: at}} as Board['state']['tasks'];
+  assert.deepEqual(taskRows({...board, state: {...board.state, tasks}}, '', false, NOW).rows.map(r => r.id), ['task:r/a', 'task:r/b']);
+});
+
 test('gate runs are newest first, and only the newest of a gate is current', () => {
   assert.deepEqual(gateRows(board, '').map(g => [g.id, g.isLatest]), [['g2', true], ['g1', false]]);
   assert.deepEqual(gateRows(board, 'no such'), []);

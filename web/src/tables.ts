@@ -83,7 +83,7 @@ export function taskRows({state: s}: Board, filter: string, showAll: boolean, no
   for (const b of Object.values(s.blockers ?? {})) if (b.task) (blockers[b.task] ??= []).push(b.what);
   const all = Object.entries(s.tasks as Record<string, KTask>)
     .filter(([id, t]) => matches(filter, id, t.title ?? '', ownerOrFinisher(t) ?? '', taskState(t) ?? ''))
-    .sort(([, a], [, b]) => Number(isOver(a)) - Number(isOver(b)) || Date.parse(b.since) - Date.parse(a.since));
+    .sort(([ia, a], [ib, b]) => Number(isOver(a)) - Number(isOver(b)) || Date.parse(b.since) - Date.parse(a.since) || ia.localeCompare(ib));
   const shown = showAll ? all : all.filter(([, t]) => !isOver(t) || now - Date.parse(t.since) < WEEK_MS);
   const rows = shown.map(([id, t]) => ({id, state: taskState(t) ?? '', owner: ownerOrFinisher(t) ?? '', blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url}));
   return {rows, matched: all.length};

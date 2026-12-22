@@ -48,9 +48,10 @@ export const LONG: Board = {
 
 const ago = (days: number) => new Date(Date.now() - days * 864e5).toISOString();
 const builder = 'agent:studio/acme/checkout-address-form-implementer';
+const yesterday = ago(1);
 const tasks = {
-  'task:acme/shop#7': {phase: {kind: 'owned', owner: builder, sub: 'working'}, since: ago(1), title: 'Cart totals', url: 'https://github.com/acme/shop/issues/7'},
-  'task:acme/shop#8': {phase: {kind: 'queued'}, since: ago(1), title: 'not a web address', url: 'javascript:alert(1)'},
+  'task:acme/shop#7': {phase: {kind: 'owned', owner: builder, sub: 'working'}, since: yesterday, title: 'Cart totals', url: 'https://github.com/acme/shop/issues/7'},
+  'task:acme/shop#8': {phase: {kind: 'queued'}, since: yesterday, title: 'not a web address', url: 'javascript:alert(1)'},
 };
 
 /** Invented data for the Agents and Tasks tables. */

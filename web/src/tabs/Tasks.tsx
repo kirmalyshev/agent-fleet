@@ -89,7 +89,7 @@ export function Tasks({title, board, filter, onFilter, all}: TabProps) {
         </VStack>
       )}
       {rows.length > 0 ? (
-        <VStack gap={2}>
+        <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
           <Table density="compact" hasHover idKey="id" data={rows as Row[]} columns={COLUMNS} verticalAlign="top" />
         </VStack>
