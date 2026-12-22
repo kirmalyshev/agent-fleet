@@ -207,6 +207,29 @@ pub(crate) async fn broadcast(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Why a READY that names no `<owner/repo>#<pr>` is refused, with the right form (#1268): no
+/// review would start for it, and nobody would be told. `repo` is the sender's own repository; it
+/// fills the form in when `reference` gives the number and names that repository or none.
+fn ready_unmatched(reference: &str, repo: Option<&str>) -> String {
+    let named = reference.split_whitespace().find_map(|w| {
+        let (name, n) = w.trim_matches(state::PUNCT).split_once('#')?;
+        Some((name, n.parse::<u64>().ok()?))
+    });
+    let own = repo.and_then(|r| Some((r, r.split_once('/')?.1)));
+    let form = match (named, own) {
+        (Some((name, n)), Some((slug, short)))
+            if name.is_empty() || name.eq_ignore_ascii_case(short) =>
+        {
+            format!("{slug}#{n}")
+        }
+        (Some((_, n)), _) => format!("<owner/repo>#{n}"),
+        (None, _) => "<owner/repo>#<pr>".into(),
+    };
+    format!(
+        "READY refused: `{reference}` names no pull request, so no review would start; use `{form}` as the reference (work without a pull request: tell DONE)"
+    )
+}
+
 pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     let Cmd::Tell {
         agent,
@@ -289,10 +312,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
-    // #1215: a READY opens a PR lifecycle, so it must not name an issue.
-    if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready
-        && let Some((slug, n)) = state::pr_of(reference, &said)
-    {
+    // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.
+    if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready {
+        let Some((slug, n)) = state::pr_of(reference, &said) else {
+            let repo = state::find_spawn(&state, &me.id).map(|sp| sp.request.repo.as_str());
+            anyhow::bail!("{}", ready_unmatched(reference, repo));
+        };
         let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
         if crate::tick::not_a_pr(&gh, &slug, n).await {
             anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR");
@@ -351,11 +376,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     short(&to)
                 ));
                 let event = if ask {
+                    let (lead, reference, _) = state.ask_names(&me.id, &task, None, None);
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
-                        lead: None,
-                        reference: None,
+                        lead,
+                        reference,
                         question: said.clone(),
                         options: Vec::new(),
                         recommendation: None,
@@ -419,6 +445,29 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1268: a READY whose reference lacks the owner started no review and nobody was told. Its
+    /// refusal gives the right form, filled in only as far as the reference and the sender's own
+    /// repository prove it.
+    #[test]
+    fn a_ready_that_names_no_pr_is_refused_with_the_right_form() {
+        let own = Some("o/repo");
+        for (reference, repo, form) in [
+            ("repo#4985", own, "`o/repo#4985`"),
+            ("Repo#4985", own, "`o/repo#4985`"),
+            ("#4985", own, "`o/repo#4985`"),
+            ("other#4985", own, "`<owner/repo>#4985`"),
+            ("repo#4985", None, "`<owner/repo>#4985`"),
+            ("task:repo/x", own, "`<owner/repo>#<pr>`"),
+        ] {
+            assert_eq!(state::pr_of(reference, "ready at the head"), None);
+            let why = ready_unmatched(reference, repo);
+            assert!(why.contains(&format!("use {form} as")), "{why}");
+        }
+        // One named in full, in the reference or in the text, still goes out.
+        assert!(state::pr_of("o/repo#4985", "").is_some());
+        assert!(state::pr_of("task:repo/x", "PR o/repo#4985").is_some());
+    }
 
     /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
     /// acks it, so it is read and never rung again; one left unacked is due for a retransmit.

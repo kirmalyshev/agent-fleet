@@ -2908,6 +2908,9 @@ impl State {
                 || e.ts - s.answered().unwrap_or(s.since) <= SPAWN_KEPT
         });
         // A successor whose spawn is answered may not be up yet: its record counts too.
+        // ponytail: runs on every event and scans the spawns for a successor that is not up.
+        // Fine while the map holds a few standing leads; index the spawns by agent if it grows
+        // (#1235).
         let spawns = &self.spawns;
         self.successors.retain(|_, now| {
             agents.contains_key(now)

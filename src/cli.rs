@@ -352,6 +352,15 @@ pub(crate) enum Cmd {
         /// is then sent, never spooled: its pictures go up right after it.
         #[arg(long = "image", value_name = "FILE")]
         images: Vec<PathBuf>,
+        /// The lead who runs the work the question is about, named on the card: a full `agent:`
+        /// id or the short name of an agent that is up [default: your own lead; you, when you
+        /// are a lead; the task's lead, when you are the root coordinator; you, when there is none].
+        #[arg(long)]
+        lead: Option<String>,
+        /// The issue or PR the question is about; without `--lead`, its task's lead is named
+        /// [default: the task's issue].
+        #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
+        reference: Option<String>,
     },
     /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
     /// implementation-lead, implementer), or with no level show its role, its chain of leads
@@ -546,7 +555,7 @@ pub(crate) enum Cmd {
     /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
     /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
     /// The fold counts it when the writer is the reviewer the host spawned for the PR at this
-    /// sha, or a lead or root; the PR's own implementer's verdict is refused, naming its
+    /// sha, the one `agent-fleet reviewer` named, or a lead or root; the PR's own implementer's verdict is refused, naming its
     /// writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the
     /// pane's agent; a `--as` that disagrees is refused.
     Verdict {
@@ -557,10 +566,19 @@ pub(crate) enum Cmd {
         /// The reviewed head's full sha (40 hex digits).
         sha: String,
     },
+    /// Name the reviewer of a PR (`review.named`, #1265): a lead or the root only, never the PR's
+    /// author or yourself. It holds for every later head of the PR until it ends: that agent's
+    /// `review-posted` settles the review owed and its verdict counts. A later naming replaces it.
+    Reviewer {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// The reviewer: its short name while it is up, or its full agent id.
+        agent: String,
+    },
     /// Record the independent reviewer's posted review: the durable `review.posted` evidence
     /// `merge` reads. The reviewer still posts its findings on the PR as the human-readable
     /// trail; this event is what the fold keeps. Only the reviewer the lifecycle names for the
-    /// PR at this sha counts.
+    /// PR at this sha, or the one `agent-fleet reviewer` named, counts.
     ReviewPosted {
         /// `<owner/repo>#<pr>`.
         target: String,
@@ -593,6 +611,7 @@ pub(crate) enum Cmd {
     /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
     /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
+    /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
@@ -1006,6 +1025,14 @@ fn parse_level(s: &str) -> Result<Level, String> {
     })
 }
 
+/// `owner/repo#n`, as an ask's card links it.
+fn parse_reference(s: &str) -> Result<String, String> {
+    match crate::state::pr_of(s, "") {
+        Some((slug, n)) if format!("{slug}#{n}") == s => Ok(s.to_string()),
+        _ => Err(format!("not <owner/repo>#<number>: {s}")),
+    }
+}
+
 fn parse_lock(s: &str) -> Result<(String, PathBuf), String> {
     match s.split_once('=') {
         Some((name, dir)) if !name.is_empty() && !dir.is_empty() => {
@@ -1182,6 +1209,12 @@ mod tests {
             Cli::try_parse_from(["agent-fleet", "ask", "withdraw", "x"]).is_err(),
             "--reason is required"
         );
+        let with_ref =
+            |r: &str| Cli::try_parse_from(["agent-fleet", "ask", "task:p/1", "q", "--ref", r]);
+        assert!(with_ref("o/r#7").is_ok());
+        for bad in ["7", "r#7", "o/r#x", "o/r"] {
+            assert!(with_ref(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

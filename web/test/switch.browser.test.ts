@@ -70,12 +70,13 @@ test('condition 2: old addresses keep working, and a token never stays in one', 
     assert.equal(at(page), '?old');
   }));
 
-test('condition 3: the old page has no Inbox or Kanban of its own', () =>
+test('condition 3: the old page has no Inbox, Kanban or Findings of its own', () =>
   open(async (page, root) => {
     await signIn(page, root);
     for (const [address, lands, name] of [
       ['/?old#tab=inbox', '#inbox', 'Inbox'],
       ['/?old#kanban', '#kanban', 'Kanban'],
+      ['/?old#tab=findings', '#findings', 'Findings'],
       ['/?old#inbox/second', '#inbox/second', 'Inbox'],
     ]) {
       await page.goto(root + address);
@@ -83,11 +84,11 @@ test('condition 3: the old page has no Inbox or Kanban of its own', () =>
       assert.equal(at(page), lands, address);
     }
     // Its tab and its "to answer" count lead to the new page too.
-    for (const button of ['nav button[data-tab="inbox"]', 'button.stat[data-tab="inbox"]', 'nav button[data-tab="kanban"]']) {
+    for (const button of ['nav button[data-tab="inbox"]', 'button.stat[data-tab="inbox"]', 'nav button[data-tab="kanban"]', 'nav button[data-tab="findings"]', 'button.stat[data-tab="findings"]']) {
       await page.goto(`${root}/?old#tab=doorbells`);
       await oldTab(page, 'Doorbells');
       await page.locator(button).click();
-      await page.waitForURL(url => url.search === '' && /^#(inbox|kanban)$/.test(url.hash));
+      await page.waitForURL(url => url.search === '' && /^#(inbox|kanban|findings)$/.test(url.hash));
     }
     // And a bare old address shows an old tab, though a new one was shown last.
     await page.goto(`${root}/#kanban`);

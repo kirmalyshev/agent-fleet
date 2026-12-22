@@ -18,7 +18,8 @@ test('a tab and a card each have an address, left as they are', () => {
 });
 
 test('an unknown or damaged address opens Inbox', () => {
-  for (const hash of ['#nonsense', '#%', '#/']) {
+  assert.deepEqual(readAddress('#tab=nonsense&token=abc', 'hosts'), {tab: 'inbox', card: null, token: 'abc', replace: '#inbox'});
+  for (const hash of ['#nonsense', '#%', '#/', '#tab=nonsense', '#tab=']) {
     assert.deepEqual(readAddress(hash, 'hosts'), {tab: 'inbox', card: null, token: null, replace: '#inbox'}, hash);
   }
 });
