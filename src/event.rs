@@ -258,6 +258,8 @@ pub enum Known {
     WatchReported(WatchReported),
     #[serde(rename = "lead.declared")]
     LeadDeclared(LeadDeclared),
+    #[serde(rename = "lead.stopped")]
+    LeadStopped(LeadStopped),
     #[serde(rename = "task.created")]
     TaskCreated(TaskCreated),
     #[serde(rename = "task.assigned")]
@@ -1138,6 +1140,16 @@ pub struct WatchReported {
 pub struct LeadDeclared {
     pub host: String,
     pub leads: Vec<DeclaredLead>,
+}
+
+/// The declaring host stops starting a standing lead (#1265): it kept going down, so a person
+/// looks first. It holds until the lead comes up or its declaration changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadStopped {
+    pub host: String,
+    pub repo: String,
+    pub why: String,
 }
 
 /// One standing lead: the repository it leads, its agent id on the declaring host, the profile
@@ -2295,6 +2307,7 @@ impl Known {
             Self::PaneRefused(_) => "pane.refused",
             Self::WatchReported(_) => "watch.reported",
             Self::LeadDeclared(_) => "lead.declared",
+            Self::LeadStopped(_) => "lead.stopped",
             Self::TaskCreated(_) => "task.created",
             Self::TaskRenamed(_) => "task.renamed",
             Self::TaskAssigned(_) => "task.assigned",
@@ -2386,6 +2399,7 @@ impl Known {
             | Self::ProcessHung(_)
             | Self::WatchReported(_)
             | Self::LeadDeclared(_)
+            | Self::LeadStopped(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)
             | Self::SpawnStarted(_)
