@@ -487,9 +487,6 @@ async fn approved(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String> {
     let (x, by) = verdict(a.repo, a.pr, state).map_err(|e| anyhow!("#{}: {e}", a.pr))?;
-    if let Some(why) = state.and_then(|s| own_head(s, a.repo, a.pr, by, &[head, x])) {
-        bail!("#{}: {why}", a.pr);
-    }
     // A READY still counts when the head only moved by clean merges of the base.
     let at = if x.eq_ignore_ascii_case(head) {
         head.to_string()
@@ -500,39 +497,6 @@ async fn approved(
     };
     say(format!("#{}: READY at {} by {}", a.pr, sha8(&at), by));
     Ok(at)
-}
-
-/// #1265: a PR the hub knows no implementer of (opened by hand, no `READY` tell) has no author
-/// for the fold to refuse a verdict from. Then the READY's writer must not be the agent whose
-/// worktree holds the PR's head (or the READY's sha): that agent pushed it. `Some` says why not.
-fn own_head(
-    s: &crate::state::State,
-    repo: &str,
-    pr: u64,
-    by: &str,
-    shas: &[&str],
-) -> Option<String> {
-    if s.implementer_of(repo, pr).is_some() {
-        return None;
-    }
-    s.worktrees.values().find_map(|w| {
-        let st = &w.state;
-        if !shas.iter().any(|x| x.eq_ignore_ascii_case(&st.head)) {
-            return None;
-        }
-        let holds = s
-            .assigned_worktrees(&st.host)
-            .into_iter()
-            .any(|(agent, tree)| agent == by && tree.as_deref() == Some(st.path.as_str()));
-        holds.then(|| {
-            format!(
-                "the hub knows no author of this PR (opened by hand, no READY tell), and the READY's writer {by} holds its head {} in {}:{}: it pushed what it approved. Another agent writes the verdict: its reviewer or a lead",
-                sha8(&st.head),
-                st.host,
-                st.path
-            )
-        })
-    })
 }
 
 /// The first 9 chars of a sha, for messages.
@@ -1970,78 +1934,6 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 
 #[cfg(test)]
 mod tests {
-    /// #1265: a hand-opened PR (no READY tell, so no bound implementer) is refused when the
-    /// READY's writer is the agent whose worktree holds the head; another agent's READY passes.
-    #[test]
-    fn with_no_known_author_the_agent_holding_the_head_cannot_approve_it() {
-        use crate::event::{
-            Actor, ActorKind, AgentState, AgentUp, Envelope, Known, SpawnRequested, SpawnResult,
-            WorktreeState,
-        };
-        let mut s = crate::state::State::default();
-        let fold = |s: &mut crate::state::State, id: &str, re: Option<String>, body: Known| {
-            let kind = if id.starts_with("host:") {
-                ActorKind::Host
-            } else {
-                ActorKind::Agent
-            };
-            let mut e = Envelope::new(
-                Actor {
-                    kind,
-                    id: id.into(),
-                },
-                "p",
-                body,
-            );
-            e.re = re;
-            let e = e.into_event();
-            s.apply(&e);
-            e.id
-        };
-        let w = "agent:h/s/w";
-        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
-            "name": "w", "agent": w, "host": "h", "session": "s", "repo": "o/r",
-            "branch": "w", "profile": "p", "brief": "x", "why": "t"
-        }))
-        .unwrap();
-        let id = fold(
-            &mut s,
-            "agent:h/s/lead",
-            None,
-            Known::SpawnRequested(Box::new(req)),
-        );
-        let ok = SpawnResult {
-            agent: w.into(),
-            ok: true,
-            pane: None,
-            worktree: Some("/t/w".into()),
-            error: None,
-            branch: None,
-        };
-        fold(&mut s, "host:h", Some(id), Known::SpawnResult(ok));
-        let up = AgentUp {
-            agent: w.into(),
-            host: "h".into(),
-            kind: None,
-            state: AgentState::Working,
-            pane: None,
-        };
-        fold(&mut s, "host:h", None, Known::AgentUp(up));
-        let tree: WorktreeState = serde_json::from_value(serde_json::json!({
-            "host": "h", "path": "/t/w", "repo": "/c/r", "branch": "w", "head": "abc123def",
-            "unpushed": 0, "dirty": 0, "files": [], "last_commit": "2026-12-22T10:00:00Z"
-        }))
-        .unwrap();
-        fold(&mut s, "host:h", None, Known::WorktreeState(tree));
-        let why = own_head(&s, "o/r", 7, w, &["ABC123DEF", "old"]).expect("refused");
-        assert!(why.contains("holds its head abc123de in h:/t/w"), "{why}");
-        assert_eq!(
-            own_head(&s, "o/r", 7, "agent:h/s/reviewer", &["abc123def"]),
-            None
-        );
-        assert_eq!(own_head(&s, "o/r", 7, w, &["fff000"]), None, "another head");
-    }
-
     use super::*;
 
     /// `review_due` as the writer would see it: the worker's repository is connected on the

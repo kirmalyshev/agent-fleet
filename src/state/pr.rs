@@ -315,7 +315,27 @@ impl State {
                 d.repo, d.pr
             ));
         }
-        if self.lead_or_root_before(writer, at) {
+        // #1265: whoever sent a READY tell on the PR wrote it, lead or root included (they never
+        // bind as implementer), unless it was made this PR's reviewer. With no author known at
+        // all, the verdict is taken only from a reviewer proven for the PR.
+        let authors: Vec<&str> = self
+            .open_pr(&d.repo, d.pr)
+            .map(|open| {
+                open.ready_evidence
+                    .iter()
+                    .map(|r| r.worker.as_str())
+                    .filter(|w| !self.made_reviewer_before(&d.repo, d.pr, w, at))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if authors.contains(&writer) {
+            return Some(format!(
+                "{writer} sent a READY tell on {}#{}, so it is the PR's author; its reviewer, or a lead or the root that did not write it, may give the verdict",
+                d.repo, d.pr
+            ));
+        }
+        let author_known = implementer.is_some() || !authors.is_empty();
+        if author_known && self.lead_or_root_before(writer, at) {
             return None;
         }
         let spawn_proved_at_verdict = self
@@ -360,6 +380,12 @@ impl State {
             || implementer.is_some_and(|i| self.chain_before(i, at).contains(&writer))
         {
             return None;
+        }
+        if !author_known && self.lead_or_root_before(writer, at) {
+            return Some(format!(
+                "{}#{} has no known author (nobody sent a READY tell on it), so only a reviewer spawned for it may give the verdict; {writer} is none",
+                d.repo, d.pr
+            ));
         }
         Some(format!(
             "{writer} is no reviewer, lead or root for {}#{} at {}: {}; the lead or the root may give the verdict",
@@ -2227,6 +2253,82 @@ mod tests {
             s.verdict_refused("agent:h/s/x", &ready_verdict(sha), Utc::now())
                 .is_some()
         );
+    }
+
+    /// #1265 (#1267's review): who wrote a PR is decided on the log, not on worktrees. A lead
+    /// that sent a READY tell on its PR is its author, wherever its trees are, after it goes
+    /// down or switches branch; an independent lead is not. A reviewer spawned for the PR stays
+    /// a reviewer even if it says READY. With no author known, only that reviewer counts.
+    #[test]
+    fn a_lead_that_sent_the_ready_tell_cannot_approve_its_pr_and_no_author_means_reviewer_only() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let ok = |s: &State, who: &str| {
+            s.verdict_refused(who, &ready_verdict(sha), Utc::now())
+                .is_none()
+        };
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        for lead in ["agent:h/s/lead", "agent:h/s/other"] {
+            s.apply(&role_led(lead, Level::DomainLead, Some("agent:h/s/root")));
+        }
+        // No READY tell on o/r#7: no author is known; a lead and the root are refused.
+        for who in ["agent:h/s/lead", "agent:h/s/root"] {
+            let why = s
+                .verdict_refused(who, &ready_verdict(sha), Utc::now())
+                .expect("no author: a lead's verdict is refused");
+            assert!(why.contains("no known author"), "{why}");
+        }
+        // The lead's READY tell makes it the author; no implementer binds (it is a lead).
+        s.apply(&ready_by("agent:h/s/lead", "o/r", 7, sha));
+        assert_eq!(s.implementer_of("o/r", 7), None);
+        let why = s
+            .verdict_refused("agent:h/s/lead", &ready_verdict(sha), Utc::now())
+            .expect("the author's verdict is refused");
+        assert!(why.contains("is the PR's author"), "{why}");
+        // The author's down changes nothing; the other lead and the root may approve.
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: "agent:h/s/lead".into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!ok(&s, "agent:h/s/lead"));
+        assert!(ok(&s, "agent:h/s/other"));
+        assert!(ok(&s, "agent:h/s/root"));
+        // A reviewer spawned for the PR that says READY is still its reviewer.
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "v-7", "agent": "agent:h/s/v-7", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "v-7", "profile": "reviewer", "brief": "x",
+            "why": "Review PR #7 at 01234567"
+        }))
+        .unwrap();
+        let mut req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request)));
+        req.actor.id = "agent:h/s/other".into();
+        let req = req.into_event();
+        let id = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    branch: None,
+                    agent: "agent:h/s/v-7".into(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&id)
+            .into_event(),
+        );
+        s.apply(&ready_by("agent:h/s/v-7", "o/r", 7, sha));
+        assert!(ok(&s, "agent:h/s/v-7"));
     }
 
     #[test]
