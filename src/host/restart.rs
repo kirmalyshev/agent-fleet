@@ -1136,8 +1136,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let held = f.host.restart_holds("w:1");
+        // Prompts first: a hold still on after the copy was on while it was taken.
         let prompts = f.fake.lock().unwrap().prompts.clone();
+        let held = f.host.restart_holds("w:1");
         assert_eq!(
             prompts.first().map(String::as_str),
             Some("/exit"),
