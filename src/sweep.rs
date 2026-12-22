@@ -5549,6 +5549,7 @@ mod tests {
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: String::new(),
             },
             "agent:h/s/q".into(),

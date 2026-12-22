@@ -355,6 +355,7 @@ pub fn handoff_request(
         replaces: Some(old.agent.clone()),
         handoff: None,
         in_place: old.in_place,
+        mcp: Vec::new(),
         why,
     })
 }

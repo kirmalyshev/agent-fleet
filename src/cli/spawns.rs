@@ -374,6 +374,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         handoff: None,
         in_place,
         expect: Some(expect),
+        mcp: Vec::new(),
         why: d.why.clone(),
     };
     let request = spawn_request(me, &ctx.cli.project, req, queued.as_deref());

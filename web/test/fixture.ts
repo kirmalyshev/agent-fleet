@@ -17,5 +17,8 @@ export const BOARD: Board = {
     hosts: {studio: {}, mini: {}},
   },
   findings: [{}, {}, {}],
-  inbox: [{}, {answer: {}}],
+  inbox: [
+    {id: 'q1', ask: {by: 'agent:studio/acme/cart', question: 'Ship the cart?', since: '2026-01-01T00:00:00Z'}},
+    {id: 'q2', ask: {by: 'agent:mini/acme/export', question: 'Keep the export?', since: '2026-01-01T00:00:00Z'}, answer: {answer: 'yes'}},
+  ],
 };

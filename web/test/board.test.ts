@@ -4,7 +4,7 @@ import {age, tabCounts} from '../src/board.ts';
 import {BOARD} from './fixture.ts';
 
 test('each tab counts what it lists', () => {
-  assert.deepEqual(tabCounts(BOARD), {inbox: 1, tree: 1, agents: 2, worktrees: 2, tasks: 2, resources: 1, findings: 3, doorbells: 1, hosts: 2});
+  assert.deepEqual(tabCounts(BOARD), {inbox: 1, kanban: 2, tree: 1, agents: 2, worktrees: 2, tasks: 2, resources: 1, findings: 3, doorbells: 1, hosts: 2});
 });
 
 test('an age reads as the CLI writes it', () => {

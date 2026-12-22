@@ -1226,7 +1226,7 @@ impl State {
             quotas: self.quotas.clone(),
             tasks,
             blockers: self.blockers.clone(),
-            asks: cloned_entries(&self.asks, |_, a| matches!(a, AskState::Open(_))),
+            asks: cloned_entries(&self.asks, |_, a| a.open().is_some()),
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
             worktrees: self.worktrees.clone(),
             worktree_procs: self.worktree_procs.clone(),
@@ -2074,9 +2074,11 @@ impl State {
             | Known::BlockerRaised(_)
             | Known::BlockerResolved(_)
             | Known::Handoff(_) => self.fold_tasks(e, k),
-            Known::AskRaised(_) | Known::AskAnswered(_) | Known::AskWithdrawn(_) => {
-                self.fold_asks(e, k)
-            }
+            Known::AskRaised(_)
+            | Known::AskAnswered(_)
+            | Known::AskWithdrawn(_)
+            | Known::AnswerHeld(_)
+            | Known::AnswerUndone(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)
@@ -2822,7 +2824,7 @@ impl State {
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
         self.asks.retain(|_, a| match a {
-            AskState::Open(_) => true,
+            AskState::Open(_) | AskState::Pending(_) => true,
             AskState::Answered(a) => e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT,
             AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
         });

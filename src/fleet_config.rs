@@ -309,6 +309,10 @@ pub struct Profile {
     /// Chrome. `false` drops them for a profile that has a reason to.
     #[serde(default = "browser_on")]
     pub browser: bool,
+    /// Claude only: MCP servers its agents keep, by exact name, from the user scope and the
+    /// local scopes of the worktree and the main checkout; the rest stay dropped (#1271).
+    #[serde(default)]
+    pub mcp: Vec<String>,
     /// For a worker that cannot run review subagents: at its `READY <slug>#<pr> ... <sha>` the
     /// host spawns one reviewer of this profile for that PR and sha (`review::due`). A list names
     /// candidates in order: the first that is not the author's profile and has a seat, quota and
@@ -590,6 +594,18 @@ impl FleetConfig {
             {
                 bail!(
                     "fleet.toml: profile {name:?} passes {a:?}, which the host sets itself to keep browser tools off: drop it, or set browser = true{}",
+                    line_of(src, &format!("[profiles.{name}]"))
+                );
+            }
+            if !p.mcp.is_empty() && p.kind != "claude" {
+                bail!(
+                    "fleet.toml: profile {name:?} sets mcp, which only claude reads{}",
+                    line_of(src, &format!("[profiles.{name}]"))
+                );
+            }
+            if p.mcp.iter().any(|n| n.trim().is_empty()) {
+                bail!(
+                    "fleet.toml: profile {name:?} has an empty name in mcp{}",
                     line_of(src, &format!("[profiles.{name}]"))
                 );
             }
@@ -1121,6 +1137,22 @@ digest_sec = 0
         let off =
             cfg(&CFG.replace("[profiles.devin]", "[profiles.devin]\nbrowser = false")).unwrap();
         assert!(!off.profiles["devin"].browser);
+    }
+
+    #[test]
+    fn mcp_names_servers_of_a_claude_profile_only() {
+        let with = |kind: &str, mcp: &str| {
+            cfg(&format!(
+                "brief = \"b.md\"\n[profiles.p]\nkind = \"{kind}\"\n{mcp}\n[[rules]]\nprofile = \"p\"\n"
+            ))
+        };
+        assert!(with("claude", "").unwrap().profiles["p"].mcp.is_empty());
+        let c = with("claude", "mcp = [\"db\"]").unwrap();
+        assert_eq!(c.profiles["p"].mcp, ["db"]);
+        for (kind, names) in [("codex", "\"db\""), ("claude", "\" \"")] {
+            let e = format!("{:#}", with(kind, &format!("mcp = [{names}]")).unwrap_err());
+            assert!(e.contains("mcp") && e.contains("\"p\""), "{e}");
+        }
     }
 
     #[test]
