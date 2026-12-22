@@ -229,6 +229,11 @@ h2 .dim { font-weight: 400; }
 
 @media (max-width: 720px) {
   .bar-top, .bar-tabs, main, .banners { padding-left: 12px; padding-right: 12px; }
+  /* A stacked table (Findings, #1239): one block per row, every column visible on a phone. */
+  table.stack thead { display: none; }
+  table.stack tr { display: block; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  table.stack td { display: block; border: 0; padding: 2px 0; white-space: normal; max-width: none; }
+  table.stack td[data-label]::before { content: attr(data-label) ": "; color: var(--text-3); font-weight: 600; }
   .bar-tabs { flex-wrap: wrap; gap: 0; }
   nav { flex-basis: 100%; }
   .search { width: 100%; margin-top: 0; }
@@ -370,8 +375,8 @@ const FINDING_PLAIN = {
   forgotten: ["the repository's lead", "A worktree no agent holds. A clean one goes with `dev clean` or the host's sweep; one with unsaved work waits for its lead."],
   unpushed: ["the branch's agent or lead", "Commits on no remote; reported until they are pushed."],
   tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
-  temp: ["the host's sweep", "A large folder in a temp root, with its owner if proven; reported only."],
-  scratchpad: ["the host's sweep", "An agent's scratch folder, with its size and owner; reported only."],
+  temp: ["the owner named in the detail", "A large folder in a temp root, with its owner if proven. Reported only."],
+  scratchpad: ["the owner named in the detail", "An agent's scratch folder, with its size and owner. Reported only."],
   cache: ["the host", "A down agent's cache; `doctor --apply` removes it once nothing has it open."],
   target: ["the worktree's agent", "A large build folder; the detail has the `cargo clean` that shrinks it."],
   // Hosts and the fleet itself
@@ -1038,9 +1043,9 @@ function findingsTab() {
     .sort((x, y) => (findingPlain(y.kind).you === true) - (findingPlain(x.kind).you === true));
   return table([["Kind"], ["About"], ["What"], ["Who handles it"], ["What happens next"]], rows.map(f => {
     const p = findingPlain(f.kind);
-    return `<tr><td>${badge(p.you ? "b-bad" : "b-dim", f.kind)}</td><td class="mono path" title="${esc(f.subject)}">${esc(home(f.subject))}</td><td class="wrap">${esc(f.detail)}</td><td>${esc(p.who)}</td><td class="wrap">${plainHtml(p.next)}</td></tr>`;
+    return `<tr><td>${badge(p.you ? "b-bad" : "b-dim", f.kind)}</td><td class="mono path" title="${esc(f.subject)}">${esc(home(f.subject))}</td><td class="wrap">${esc(f.detail)}</td><td data-label="Who handles it">${esc(p.who)}</td><td class="wrap" data-label="Next">${plainHtml(p.next)}</td></tr>`;
   }),
-    ["Nothing needs a look", "Stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits and orphans show up here."]);
+    ["Nothing needs a look", "Stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits and orphans show up here."], "stack");
 }
 
 // Tells in one state of `State.mail`: "sent" (waiting for a ring), "delivered" (rung, unread).
@@ -1102,9 +1107,9 @@ function hostsTab(s) {
 
 const card = (v, l, bad = false) => `<div class="${bad ? "bad" : ""}"><b>${esc(v)}</b><span>${esc(l)}</span></div>`;
 const empty = (title, hint) => `<div class="panel"><div class="empty"><b>${esc(title)}</b>${esc(hint)}</div></div>`;
-function table(head, rows, [title, hint]) {
+function table(head, rows, [title, hint], cls = "") {
   if (!rows.length) return filter ? empty("Nothing matches the filter", "Clear the filter to see everything.") : empty(title, hint);
-  return `<div class="panel"><div class="scroll"><table><thead><tr>${head.map(([h, cls = ""]) => `<th class="${cls}">${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div></div>`;
+  return `<div class="panel"><div class="scroll"><table class="${cls}"><thead><tr>${head.map(([h, cls = ""]) => `<th class="${cls}">${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div></div>`;
 }
 
 /* ---------- shell ---------- */

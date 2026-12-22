@@ -370,7 +370,9 @@ fn agent_color(s: AgentState) -> Color {
 
 fn kind_color(kind: &str) -> Color {
     match kind {
-        "hung" | "orphan" | "duplicate" | "breach" => Color::Red,
+        // Red only for what a person must act on now, as on the board (#1239).
+        "bug" | "rotate" => Color::Red,
+        "hung" | "orphan" | "duplicate" | "breach" => Color::Yellow,
         "heavy" | "unpushed" | "forgotten" | "queued" | "refused" | "quota" => Color::Yellow,
         _ => DIM,
     }
@@ -1413,7 +1415,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
     let alerts: Vec<&Finding> = app
         .found
         .iter()
-        .filter(|f| matches!(f.kind, "orphan" | "hung" | "duplicate" | "breach"))
+        .filter(|f| matches!(f.kind, "bug" | "rotate"))
         .take(3)
         .collect();
     let strip = strip(app, f.area().width as usize);
