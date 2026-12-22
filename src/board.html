@@ -386,6 +386,8 @@ const FINDING_PLAIN = {
   rotate: ["the coordinator, then you", "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.", true],
   bug: ["you", "agent-fleet caught a bug in itself: please file an issue with this line.", true],
 };
+// The plain words' `code` as code, after escaping.
+const plainHtml = t => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>");
 const findingPlain = kind => { const p = FINDING_PLAIN[kind]; return p ? { who: p[0], next: p[1], you: !!p[2] } : { who: "—", next: "No rule for this kind yet; see the detail.", you: false }; };
 // The bars above a tab (#1239). The Inbox holds only what the operator decides: no bars there.
 // Elsewhere: what waits for a person (an agent stopped on a question; an ask with no Inbox card,
@@ -1036,7 +1038,7 @@ function findingsTab() {
     .sort((x, y) => (findingPlain(y.kind).you === true) - (findingPlain(x.kind).you === true));
   return table([["Kind"], ["About"], ["What"], ["Who handles it"], ["What happens next"]], rows.map(f => {
     const p = findingPlain(f.kind);
-    return `<tr><td>${badge(p.you ? "b-bad" : "b-dim", f.kind)}</td><td class="mono path" title="${esc(f.subject)}">${esc(home(f.subject))}</td><td class="wrap">${esc(f.detail)}</td><td>${esc(p.who)}</td><td class="wrap">${esc(p.next)}</td></tr>`;
+    return `<tr><td>${badge(p.you ? "b-bad" : "b-dim", f.kind)}</td><td class="mono path" title="${esc(f.subject)}">${esc(home(f.subject))}</td><td class="wrap">${esc(f.detail)}</td><td>${esc(p.who)}</td><td class="wrap">${plainHtml(p.next)}</td></tr>`;
   }),
     ["Nothing needs a look", "Stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits and orphans show up here."]);
 }
@@ -1165,7 +1167,7 @@ function render() {
   ].filter(Boolean).map(([t, html, cls]) => `<button class="stat ${cls}" data-tab="${t}">${html}</button>`).join("");
   const alerts = boardAlerts(s, tab, data.findings, new Set((data.inbox || []).map(i => i.id))).map(b => b.wait
     ? `<div class="banner warn">${ICON.alert}<div><b>waiting for ${esc(waitsFor(s, b.by))}</b> · <span class="mono">${esc(short(b.who))}</span>, ${ago(b.since)}<div class="sub">${esc(b.text)}</div></div></div>`
-    : `<div class="banner">${ICON.alert}<div><b>${esc(b.kind)}</b> · <span class="mono">${esc(home(b.subject))}</span><div class="sub">${esc(b.detail)}</div><div class="sub">${esc(findingPlain(b.kind).next)}</div></div></div>`);
+    : `<div class="banner">${ICON.alert}<div><b>${esc(b.kind)}</b> · <span class="mono">${esc(home(b.subject))}</span><div class="sub">${esc(b.detail)}</div><div class="sub">${plainHtml(findingPlain(b.kind).next)}</div></div></div>`);
   if (err) alerts.unshift(`<div class="banner warn">${ICON.alert}<div><b>Showing data from ${ago(new Date(loadedAt).toISOString())} ago.</b><div class="sub">${esc(err)} Retrying every 3 seconds.</div></div></div>`);
   const body = { inbox: inboxTab, kanban: kanbanTab, tree: treeTab, agents: agentsTab, worktrees: worktreesTab, tasks: tasksTab, resources: resourcesTab, findings: findingsTab, flow: flowTab, doorbells: doorbellsTab, hosts: hostsTab }[tab](s);
   app.innerHTML = shell(n, statsBar, body, alerts);
