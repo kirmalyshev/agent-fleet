@@ -7335,6 +7335,13 @@
                 "null"
               ]
             },
+            "lead_authors": {
+              "description": "The PR's authors while no implementer is bound (#1265): each lead or root that sent a\nREADY tell on it (they never bind), and whoever a handoff put in the place of one. Kept\nhere because the spawn records that prove a handoff expire. Read through `lead_author`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "merge": {
               "$ref": "#/$defs/MergeState",
               "default": "none"
