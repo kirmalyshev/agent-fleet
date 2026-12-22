@@ -24,7 +24,6 @@ const serve = (board: typeof BOARD) => {
 };
 const server = createServer((request, reply) => {
   const {pathname: path, searchParams} = new URL(request.url!, 'http://hub');
-  if (path === '/' && searchParams.has('old')) return reply.writeHead(200, {'content-type': 'text/html'}).end('<h1>old board</h1>');
   if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
@@ -40,7 +39,7 @@ let browser: Browser;
 let base: string;
 before(async () => {
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/?next`;
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
   browser = await chromium.launch();
 });
 after(async () => {
@@ -110,7 +109,7 @@ test('a token that arrives by the address clears the refusal, so Sign out says n
     assert.notEqual(await field.getAttribute('aria-invalid'), 'true');
   }));
 
-test('Findings: what needs a person on top, the rest by kind, filtered as the old tab does', async () => {
+test('Findings: what needs a person on top, the rest by kind, filtered', async () => {
   serve(LONG);
   try {
     await open('#tab=findings&token=good', {}, async tab => {

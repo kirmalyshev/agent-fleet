@@ -64,8 +64,8 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   hosts: {label: 'Hosts', icon: Server},
 };
 
-/** The tabs that have moved to the new design, each with the width of its column. */
-const MOVED: Partial<Record<Tab, {View: ComponentType<TabProps>; width?: number}>> = {
+/** Each tab but Inbox and Kanban, which take other props, with the width of its column. */
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'kanban'>, {View: ComponentType<TabProps>; width?: number}> = {
   tree: {View: TreeTab},
   agents: {View: Agents},
   worktrees: {View: WorktreesTab},
@@ -141,10 +141,8 @@ function View({
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
   if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
-  const moved = MOVED[tab];
-  if (moved) return <moved.View title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} />;
-  // Every tab is on this page.
-  return null;
+  const {View: TabView} = TAB_VIEWS[tab];
+  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} />;
 }
 
 /** A phone hides the menu, so what waits is counted in its one top row. */
@@ -184,8 +182,6 @@ export function Frame({
   const open = (live.data?.inbox ?? []).filter(i => !i.answer);
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const scroller = useTabScroll(tab, live.data !== null, address.card !== null);
-  // A tab that has moved draws its own header, once there is a board to draw.
-  const hasOwnHeading = live.data !== null && (tab === 'inbox' || tab === 'kanban' || !!MOVED[tab]);
   const {filter} = useKept();
   const {label} = VIEWS[tab];
   useEffect(() => {
@@ -227,13 +223,14 @@ export function Frame({
       }>
       <Layout
         height="fill"
-        contentWidth={tab === 'inbox' ? 760 : MOVED[tab]?.width}
+        contentWidth={tab === 'inbox' ? 760 : tab === 'kanban' ? undefined : TAB_VIEWS[tab].width}
         content={
           <LayoutContent ref={scroller} padding={4}>
             <VStack gap={6}>
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
               {live.data && <Alerts board={live.data} tab={tab} />}
-              {!hasOwnHeading && <Heading level={1}>{label}</Heading>}
+              {/* A tab draws its own header, once there is a board to draw. */}
+              {!live.data && <Heading level={1}>{label}</Heading>}
               <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />
             </VStack>
           </LayoutContent>

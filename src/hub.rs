@@ -4027,8 +4027,10 @@ mod tests {
         let page = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(page.status(), 200);
         assert_eq!(page.text().await.unwrap(), super::BOARD);
-        let old = http.get(format!("{base}/?old")).send().await.unwrap();
-        assert_eq!(old.text().await.unwrap(), super::BOARD);
+        for before in ["/?old", "/?new"] {
+            let old = http.get(format!("{base}{before}")).send().await.unwrap();
+            assert_eq!(old.text().await.unwrap(), super::BOARD, "{before}");
+        }
         let next = http.get(format!("{base}/?next")).send().await.unwrap();
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()

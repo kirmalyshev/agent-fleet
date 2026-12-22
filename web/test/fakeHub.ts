@@ -123,7 +123,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   });
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
   return {
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/?next`,
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
     posts,
     delivered,
     item: find,

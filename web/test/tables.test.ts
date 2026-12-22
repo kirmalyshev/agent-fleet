@@ -75,6 +75,6 @@ test('gate runs are newest first, and only the newest of a gate is current', () 
   assert.deepEqual(gateRows(board, 'no such'), []);
 });
 
-test('memory reads as on the old board', () => {
+test('memory reads in binary units', () => {
   assert.deepEqual([megabytes(2048), megabytes(3 * 1048576)], ['2 MB', '3.0 GB']);
 });

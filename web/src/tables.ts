@@ -6,7 +6,7 @@ import {ownerOrFinisher, taskOwner, type Agent, type KTask} from './kanban.ts';
 
 const WEEK_MS = 7 * 864e5;
 const GATES = 10;
-/** The old board's order: what needs a look first. */
+/** What needs a look comes first. */
 const AGENT_ORDER = ['blocked', 'unknown', 'working', 'idle', 'done'];
 
 export type Usage = {cpu_pct?: number | null; rss_kb?: number | null};

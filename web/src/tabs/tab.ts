@@ -1,6 +1,6 @@
 import type {Board} from '../board.ts';
 
-/** What the frame hands a tab that has moved to the new design. */
+/** What the frame hands a tab. */
 export type TabProps = {
   title: string;
   board: Board;

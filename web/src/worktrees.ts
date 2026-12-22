@@ -1,4 +1,4 @@
-// The Worktrees tab's rows. Ported from the old board's `worktreesTab`.
+// The Worktrees tab's rows.
 import {matches, shortId} from './findings.ts';
 import {branchName, indexes, type Flag, type Fleet, type Procs, type Worktree} from './fleet.ts';
 
