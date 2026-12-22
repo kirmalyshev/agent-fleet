@@ -1122,20 +1122,20 @@ function render() {
     worktrees: Object.keys(s.worktrees).length, tasks: open, resources: Object.values(s.resources).filter(r => r.holder).length, findings: data.findings.length, doorbells: undelivered, hosts: Object.keys(s.hosts).length,
   };
   const statsBar = [
+    // Only "to answer" asks for the person; every other count is muted (#1239).
     inboxItems().live.length ? ["inbox", `<b>${inboxItems().live.length}</b> to answer`, "warn"] : null,
-    ["agents", `<b>${a.length}</b> agents`, ""],
-    ["agents", `<b>${count("working")}</b> working`, ""],
-    ["agents", `<b>${count("idle") + count("done")}</b> idle`, ""],
-    count("blocked") ? ["agents", `<b>${count("blocked")}</b> blocked`, ""] : null,
-    ["tasks", `<b>${open}</b> open tasks`, ""],
-    // Agent housekeeping: muted (#1239). Only "to answer" asks for the person.
+    ["agents", `<b>${a.length}</b> agents`, "quiet"],
+    ["agents", `<b>${count("working")}</b> working`, "quiet"],
+    ["agents", `<b>${count("idle") + count("done")}</b> idle`, "quiet"],
+    count("blocked") ? ["agents", `<b>${count("blocked")}</b> blocked`, "quiet"] : null,
+    ["tasks", `<b>${open}</b> open tasks`, "quiet"],
     ["findings", `<b>${data.findings.length}</b> findings`, "quiet"],
     undelivered ? ["doorbells", `<b>${undelivered}</b> undelivered`, "quiet"] : null,
     deadLetters ? ["doorbells", `<b>${deadLetters}</b> dead letter${deadLetters === 1 ? "" : "s"}`, "quiet"] : null,
   ].filter(Boolean).map(([t, html, cls]) => `<button class="stat ${cls}" data-tab="${t}">${html}</button>`).join("");
   const alerts = boardAlerts(s, tab, data.findings, new Set((data.inbox || []).map(i => i.id))).map(b => b.wait
     ? `<div class="banner warn">${ICON.alert}<div><b>waiting for ${esc(waitsFor(s, b.by))}</b> · <span class="mono">${esc(short(b.who))}</span>, ${ago(b.since)}<div class="sub">${esc(b.text)}</div></div></div>`
-    : `<div class="banner">${ICON.alert}<div><b>${esc(b.kind)}</b> · <span class="mono">${esc(home(b.subject))}</span><div class="sub">${esc(b.detail)} ${esc(findingPlain(b.kind).next)}</div></div></div>`);
+    : `<div class="banner">${ICON.alert}<div><b>${esc(b.kind)}</b> · <span class="mono">${esc(home(b.subject))}</span><div class="sub">${esc(b.detail)}</div><div class="sub">${esc(findingPlain(b.kind).next)}</div></div></div>`);
   if (err) alerts.unshift(`<div class="banner warn">${ICON.alert}<div><b>Showing data from ${ago(new Date(loadedAt).toISOString())} ago.</b><div class="sub">${esc(err)} Retrying every 3 seconds.</div></div></div>`);
   const body = { inbox: inboxTab, kanban: kanbanTab, tree: treeTab, agents: agentsTab, worktrees: worktreesTab, tasks: tasksTab, resources: resourcesTab, findings: findingsTab, flow: flowTab, doorbells: doorbellsTab, hosts: hostsTab }[tab](s);
   app.innerHTML = shell(n, statsBar, body, alerts);
