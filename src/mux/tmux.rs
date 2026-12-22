@@ -1136,7 +1136,11 @@ mod tests {
                 eprintln!("tmux unavailable: skipped");
                 return None;
             }
-            let inst = format!("t{}-{}", std::process::id(), rand_suffix());
+            // The counter keeps two tests of one run apart: a clock can give both the same value
+            // (macOS counts whole microseconds), and the first to end kills the server they share.
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let inst = format!("t{}-{}-{n}", std::process::id(), rand_suffix());
             Some(Server {
                 tmux: std::sync::Arc::new(Tmux::new(&inst, "fleet").unwrap()),
             })
