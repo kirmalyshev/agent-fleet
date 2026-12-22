@@ -711,6 +711,126 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     assert!(err.contains("review = \"opus\""), "{err}");
 }
 
+/// #1268: `spawn --reviews` starts the PR's reviewer and names it, for a lead only; a refused one, and
+/// a `review #7` title that would not count, exit non-zero with the fix and write no spawn.
+#[test]
+fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
+    use std::time::{Duration, Instant};
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let repo = h.join("repo");
+    std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+    std::fs::write(
+        repo.join(".agent-fleet/fleet.toml"),
+        "session = \"s\"\nbrief = \"b.md\"\n[profiles.opus]\nkind = \"devin\"\nprefix = \"o-\"\n[[rules]]\nprofile = \"opus\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".agent-fleet/b.md"), "do @@TITLE@@").unwrap();
+    let ok = Command::new("git")
+        .args(["init"])
+        .current_dir(&repo)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git init");
+    let now = chrono::Utc::now().to_rfc3339();
+    let role = format!(
+        r#"{{"id":"01J0000000000000000000000A","v":1,"type":"agent.role","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{{"agent":"agent:h/s/lead","level":"domain-lead"}}}}"#
+    );
+    let db = h.join("hub.db");
+    log(&db, &[("01J0000000000000000000000A", "agent.role", &role)]);
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let token = h.join("token");
+    let bin = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["--token-file", token.to_str().unwrap()])
+            .args(args)
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_CONFIG_DIR", h.join("cfg"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV")
+            .current_dir(&repo);
+        c
+    };
+    let _hub = Kill(
+        bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::net::TcpStream::connect(&addr).is_err() || !token.exists() {
+        assert!(Instant::now() < until, "the hub did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let hub = format!("http://{addr}");
+    let spawn = |me: &str, args: &[&str]| {
+        let mut all = vec!["--hub", &hub, "--host-name", "h", "--as", me];
+        all.extend(["spawn", "o/r", "--expect", "1h", "--no-wait"]);
+        all.extend(args);
+        bin(&all).output().unwrap()
+    };
+    let state = || {
+        let token = std::fs::read_to_string(&token).unwrap();
+        http(&addr, "GET", token.trim(), "").1
+    };
+    let (lead, other) = ("agent:h/s/lead", "agent:h/s/me");
+    for (me, args, fix) in [
+        (
+            other,
+            &["--reviews", "o/r#7", "--profile", "opus"][..],
+            "is no lead or root",
+        ),
+        (lead, &["--reviews", "o/r#7"], "name one with --profile"),
+        (
+            lead,
+            &["--title", "review #7", "--profile", "opus"],
+            "spawn o/r --reviews o/r#7 --profile opus",
+        ),
+    ] {
+        let out = spawn(me, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains(fix), "{args:?}: {err}");
+        let state = state();
+        assert!(!state.contains("agent:h/s/o-"), "{args:?} wrote: {state}");
+    }
+    let out = spawn(lead, &["--reviews", "o/r#7", "--profile", "opus"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("warning:"), "{err}");
+    let state: serde_json::Value = serde_json::from_str(&state()).unwrap();
+    assert!(
+        state["spawns"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|s| s["request"]["agent"] == "agent:h/s/o-rv7"),
+        "{state}"
+    );
+    let pr = state["prs"]["o/r#7"].to_string();
+    assert!(
+        pr.contains("named_reviewer") && pr.contains("agent:h/s/o-rv7"),
+        "{pr}"
+    );
+}
+
 /// Writes an executable script from a child process: a write descriptor held here would be
 /// inherited by a child another test thread forks, and running the script then fails with
 /// "Text file busy".
