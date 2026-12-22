@@ -964,7 +964,10 @@ branch, so a PR cannot change the rules that route it).
    A lead or the root can name the reviewer itself with `agent-fleet reviewer
    <owner/repo>#<pr> <agent>`: logged, never the PR's author or the one naming, and it holds
    for every later head of that PR. That agent's `review-posted` settles the review owed and
-   its verdict counts.
+   its verdict counts. A `CHANGES` from anyone blocks the merge at that sha. The `READY` of the
+   root, or of a reviewer spawned or named for the PR, replaces every `CHANGES` written before it
+   at the same sha, also one by somebody else (another lead's veto, for example). A `CHANGES`
+   written after that `READY` blocks again.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
    its worker's `READY` on still can. When nobody sent a `READY` tell on a PR (a person's or a

@@ -282,9 +282,23 @@ impl State {
     }
 
     /// Whether `writer`'s READY may lift a CHANGES at the same sha written by someone else:
-    /// the root, or an agent made as a reviewer of this PR. A lead or another agent may not.
+    /// the root, an agent made as a reviewer of this PR, or the one named its reviewer (#1268). A
+    /// lead or another agent may not.
     fn lifts_veto(&self, writer: &str, repo: &str, pr: u64, at: DateTime<Utc>) -> bool {
-        self.is_root(writer) || self.made_reviewer_before(repo, pr, writer, at)
+        self.is_root(writer)
+            || self.made_reviewer_before(repo, pr, writer, at)
+            || self.named_reviewer_before(repo, pr, writer, at)
+    }
+
+    /// Whether `agent` is the PR's named reviewer (#1265), at any head after its naming, and still
+    /// independent of the PR's author.
+    fn named_reviewer_before(&self, repo: &str, pr: u64, agent: &str, at: DateTime<Utc>) -> bool {
+        self.open_pr(repo, pr).is_some_and(|open| {
+            open.named_reviewer
+                .as_ref()
+                .is_some_and(|n| n.reviewer == agent && n.at <= at)
+                && crate::pr_lifecycle::naming_refused(open, agent, "").is_none()
+        })
     }
 
     /// Why a `review.verdict` written by `writer` does not count for `<repo>#<pr>` at `sha`:
@@ -328,13 +342,7 @@ impl State {
         if author_known && self.lead_or_root_before(writer, at) {
             return None;
         }
-        // The named reviewer, at any head after its naming (#1265).
-        if self.open_pr(&d.repo, d.pr).is_some_and(|open| {
-            open.named_reviewer
-                .as_ref()
-                .is_some_and(|n| n.reviewer == writer && n.at <= at)
-                && crate::pr_lifecycle::naming_refused(open, writer, "").is_none()
-        }) {
+        if self.named_reviewer_before(&d.repo, d.pr, writer, at) {
             return None;
         }
         let spawn_proved_at_verdict = self
@@ -2629,6 +2637,56 @@ mod tests {
         assert!(counts(&s, "agent:h/s/v", later));
         // The author's own verdict is still refused.
         assert!(!counts(&s, "agent:h/s/x", later));
+    }
+
+    /// #1268: the named reviewer's READY replaces its own and anyone's older CHANGES at that sha;
+    /// one written before the naming, another agent's or the author's does not.
+    #[test]
+    fn a_named_reviewers_ready_replaces_an_older_changes() {
+        use crate::event::Verdict::{Changes, Ready};
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let t0 = Utc::now();
+        let at = |mut e: Event, secs: i64| {
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e
+        };
+        let mut named = ev(
+            ActorKind::Agent,
+            Known::ReviewerNamed(crate::event::ReviewerNamed {
+                repo: "o/r".into(),
+                pr: 7,
+                reviewer: "agent:h/s/v".into(),
+            }),
+        );
+        named.actor.id = "agent:h/s/root".into();
+        let named = at(named.into_event(), 20);
+        let after = |vetoed_by: &str, by: &str, secs: i64| {
+            let mut s = State::default();
+            s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+            s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 0));
+            s.apply(&at(verdict_by(vetoed_by, Changes, sha), 5));
+            s.apply(&named);
+            s.apply(&at(verdict_by(by, Ready, sha), secs));
+            s
+        };
+        let ready_after = |vetoed_by: &str, by: &str, secs: i64| {
+            matches!(
+                after(vetoed_by, by, secs).verdict_of("o/r", 7),
+                Some(crate::pr_lifecycle::VerdictState::Ready { by: kept, .. }) if kept == by
+            )
+        };
+        assert!(ready_after("agent:h/s/v", "agent:h/s/v", 30), "its own");
+        assert!(ready_after("agent:h/s/old", "agent:h/s/v", 30), "another's");
+        assert!(!ready_after("agent:h/s/old", "agent:h/s/v", 10), "unnamed");
+        assert!(!ready_after("agent:h/s/old", "agent:h/s/w", 30));
+        assert!(!ready_after("agent:h/s/old", "agent:h/s/x", 30), "author");
+        // A CHANGES written after that READY blocks again, whoever writes it.
+        let mut s = after("agent:h/s/old", "agent:h/s/v", 30);
+        s.apply(&at(verdict_by("agent:h/s/old", Changes, sha), 40));
+        assert!(matches!(
+            s.verdict_of("o/r", 7),
+            Some(crate::pr_lifecycle::VerdictState::Changes { by, .. }) if by == "agent:h/s/old"
+        ));
     }
 
     /// #1268: a naming counts for a verdict written after it, in whichever order the two fold; a
