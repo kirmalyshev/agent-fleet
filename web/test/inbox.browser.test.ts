@@ -1,0 +1,425 @@
+// The Inbox in a real browser, one test or more for each line of the acceptance list (#1253).
+import assert from 'node:assert/strict';
+import {after, before, test} from 'node:test';
+import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
+import {fakeHub} from './fakeHub.ts';
+
+let browser: Browser;
+before(async () => {
+  browser = await chromium.launch();
+});
+after(() => browser.close());
+
+type Hub = Awaited<ReturnType<typeof fakeHub>>;
+type Run = (page: Page, hub: Hub, context: BrowserContext) => Promise<void>;
+
+/** A signed-in Inbox on its own hub; fails on a script error or a policy violation. */
+async function open(run: Run, {hash = '', width = 1440, height = 900, holdMs = 10_000} = {}) {
+  const hub = await fakeHub(holdMs);
+  const context = await browser.newContext({viewport: {width, height}});
+  const problems: string[] = [];
+  context.on('weberror', error => problems.push(error.error().message));
+  context.on('console', said => {
+    if (/Content Security Policy/.test(said.text())) problems.push(said.text());
+  });
+  try {
+    const page = await context.newPage();
+    await page.goto(`${hub.url}#tab=inbox&token=good`);
+    await page.getByRole('heading', {level: 1, name: 'Inbox'}).waitFor();
+    if (hash) await page.goto(hub.url + hash);
+    await run(page, hub, context);
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+    hub.close();
+  }
+}
+
+const card = (page: Page, id: string) => page.locator(`[data-card="${id}"]`);
+const option = (page: Page, id: string, name: string) => card(page, id).getByRole('button', {name: new RegExp(name)});
+const focused = (page: Page) => page.evaluate(() => (document.activeElement as HTMLElement).dataset.card);
+const inView = async (page: Page, id: string) => {
+  const box = (await card(page, id).boundingBox())!;
+  assert.ok(box.y >= -1 && box.y < page.viewportSize()!.height / 2, `${id} is at ${box.y}`);
+};
+/** Waits out the half second in which no answer is taken after the focus moved. */
+const settle = (page: Page) => page.waitForTimeout(600);
+const poll = (page: Page) => page.waitForTimeout(3500);
+
+test('line 1: only decisions, each once, with no finding and no warning', () =>
+  open(async page => {
+    for (const id of ['first', 'second', 'third']) assert.equal(await card(page, id).count(), 1);
+    assert.equal(await page.locator('[data-card]').count(), 3);
+    assert.equal(await page.getByRole('alert').count(), 0);
+  }));
+
+for (const width of [390, 1440, 2529]) {
+  test(`lines 2 and 13: one column and nothing over an edge at ${width} px`, () =>
+    open(
+      async page => {
+        await card(page, 'first').getByRole('img', {name: /pricing-pages/}).waitFor();
+        const boxes = await page.locator('[data-card]').evaluateAll(cards => cards.map(c => c.getBoundingClientRect().toJSON()));
+        assert.equal(new Set(boxes.map(b => Math.round(b.x))).size, 1);
+        assert.ok(boxes.every(b => b.width <= 760 && b.right <= width));
+        const over = () =>
+          [...document.querySelectorAll<HTMLElement>('[data-card] *, body > * *')].flatMap(node => {
+            const box = node.getBoundingClientRect();
+            const inside = node.closest('[data-card]')?.getBoundingClientRect();
+            if (!box.width || !box.height || node.closest('dialog, [popover]') || getComputedStyle(node).position === 'absolute') return [];
+            return box.right > innerWidth + 1 || (inside && (box.right > inside.right + 1 || box.left < inside.left - 1)) ? [node.outerHTML.slice(0, 160)] : [];
+          });
+        assert.deepEqual(await page.evaluate(over), []);
+        const clipped = () =>
+          [...document.querySelectorAll<HTMLElement>('[data-card] button, [data-card] button *')].flatMap(node =>
+            node.clientWidth > 1 && getComputedStyle(node).overflowX === 'hidden' && node.scrollWidth > node.clientWidth ? [node.textContent!] : [],
+          );
+        await option(page, 'first', 'Something else').click();
+        await card(page, 'first').getByLabel('What should change?').fill('a long note, long enough to take the whole line and more of the folded card');
+        await card(page, 'first').getByRole('button', {name: 'Send with this note'}).click();
+        await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+        assert.deepEqual(await page.evaluate(over), []);
+        assert.deepEqual(await page.evaluate(clipped), []);
+      },
+      {width},
+    ));
+}
+
+test('line 4: an option that asks for a note is never sent empty; Esc and the button go back', () =>
+  open(async (page, hub) => {
+    await option(page, 'first', 'Something else').click();
+    const note = card(page, 'first').getByLabel('What should change?');
+    await note.waitFor();
+    assert.ok(await note.evaluate(field => field === document.activeElement));
+    const send = card(page, 'first').getByRole('button', {name: 'Send with this note'});
+    assert.ok(await send.isDisabled());
+    await note.fill('   ');
+    assert.ok(await send.isDisabled());
+    await page.keyboard.press('Escape');
+    await option(page, 'first', 'Something else').click();
+    await card(page, 'first').getByRole('button', {name: 'Back to the options'}).click();
+    assert.equal(hub.posts.length, 0);
+    await option(page, 'first', 'Something else').click();
+    await note.fill('show both');
+    await send.click();
+    await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(hub.posts[0].answer, 'Something else — say what to change — show both');
+  }));
+
+test('line 5: the focus goes to the next open card, and stays after the deadline and a refresh', () =>
+  open(
+    async (page, hub) => {
+      await option(page, 'first', 'Yearly first').click();
+      await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+      assert.equal(await focused(page), 'second');
+      await inView(page, 'second');
+      await page.waitForTimeout(15_000);
+      assert.equal(hub.delivered.length, 1);
+      // The answered card has moved to "Answered": the page did not follow it.
+      await inView(page, 'second');
+      assert.equal(await focused(page), 'second');
+      hub.change(items => {
+        items.push({id: 'fourth', blocks: true, ask: {by: 'agent:mini/acme/x', question: 'A newer one?', since: new Date().toISOString()}});
+      });
+      await card(page, 'fourth').waitFor();
+      assert.equal(await focused(page), 'second');
+      await inView(page, 'second');
+    },
+    {holdMs: 10_000, height: 500},
+  ));
+
+/** The Undo button is on screen and nothing, the phone's header included, lies over it. */
+const reachable = async (page: Page, id: string) => {
+  const undo = card(page, id).getByRole('button', {name: 'Undo'});
+  await undo.waitFor();
+  await page.waitForTimeout(200);
+  assert.ok(
+    await undo.evaluate(button => {
+      const box = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    }),
+    `Undo of ${id} is out of reach`,
+  );
+};
+
+test('lines 5 and 7: on a phone the Undo stays in view above the next card, and when the focus goes up', () =>
+  open(
+    async page => {
+      await option(page, 'first', 'Yearly first').click();
+      await reachable(page, 'first');
+      assert.equal(await focused(page), 'second');
+      const above = (await card(page, 'first').boundingBox())!;
+      const next = (await card(page, 'second').boundingBox())!;
+      assert.ok(above.y >= 48 - 1 && next.y > above.y && next.y < 422, `${above.y}, ${next.y}`);
+      await card(page, 'first').getByRole('button', {name: 'Undo'}).click();
+      await option(page, 'first', 'Yearly first').waitFor();
+      await settle(page);
+      await option(page, 'third', 'Publish').click();
+      assert.equal(await focused(page), 'first');
+      await reachable(page, 'third');
+    },
+    {width: 390, height: 844},
+  ));
+
+test('line 7: a failed Undo does not leave the card on its way for good', () =>
+  open(
+    async (page, hub) => {
+      await option(page, 'first', 'Yearly first').click();
+      const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
+      await undo.waitFor();
+      hub.unreachable = true;
+      await undo.click();
+      await card(page, 'first').getByText(/Undo did not reach the hub/).waitFor();
+      await card(page, 'first').getByText(/^Answered: Yearly first/).waitFor({timeout: 15_000});
+    },
+    {holdMs: 6000},
+  ));
+
+test('line 5: past the last card the focus goes up, and with none left one line says so', () =>
+  open(async page => {
+    await option(page, 'third', 'Publish').click();
+    assert.equal(await focused(page), 'first');
+    await settle(page);
+    await page.keyboard.press('1');
+    await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(await focused(page), 'second');
+    await settle(page);
+    await page.keyboard.press('2');
+    await page.getByText('Nothing else is waiting for you.').waitFor();
+  }));
+
+test('line 5: keys on the focused card choose; Enter opens the field; typing chooses nothing', () =>
+  open(async (page, hub) => {
+    await card(page, 'second').focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'TEXTAREA');
+    await page.keyboard.type('12');
+    assert.equal(hub.posts.length, 0);
+    await card(page, 'second').focus();
+    await page.keyboard.press('2');
+    await card(page, 'second').getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(hub.posts[0].answer, 'Keep them — ask again in January — 12');
+  }));
+
+test('line 6: each card names the lead with its work, or says none is named', () =>
+  open(async page => {
+    const first = card(page, 'first');
+    await first.getByText('pricing-page-and-plan-compari', {exact: true}).waitFor();
+    await first.getByText('son-lead', {exact: true}).waitFor();
+    await first.getByText('Pricing page: monthly and yearly plans').waitFor();
+    assert.equal(await first.getByRole('link', {name: /#88/}).getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/88');
+    await card(page, 'third').getByText('lead not named').waitFor();
+  }));
+
+test('line 7: a press is saved at once: reload or close in the same second and it is there, with Undo', () =>
+  open(async (page, hub, context) => {
+    await option(page, 'first', 'Yearly first').click();
+    await page.reload();
+    await card(page, 'first').getByText(/You chose .*Yearly first.* Undo for \d+ s\./).waitFor();
+    await card(page, 'first').getByRole('button', {name: 'Undo'}).click();
+    await option(page, 'first', 'Monthly first').waitFor();
+    assert.equal(hub.item('first').pending, null);
+    await settle(page);
+    await option(page, 'first', 'Monthly first').click();
+    await page.close();
+    const next = await context.newPage();
+    await next.goto(`${hub.url}#inbox`);
+    await card(next, 'first').getByText(/Monthly first/).waitFor();
+    assert.equal(hub.item('first').pending?.answer, 'Monthly first — keep it as it is today');
+  }));
+
+test('line 7: no text asks to wait, and Approve asks again with the exact question', () =>
+  open(async (page, hub) => {
+    await card(page, 'second').getByRole('button', {name: 'Approve as written…'}).click();
+    await card(page, 'second').getByText('Approve exactly: “Delete the 2024 import files?”').waitFor();
+    assert.equal(hub.posts.length, 0);
+    await card(page, 'second').getByRole('button', {name: 'Confirm approval'}).click();
+    await card(page, 'second').getByText(/You approved/).waitFor();
+    assert.equal(hub.posts[0].approve, true);
+    assert.equal(await page.getByText(/wait \d|please wait|Sending in/i).count(), 0);
+  }));
+
+test('line 7: an Undo after the hub sent it is refused and says so', () =>
+  open(async (page, hub) => {
+    await option(page, 'first', 'Yearly first').click();
+    const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
+    await undo.waitFor();
+    // The hub's deadline passes before the page hears of it.
+    const item = hub.item('first');
+    item.answer = {answer: item.pending!.answer, acked: null};
+    item.pending = null;
+    await undo.click();
+    await card(page, 'first').getByText(/Undo came too late/).waitFor();
+  }));
+
+test('line 7: two devices: the first wins and the second sees its answer', () =>
+  open(async (page, hub) => {
+    const item = hub.item('first');
+    // The other device's press, which this page has not polled yet.
+    item.pending = {answer: 'Monthly first — keep it as it is today', approve: false, held: 'other', until: new Date(Date.now() + 10_000).toISOString()};
+    await option(page, 'first', 'Yearly first').click();
+    await card(page, 'first').getByText(/Monthly first/).waitFor();
+    assert.equal(hub.item('first').pending?.held, 'other');
+  }));
+
+test('line 7: a press that cannot reach the hub says so, keeps the choice over a reload, and retries as itself', () =>
+  open(async (page, hub) => {
+    hub.unreachable = true;
+    await option(page, 'first', 'Yearly first').click();
+    const failed = card(page, 'first').getByText('Not saved: The hub is unreachable.');
+    await failed.waitFor();
+    assert.ok((await failed.boundingBox())!.y < (await option(page, 'first', 'Yearly first').boundingBox())!.y);
+    await page.reload();
+    await card(page, 'first').getByText(/Your choice is kept: .*Yearly first/).waitFor();
+    hub.unreachable = false;
+    await card(page, 'first').getByRole('button', {name: 'Try again'}).click();
+    await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(hub.posts.length, 1);
+    assert.match(String(hub.posts[0].press), /^[0-9a-f]{32}$/);
+    // Until the hub and every host read `answer.held` (#1276), a press asks for no hold.
+    assert.equal(hub.posts[0].hold, undefined);
+  }));
+
+test('line 7: a changed answer names the one it replaces; Keep it changes nothing', () =>
+  open(async (page, hub) => {
+    hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+    await card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click();
+    await card(page, 'first').getByRole('button', {name: 'Keep it', exact: true}).click();
+    await card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click();
+    await option(page, 'first', 'Yearly first').click();
+    await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(hub.posts[0].replaces, 'Monthly first — keep it as it is today');
+  }));
+
+test('line 7: a changed answer stays folded once the hub sends it; Undo of a change brings the old one back', () =>
+  open(
+    async (page, hub) => {
+      hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+      const change = card(page, 'first').getByRole('button', {name: 'Change', exact: true});
+      await change.click();
+      await option(page, 'first', 'Yearly first').click();
+      await card(page, 'first').getByRole('button', {name: 'Undo'}).click();
+      await card(page, 'first').getByText(/^Answered: Monthly first/).waitFor();
+      await change.click();
+      await settle(page);
+      await option(page, 'first', 'Yearly first').click();
+      await card(page, 'first').getByText(/^Answered: Yearly first/).waitFor({timeout: 15_000});
+      await poll(page);
+      assert.equal(await card(page, 'first').getAttribute('data-open'), null);
+      assert.equal(hub.delivered.length, 1);
+    },
+    {holdMs: 6000},
+  ));
+
+test('line 7: an Undo the hub took, with its reply lost, leaves the question open', () =>
+  open(async (page, hub) => {
+    await option(page, 'first', 'Yearly first').click();
+    const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
+    await undo.waitFor();
+    await poll(page);
+    await page.route('**/board/undo', async route => {
+      await route.fetch();
+      await route.abort();
+    });
+    await undo.click();
+    await option(page, 'first', 'Yearly first').waitFor();
+    assert.equal(hub.item('first').pending, null);
+  }));
+
+test('line 8: a half-typed note keeps its text and caret across a refresh, and its text across a reload', () =>
+  open(async (page, hub) => {
+    await option(page, 'first', 'Something else').click();
+    const note = card(page, 'first').getByLabel('What should change?');
+    await note.fill('show both side by side');
+    await note.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(4, 4));
+    hub.change(items => void (items[1].ask.context = 'Changed meanwhile.'));
+    await card(page, 'second').getByText('Changed meanwhile.').waitFor();
+    assert.deepEqual(await note.evaluate((field: HTMLTextAreaElement) => [field.value, field.selectionStart, field === document.activeElement]), ['show both side by side', 4, true]);
+    await page.reload();
+    await note.waitFor();
+    assert.equal(await note.inputValue(), 'show both side by side');
+    assert.equal(hub.posts.length, 0);
+  }));
+
+test('line 9: context keeps its paragraphs; a picture is as wide as the card and opens full size', () =>
+  open(async page => {
+    const first = card(page, 'first');
+    const above = (await first.getByText(/^Both versions are built/).boundingBox())!;
+    const below = (await first.getByText(/^Nothing is public/).boundingBox())!;
+    assert.ok(below.y > above.y + above.height + 4);
+    const picture = first.getByRole('img', {name: /pricing-pages/});
+    await picture.waitFor();
+    assert.ok((await picture.boundingBox())!.width > 600);
+    await picture.click();
+    await page.getByRole('dialog').getByRole('img').waitFor();
+  }));
+
+test('line 10: a card has its address: it is scrolled to, focused, and a reload lands on it', () =>
+  open(
+    async page => {
+      assert.equal(await focused(page), 'third');
+      await inView(page, 'third');
+      await page.reload();
+      await card(page, 'third').waitFor();
+      await poll(page);
+      assert.equal(await focused(page), 'third');
+      await inView(page, 'third');
+      await page.goto(page.url().replace('third', 'gone'));
+      await page.getByRole('heading', {level: 1, name: 'Inbox'}).waitFor();
+      assert.equal(await page.getByRole('alert').count(), 0);
+    },
+    {hash: '#inbox/third', height: 600},
+  ));
+
+test("line 10: each tab's scroll comes back, on Back and on reload", () =>
+  open(
+    async page => {
+      const at = () => card(page, 'second').evaluate(c => Math.round(c.getBoundingClientRect().top));
+      await card(page, 'second').evaluate(c => c.scrollIntoView());
+      await page.waitForTimeout(100);
+      const was = await at();
+      await page.getByRole('link', {name: /^Tree/}).click();
+      await page.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
+      await page.goBack();
+      await card(page, 'second').waitFor();
+      assert.equal(await at(), was);
+      await page.reload();
+      await card(page, 'second').waitFor();
+      assert.equal(await at(), was);
+    },
+    {height: 500},
+  ));
+
+test('line 12: one highlighted number, and it counts what waits; a phone has one row of header', async () => {
+  await open(async page => {
+    const inbox = page.getByRole('link', {name: /^Inbox/});
+    assert.match(await inbox.innerText(), /3/);
+    await option(page, 'first', 'Yearly first').click();
+    await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+    assert.match(await inbox.innerText(), /2/);
+  });
+  await open(
+    async page => {
+      const title = (await page.getByRole('heading', {level: 1}).boundingBox())!;
+      assert.ok(title.y < 48 + 32, `the title starts at ${title.y}`);
+      const count = page.getByRole('link', {name: 'Inbox: 3 waiting'});
+      const box = (await count.boundingBox())!;
+      assert.ok(box.y >= 0 && box.y + box.height <= 48, `the count is at ${box.y}`);
+      assert.equal(await count.getAttribute('href'), '#inbox');
+      const rows = await card(page, 'first').evaluate(c => {
+        const boxes = ['Lead', 'son-lead'].map(t => [...c.querySelectorAll('span')].find(s => s.textContent === t)!.getBoundingClientRect());
+        const age = [...c.querySelectorAll('span')].find(s => /^· .* ago$/.test(s.textContent!))!.getBoundingClientRect();
+        return [...boxes, age].map(b => Math.round(b.top + b.height / 2));
+      });
+      assert.ok(Math.max(...rows) - Math.min(...rows) <= 4, `lead, name and age are on rows ${rows}`);
+    },
+    {width: 390},
+  );
+});
+
+test('a tab that has not moved opens the old board in a new browser tab', () =>
+  open(async page => {
+    await page.getByRole('link', {name: /^Tree/}).click();
+    const link = page.getByRole('link', {name: /current board/});
+    assert.equal(await link.getAttribute('target'), '_blank');
+    assert.equal(await link.getAttribute('href'), '/#tab=tree');
+  }));

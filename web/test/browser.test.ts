@@ -83,6 +83,20 @@ test('a refused token says so, a good one opens the board, Sign out forgets it',
     assert.equal(await tab.evaluate(() => localStorage.getItem('agent-fleet-token')), null);
   }));
 
+test('a token that arrives by the address clears the refusal, so Sign out says nothing of it', () =>
+  open('', {}, async tab => {
+    const field = tab.getByLabel('Hub token');
+    await field.fill('bad');
+    await field.press('Enter');
+    await tab.getByText('The hub refused this token.').first().waitFor();
+    await tab.evaluate(() => void (location.hash = '#token=good'));
+    await saw(tab, 'Tree');
+    await tab.getByRole('button', {name: 'Sign out'}).click();
+    await field.waitFor();
+    // The field's own state: the library's live region keeps what it last announced.
+    assert.notEqual(await field.getAttribute('aria-invalid'), 'true');
+  }));
+
 test('every tab is a link with its address, and Back returns', () =>
   open('#token=good', {}, async tab => {
     await saw(tab, 'Tree');
