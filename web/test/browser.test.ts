@@ -369,7 +369,6 @@ test('every tab is a link with its address, and Back returns', () =>
       const link = tab.getByRole('link', {name: new RegExp(`^${label}\\b`)});
       assert.equal(await link.getAttribute('href'), `#${label.toLowerCase()}`);
     }
-    // The tabs of this page; a tab on the old board is switch.browser.test.ts's.
     for (const label of ['Kanban', 'Inbox', 'Kanban']) {
       await tab.getByRole('link', {name: new RegExp(`^${label}\\b`)}).click();
       await saw(tab, label);

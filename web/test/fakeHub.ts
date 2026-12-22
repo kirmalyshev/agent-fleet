@@ -52,7 +52,7 @@ export function inbox(): Item[] {
   ];
 }
 
-/** A real hub's state has every map, its task a `blocked_by` and its resource a `waiting`: the old page reads them all. */
+/** A real hub's state has every map, its task a `blocked_by` and its resource a `waiting`. */
 const MAPS = ['agents', 'asks', 'blockers', 'episodes', 'gates', 'hosts', 'limits', 'mail', 'queued', 'quotas', 'replace', 'resources', 'roles', 'tasks', 'worktree_procs', 'worktrees'];
 const whole = (state: Board['state']) => ({
   ...Object.fromEntries(MAPS.map(name => [name, {}])),
@@ -61,7 +61,7 @@ const whole = (state: Board['state']) => ({
   resources: Object.fromEntries(Object.entries(state.resources ?? {}).map(([id, resource]) => [id, {waiting: [], ...resource}])),
 });
 
-/** As `doctor` sends them: the old page reads each finding's `subject`. */
+/** As `doctor` sends them. */
 const FINDINGS = ['cart', 'export', 'search'].map(name => ({kind: 'stale', subject: `agent:studio/acme/${name}`, detail: 'nothing new for 2 hours'}));
 
 export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = {}) {

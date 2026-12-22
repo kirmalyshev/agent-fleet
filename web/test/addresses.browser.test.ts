@@ -37,6 +37,16 @@ const signIn = async (page: Page, root: string) => {
   await heading(page, 'Inbox');
 };
 
+test('an answer given just before a tab change is in the hub', () =>
+  open(async (page, root, hub) => {
+    await signIn(page, root);
+    await page.getByRole('button', {name: /Yearly first/}).click();
+    await page.getByRole('link', {name: /^Resources/}).click();
+    await heading(page, 'Resources');
+    assert.equal(hub.posts.length, 1);
+    assert.ok(hub.item('first')!.pending);
+  }));
+
 test('an address from before the new design opens its tab, and a token never stays in one', () =>
   open(async (page, root) => {
     for (const [address, lands, name] of [

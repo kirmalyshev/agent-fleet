@@ -8,4 +8,6 @@ export type TabProps = {
   onFilter: (filter: string) => void;
   /** Ended tasks older than a week: asked for, sent, and the switch. */
   all: {isAsked: boolean; isShown: boolean; toggle: () => void};
+  /** For a tab that asks the hub for more than the board. */
+  token: string;
 };

@@ -1,0 +1,144 @@
+// What Resources, Flow, Doorbells and Hosts show. Ported from the old board's `resourcesTab`,
+// `flowTab`, `doorbellsTab` and `hostsTab`.
+import {matches} from './findings.ts';
+import {mb, plural, type Fleet} from './fleet.ts';
+
+export type Holder = {scope?: string | null; pid: number; cwd?: string | null; since: string};
+export type Resource = {holder?: Holder | null; waiting?: Holder[]};
+export type Limit = {max: number; resources: string[]; until?: string | null};
+export type Quota = {
+  plan?: string | null; kind?: string; exhausted?: boolean; read_at: string;
+  windows: {name: string; used_pct: number; resets_at?: string | null}[];
+};
+export type Mail = {
+  from: string; to: string; kind: string; ref?: string | null; text: string; since: string;
+  mail: {state: string; at?: string; rings?: number};
+};
+export type Host = {
+  agents: number; ts: string; disk_total: number; disk_free: number;
+  machine?: {cores: number; load1: number; load5: number; load15: number; memory_used: number; memory_total: number} | null;
+  disk?: {breakdown?: {path: string; bytes: number}[]} | null;
+};
+type Percentiles = {p50?: number | null; p90?: number | null};
+export type Stats = {
+  log?: {
+    doorbells?: {sent: number; delivered: number; read_unrung: number; pending: number; lost: number; retried: number; total_ms: Percentiles; react_ms: Percentiles};
+    hosts?: Record<string, {last?: {uptime_s: number; max_rss_kb: number; rings: number; ring_failures: number; herdr_errors: number; spooled: number} | null}>;
+  };
+  hub?: {uptime_s: number; max_rss_kb: number; events: number; followers: number; post_us: {p50: number}};
+};
+type Lead = {n: number; p50?: number | null; p90?: number | null};
+export type Flow = Record<string, {
+  lead_min: Lead; lead_released_min?: Lead; lead_kept_min?: Lead; fix_rounds: number; idle_seat_s: number;
+  waiting: {pr: number; state: string; age_s: number; why?: string | null}[];
+}>;
+
+export type Rest = Fleet & {
+  state: Fleet['state'] & {
+    resources: Record<string, Resource>;
+    limits?: Record<string, Limit>;
+    quotas?: Record<string, Quota>;
+    mail: Record<string, Mail>;
+    hosts: Record<string, Host>;
+  };
+};
+
+export const dur = (ms: number | null | undefined) =>
+  ms == null ? '–'
+  : ms < 1000 ? `${ms} ms`
+  : ms < 60000 ? `${(ms / 1000).toFixed(1)} s`
+  : `${Math.floor(ms / 60000)}m ${String(Math.round(ms / 1000) % 60).padStart(2, '0')}s`;
+
+export function resourceRows({state}: Rest, filter: string) {
+  const resources = Object.entries(state.resources)
+    .map(([key, r]) => ({key, holder: r.holder, waiting: r.waiting ?? []}))
+    .filter(r => matches(filter, r.key, r.holder?.scope, r.holder?.cwd, ...r.waiting.map(w => w.scope)));
+  const limits = Object.entries(state.limits ?? {}).map(([key, limit]) => ({key, ...limit}));
+  const quotas = Object.entries(state.quotas ?? {})
+    .filter(([key, q]) => matches(filter, key, q.plan, q.kind))
+    .map(([key, quota]) => ({key, ...quota}));
+  return {resources, limits, quotas};
+}
+
+/** Doorbells still to be rung (`sent`) and rung but unread (`delivered`), the longest wait first. */
+export function doorbellRows({state}: Rest, filter: string) {
+  const all = Object.entries(state.mail).map(([key, m]) => ({key, ...m})).filter(m => matches(filter, m.from, m.to, m.kind, m.text));
+  const at = (ts?: string) => Date.parse(ts ?? '');
+  return {
+    undelivered: all.filter(m => m.mail.state === 'sent').sort((a, b) => at(a.since) - at(b.since)),
+    unread: all.filter(m => m.mail.state === 'delivered').sort((a, b) => at(a.mail.at) - at(b.mail.at)),
+  };
+}
+
+export type Fact = {label: string; value: string; standsOut?: 'red' | 'orange'};
+
+export function doorbellFacts(stats: Stats | null): Fact[] {
+  const d = stats?.log?.doorbells;
+  if (!d) return [];
+  return [
+    {label: 'sent, last 24 h', value: `${d.sent}`},
+    {label: 'delivered', value: `${d.delivered}`},
+    {label: 'read before a ring', value: `${d.read_unrung}`},
+    {label: 'waiting now', value: `${d.pending}`},
+    {label: 'lost, undelivered > 10 min', value: `${d.lost}`, standsOut: d.lost > 0 ? 'red' : undefined},
+    {label: 'send → working, median', value: dur(d.total_ms.p50)},
+    {label: 'p90, includes busy agents', value: dur(d.total_ms.p90)},
+    {label: 'ring → working, median', value: dur(d.react_ms.p50)},
+    {label: 'needed a second ring', value: `${d.retried}`},
+  ];
+}
+
+export function hubFacts(stats: Stats | null): Fact[] {
+  const hub = stats?.hub;
+  if (!hub) return [];
+  return [
+    {label: 'hub up', value: dur(hub.uptime_s * 1000)},
+    {label: 'hub memory', value: mb(hub.max_rss_kb)},
+    {label: 'events in the log', value: `${hub.events}`},
+    {label: 'followers', value: `${hub.followers}`},
+    {label: 'write, median', value: dur(Math.round(hub.post_us.p50 / 1000))},
+  ];
+}
+
+export function flowFacts(f: Flow[string]): Fact[] {
+  const minutes = (n: number, value?: number | null) => (n ? `${value} min` : '–');
+  return [
+    {label: 'READY → merged, median, 7 d', value: minutes(f.lead_min.n, f.lead_min.p50)},
+    {label: `p90 (${plural(f.lead_min.n, 'merge')}, ${plural(f.fix_rounds, 'fix round')})`, value: minutes(f.lead_min.n, f.lead_min.p90)},
+    ...(['released', 'kept'] as const).flatMap(k => {
+      const d = f[`lead_${k}_min`];
+      return d?.n ? [{label: `median, author ${k} (${plural(d.n, 'merge')})`, value: `${d.p50} min`}] : [];
+    }),
+    {label: 'PRs waiting for review', value: `${f.waiting.length}`, standsOut: f.waiting.length ? 'orange' : undefined},
+    {label: 'idle seat-hours today', value: `${(f.idle_seat_s / 3600).toFixed(1)} h`},
+  ];
+}
+
+/** A report this old stands out: a host sends one every minute. */
+const LATE_MS = 180_000;
+const gb = (bytes: number) => (bytes / 1e9).toFixed(1);
+
+export function hostRows({state}: Rest, stats: Stats | null, filter: string, now = Date.now()) {
+  return Object.entries(state.hosts)
+    .filter(([name]) => matches(filter, name))
+    .map(([name, host]) => {
+      const m = host.machine;
+      const last = stats?.log?.hosts?.[name]?.last;
+      return {
+        key: name, agents: host.agents, ts: host.ts,
+        load: m ? `${m.load1.toFixed(1)} / ${m.load5.toFixed(1)} / ${m.load15.toFixed(1)} · ${m.cores}c` : '',
+        isLoaded: !!m && m.cores > 0 && m.load5 > 2 * m.cores,
+        memory: m ? `${gb(m.memory_used)} of ${gb(m.memory_total)} GB` : '',
+        disk: `${gb(host.disk_free)} of ${gb(host.disk_total)} GB`,
+        isFull: host.disk_total > 0 && host.disk_free < 5e9,
+        largest: (host.disk?.breakdown ?? []).slice().sort((a, b) => b.bytes - a.bytes).slice(0, 3).map(e => `${e.path} ${gb(e.bytes)} GB`).join(' · '),
+        isLate: now - Date.parse(host.ts) > LATE_MS,
+        up: last ? dur(last.uptime_s * 1000) : '',
+        ownMemory: last ? mb(last.max_rss_kb) : '',
+        rings: last?.rings,
+        ringFailures: last?.ring_failures,
+        herdrErrors: last?.herdr_errors,
+        spooled: last?.spooled,
+      };
+    });
+}

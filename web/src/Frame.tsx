@@ -33,6 +33,10 @@ import {
 import {TABS, type Address, type Tab} from './address.ts';
 import {Alerts} from './Alerts.tsx';
 import {age, tabCounts} from './board.ts';
+import {DoorbellsTab} from './tabs/Doorbells.tsx';
+import {FlowTab} from './tabs/Flow.tsx';
+import {HostsTab} from './tabs/Hosts.tsx';
+import {ResourcesTab} from './tabs/Resources.tsx';
 import {TreeTab} from './tabs/Tree.tsx';
 import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
@@ -67,6 +71,10 @@ const MOVED: Partial<Record<Tab, {View: ComponentType<TabProps>; width?: number}
   worktrees: {View: WorktreesTab},
   tasks: {View: Tasks},
   findings: {View: Findings, width: 1000},
+  resources: {View: ResourcesTab},
+  flow: {View: FlowTab},
+  doorbells: {View: DoorbellsTab},
+  hosts: {View: HostsTab},
 };
 
 /** Milliseconds since `then`, counted on every second. */
@@ -134,8 +142,8 @@ function View({
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
   if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
   const moved = MOVED[tab];
-  if (moved) return <moved.View title={VIEWS[tab].label} board={data} filter={filter} onFilter={setFilter} all={all} />;
-  // Any other tab is on the old board: the page is already on its way there.
+  if (moved) return <moved.View title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} />;
+  // Every tab is on this page.
   return null;
 }
 
