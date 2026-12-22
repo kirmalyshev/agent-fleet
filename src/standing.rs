@@ -335,28 +335,31 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
         .as_ref()
         .map(|c| crate::spawn::host_pressure(c, s, &host.cfg.host))
         .unwrap_or_default();
-    let blocked = |d: &LeadDecl| -> Option<String> {
-        if !pressure.is_empty() {
-            return Some(format!(
-                "host {} is over its spawn limits: {}",
-                host.cfg.host,
-                pressure.join("; ")
-            ));
-        }
-        let c = cfg.as_ref()?;
-        let Some(p) = c.profiles.get(&d.profile) else {
-            return Some(format!("its profile {} is not in fleet.toml", d.profile));
+    // The plan is made in a block: its closures are not `Send` and must not live across an await.
+    let acts = {
+        let blocked = |d: &LeadDecl| -> Option<String> {
+            if !pressure.is_empty() {
+                return Some(format!(
+                    "host {} is over its spawn limits: {}",
+                    host.cfg.host,
+                    pressure.join("; ")
+                ));
+            }
+            let c = cfg.as_ref()?;
+            let Some(p) = c.profiles.get(&d.profile) else {
+                return Some(format!("its profile {} is not in fleet.toml", d.profile));
+            };
+            let kind = crate::spawn::quota_kind(p);
+            crate::spawn::quota_gate(c, s, &host.cfg.host, &kind, now)
         };
-        let kind = crate::spawn::quota_kind(p);
-        crate::spawn::quota_gate(c, s, &host.cfg.host, &kind, now)
+        let me = Me {
+            host: &host.cfg.host,
+            session: &host.cfg.session,
+            blocked: &blocked,
+        };
+        let brief_of = |p: &str| std::fs::read_to_string(expand(p)).map_err(|e| e.to_string());
+        plan(s, decls, &me, &brief_of, seen, now)
     };
-    let me = Me {
-        host: &host.cfg.host,
-        session: &host.cfg.session,
-        blocked: &blocked,
-    };
-    let brief_of = |p: &str| std::fs::read_to_string(expand(p)).map_err(|e| e.to_string());
-    let acts = plan(s, decls, &me, &brief_of, seen, now);
     for act in acts {
         match act {
             Act::Declare(leads) => {
