@@ -5,7 +5,7 @@ import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
-import {BOARD} from './fixture.ts';
+import {BOARD, LONG} from './fixture.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = read('../../src/board-next.html');
@@ -13,14 +13,22 @@ const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![
 const LABELS = ['Inbox', 'Kanban', 'Tree', 'Agents', 'Worktrees', 'Tasks', 'Resources', 'Findings', 'Flow', 'Doorbells', 'Hosts'];
 
 let isDown = false;
+let served = BOARD;
+let version = 1;
+/** The hub's next answer, under a new ETag. */
+const serve = (board: typeof BOARD) => {
+  served = board;
+  version++;
+};
 const server = createServer((request, reply) => {
   const path = new URL(request.url!, 'http://hub').pathname;
   if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
   if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
-  if (request.headers['if-none-match'] === '"1"') return reply.writeHead(304).end();
-  return reply.writeHead(200, {'content-type': 'application/json', etag: '"1"'}).end(JSON.stringify(BOARD));
+  const etag = `"${version}"`;
+  if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
+  return reply.writeHead(200, {'content-type': 'application/json', etag}).end(JSON.stringify(served));
 });
 
 let browser: Browser;
@@ -97,6 +105,111 @@ test('a token that arrives by the address clears the refusal, so Sign out says n
     assert.notEqual(await field.getAttribute('aria-invalid'), 'true');
   }));
 
+test('Findings: what needs a person on top, the rest by kind, filtered as the old tab does', async () => {
+  serve(LONG);
+  try {
+    await open('#tab=findings&token=good', {}, async tab => {
+      await tab.getByText('One finding needs you. The fleet handles the other 41 itself.').waitFor();
+      await tab.getByText('fresh session did not start; the pane is at the shell').waitFor();
+      await tab.getByRole('heading', {level: 2, name: 'stale'}).waitFor();
+      await tab.getByText('No rule for this kind yet; see the detail.').waitFor();
+      await tab.getByText('agent-fleet keep', {exact: true}).waitFor();
+      const filter = tab.getByRole('textbox', {name: 'Filter'});
+      await filter.fill('no such thing');
+      await tab.getByRole('heading', {name: 'Nothing matches the filter'}).waitFor();
+      await filter.fill('KEPT');
+      await tab.getByRole('heading', {level: 2, name: 'kept'}).waitFor();
+      assert.equal(await tab.getByRole('heading', {level: 2, name: 'stale'}).count(), 0);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('a refresh and a tab change keep the filter, the caret, closed groups and the scroll', async () => {
+  serve(LONG);
+  try {
+    await open('#tab=findings&token=good', {viewport: {width: 1440, height: 600}}, async tab => {
+      const filter = tab.getByRole('textbox', {name: 'Filter'});
+      await filter.fill('agent');
+      await filter.press('ArrowLeft');
+      const stale = tab.getByRole('button', {name: /^stale/});
+      await stale.click();
+      const heading = () => tab.getByRole('heading', {level: 2, name: 'hung'}).evaluate(h => h.getBoundingClientRect().top);
+      await tab.mouse.move(700, 400);
+      await tab.mouse.wheel(0, 300);
+      await tab.waitForTimeout(300);
+      const top = await heading();
+      serve({...LONG, findings: [...LONG.findings]});
+      await tab.waitForTimeout(4000);
+      assert.equal(await heading(), top);
+      assert.equal(await filter.inputValue(), 'agent');
+      assert.equal(await filter.evaluate((input: HTMLInputElement) => input.selectionStart), 4);
+      assert.equal(await stale.getAttribute('aria-expanded'), 'false');
+      await tab.getByRole('link', {name: /^Tree\b/}).click();
+      await saw(tab, 'Tree');
+      await tab.goBack();
+      await saw(tab, 'Findings');
+      assert.equal(await heading(), top);
+      assert.equal(await stale.getAttribute('aria-expanded'), 'false');
+      await tab.reload();
+      await saw(tab, 'Findings');
+      await tab.getByRole('heading', {level: 2, name: 'hung'}).waitFor();
+      await tab.waitForTimeout(300);
+      // A reload opens the groups and empties the filter; the scroll comes back.
+      assert.ok(Math.abs((await heading()) - top) < 200);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('red is only for what needs a person, and it says who handles it', async () => {
+  serve(LONG);
+  try {
+    await open('#tab=findings&token=good', {}, async tab => {
+      await tab.getByText('Handled by the coordinator, then you.').waitFor();
+      assert.equal(await tab.locator('.astryx-banner[data-status=error]').count(), 1);
+      assert.equal(await tab.locator('.astryx-banner[data-status=warning]').count(), 1);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('a bar that waits for you and the line under the title never say opposite things', async () => {
+  serve({
+    ...BOARD,
+    state: {...BOARD.state, episodes: {'agent:studio/acme/cart': {program: {cause: 'question', since: '2026-01-01T00:00:00Z', detail: 'Overwrite the file? (y/n)'}}}},
+    findings: [{kind: 'stale', subject: 'agent:studio/acme/cart', detail: 'idle for 6h 10m; nothing open'}],
+  });
+  try {
+    await open('#tab=findings&token=good', {}, async tab => {
+      await tab.getByText(/^Waiting for you: /).waitFor();
+      await tab.getByText('No finding needs you. The fleet handles the one itself.').waitFor();
+      assert.equal(await tab.getByText(/Nothing needs you|the principal/).count(), 0);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('the bars show above the other tabs, not above the Inbox', async () => {
+  serve(LONG);
+  try {
+    await open('#tab=agents&token=good', {}, async tab => {
+      await tab.getByText(/^rotate: fresh session did not start/).waitFor();
+      await tab.getByText(/^Waiting for you: /).waitFor();
+      await tab.getByRole('link', {name: /^Inbox\b/}).click();
+      await saw(tab, 'Inbox');
+      assert.equal(await tab.getByText(/^rotate: fresh session did not start/).count(), 0);
+      assert.equal(await tab.getByText(/^Waiting for /).count(), 0);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
 test('every tab is a link with its address, and Back returns', () =>
   open('#token=good', {}, async tab => {
     await saw(tab, 'Tree');
@@ -145,7 +258,15 @@ for (const width of [390, 1440, 2529]) {
         const box = node.getBoundingClientRect();
         return box.width > 0 && box.height > 0 && box.left < innerWidth && box.right > innerWidth + 1;
       });
-      return wide.map(node => node.outerHTML.slice(0, 120));
+      const spilled = [...document.querySelectorAll('[role=alert], [role=status], li, h1, h2')].flatMap(box => {
+        const edge = box.getBoundingClientRect().right;
+        return [...box.querySelectorAll('span, p, code, svg, button')].filter(node => {
+          const inner = node.getBoundingClientRect();
+          const clipped = node.parentElement!.closest('[style*=ellipsis], .astryx-text');
+          return inner.width > 0 && inner.right > edge + 1 && !(clipped && getComputedStyle(clipped).overflow !== 'visible');
+        });
+      });
+      return [...wide, ...spilled].map(node => node.outerHTML.slice(0, 120));
     };
     const viewport = {width, height: 900};
     await open('', {viewport}, async tab => {
@@ -157,5 +278,22 @@ for (const width of [390, 1440, 2529]) {
       await tab.getByRole('heading', {level: 1}).waitFor();
       assert.deepEqual(await tab.evaluate(over), []);
     });
+    serve(LONG);
+    try {
+      for (const hash of ['#tab=findings&token=good', '#tab=agents&token=good']) {
+        await open(hash, {viewport}, async tab => {
+          await tab.getByText(/fresh session did not start/).waitFor();
+          assert.deepEqual(await tab.evaluate(over), []);
+          // Nothing is cut off either: a long name or detail wraps.
+          const cut = () =>
+            [...document.querySelectorAll('main *')]
+              .filter(node => getComputedStyle(node).textOverflow === 'ellipsis' && node.scrollWidth > node.clientWidth)
+              .map(node => node.textContent!.slice(0, 80));
+          assert.deepEqual(await tab.evaluate(cut), []);
+        });
+      }
+    } finally {
+      serve(BOARD);
+    }
   });
 }

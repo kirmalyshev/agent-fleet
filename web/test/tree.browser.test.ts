@@ -29,7 +29,7 @@ test('what a person opened or closed stays so across a refresh and a tab change'
     await tab.getByText('2 quiet worktrees').click();
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
     await tab.getByText('fix/418-basket-survives-the-payment-redirect').click();
-    await tab.getByText('payments-reviewer').waitFor({state: 'hidden'});
+    await tab.getByRole('tree').getByText('payments-reviewer').waitFor({state: 'hidden'});
     data.state.agents['agent:studio/storefront/payments-reviewer'].state = 'blocked';
     data.state.tasks['task:acme/storefront#421'].title = 'A new title after the refresh';
     await tab.getByText('1 open task needs an owner').click();
@@ -37,7 +37,7 @@ test('what a person opened or closed stays so across a refresh and a tab change'
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
     await tab.getByRole('link', row(/^Tree\b/)).click();
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
-    assert.equal(await tab.getByText('payments-reviewer').isVisible(), false);
+    assert.equal(await tab.getByRole('tree').getByText('payments-reviewer').isVisible(), false);
   }));
 
 test('a branch clicked twice between two draws keeps the second click', () =>
@@ -51,7 +51,7 @@ test('a branch clicked twice between two draws keeps the second click', () =>
     }
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
     await tab.getByRole('link', row(/^Tree\b/)).click();
-    await tab.getByText('payments-reviewer').waitFor();
+    await tab.getByRole('tree').getByText('payments-reviewer').waitFor();
     assert.equal(await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').isVisible(), false);
   }));
 
@@ -87,7 +87,7 @@ test('a tree and a worktrees table show red only for what a person must act on',
   open('#token=good', {}, async tab => {
     const red = () => tab.getByRole('main').locator('.astryx-token[data-color="red"]').allTextContents();
     await tab.getByRole('link', row(/^Tree\b/)).click();
-    await tab.getByText('payments-reviewer').waitFor();
+    await tab.getByRole('tree').getByText('payments-reviewer').waitFor();
     assert.deepEqual(await red(), ['bug']);
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
     await tab.getByText('worktree deleted').waitFor();

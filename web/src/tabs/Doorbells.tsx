@@ -1,17 +1,19 @@
+import {shortId} from '../findings.ts';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {ago, short} from '../fleet.ts';
+import {ago} from '../fleet.ts';
+import {Page} from '../Page.tsx';
 import {doorbellFacts, doorbellRows, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
-import {Page, useFilter} from './Page.tsx';
+import type {TabProps} from './tab.ts';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 
 type Row = ReturnType<typeof doorbellRows>['unread'][number];
 
 const SHARED: Column<Row>[] = [
-  {key: 'from', header: 'From', width: 140, cell: m => <Words>{short(m.from)}</Words>},
-  {key: 'to', header: 'To', width: 140, cell: m => <Words>{short(m.to)}</Words>},
+  {key: 'from', header: 'From', width: 140, cell: m => <Words>{shortId(m.from)}</Words>},
+  {key: 'to', header: 'To', width: 140, cell: m => <Words>{shortId(m.to)}</Words>},
   {key: 'kind', header: 'Kind', width: 90, cell: m => <Plain>{m.kind}</Plain>},
 ];
 const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 280, cell: m => <Dim>{m.text}</Dim>};
@@ -40,12 +42,12 @@ function Section({title, note, children}: {title: string; note: string; children
   );
 }
 
-export function DoorbellsTab({fleet, token}: {fleet: Rest; token: string}) {
-  const filter = useFilter();
+export function DoorbellsTab({title, board, filter, onFilter, token}: TabProps) {
+  const fleet = board as Rest;
   const stats = useAsked<Stats>('/stats?since=86400', token, 30_000);
   const {undelivered, unread} = doorbellRows(fleet, filter);
   return (
-    <Page title="Doorbells" description="Messages between agents that have not arrived or have not been read.">
+    <Page title={title} summary="Messages between agents that have not arrived or have not been read." filter={filter} onFilter={onFilter}>
       <VStack gap={6}>
         <Facts facts={doorbellFacts(stats)} />
         <Section title="Undelivered" note="Waiting for the recipient to be free.">

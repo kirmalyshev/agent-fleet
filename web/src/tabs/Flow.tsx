@@ -1,12 +1,13 @@
+import {matches} from '../findings.ts';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age} from '../board.ts';
-import {matches} from '../fleet.ts';
+import {Page} from '../Page.tsx';
 import {flowFacts, type Flow} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
-import {Page, useFilter} from './Page.tsx';
+import type {TabProps} from './tab.ts';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 
 type Row = Flow[string]['waiting'][number] & {key: string};
@@ -18,12 +19,11 @@ const COLUMNS: Column<Row>[] = [
   {key: 'why', header: 'Why no reviewer', width: 260, cell: w => <Dim>{w.why ?? ''}</Dim>},
 ];
 
-export function FlowTab({token}: {token: string}) {
-  const filter = useFilter();
+export function FlowTab({title, filter, onFilter, token}: TabProps) {
   const flow = useAsked<Flow>('/flow', token, 300_000);
   const projects = Object.entries(flow ?? {}).filter(([name]) => matches(filter, name));
   return (
-    <Page title="Flow" description="For each project: how long a ready change takes to merge, and what waits for a review.">
+    <Page title={title} summary="For each project: how long a ready change takes to merge, and what waits for a review." filter={filter} onFilter={onFilter}>
       <VStack gap={6}>
         {!flow ? (
           <Text color="secondary">Reading the log…</Text>

@@ -1,16 +1,18 @@
+import {shortId} from '../findings.ts';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Heading} from '@astryxdesign/core/Text';
-import {ago, indexes, short} from '../fleet.ts';
+import {ago, indexes} from '../fleet.ts';
+import {Page} from '../Page.tsx';
 import {resourceRows, type Holder, type Rest} from '../rest.ts';
 import {Flags, Hint} from './marks.tsx';
-import {Page, useFilter} from './Page.tsx';
+import type {TabProps} from './tab.ts';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 
-const who = (h: Holder) => [h.scope || `pid ${h.pid}`, h.cwd ? short(h.cwd) : ''].filter(Boolean).join(' · ');
+const who = (h: Holder) => [h.scope || `pid ${h.pid}`, h.cwd ? shortId(h.cwd) : ''].filter(Boolean).join(' · ');
 const clock = (ts?: string | null) => (ts ? new Date(ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '');
 
-export function ResourcesTab({fleet}: {fleet: Rest}) {
-  const filter = useFilter();
+export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
+  const fleet = board as Rest;
   const {resources, limits, quotas} = resourceRows(fleet, filter);
   const ix = indexes(fleet);
   const flags = (key: string) => <HStack gap={1} wrap="wrap"><Flags flags={ix.flags(key)} /></HStack>;
@@ -47,7 +49,7 @@ export function ResourcesTab({fleet}: {fleet: Rest}) {
   ];
 
   return (
-    <Page title="Resources" description="Who holds each lock, who waits for it, and what is left of each quota.">
+    <Page title={title} summary="Who holds each lock, who waits for it, and what is left of each quota." filter={filter} onFilter={onFilter}>
       <VStack gap={4}>
         <Sheet rows={resources} columns={held} filter={filter} empty={['No resource is held', 'Hosts started with --lock report who holds each lock and who waits for it.']} />
         {limits.length > 0 && (

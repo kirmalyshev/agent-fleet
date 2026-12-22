@@ -1,6 +1,7 @@
 // What Resources, Flow, Doorbells and Hosts show. Ported from the old board's `resourcesTab`,
 // `flowTab`, `doorbellsTab` and `hostsTab`.
-import {matches, mb, plural, type Fleet} from './fleet.ts';
+import {matches} from './findings.ts';
+import {mb, plural, type Fleet} from './fleet.ts';
 
 export type Holder = {scope?: string | null; pid: number; cwd?: string | null; since: string};
 export type Resource = {holder?: Holder | null; waiting?: Holder[]};
