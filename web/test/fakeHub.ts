@@ -92,7 +92,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     if (path === '/board') {
       const etag = `"${version}"`;
       if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
-      const board: Board = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
+      const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
       return json(200, board, {etag});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();
