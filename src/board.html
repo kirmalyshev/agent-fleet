@@ -273,6 +273,15 @@ let token = null, data = null, stats = null, flow = null, flowAt = 0, tab = "tre
 let etags = {};
 let dataPath = null;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
+// The tabs that have moved live on the new page (#1253), as `MOVED` in web/src/address.ts: an
+// address that names one, or one of its cards, leaves for it.
+const MOVED = ["inbox", "kanban", "findings"];
+function leaveForMoved() {
+  const named = new URLSearchParams(location.hash.slice(1)).get("tab") || location.hash.slice(1).split("/")[0];
+  if (!MOVED.includes(named)) return false;
+  location.replace(location.hash.startsWith("#" + named) ? "/" + location.hash : "/#" + named);
+  return true;
+}
 // `agent-fleet ui` opens /#token=…, the hub's new-ask link /#tab=inbox&token=…: the fragment never
 // reaches a server; keep it here, drop it from the address bar.
 {
@@ -282,9 +291,20 @@ try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab"
     try { localStorage.setItem(KEY, token); } catch (_) {}
   }
   if (h.get("tab")) tab = h.get("tab");
-  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+  if (!leaveForMoved() && location.hash) history.replaceState(null, "", location.pathname + location.search);
 }
-if (!TABS.includes(tab)) tab = "tree";
+if (!TABS.includes(tab) || MOVED.includes(tab)) tab = "tree";
+window.addEventListener("hashchange", leaveForMoved);
+// One sign-in for both pages (#1253): what another browser tab does to the token happens here too.
+window.addEventListener("storage", e => {
+  if (e.key !== null && e.key !== KEY) return;
+  let now = null;
+  try { now = localStorage.getItem(KEY); } catch (_) {}
+  if (now === token) return;
+  if (!now) for (const a of Object.keys(pending)) unhold(a);
+  token = now; data = null; dataPath = null; statsAt = 0; err = null;
+  refresh();
+});
 
 const ICON = {
   chev: `<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>`,
@@ -1278,7 +1298,7 @@ function shell(n, statsBar, body, alerts) {
 
 function bind(focused, caret) {
   const app = document.getElementById("app");
-  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; try { localStorage.setItem(KEY + "-tab", tab); } catch (_) {} render(); });
+  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { if (MOVED.includes(b.dataset.tab)) return location.assign("/#" + b.dataset.tab); tab = b.dataset.tab; try { localStorage.setItem(KEY + "-tab", tab); } catch (_) {} render(); });
   app.querySelectorAll("details[data-k]").forEach(d => d.ontoggle = () => {
     openState[d.dataset.k] = d.open;
     // A lazy node's children are not in the DOM until it opens and leave it when it
@@ -1293,7 +1313,7 @@ function bind(focused, caret) {
   bindInbox(app);
   q.oninput = () => { filter = q.value.trim().toLowerCase(); render(); };
   if (focused) { q.focus(); q.setSelectionRange(caret ?? q.value.length, caret ?? q.value.length); }
-  document.getElementById("out").onclick = () => { for (const a of Object.keys(pending)) unhold(a); token = null; data = null; dataPath = null; try { localStorage.removeItem(KEY); } catch (_) {} render(); };
+  document.getElementById("out").onclick = () => { for (const a of Object.keys(pending)) unhold(a); token = null; data = null; dataPath = null; try { for (const k of [KEY, "agent-fleet-inbox-cards", "agent-fleet-inbox-presses"]) localStorage.removeItem(k); } catch (_) {} render(); };
 }
 
 function bindGate() {

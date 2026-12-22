@@ -21,7 +21,8 @@ const serve = (board: typeof BOARD) => {
   version++;
 };
 const server = createServer((request, reply) => {
-  const path = new URL(request.url!, 'http://hub').pathname;
+  const {pathname: path, searchParams} = new URL(request.url!, 'http://hub');
+  if (path === '/' && searchParams.has('old')) return reply.writeHead(200, {'content-type': 'text/html'}).end('<h1>old board</h1>');
   if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
@@ -69,12 +70,12 @@ const saw = async (tab: Page, text: string) => {
 };
 
 test('a token link signs in, lands on its tab and leaves the address', () =>
-  open('#tab=findings&token=good', {}, async tab => {
-    await saw(tab, 'Findings');
-    assert.equal(new URL(tab.url()).hash, '#findings');
+  open('#tab=kanban&token=good', {}, async tab => {
+    await saw(tab, 'Kanban');
+    assert.equal(new URL(tab.url()).hash, '#kanban');
     await tab.getByText(/^Live · /).waitFor();
     await tab.reload();
-    await saw(tab, 'Findings');
+    await saw(tab, 'Kanban');
   }));
 
 test('a refused token says so, a good one opens the board, Sign out forgets it', () =>
@@ -85,7 +86,7 @@ test('a refused token says so, a good one opens the board, Sign out forgets it',
     await tab.getByText('The hub refused this token.').first().waitFor();
     await field.fill('good');
     await tab.getByRole('button', {name: 'Open the board'}).click();
-    await saw(tab, 'Tree');
+    await saw(tab, 'Inbox');
     await tab.getByRole('button', {name: 'Sign out'}).click();
     await field.waitFor();
     assert.equal(await tab.evaluate(() => localStorage.getItem('agent-fleet-token')), null);
@@ -98,7 +99,7 @@ test('a token that arrives by the address clears the refusal, so Sign out says n
     await field.press('Enter');
     await tab.getByText('The hub refused this token.').first().waitFor();
     await tab.evaluate(() => void (location.hash = '#token=good'));
-    await saw(tab, 'Tree');
+    await saw(tab, 'Inbox');
     await tab.getByRole('button', {name: 'Sign out'}).click();
     await field.waitFor();
     // The field's own state: the library's live region keeps what it last announced.
@@ -146,8 +147,8 @@ test('a refresh and a tab change keep the filter, the caret, closed groups and t
       assert.equal(await filter.inputValue(), 'agent');
       assert.equal(await filter.evaluate((input: HTMLInputElement) => input.selectionStart), 4);
       assert.equal(await stale.getAttribute('aria-expanded'), 'false');
-      await tab.getByRole('link', {name: /^Tree\b/}).click();
-      await saw(tab, 'Tree');
+      await tab.getByRole('link', {name: /^Kanban\b/}).click();
+      await saw(tab, 'Kanban');
       await tab.goBack();
       await saw(tab, 'Findings');
       assert.equal(await heading(), top);
@@ -197,7 +198,7 @@ test('a bar that waits for you and the line under the title never say opposite t
 test('the bars show above the other tabs, not above the Inbox', async () => {
   serve(LONG);
   try {
-    await open('#tab=agents&token=good', {}, async tab => {
+    await open('#tab=kanban&token=good', {}, async tab => {
       await tab.getByText(/^rotate: fresh session did not start/).waitFor();
       await tab.getByText(/^Waiting for you: /).waitFor();
       await tab.getByRole('link', {name: /^Inbox\b/}).click();
@@ -212,15 +213,18 @@ test('the bars show above the other tabs, not above the Inbox', async () => {
 
 test('every tab is a link with its address, and Back returns', () =>
   open('#token=good', {}, async tab => {
-    await saw(tab, 'Tree');
+    await saw(tab, 'Inbox');
     for (const label of LABELS) {
       const link = tab.getByRole('link', {name: new RegExp(`^${label}\\b`)});
       assert.equal(await link.getAttribute('href'), `#${label.toLowerCase()}`);
-      await link.click();
+    }
+    // The tabs of this page; a tab on the old board is switch.browser.test.ts's.
+    for (const label of ['Kanban', 'Inbox', 'Kanban']) {
+      await tab.getByRole('link', {name: new RegExp(`^${label}\\b`)}).click();
       await saw(tab, label);
     }
     await tab.goBack();
-    await saw(tab, 'Doorbells');
+    await saw(tab, 'Inbox');
   }));
 
 test('a hub that stops answering keeps the board and says how old it is', () =>
@@ -238,7 +242,7 @@ test('a hub that stops answering keeps the board and says how old it is', () =>
 
 test('the theme and its fonts load, light and dark', () =>
   open('#token=good', {colorScheme: 'light'}, async tab => {
-    await saw(tab, 'Tree');
+    await saw(tab, 'Inbox');
     const ink = () => title(tab).evaluate(heading => getComputedStyle(heading).color);
     const light = await ink();
     await tab.getByRole('button', {name: 'Switch to dark mode'}).click();
@@ -274,13 +278,12 @@ for (const width of [390, 1440, 2529]) {
       assert.deepEqual(await tab.evaluate(over), []);
     });
     await open('#token=good', {viewport}, async tab => {
-      await saw(tab, 'Tree');
-      await tab.getByRole('link', {name: /current board/}).waitFor();
+      await saw(tab, 'Inbox');
       assert.deepEqual(await tab.evaluate(over), []);
     });
     serve(LONG);
     try {
-      for (const hash of ['#tab=findings&token=good', '#tab=agents&token=good']) {
+      for (const hash of ['#tab=findings&token=good', '#tab=kanban&token=good']) {
         await open(hash, {viewport}, async tab => {
           await tab.getByText(/fresh session did not start/).waitFor();
           assert.deepEqual(await tab.evaluate(over), []);
