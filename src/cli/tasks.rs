@@ -876,6 +876,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 bail!("an ask carries at most {} pictures", hub::MAX_ASK_IMAGES);
             }
             let body = Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: question.clone(),
                 options: options.clone(),
                 recommendation: recommendation.clone(),

@@ -4919,6 +4919,8 @@ console.log("ok");
             agent(who),
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "which one?".into(),
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,
@@ -5123,6 +5125,8 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "q".into(),
                 options: vec![],
                 recommendation: None,
@@ -5208,6 +5212,8 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "which one?".into(),
                 options: vec![],
                 recommendation: None,
@@ -5241,6 +5247,8 @@ console.log("ok");
                     agent(worker),
                     "p",
                     Known::AskRaised(AskRaised {
+                        note_options: vec![],
+                        not_urgent: false,
                         question: "which one?".into(),
                         options: vec![],
                         recommendation: None,
@@ -5642,6 +5650,8 @@ console.log("ok");
             },
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "disk full?".into(),
                 options: vec![],
                 recommendation: None,
@@ -5663,6 +5673,8 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: "q".into(),
                 options: vec![],
                 recommendation: None,

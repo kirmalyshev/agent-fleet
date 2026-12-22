@@ -15,6 +15,12 @@ pub struct Ask {
     /// A host's escalation (#567): `<cause>@<host>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// `ask.raised`'s `note_options` (#1239).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_options: Vec<String>,
+    /// `ask.raised`'s `not_urgent` (#1239).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_urgent: bool,
     pub since: DateTime<Utc>,
 }
 
@@ -289,6 +295,8 @@ impl State {
                         recommendation: d.recommendation.clone(),
                         context: d.context.clone(),
                         cause: d.cause.clone(),
+                        note_options: d.note_options.clone(),
+                        not_urgent: d.not_urgent,
                         since: ts,
                     }),
                 );
@@ -338,6 +346,8 @@ mod tests {
         let bid = b.id.clone();
         s.apply(&b.into_event());
         let ask = agent_ev(Known::AskRaised(AskRaised {
+            note_options: vec![],
+            not_urgent: false,
             question: "a or b?".into(),
             options: vec!["a".into(), "b".into()],
             recommendation: Some("a".into()),
@@ -391,6 +401,8 @@ mod tests {
         let mut e = ev(
             ActorKind::Agent,
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: q.into(),
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,

@@ -3113,6 +3113,8 @@ mod tests {
         };
         let ask = |q: &str, context: Option<&str>| {
             Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
                 question: q.into(),
                 options: Vec::new(),
                 recommendation: None,

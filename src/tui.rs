@@ -2996,6 +2996,8 @@ mod tests {
             ),
             ev(
                 Known::AskRaised(AskRaised {
+                    note_options: vec![],
+                    not_urgent: false,
                     question: "ship it?".into(),
                     options: vec!["yes".into(), "no".into()],
                     recommendation: Some("yes".into()),

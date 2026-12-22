@@ -1262,6 +1262,14 @@ pub struct AskRaised {
     /// One open ask per cause; the host withdraws it when the cause clears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// The options that are sent only with the operator's note (#1239): the board opens a text
+    /// field for one and never sends it bare. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_options: Vec<String>,
+    /// The asker's mark that the answer can wait (#1239): the card sits under "Not urgent".
+    /// Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_urgent: bool,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches
