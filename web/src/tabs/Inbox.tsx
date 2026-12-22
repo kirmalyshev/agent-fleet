@@ -421,6 +421,8 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
   // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
   const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId()) => {
     if (!answers.press({ask: item.id, press: id, answer, approve, replaces})) return;
+    // The card folds and what is below moves under the pointer: the second click of a double one must not answer it.
+    movedAt = Date.now();
     setCard(item.id, {isConfirming: false, isChanging: false, note: undefined});
     onPressed?.(item.id);
   };

@@ -122,3 +122,22 @@ test('canceled is a neutral word, failed a red one', () =>
     const color = (word: string) => page.getByText(word, {exact: true}).evaluate(n => getComputedStyle(n.closest('.astryx-token')!).backgroundColor);
     assert.notEqual(await color('canceled'), await color('failed'));
   }));
+
+test('the second click of a double one does not answer the next open question', () =>
+  open(async (page, hub) => {
+    await question(page, 'Which plan should').click();
+    await question(page, 'Delete the').click();
+    const next = page.getByRole('button', {name: /Keep them/});
+    await next.waitFor();
+    await page.getByRole('button', {name: /Yearly first/}).click();
+    await next.click();
+    await page.waitForTimeout(300);
+    assert.equal(hub.posts.length, 1);
+  }));
+
+test('a question with no options says where to answer it', () =>
+  open(async (page, hub) => {
+    hub.change(items => void delete items[2].ask.options);
+    await question(page, 'Publish the').click();
+    await page.getByText('No options: write your answer in the Inbox.').waitFor();
+  }));

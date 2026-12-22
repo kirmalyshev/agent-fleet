@@ -150,6 +150,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
                 {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
                 {kept.note === undefined ? (
                   <>
+                    {!item.ask.options?.length && <Small>No options: write your answer in the Inbox.</Small>}
                     <Options item={item} isDisabled={false} onChoose={option => actions.choose(item, option)} />
                     {kept.draft?.trim() && <Small>{`Your note goes with the pick: “${kept.draft.trim()}”`}</Small>}
                   </>
