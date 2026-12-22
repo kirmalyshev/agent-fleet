@@ -40,7 +40,7 @@ function moveTo(card: HTMLElement) {
   movedAt = Date.now();
 }
 
-type Actions = {
+export type Actions = {
   choose: (item: Item, option: string) => void;
   send: (item: Item) => void;
   sendNote: (item: Item) => void;
@@ -65,7 +65,7 @@ function Linked({children}: {children: string}) {
   );
 }
 
-function Context({text}: {text?: string | null}) {
+export function Context({text}: {text?: string | null}) {
   return (
     <VStack gap={2}>
       {paragraphs(text).map((lines, p) => (
@@ -133,7 +133,7 @@ function Who({item, board}: {item: Item; board: Board}) {
   );
 }
 
-function Options({item, current, onChoose, isDisabled}: {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean}) {
+export function Options({item, current, onChoose, isDisabled}: {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean}) {
   const options = item.ask.options ?? [];
   const recommended = recommendedIndex(options, item.ask.recommendation);
   const at = currentIndex(options, current);
@@ -179,7 +179,7 @@ function Options({item, current, onChoose, isDisabled}: {item: Item; current?: s
   );
 }
 
-function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
+export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
   const {draft = '', note = ''} = kept;
   return (
     <VStack gap={2}>
@@ -235,7 +235,7 @@ function TimeLeft({until, skew}: {until: string; skew: number}) {
 }
 
 /** What a folded card says about the answer on its way, and what can still be done about it. */
-function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer; skew: number; answer: NonNullable<ReturnType<typeof folded>>}) {
+export function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer; skew: number; answer: NonNullable<ReturnType<typeof folded>>}) {
   const {held, until} = answer;
   const isWithdrawing = mine?.phase === 'withdrawing';
   const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
@@ -330,19 +330,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
           <Who item={item} board={board} />
         </VStack>
         {late && <Text wordBreak="break-word">{late}</Text>}
-        {mine?.phase === 'failed' && (
-          <Banner
-            status="error"
-            title={`Not saved: ${mine.error}`}
-            description={`Your choice is kept: “${mine.answer}”`}
-            endContent={
-              <HStack gap={2} wrap="wrap">
-                <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />
-                <Button label="Discard" variant="ghost" onClick={() => answers.discard(id)} />
-              </HStack>
-            }
-          />
-        )}
+        {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
         {urlsIn(ask.question).map(url => (
           <Link key={url} href={url} isExternalLink>
             {url}
@@ -373,6 +361,63 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
       </VStack>
     </Card>
   );
+}
+
+/** A press the hub did not take: the choice is kept, to send again or drop. */
+export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; actions: Actions}) {
+  return (
+    <Banner
+      status="error"
+      title={`Not saved: ${mine.error}`}
+      description={`Your choice is kept: “${mine.answer}”`}
+      endContent={
+        <HStack gap={2} wrap="wrap">
+          <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />
+          <Button label="Discard" variant="ghost" onClick={() => answers.discard(item.id)} />
+        </HStack>
+      }
+    />
+  );
+}
+
+/** What a press does, in the Inbox and on a Kanban card. `onPressed` runs once the card folds. */
+export function useActions(onPressed?: (ask: string) => void): Actions {
+  // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
+  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId()) => {
+    if (!answers.press({ask: item.id, press: id, answer, approve, replaces})) return;
+    setCard(item.id, {isConfirming: false, note: undefined});
+    onPressed?.(item.id);
+  };
+  const unsettled = () => !settling(Date.now(), movedAt, false);
+  const draftOf = (item: Item) => (cardOf(item.id).draft ?? '').trim();
+  return {
+    choose(item, option) {
+      if (!unsettled()) return;
+      const note = draftOf(item);
+      // An option that needs a note and has none opens the field instead of sending (#1239).
+      if (needsNote(option, item.ask) && !note) {
+        const host = document.activeElement?.closest('[data-card], .astryx-card');
+        setCard(item.id, {note: option, isConfirming: false});
+        requestAnimationFrame(() => (cardElement(item.id) ?? host)?.querySelector('textarea')?.focus({preventScroll: true}));
+        return;
+      }
+      press(item, note ? `${option} — ${note}` : option, false);
+    },
+    send(item) {
+      if (unsettled() && draftOf(item)) press(item, draftOf(item), false);
+    },
+    sendNote(item) {
+      const {note} = cardOf(item.id);
+      if (unsettled() && note !== undefined && draftOf(item)) press(item, `${note} — ${draftOf(item)}`, false);
+    },
+    approve(item) {
+      if (unsettled()) press(item, draftOf(item) || 'approved', true);
+    },
+    retry(item) {
+      const failed = answers.get()[item.id];
+      if (failed) press(item, failed.answer, failed.approve, failed.replaces, failed.press);
+    },
+  };
 }
 
 /** Keeps the first card in view where it is when a refresh adds or folds one above it. */
@@ -421,44 +466,7 @@ export function InboxTab({board, token, skew, address}: {board: Board; token: st
     if (card) moveTo(card);
   }, [from]);
 
-  // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
-  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId()) => {
-    if (!answers.press({ask: item.id, press: id, answer, approve, replaces})) return;
-    setCard(item.id, {isConfirming: false, note: undefined});
-    setFrom(item.id);
-  };
-  const unsettled = () => !settling(Date.now(), movedAt, false);
-  const draftOf = (item: Item) => (cardOf(item.id).draft ?? '').trim();
-  const actions: Actions = {
-    choose(item, option) {
-      if (!unsettled()) return;
-      const note = draftOf(item);
-      // An option that needs a note and has none opens the field instead of sending (#1239).
-      if (needsNote(option, item.ask) && !note) {
-        setCard(item.id, {note: option, isConfirming: false});
-        requestAnimationFrame(() => {
-          const field = cardElement(item.id)?.querySelector('textarea');
-          field?.focus({preventScroll: true});
-        });
-        return;
-      }
-      press(item, note ? `${option} — ${note}` : option, false);
-    },
-    send(item) {
-      if (unsettled() && draftOf(item)) press(item, draftOf(item), false);
-    },
-    sendNote(item) {
-      const {note} = cardOf(item.id);
-      if (unsettled() && note !== undefined && draftOf(item)) press(item, `${note} — ${draftOf(item)}`, false);
-    },
-    approve(item) {
-      if (unsettled()) press(item, draftOf(item) || 'approved', true);
-    },
-    retry(item) {
-      const failed = answers.get()[item.id];
-      if (failed) press(item, failed.answer, failed.approve, failed.replaces, failed.press);
-    },
-  };
+  const actions = useActions(setFrom);
 
   useEffect(() => {
     // Esc closes a note field wherever the focus is, when which one is plain.

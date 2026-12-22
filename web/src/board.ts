@@ -1,5 +1,6 @@
 import type {Tab} from './address.ts';
 import type {Item} from './inbox.ts';
+import {kanbanCards, type Fleet} from './kanban.ts';
 
 /** The parts of the hub's `/board` answer the page reads. */
 export type Task = {phase?: {kind: string; outcome?: string; sub?: string}; state?: string};
@@ -17,7 +18,7 @@ export type Board = {
   images?: Record<string, string[]>;
 };
 
-const TERMINAL = ['completed', 'failed', 'canceled'];
+export const TERMINAL = ['completed', 'failed', 'canceled'];
 
 /** Task ownership is one nested phase; a state written by an older hub has a flat `state`. */
 export function taskState({phase, state}: Task): string | undefined {
@@ -31,6 +32,7 @@ export function tabCounts({state: s, findings, inbox}: Board): Partial<Record<Ta
   const count = <T>(of: Record<string, T>, keep: (item: T) => unknown) => Object.values(of).filter(keep).length;
   return {
     inbox: (inbox ?? []).filter(item => !item.answer).length,
+    kanban: kanbanCards(s as unknown as Fleet, Date.now()).filter(card => card.col !== 'done' && card.col !== 'owner').length,
     tree: new Set(Object.values(s.worktrees).map(w => `${w.state.host}:${w.state.repo}`)).size,
     agents: Object.keys(s.agents).length,
     worktrees: Object.keys(s.worktrees).length,

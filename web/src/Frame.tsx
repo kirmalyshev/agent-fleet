@@ -36,6 +36,7 @@ import {folded} from './answers.ts';
 import {useAnswers} from './inboxStore.ts';
 import {useTabScroll} from './scroll.ts';
 import {InboxTab} from './tabs/Inbox.tsx';
+import {KanbanTab} from './tabs/Kanban.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
@@ -101,6 +102,7 @@ function View({tab, token, address, live: {data, skew, error}}: {tab: Tab; token
     );
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} address={address} />;
+  if (tab === 'kanban') return <KanbanTab board={data} skew={skew} />;
   const {label, icon} = VIEWS[tab];
   return (
     <EmptyState
@@ -135,7 +137,8 @@ export function Frame({
   const open = (live.data?.inbox ?? []).filter(i => !i.answer);
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const scroller = useTabScroll(tab, live.data !== null, address.card !== null);
-  const isInbox = tab === 'inbox' && live.data !== null;
+  // A tab that has moved draws its own header.
+  const hasOwnHeader = (tab === 'inbox' || tab === 'kanban') && live.data !== null;
   const {label} = VIEWS[tab];
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
@@ -179,7 +182,7 @@ export function Frame({
         content={
           <LayoutContent ref={scroller} padding={4}>
             <VStack gap={6}>
-              {!isInbox && <Heading level={1}>{label}</Heading>}
+              {!hasOwnHeader && <Heading level={1}>{label}</Heading>}
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
               <View tab={tab} token={token} address={address} live={live} />
             </VStack>
