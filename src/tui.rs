@@ -2310,7 +2310,11 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
                 .options
                 .iter()
                 .any(|o| o == r || o.split(" — ").next() == Some(r.as_str()))
-            && r.trim().parse::<usize>().is_err()
+            // A number marks its option above; one with no such option is shown as written.
+            && !r
+                .trim()
+                .parse::<usize>()
+                .is_ok_and(|n| (1..=i.ask.options.len()).contains(&n))
         {
             l.push(Line::raw(format!("recommends: {r}")));
         }

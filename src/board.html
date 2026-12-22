@@ -331,32 +331,62 @@ const waitsFor = (s, by, r = s.roles?.[by], up = id => id && s.agents?.[id],
   root = Object.keys(s.roles || {}).find(id => s.roles[id].level === "root-coordinator" && up(id))) =>
   !by || by.startsWith("host:") || (r && r.level !== "implementer") ? "the principal"
     : short(up(r?.lead) ? r.lead : root || "the coordinator");
-// A finding in plain words (#1239): who handles it and what happens next. `you` only for what
-// is broken now and needs a person; everything else the fleet handles, and is not red.
+// A finding in plain words (#1239): who handles it and what happens next, each sentence as the
+// code that acts on the kind does it (doctor.rs, the host's watch, GUIDE.md). `you` only where a
+// person must act now; the fleet's own findings are not red. A test fails while a kind
+// `doctor` emits has no row here.
 const FINDING_PLAIN = {
-  stale: ["the agent's lead", "The lead nudges the idle agent or retires it. Nothing for you to do."],
-  hung: ["the host", "The host restarts the stuck program and tells the agent's lead. Nothing for you to do."],
-  heavy: ["the host", "A busy agent. New work waits or goes to another host while the machine is short. Nothing for you to do."],
-  duplicate: ["the agents' leads", "Two agents edit the same file; the second to merge resolves it. Nothing for you to do."],
-  forgotten: ["the host's sweep", "A clean, pushed worktree is removed by the sweep; one with unique work goes to its lead. Nothing for you to do."],
-  unpushed: ["the branch's agent or lead", "The commits are pushed, or saved as a patch, before the tree goes. Nothing for you to do."],
-  orphan: ["the host", "A process no agent owns. The host stops it once it is proven an orphan. Nothing for you to do."],
-  hog: ["the host", "A runaway process group. The host stops it. Nothing for you to do."],
-  breach: ["the host", "Over a capacity rule; new work waits until it is back under. Nothing for you to do."],
-  queued: ["the fleet", "The spawn starts when a seat or host frees up. Nothing for you to do."],
-  undelivered: ["the host", "The message is delivered when its recipient is free. Nothing for you to do."],
-  held: ["the agent's lead", "The agent waits on something outside the fleet; its lead follows it up and asks you if needed."],
-  kept: ["the agent that kept it", "An agent declared this process intentional. Nothing for you to do."],
-  unmanaged: ["the fleet", "A program runs outside the fleet's panes. It is only reported, never stopped."],
-  quota: ["the fleet", "Work goes to other profiles until the quota resets. Nothing for you to do."],
-  spawn: ["the requester", "The spawn failed; its requester retries or picks another host. Nothing for you to do."],
-  waiting: ["the agent's lead", "The agent waits; its lead follows it up. Nothing for you to do."],
-  stalled: ["the agent's lead", "The lead looks at the stalled work. Nothing for you to do."],
-  "orphan-pr": ["the repository's lead", "A pull request with no agent; its lead takes it over or closes it. Nothing for you to do."],
-  host: ["you", "A host stopped reporting: check that the machine is on and connected.", true],
+  // Agents
+  stale: ["the agent's lead", "Idle, done or blocked this long; the detail says what to do with it: give it work or retire it."],
+  stalled: ["the agent's lead", "Its host read why it stopped and told its lead (see the detail); the lead answers or reassigns it."],
+  held: ["the agent's lead", "It waits on something outside the fleet; its lead follows it up and asks you only if a person is needed."],
+  heavy: ["the agent's lead", "Over the memory or CPU limit; reported, nothing is stopped."],
+  context: ["the agent's lead", "Past the context limit; the detail has the handoff, or it rotates."],
+  duplicate: ["the agents' leads", "Two agents in one worktree, or changing the same files; their leads decide who goes on. Nothing is stopped."],
+  role: ["the coordinator", "A role that does not hold (its lead is down, or ranks below it, or two roots are up); the coordinator sets the roles again."],
+  unmanaged: ["the coordinator", "Started by hand, outside spawn: nothing retires or caps it. Reported only."],
+  "unknown-pane": ["the coordinator", "An agent the hub does not know; the detail has the `agent-fleet adopt` that brings it in."],
+  name: ["the coordinator", "herdr names the pane differently from the fleet; the detail has the rename, or why it is refused."],
+  seat: ["the agent's lead", "It holds a profile's seat while work waits for one; its lead frees the seat."],
+  "review-capacity": ["the coordinator", "No reviewer can start now; the detail says why."],
+  // Processes
+  hung: ["the agent or its lead", "The host sent HUNG with an `agent-fleet kill` command; the agent or its lead runs it after a look. The host restarts nothing."],
+  orphan: ["the host", "Its agent or worktree is gone. The host stops a proven orphan after a grace period; one in a live agent's tree is reported only."],
+  hog: ["the host", "A process group over 50% CPU for 15 min that no agent owns. The host stops it only when every member is a proven orphan; otherwise it is reported only."],
+  foreign: ["nobody in the fleet", "Another user's or the system's process; reported only."],
+  kept: ["the agent that kept it", "Declared intentional with `agent-fleet keep`; nothing stops it while the keep holds."],
+  refused: ["the agent named", "agent-fleet refused its kill or its typing into a pane; the detail says what and why. Reported only."],
+  browser: ["the agent's host", "A browser tab or renderer outlived its agent; the detail has the command that closes it."],
+  // Work and messages
+  queued: ["the fleet", "Waiting in a resource's queue; it goes on when the holder lets go."],
+  waiting: ["the fleet", "Waiting in the heavy queue; it starts when a seat frees."],
+  breach: ["the resource's holders", "More holders than a capacity rule allows; reported, nothing is stopped."],
+  undelivered: ["the recipient's host", "Tells wait while the recipient is busy; its host types them in when it is free."],
+  unanswered: ["the one it waits on", "It waits for a reply to the message named; its host rang the recipient again. If none comes, its lead follows it up."],
+  spawn: ["the requester", "A spawn no host picked up, or one that failed; its requester retries or picks another host."],
+  quota: ["the fleet", "Out of quota, or close to it; new spawns take a profile with quota left until it resets."],
+  "orphan-pr": ["the repository's lead", "An open pull request no agent works on; its lead takes it over or closes it."],
+  // Worktrees and disk
+  forgotten: ["the repository's lead", "A worktree no agent holds. A clean one goes with `dev clean` or the host's sweep; one with unsaved work waits for its lead."],
+  unpushed: ["the branch's agent or lead", "Commits on no remote; reported until they are pushed."],
+  tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
+  temp: ["the host's sweep", "A large folder in a temp root, with its owner if proven; reported only."],
+  scratchpad: ["the host's sweep", "An agent's scratch folder, with its size and owner; reported only."],
+  cache: ["the host", "A down agent's cache; `doctor --apply` removes it once nothing has it open."],
+  target: ["the worktree's agent", "A large build folder; the detail has the `cargo clean` that shrinks it."],
+  // Hosts and the fleet itself
+  host: ["the fleet", "The machine is over a limit (disk, memory or load): new spawns go to other hosts until it is back under, and under the disk floor the host deletes regenerable data itself."],
+  swap: ["the host", "Swap in use over its limit; the detail names the largest holders. Reported only."],
+  build: ["the coordinator", "Hosts run different or old builds; a self-update brings them level."],
+  update: ["the coordinator", "A self-update failed or got no answer; the coordinator looks and asks again."],
+  watch: ["the host's owner", "One of the host's checks failed; the detail says which. Reported only."],
+  path: ["the host's owner", "The `agent-fleet` on this host's PATH is not the one it runs; the detail says which."],
+  "fleet-toml": ["the repository's lead", "This checkout's fleet.toml lags the default branch, and the host reads the checkout: pull it."],
+  hooks: ["the machine's owner", "A hook agent-fleet needs is missing; the detail names the file and the line to add."],
+  rotate: ["the coordinator, then you", "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.", true],
   bug: ["you", "agent-fleet caught a bug in itself: please file an issue with this line.", true],
 };
-const findingPlain = kind => { const p = FINDING_PLAIN[kind]; return p ? { who: p[0], next: p[1], you: !!p[2] } : { who: "the fleet", next: "Its lead looks at it. Nothing for you to do.", you: false }; };
+const findingPlain = kind => { const p = FINDING_PLAIN[kind]; return p ? { who: p[0], next: p[1], you: !!p[2] } : { who: "—", next: "No rule for this kind yet; see the detail.", you: false }; };
 // The bars above a tab (#1239). The Inbox holds only what the operator decides: no bars there.
 // Elsewhere: what waits for a person (an agent stopped on a question; an ask with no Inbox card,
 // since a card already asks it) first, then up to three findings of the kinds that break work.

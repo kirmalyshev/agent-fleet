@@ -4424,7 +4424,8 @@ const s = {
 const findings = [
   { kind: "duplicate", subject: "x", detail: "two agents edit one file" },
   { kind: "orphan", subject: "pid 1", detail: "" },
-  { kind: "host", subject: "h", detail: "no report for 10m" },
+  { kind: "host", subject: "h", detail: "5-minute load 36.0 on 8 cores" },
+  { kind: "rotate", subject: "agent:h/s/c", detail: "coordinator rotate failed" },
 ];
 const inbox = new Set(["carded"]);
 assert(boardAlerts(s, "inbox", findings, inbox).length === 0, "the Inbox has no bars");
@@ -4432,7 +4433,7 @@ const other = boardAlerts(s, "agents", findings, inbox);
 assert(!other.some(b => b.text === "on a card"), "an ask with a card is no bar");
 assert(other.some(b => b.text === "no card"), "an ask with no card still waits");
 assert(other.some(b => b.text === "y/n?"), "a question stop still waits");
-assert(other.filter(b => !b.wait).map(b => b.kind).join() === "host", "only what a person must act on: " + other.filter(b => !b.wait).map(b => b.kind).join());
+assert(other.filter(b => !b.wait).map(b => b.kind).join() === "rotate", "only what a person must act on: " + other.filter(b => !b.wait).map(b => b.kind).join());
 console.log("ok");
 "#;
         let script = format!(
@@ -4550,19 +4551,51 @@ console.log("ok");
         }
     }
 
-    /// #1239 item 2: every finding says who handles it and what happens next, and only what a
-    /// person must act on now is red; a shared file (`duplicate`) is not.
+    /// #1239 item 2: every finding kind `doctor` emits has a row in `FINDING_PLAIN`; only what a
+    /// person must act on now is red (a busy host, `host`, and a shared file, `duplicate`, are
+    /// not); an unknown kind promises nothing.
     #[test]
-    fn a_finding_says_who_handles_it_and_only_a_persons_job_is_red() {
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-const d = findingPlain("duplicate");
-assert(!d.you && /second to merge/.test(d.next) && /Nothing for you/.test(d.next), JSON.stringify(d));
-assert(findingPlain("host").you, "a host that stopped reporting needs a person");
+    fn every_finding_kind_says_who_handles_it_and_only_a_persons_job_is_red() {
+        // The kinds, read from where they are made: `finding("<kind>"` and `kind: "<kind>"`.
+        let mut kinds = std::collections::BTreeSet::new();
+        for src in [include_str!("doctor.rs"), include_str!("main.rs")] {
+            for (at, _) in src.match_indices("finding(") {
+                let rest = src[at + "finding(".len()..].trim_start();
+                if let Some(r) = rest.strip_prefix('"') {
+                    kinds.insert(r.split('"').next().unwrap().to_string());
+                }
+            }
+            for (at, _) in src.match_indices("Finding {") {
+                let r = src[at + "Finding {".len()..].trim_start();
+                if let Some(r) = r.strip_prefix("kind: \"") {
+                    kinds.insert(r.split('"').next().unwrap().to_string());
+                }
+            }
+        }
+        kinds.insert("bug".into());
+        kinds.retain(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+        assert!(
+            kinds.len() > 30 && kinds.contains("host") && kinds.contains("orphan-pr"),
+            "{kinds:?}"
+        );
+        let kinds: Vec<&String> = kinds.iter().collect();
+        let harness = format!(
+            r#"
+const assert = (ok, name) => {{ if (!ok) throw new Error(name); }};
+const missing = {kinds:?}.filter(k => !FINDING_PLAIN[k]);
+assert(!missing.length, "no plain words for: " + missing.join(", "));
+const extra = Object.keys(FINDING_PLAIN).filter(k => !{kinds:?}.includes(k));
+assert(!extra.length, "rows for kinds doctor never emits: " + extra.join(", "));
+assert(!findingPlain("host").you && /spawns go to other hosts/.test(findingPlain("host").next), "a busy host is the fleet's");
+assert(!findingPlain("duplicate").you && !findingPlain("hung").you && !findingPlain("hog").you, "the fleet's own");
+assert(/restarts nothing/.test(findingPlain("hung").next), "hung: the host restarts nothing");
+assert(/only when every member is a proven orphan/.test(findingPlain("hog").next), "hog: only proven orphans");
+assert(findingPlain("bug").you && findingPlain("rotate").you, "these need a person");
 const x = findingPlain("never-heard-of-it");
-assert(!x.you && x.who && x.next, "an unknown kind still says who and what next");
+assert(!x.you && /No rule/.test(x.next) && !/Nothing for you/.test(x.next), "an unknown kind promises nothing");
 console.log("ok");
-"#;
+"#
+        );
         let script = format!(
             "{}\n{}\n{}",
             board_const("FINDING_PLAIN"),
