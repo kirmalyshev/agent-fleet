@@ -5,6 +5,7 @@
 //! hooked agent the same way (`hook bash` logs `pane.refused` with it).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -122,6 +123,7 @@ async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(S
 }
 
 /// Write one `agent.signal` for the hooked agent. Best effort: every failure is swallowed.
+#[allow(clippy::too_many_arguments)]
 async fn emit(
     paths: &Paths,
     hub: Option<&str>,
@@ -130,6 +132,7 @@ async fn emit(
     host: &str,
     signal: &str,
     detail: Option<String>,
+    spooled: &AtomicBool,
 ) {
     let Some((agent, program)) = who(host).await else {
         return;
@@ -137,7 +140,10 @@ async fn emit(
     let Some(token) = cli_token(paths, token_file) else {
         return;
     };
-    send(paths, hub, token, project, agent, program, signal, detail).await;
+    send(
+        paths, hub, token, project, agent, program, signal, detail, spooled,
+    )
+    .await;
 }
 
 /// The `agent.signal` write itself: spooled first, so a hub that never answers inside the
@@ -152,6 +158,7 @@ async fn send(
     program: String,
     signal: &str,
     detail: Option<String>,
+    spooled: &AtomicBool,
 ) {
     let body = Known::AgentSignal(AgentSignal {
         agent: agent.clone(),
@@ -159,10 +166,11 @@ async fn send(
         signal: signal.to_string(),
         detail,
     });
-    write(paths, hub, token, project, agent, body).await;
+    write(paths, hub, token, project, agent, body, spooled).await;
 }
 
-/// Spool `body` as `agent`, then flush.
+/// Spool `body` as `agent`, then flush. `spooled` is set once the event is on disk, which
+/// outlives a cancelled flush.
 async fn write(
     paths: &Paths,
     hub: Option<&str>,
@@ -170,6 +178,7 @@ async fn write(
     project: &str,
     agent: String,
     body: Known,
+    spooled: &AtomicBool,
 ) {
     let client = crate::client::Client::new(
         hub.map(str::to_string)
@@ -187,6 +196,7 @@ async fn write(
         body,
     );
     if client.queue(&e).is_ok() {
+        spooled.store(true, Ordering::Relaxed);
         let _ = client.flush_spool().await;
     }
 }
@@ -206,7 +216,16 @@ pub async fn log(
         else {
             return;
         };
-        write(paths, hub, token, project, agent, body).await;
+        write(
+            paths,
+            hub,
+            token,
+            project,
+            agent,
+            body,
+            &AtomicBool::new(false),
+        )
+        .await;
     })
     .await;
 }
@@ -232,7 +251,16 @@ pub async fn hook(
     };
     let _ = tokio::time::timeout(
         HOOK_BUDGET,
-        emit(paths, hub, token_file, project, host, &sig, detail),
+        emit(
+            paths,
+            hub,
+            token_file,
+            project,
+            host,
+            &sig,
+            detail,
+            &AtomicBool::new(false),
+        ),
     )
     .await;
 }
@@ -421,6 +449,7 @@ pub async fn context_full(
     if reported(&file, session) {
         return;
     }
+    let spooled = AtomicBool::new(false);
     let _ = tokio::time::timeout(
         HOOK_BUDGET,
         emit(
@@ -431,10 +460,15 @@ pub async fn context_full(
             host,
             "context_full",
             Some(format!("context {:.0}% used", pct)),
+            &spooled,
         ),
     )
     .await;
-    remember(&file, session);
+    // Not written (herdr silent, no token, a spool that failed): the next statusline tries
+    // again (#1225).
+    if spooled.into_inner() {
+        remember(&file, session);
+    }
 }
 
 /// `session` was already reported in `file` (a `{"sessions": […]}` list, capped at 1000).
@@ -665,6 +699,7 @@ mod tests {
                 std::mem::forget(s);
             }
         });
+        let spooled = AtomicBool::new(false);
         let timed_out = tokio::time::timeout(
             Duration::from_millis(300),
             send(
@@ -676,15 +711,40 @@ mod tests {
                 "claude".into(),
                 "turn_end",
                 None,
+                &spooled,
             ),
         )
         .await;
         assert!(timed_out.is_err(), "the flush hangs past the budget");
+        assert!(spooled.load(Ordering::Relaxed));
         let spooled = std::fs::read_to_string(paths.spool()).unwrap();
         assert!(
             spooled.contains("agent.signal") && spooled.contains("agent:h/s/a"),
             "the signal is spooled, not lost: {spooled}"
         );
+    }
+
+    /// #1225: a signal that never reached the disk is not one to remember as sent.
+    #[tokio::test]
+    async fn a_signal_that_could_not_be_spooled_is_not_marked_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let paths = Paths { dir: not_a_dir };
+        let spooled = AtomicBool::new(false);
+        send(
+            &paths,
+            Some("http://127.0.0.1:1"),
+            "tok".into(),
+            "p",
+            "agent:h/s/a".into(),
+            "claude".into(),
+            "context_full",
+            None,
+            &spooled,
+        )
+        .await;
+        assert!(!spooled.load(Ordering::Relaxed));
     }
 
     // ---- hook unread ----
