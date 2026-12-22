@@ -562,7 +562,7 @@
               ]
             },
             "lead": {
-              "description": "The lead who runs the work the question is about (#1252), an agent id: most asks are\nraised by the root coordinator for somebody else. Read now, written once every host\nreads it.",
+              "description": "The lead who runs the work the question is about (#1252), an agent id: most asks are\nraised by the root coordinator for somebody else.",
               "type": [
                 "string",
                 "null"
@@ -595,7 +595,7 @@
               ]
             },
             "reference": {
-              "description": "The work the question is about (#1252), `owner/repo#n`: its task names the lead when\n`lead` does not. Read now, written once every host reads it.",
+              "description": "The work the question is about (#1252), `owner/repo#n`: its task names the lead when\n`lead` does not.",
               "type": [
                 "string",
                 "null"
@@ -2471,6 +2471,31 @@
             "pr",
             "sha",
             "verdict"
+          ],
+          "type": "object"
+        },
+        "ReviewerNamed": {
+          "additionalProperties": false,
+          "description": "A lead or the root names the reviewer of a PR (#1265). It holds for every later head of\nthat PR until it ends; a later naming replaces it. The fold keeps it only from a lead or the\nroot, and never names the PR's implementer, a predecessor of it, its READY writer or the\nnamer itself.",
+          "properties": {
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "reviewer": {
+              "description": "The full agent id of the reviewer.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "reviewer"
           ],
           "type": "object"
         },
@@ -4492,6 +4517,22 @@
             },
             "type": {
               "const": "review.posted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ReviewerNamed"
+            },
+            "type": {
+              "const": "review.named",
               "type": "string"
             }
           },
@@ -7101,6 +7142,27 @@
             }
           ]
         },
+        "NamedReviewer": {
+          "description": "Who named the PR's reviewer, and when.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "reviewer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reviewer",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "NeverStarted": {
           "description": "One up agent's never-started lifecycle for its current incarnation.\n\n`Waiting` opens on a non-working `agent.up`; reaching `Working` moves to terminal\n`Started`. Notices move `Waiting` through `QuotaTold`, `RequesterTold`, `LeadTold`, and\n`Reported`, refusing duplicates, older sessions, and any notice after `Started`.",
           "oneOf": [
@@ -7276,6 +7338,17 @@
             "merge": {
               "$ref": "#/$defs/MergeState",
               "default": "none"
+            },
+            "named_reviewer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NamedReviewer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The reviewer a lead or the root named (`review.named`, #1265): its post settles the\nreview due at any later head, and its verdict counts, until the PR ends."
             },
             "ready": {
               "anyOf": [

@@ -188,6 +188,7 @@ impl State {
             Known::AgentCleared(d) => swap(&mut d.agent),
             Known::AgentUsage(d) => swap(&mut d.agent),
             Known::Handoff(h) => swap(&mut h.to),
+            Known::ReviewerNamed(d) => swap(&mut d.reviewer),
             Known::TaskAssigned(a) => swap(&mut a.agent),
             Known::AgentRole(r) => {
                 swap(&mut r.agent);
