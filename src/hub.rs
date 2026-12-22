@@ -4612,6 +4612,52 @@ console.log("ok");
         );
     }
 
+    /// #1252: one card under another at every width; an answered card folds to one line and is
+    /// never focused again; the focus goes to the next open card below, else the first above.
+    #[test]
+    fn the_inbox_is_one_column_and_an_answer_moves_on_to_the_next_open_card() {
+        assert!(!super::BOARD.contains("repeat(2, minmax(0, 1fr)); max-width: none"));
+        assert!(
+            super::BOARD.contains(".inbox { display: grid; grid-template-columns: minmax(0, 1fr);")
+        );
+        let card = board_fn("inboxCard");
+        assert!(card.contains(
+            r#"<article class="icard fold" data-card="${id}">${q1}<div class="ic-pending">"#
+        ));
+        assert!(card.contains(r#"<article class="icard sent fold" data-card="${id}">"#));
+        assert!(card.contains(r#"<article class="icard" data-card="${id}" data-open>"#));
+        let render = board_fn("render");
+        assert!(
+            render.contains("keepAnchor(app, anchor)") && render.contains("preventScroll: true")
+        );
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const c = (id, open) => ({ id, open });
+// Answer the first of three: the second.
+assert(pickNext([c("a", false), c("b", true), c("c", true)], "a") === "b", "next below");
+// Answer the last open one: the first open one above, never the answered one.
+assert(pickNext([c("a", true), c("b", false), c("c", false)], "c") === "a", "first open above");
+assert(pickNext([c("a", false), c("b", false)], "b") === null, "nothing left");
+// A folded (answered) card between is skipped.
+assert(pickNext([c("a", false), c("b", false), c("c", true)], "a") === "c", "skips folded cards");
+console.log("ok");
+"#;
+        let script = format!("{}\n{}", board_fn("pickNext"), harness);
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
+    /// #1252: a "waiting on you" card in Kanban draws the board's chevron, not the browser's
+    /// triangle, and keeps name, task and age on one line inside the card.
+    #[test]
+    fn a_kanban_ask_card_has_the_boards_chevron_on_one_line() {
+        assert!(board_fn("askCard").contains(r#"<summary><div class="kc-top">${ICON.chev}"#));
+        assert!(
+            super::BOARD.contains(".kask > summary::-webkit-details-marker { display: none; }")
+        );
+    }
+
     /// #1239 item 8, #1242: an answer waits `UNDO_MS` and Undo inside the window sends nothing;
     /// past it, it is sent once, with the answer the card held at the CLICK as `replaces`, so an
     /// answer given elsewhere meanwhile is refused (409), not overwritten; a second click while

@@ -147,17 +147,28 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .kc-top { display: flex; gap: 6px; align-items: center; min-width: 0; }
 .kc-top .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .kc-top .meta { margin-left: auto; flex: none; color: var(--text-3); font-size: var(--fs-meta); }
+/* A "waiting on you" card (#1252): the board's chevron, not the browser's triangle; name, task
+   and age on one line that never runs over the card's edge. */
+.kask > summary { list-style: none; cursor: pointer; display: block; min-width: 0; }
+.kask > summary::-webkit-details-marker { display: none; }
+.kask .kc-top .chev { flex: none; }
+.kask .kc-top .mono { flex: 0 1 auto; }
 .kc-title { overflow-wrap: anywhere; }
 .kc-meta { color: var(--text-3); font-size: var(--fs-meta); overflow-wrap: anywhere; }
 .kwhy { font-size: var(--fs-meta); padding: 2px 6px; border-radius: 4px; background: var(--warn-soft); color: var(--warn); overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .kwhy.blocked { background: var(--bad-soft); color: var(--bad); }
 /* #1239: the cards use the width, two columns from about 1300 px; each card is read top-down:
    question, who asked, context, pictures, then its own buttons. */
-.inbox { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; max-width: 880px; align-items: start; }
-@media (min-width: 1300px) { .inbox { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: none; } }
+/* One card under another at every width, centred at a reading width (#1252). */
+.inbox { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; max-width: 820px; margin: 0 auto; align-items: start; }
 .inbox > .ic-section { grid-column: 1 / -1; margin-top: 6px; }
 .icard { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; display: grid; gap: 10px; min-width: 0; }
 .icard.sent { opacity: .75; }
+/* An answer on its way, or given: one line, so the cards below do not move far (#1252). */
+.icard.fold { padding: 8px 12px; gap: 4px; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.icard.fold .ic-q1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.icard.fold .ic-pending { padding: 0; background: none; }
+.ic-none { text-align: center; padding: 10px; }
 .ic-q { white-space: pre-wrap; overflow-wrap: anywhere; font-size: calc(var(--fs-ui) + 2px); font-weight: 650; line-height: 1.35; }
 .ic-who { color: var(--text-3); font-size: var(--fs-meta); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .ic-ctx { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--fs-body); line-height: 1.5; display: grid; gap: 8px; }
@@ -658,6 +669,8 @@ const drafts = {}, sending = {}, confirming = {}, changing = {}, sendErr = {};
 const noteFor = {}, pending = {};
 const UNDO_MS = 10000;
 let focusNote = null;
+// #1252: the card just answered; the next render moves the focus to the next open card, once.
+let advanceFrom = null;
 // An option that asks the operator to write something (changes, their own text, "none of
 // these", "other") needs a note: it is never sent bare. Askers mark one by ending its label
 // with "…" (or, once every host reads it, `note_options`); until they all do, its wording marks
@@ -735,13 +748,19 @@ function inboxCard(i) {
   const st = sending[i.id];
   const err1 = sendErr[i.id] ? `<div class="ic-err">${esc(sendErr[i.id])}</div>` : "";
   const pend = pending[i.id];
+  // Folded to one line from the click on (#1252): the question, what was chosen and Undo; then
+  // "sending", then the answer. A failed send unfolds the card with its error.
+  const q1 = `<div class="ic-q1" title="${esc(a.question)}">${esc(a.question)}</div>`;
   // A held answer keeps its Undo even when another answer lands meanwhile: it is still going out.
   if (pend) {
-    return `<article class="icard">${head}<div class="ic-pending"><span>${pend.approve ? "Approving" : "Sending"} <b>${esc(pend.answer)}</b> in <span data-left="${id}">${undoLeft(pend)}</span> s</span><button class="undo" data-undo="${id}">Undo</button></div>${err1}</article>`;
+    return `<article class="icard fold" data-card="${id}">${q1}<div class="ic-pending"><span>${pend.approve ? "Approving" : "Sending"} <b>${esc(pend.answer)}</b> in <span data-left="${id}">${undoLeft(pend)}</span> s</span><button class="undo" data-undo="${id}" data-fk="${id}:undo">Undo</button></div></article>`;
+  }
+  if (st && !sendErr[i.id] && !(i.answer && st.sent && !changing[i.id])) {
+    return `<article class="icard fold" data-card="${id}">${q1}<span class="kc-meta">${st.sent ? "sent" : "sending…"} <b>${esc(st.answer || "")}</b></span></article>`;
   }
   if (i.answer && !changing[i.id]) {
     const r = i.answer;
-    return `<article class="icard sent">${head}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")} <button class="linkbtn" data-change="${id}"${st ? " disabled" : ""}>Change</button></div>${err1}</article>`;
+    return `<article class="icard sent fold" data-card="${id}">${q1}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")} <button class="linkbtn" data-change="${id}" data-fk="${id}:change"${st ? " disabled" : ""}>Change</button></div>${err1}</article>`;
   }
   const busy = st ? " disabled" : "";
   const cur = i.answer?.answer;
@@ -760,7 +779,7 @@ function inboxCard(i) {
     const picked = st?.opt === o ? ` ${badge(st.sent ? "b-ok" : "b-warn", st.sent ? "sent" : "sending…")}` : "";
     const held = i === curIdx ? ` <span class="rec-tag">current</span>` : "";
     const note = needsNote(o, a) ? ` <span class="note-tag" title="opens a text field: this option is sent with what you write">✎ write a note</span>` : "";
-    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="the asker recommends this option"' : ""}><span>${esc(label)}</span>${r ? `<span class="rec-tag">Recommended</span>` : ""}${picked}${held}${note}${detail ? `<span class="opt-detail">${esc(detail)}</span>` : ""}</button>${links}</div>`;
+    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" data-fk="${id}:opt:${i}" class="${r ? "rec" : ""}"${busy}${r ? ' title="the asker recommends this option"' : ""}><span>${esc(label)}</span>${r ? `<span class="rec-tag">Recommended</span>` : ""}${picked}${held}${note}${detail ? `<span class="opt-detail">${esc(detail)}</span>` : ""}</button>${links}</div>`;
   }).join("");
   const rec = a.recommendation && recIdx < 0 ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
   const shots = (data.images?.[i.id] || []).map(n => {
@@ -771,7 +790,7 @@ function inboxCard(i) {
   }).join("");
   const approve = confirming[i.id]
     ? `<span class="kc-meta">Approve exactly: “${esc(a.question)}”</span><button class="approve go" data-approve-go="${id}"${busy}>Confirm approval</button><button class="linkbtn" data-approve-no="${id}">Cancel</button>`
-    : `<button class="linkbtn" data-approve="${id}"${busy} title="signs off on the exact question text, not an option">Approve…</button>`;
+    : `<button class="linkbtn" data-approve="${id}" data-fk="${id}:approve"${busy} title="signs off on the exact question text, not an option">Approve…</button>`;
   const changeBar = i.answer ? `<div class="kc-meta">Changing your answer — the asker gets a new tell saying it replaces the last one. <button class="linkbtn" data-change-no="${id}">Keep it</button></div>` : "";
   const posting = st && st.opt == null ? `<span class="kc-meta">${st.sent ? "sent" : "sending…"}</span>` : "";
   const nf = noteFor[i.id];
@@ -779,12 +798,12 @@ function inboxCard(i) {
   const noteBox = nf != null ? `<div class="ic-note"><span><b>${esc(deurl(optParts(nf).label))}</b>: write what you want, then send. Esc goes back to the options.</span>
     <textarea data-draft="${id}" data-note="${id}" rows="3" placeholder="What should change?" aria-label="Your note">${esc(drafts[i.id] || "")}</textarea>
     <div class="row"><button class="send" data-note-send="${id}"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send with this note</button><button class="linkbtn" data-note-no="${id}">Back to the options</button></div></div>` : "";
-  if (nf != null) return `<article class="icard">${head}
+  if (nf != null) return `<article class="icard" data-card="${id}" data-open>${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}${changeBar}${noteBox}${err1}</article>`;
-  return `<article class="icard">${head}
+  return `<article class="icard" data-card="${id}" data-open>${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}
     ${changeBar}${opts ? `<div class="ic-opts">${opts}</div>` : ""}${rec}
-    <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note with your pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send</button>${posting}</div>
+    <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note with your pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}" data-fk="${id}:send"${st || !(drafts[i.id] || "").trim() ? " disabled" : ""}>Send</button>${posting}</div>
     <div class="ic-approve">${approve}</div>${err1}</article>`;
 }
 // An open ask opens to its full text with live links; when the Inbox holds it too, with the
@@ -793,7 +812,7 @@ function askCard(c) {
   const a = c.ask, item = (data.inbox || []).find(i => i.id === c.askId && !i.answer);
   const body = item ? inboxCard(item) : `<div class="ic-q">${linkify(a.question)}</div>${a.context ? `<div class="kc-meta ic-ctx">${linkify(a.context)}</div>` : ""}
     ${(a.options || []).length ? `<ul class="kc-meta">${a.options.map(o => `<li>${linkify(o)}</li>`).join("")}</ul>` : ""}${a.recommendation ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : ""}`;
-  return `<details class="kcard kask" ${det("ask:" + c.askId, false)}><summary><div class="kc-top"><span class="mono" title="${esc(a.by)}">${esc(short(a.by))}</span>${a.task ? `<span class="mono dim">${esc(a.task.replace(/^task:/, ""))}</span>` : ""}<span class="meta num" title="asked">${ago(a.since)}</span></div>
+  return `<details class="kcard kask" ${det("ask:" + c.askId, false)}><summary><div class="kc-top">${ICON.chev}<span class="mono" title="${esc(a.by)}">${esc(short(a.by))}</span>${a.task ? `<span class="mono dim" title="${esc(a.task)}">${esc(a.task.replace(/^task:/, ""))}</span>` : ""}<span class="meta num" title="asked">${ago(a.since)}</span></div>
     <div class="kwhy">${esc(a.question)}</div></summary>${body}</details>`;
 }
 
@@ -808,7 +827,9 @@ function inboxTab() {
   const { now, later } = inboxOrder(live);
   if (!live.length && !sent.length) return empty("Nothing is waiting for you", "Questions from agents and the root coordinator (agent-fleet ask) show up here.");
   const section = (title, items) => items.length ? `<div class="kc-meta ic-section">${title}</div>${items.map(inboxCard).join("")}` : "";
-  return `<div class="inbox">${now.map(inboxCard).join("")}${section("Not urgent", later)}${section("Answered", sent)}</div>`;
+  // Every open card answered or on its way: one plain line says so (#1252).
+  const none = live.every(i => pending[i.id] || sending[i.id]) ? `<div class="kc-meta ic-none">Nothing else is waiting for you.</div>` : "";
+  return `<div class="inbox">${none}${now.map(inboxCard).join("")}${section("Not urgent", later)}${section("Answered", sent)}</div>`;
 }
 // Every answer waits UNDO_MS on its card with an Undo button before it is sent (#1239). A page
 // closed inside the window sends nothing; the card is still open on the next visit.
@@ -820,6 +841,7 @@ function hold(ask, answer, approve, opt) {
   const replaces = changing[ask] ? (data.inbox || []).find(i => i.id === ask)?.answer?.answer : undefined;
   const p = pending[ask] = { answer, approve, opt, replaces, at: Date.now() };
   p.timer = setTimeout(() => { if (pending[ask] === p) { delete pending[ask]; sendAnswer(ask, answer, approve, opt, replaces); } }, UNDO_MS);
+  advanceFrom = ask;
   render();
 }
 function unhold(ask) {
@@ -839,7 +861,7 @@ async function sendAnswer(ask, answer, approve, opt, held) {
   delete sendErr[ask];
   // A re-answer names the answer this card held at the click (`hold`); the hub refuses a stale
   // tab's guess (409), and a post that repeats the held answer comes back a duplicate.
-  sending[ask] = { opt: opt ?? null, sent: false };
+  sending[ask] = { opt: opt ?? null, answer, sent: false };
   render();
   try {
     const r = await fetch("/board/answer", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ ask, answer, approve, replaces: held }) });
@@ -1137,6 +1159,8 @@ function render() {
   const app = document.getElementById("app");
   if (!token) { app.innerHTML = gate(); bindGate(); return; }
   const draftId = document.activeElement?.dataset?.draft, draftAt = draftId ? document.activeElement.selectionStart : 0;
+  const fk = document.activeElement?.dataset?.fk;
+  const anchor = tab === "inbox" ? inboxAnchor(app) : null;
   const focused = document.activeElement?.id === "q";
   const caret = focused ? document.activeElement.selectionStart : null;
   if (!data) {
@@ -1172,14 +1196,49 @@ function render() {
   const body = { inbox: inboxTab, kanban: kanbanTab, tree: treeTab, agents: agentsTab, worktrees: worktreesTab, tasks: tasksTab, resources: resourcesTab, findings: findingsTab, flow: flowTab, doorbells: doorbellsTab, hosts: hostsTab }[tab](s);
   app.innerHTML = shell(n, statsBar, body, alerts);
   bind(focused, caret);
+  // No redraw moves the page (#1252): the first open card in view stays where it was, and focus
+  // comes back without scrolling.
+  if (anchor) keepAnchor(app, anchor);
+  const byAttr = (sel, k, v) => [...app.querySelectorAll(sel)].find(x => x.dataset[k] === v);
   if (focusNote) {
-    const t = [...app.querySelectorAll("textarea[data-note]")].find(x => x.dataset.note === focusNote);
+    const t = byAttr("textarea[data-note]", "note", focusNote);
     focusNote = null;
-    if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); }
+    if (t) { t.focus({ preventScroll: true }); t.setSelectionRange(t.value.length, t.value.length); }
+  } else if (tab === "inbox" && advanceFrom) {
+    nextCard(app, advanceFrom);
   } else if (draftId) {
-    const t = [...app.querySelectorAll("textarea[data-draft]")].find(x => x.dataset.draft === draftId);
-    if (t) { t.focus(); t.setSelectionRange(draftAt, draftAt); }
+    const t = byAttr("textarea[data-draft]", "draft", draftId);
+    if (t) { t.focus({ preventScroll: true }); t.setSelectionRange(draftAt, draftAt); }
+  } else if (fk) {
+    byAttr("[data-fk]", "fk", fk)?.focus({ preventScroll: true });
   }
+  advanceFrom = null;
+}
+// The first open card whose bottom is below the sticky bar, and where its top is (#1252).
+function inboxAnchor(app) {
+  const top = barBottom();
+  const el = [...app.querySelectorAll("article[data-card][data-open]")].find(c => c.getBoundingClientRect().bottom > top);
+  return el ? { id: el.dataset.card, top: el.getBoundingClientRect().top } : null;
+}
+function keepAnchor(app, a) {
+  const el = [...app.querySelectorAll("article[data-card]")].find(c => c.dataset.card === a.id);
+  if (el) window.scrollBy(0, el.getBoundingClientRect().top - a.top);
+}
+const barBottom = () => document.querySelector(".bar")?.getBoundingClientRect().bottom || 0;
+// After an answer: the next open card below the answered one, else the first open one above, is
+// scrolled under the bar and takes the focus; never the answered card itself (#1252).
+function pickNext(cards, from) {
+  const at = cards.findIndex(c => c.id === from);
+  const open = c => c.open && c.id !== from;
+  return (cards.slice(at + 1).find(open) || cards.slice(0, Math.max(at, 0)).find(open))?.id ?? null;
+}
+function nextCard(app, from) {
+  const cards = [...app.querySelectorAll("article[data-card]")];
+  const id = pickNext(cards.map(c => ({ id: c.dataset.card, open: c.hasAttribute("data-open") })), from);
+  const next = cards.find(c => c.dataset.card === id);
+  if (!next) return;
+  window.scrollBy(0, next.getBoundingClientRect().top - barBottom() - 12);
+  (next.querySelector("[data-opt], textarea") || next).focus({ preventScroll: true });
 }
 
 const liveText = () => loadedAt ? `${err || !loadedAt ? "last update" : "live"} · ${ago(new Date(loadedAt).toISOString())} ago` : "connecting";
