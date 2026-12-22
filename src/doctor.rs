@@ -5459,10 +5459,13 @@ mod tests {
 
     #[test]
     fn a_declared_lead_that_is_not_up_is_named_and_one_up_under_another_name_is_not() {
-        let cfg = crate::spawn::FleetConfig::parse(
-            "[leads.\"o/r\"]\nname = \"lead-x\"\nprofile = \"claude\"\nhost = \"h\"\nbrief = \"~/b.md\"\n",
-        )
-        .unwrap();
+        let decl = crate::fleet_config::LeadDecl {
+            name: "lead-x".into(),
+            profile: "claude".into(),
+            host: "h".into(),
+            brief: "~/b.md".into(),
+        };
+        let leads = BTreeMap::from([("o/r".to_string(), decl)]);
         let fold = |s: &mut State, ty: &str, data: serde_json::Value| {
             let body: crate::event::Known =
                 serde_json::from_value(serde_json::json!({ "type": ty, "data": data })).unwrap();
@@ -5476,7 +5479,7 @@ mod tests {
             let data = serde_json::json!({ "agent": agent, "host": "h", "state": "idle" });
             fold(s, "agent.up", data);
         };
-        let f = lead_findings(&State::default(), &cfg.leads);
+        let f = lead_findings(&State::default(), &leads);
         assert_eq!(
             (f.len(), f[0].kind, f[0].subject.as_str()),
             (1, "lead", "lead-x")
@@ -5485,21 +5488,21 @@ mod tests {
         // The same name on another host is another agent.
         let mut s = State::default();
         up(&mut s, "agent:k/s/lead-x");
-        assert_eq!(lead_findings(&s, &cfg.leads).len(), 1);
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
         up(&mut s, "agent:h/s/lead-x");
-        assert!(lead_findings(&s, &cfg.leads).is_empty());
+        assert!(lead_findings(&s, &leads).is_empty());
         // Up under a new name, as a handoff leaves it: known by its domain.
         let mut s = State::default();
         up(&mut s, "agent:h/s/lead-x-2");
-        assert_eq!(lead_findings(&s, &cfg.leads).len(), 1);
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
         let role = |domain: &str| {
             serde_json::json!({ "agent": "agent:h/s/lead-x-2", "level": "domain-lead",
                 "domain": domain })
         };
         fold(&mut s, "agent.role", role("elsewhere"));
-        assert_eq!(lead_findings(&s, &cfg.leads).len(), 1);
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
         fold(&mut s, "agent.role", role("o/r"));
-        assert!(lead_findings(&s, &cfg.leads).is_empty());
+        assert!(lead_findings(&s, &leads).is_empty());
     }
 
     #[test]

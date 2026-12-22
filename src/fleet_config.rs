@@ -119,8 +119,9 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
     /// `[leads."owner/repo"]`: the repository's standing lead (#1265). Read only from the
-    /// machine's own fleet.toml; `doctor` names one that is not up. Ignored in a checkout's.
+    /// machine's own fleet.toml, by `doctor` through `setup::leads`; ignored in a checkout's.
     #[serde(default)]
+    #[allow(dead_code)]
     pub leads: BTreeMap<String, LeadDecl>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
     /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
@@ -1079,6 +1080,13 @@ digest_sec = 0
         assert!(cfg(&format!("{CFG}\n[chores.sweep]\nrun = [\"x\"]\n")).is_ok());
         let ok = format!("{CFG}\n[chores.queue]\nfile = \"q\"\nprofile = \"devin\"\n");
         assert!(cfg(&ok).is_ok());
+    }
+
+    #[test]
+    fn a_config_with_a_leads_table_is_accepted_and_a_misspelled_key_in_it_is_not() {
+        let lead = "\n[leads.\"o/r\"]\nname = \"lead-x\"\nprofile = \"claude\"\nhost = \"h\"\nbrief = \"~/b.md\"\n";
+        assert_eq!(cfg(&format!("{CFG}{lead}")).unwrap().leads.len(), 1);
+        assert!(cfg(&format!("{CFG}{lead}hosts = \"h\"\n")).is_err());
     }
 
     #[test]
