@@ -1,4 +1,5 @@
 import type {Fleet} from '../src/fleet.ts';
+import type {Flow, Rest, Stats} from '../src/rest.ts';
 
 const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 const REPO = '/Users/dev/code/storefront-checkout-and-payments-service';
@@ -44,3 +45,39 @@ export function fleet(): Fleet {
     worktree_of: {[busy]: 'w1', [idle]: 'w1'},
   };
 }
+
+/** The same fleet with what Resources, Doorbells and Hosts show. */
+export function rest(): Rest {
+  const data = fleet() as Rest;
+  const scope = 'agent:studio/storefront/checkout-implementer-with-a-very-long-name';
+  data.state.resources = {
+    'lock:studio/integration-test-database-of-the-storefront': {holder: {scope, pid: 4121, cwd: '/Users/dev/code/storefront', since: at(12)}, waiting: [{pid: 88, since: at(3)}]},
+    'lock:mini/browser': {holder: null, waiting: []},
+  };
+  data.state.limits = {'at-most-two-builds': {max: 2, resources: ['lock:studio/build', 'lock:mini/build'], until: at(60)}};
+  data.state.quotas = {'claude:team-plan-of-the-storefront': {plan: 'team', exhausted: true, read_at: at(4), windows: [{name: '5h', used_pct: 99.6, resets_at: at(-30)}]}};
+  data.state.mail = {
+    m1: {from: scope, to: 'agent:mini/unplaced/export-helper', kind: 'ASK', ref: 'acme/storefront#418', text: 'Which export format should the accountant get at the end of the month?', since: at(14), mail: {state: 'sent'}},
+    m2: {from: 'agent:mini/unplaced/export-helper', to: scope, kind: 'FYI', text: 'The sandbox key arrived.', since: at(30), mail: {state: 'delivered', at: at(25), rings: 3}},
+  };
+  data.state.hosts = {
+    studio: {agents: 2, ts: at(0), disk_total: 994e9, disk_free: 3.2e9, machine: {cores: 8, load1: 21, load5: 19, load15: 12, memory_used: 41e9, memory_total: 64e9}, disk: {breakdown: [{path: '~/code/storefront/.worktrees', bytes: 88e9}]}},
+    mini: {agents: 1, ts: at(11), disk_total: 500e9, disk_free: 210e9, machine: null},
+  };
+  return data;
+}
+
+export const STATS: Stats = {
+  log: {
+    doorbells: {sent: 214, delivered: 209, read_unrung: 31, pending: 4, lost: 1, retried: 6, total_ms: {p50: 4200, p90: 190_000}, react_ms: {p50: 900}},
+    hosts: {studio: {last: {uptime_s: 7200, max_rss_kb: 48_000, rings: 57, ring_failures: 2, herdr_errors: 1, spooled: 0}}},
+  },
+  hub: {uptime_s: 86_400, max_rss_kb: 310_000, events: 128_441, followers: 3, post_us: {p50: 1800}},
+};
+
+export const FLOW: Flow = {
+  'storefront-checkout-and-payments-service': {
+    lead_min: {n: 12, p50: 34, p90: 180}, lead_kept_min: {n: 3, p50: 50}, fix_rounds: 5, idle_seat_s: 9000,
+    waiting: [{pr: 431, state: 'ready', age_s: 4000, why: 'every reviewer seat of the plan is taken until the quota window resets'}],
+  },
+};

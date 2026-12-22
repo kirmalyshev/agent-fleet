@@ -1,0 +1,68 @@
+import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Heading} from '@astryxdesign/core/Text';
+import {ago, indexes, short} from '../fleet.ts';
+import {resourceRows, type Holder, type Rest} from '../rest.ts';
+import {Flags, Hint} from './marks.tsx';
+import {Page, useFilter} from './Page.tsx';
+import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
+
+const who = (h: Holder) => [h.scope || `pid ${h.pid}`, h.cwd ? short(h.cwd) : ''].filter(Boolean).join(' · ');
+const clock = (ts?: string | null) => (ts ? new Date(ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '');
+
+export function ResourcesTab({fleet}: {fleet: Rest}) {
+  const filter = useFilter();
+  const {resources, limits, quotas} = resourceRows(fleet, filter);
+  const ix = indexes(fleet);
+  const flags = (key: string) => <HStack gap={1} wrap="wrap"><Flags flags={ix.flags(key)} /></HStack>;
+
+  const held: Column<(typeof resources)[number]>[] = [
+    {key: 'resource', header: 'Resource', width: 180, cell: r => <Words>{r.key}</Words>},
+    {key: 'holder', header: 'Holder', width: 180, cell: r => (r.holder ? <Words>{who(r.holder)}</Words> : <Hint color="green" label="free" />)},
+    {key: 'for', header: 'For', width: 80, end: true, cell: r => <Plain>{ago(r.holder?.since)}</Plain>},
+    {key: 'queue', header: 'Queue', width: 220, cell: r => (r.waiting.length
+      ? <VStack gap={0.5}>{r.waiting.map((w, i) => <Dim key={i}>{`${i + 1}. ${who(w)} · ${ago(w.since)}`}</Dim>)}</VStack>
+      : <Dim>–</Dim>)},
+    {key: 'findings', header: 'Findings', width: 120, cell: r => flags(r.key)},
+  ];
+  const rules: Column<(typeof limits)[number]>[] = [
+    {key: 'rule', header: 'Rule', width: 160, cell: l => <Words>{l.key}</Words>},
+    {key: 'max', header: 'At most', width: 80, end: true, cell: l => <Plain>{l.max}</Plain>},
+    {key: 'of', header: 'Of', width: 200, cell: l => <Words>{l.resources.join(' / ')}</Words>},
+    {key: 'until', header: 'Until', width: 90, end: true, cell: l => (l.until && Date.parse(l.until) < Date.now() ? <Dim>expired</Dim> : <Plain>{clock(l.until)}</Plain>)},
+    {key: 'findings', header: 'Findings', width: 120, cell: l => flags(l.key)},
+  ];
+  const plans: Column<(typeof quotas)[number]>[] = [
+    {key: 'quota', header: 'Quota', width: 180, cell: q => (
+      <HStack gap={1} vAlign="center" wrap="wrap">
+        {q.exhausted && <Hint color="orange" label="exhausted" />}
+        <Words>{q.key}</Words>
+      </HStack>
+    )},
+    {key: 'plan', header: 'Plan', width: 100, cell: q => <Words>{q.plan ?? ''}</Words>},
+    {key: 'windows', header: 'Windows', width: 260, cell: q => (
+      <Dim>{q.windows.map(w => `${w.name} ${Math.round(w.used_pct)}%${w.resets_at ? ` (resets ${clock(w.resets_at)})` : ''}`).join(' · ')}</Dim>
+    )},
+    {key: 'read', header: 'Read', width: 90, end: true, cell: q => <Plain>{`${ago(q.read_at)} ago`}</Plain>},
+    {key: 'findings', header: 'Findings', width: 120, cell: q => flags(q.key)},
+  ];
+
+  return (
+    <Page title="Resources" description="Who holds each lock, who waits for it, and what is left of each quota.">
+      <VStack gap={4}>
+        <Sheet rows={resources} columns={held} filter={filter} empty={['No resource is held', 'Hosts started with --lock report who holds each lock and who waits for it.']} />
+        {limits.length > 0 && (
+          <VStack gap={2}>
+            <Heading level={2}>Capacity rules</Heading>
+            <Sheet rows={limits} columns={rules} filter={filter} />
+          </VStack>
+        )}
+        {quotas.length > 0 && (
+          <VStack gap={2}>
+            <Heading level={2}>Quotas</Heading>
+            <Sheet rows={quotas} columns={plans} filter={filter} />
+          </VStack>
+        )}
+      </VStack>
+    </Page>
+  );
+}

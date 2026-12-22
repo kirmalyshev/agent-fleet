@@ -32,7 +32,11 @@ import {
 } from 'lucide-react';
 import {TABS, type Tab} from './address.ts';
 import {age, tabCounts} from './board.ts';
-import type {Fleet} from './fleet.ts';
+import type {Rest} from './rest.ts';
+import {DoorbellsTab} from './tabs/Doorbells.tsx';
+import {FlowTab} from './tabs/Flow.tsx';
+import {HostsTab} from './tabs/Hosts.tsx';
+import {ResourcesTab} from './tabs/Resources.tsx';
 import {TreeTab} from './tabs/Tree.tsx';
 import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {useBoard, type Live} from './useBoard.ts';
@@ -52,7 +56,14 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 };
 
 /** The tabs that have moved here. Each draws its own head. */
-const MOVED: Partial<Record<Tab, ComponentType<{fleet: Fleet}>>> = {tree: TreeTab, worktrees: WorktreesTab};
+const MOVED: Partial<Record<Tab, ComponentType<{fleet: Rest; token: string}>>> = {
+  tree: TreeTab,
+  worktrees: WorktreesTab,
+  resources: ResourcesTab,
+  flow: FlowTab,
+  doorbells: DoorbellsTab,
+  hosts: HostsTab,
+};
 
 /** Milliseconds since `then`, counted on every second. */
 function useSince(then: number) {
@@ -91,7 +102,7 @@ function AppearanceToggle({onChoose}: {onChoose: (mode: 'light' | 'dark') => voi
   );
 }
 
-function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
+function View({tab, token, live: {data, error}}: {tab: Tab; token: string; live: Live}) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
   if (!data) {
     return (
@@ -103,7 +114,7 @@ function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
     );
   }
   const Moved = MOVED[tab];
-  if (Moved) return <Moved fleet={data as Fleet} />;
+  if (Moved) return <Moved fleet={data as Rest} token={token} />;
   const {label, icon} = VIEWS[tab];
   return (
     <EmptyState
@@ -176,7 +187,7 @@ export function Frame({
             <VStack gap={6}>
               {!(live.data && MOVED[tab]) && <Heading level={1}>{label}</Heading>}
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-              <View tab={tab} live={live} />
+              <View tab={tab} token={token} live={live} />
             </VStack>
           </LayoutContent>
         }

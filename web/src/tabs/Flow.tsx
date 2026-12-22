@@ -1,0 +1,44 @@
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {VStack} from '@astryxdesign/core/Layout';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {age} from '../board.ts';
+import {matches} from '../fleet.ts';
+import {flowFacts, type Flow} from '../rest.ts';
+import {useAsked} from '../useAsked.ts';
+import {Facts} from './Facts.tsx';
+import {Page, useFilter} from './Page.tsx';
+import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
+
+type Row = Flow[string]['waiting'][number] & {key: string};
+
+const COLUMNS: Column<Row>[] = [
+  {key: 'pr', header: 'PR', width: 80, cell: w => <Words>{`#${w.pr}`}</Words>},
+  {key: 'state', header: 'State', width: 120, cell: w => <Plain>{w.state}</Plain>},
+  {key: 'waiting', header: 'Waiting', width: 90, end: true, cell: w => <Plain>{age(w.age_s * 1000)}</Plain>},
+  {key: 'why', header: 'Why no reviewer', width: 260, cell: w => <Dim>{w.why ?? ''}</Dim>},
+];
+
+export function FlowTab({token}: {token: string}) {
+  const filter = useFilter();
+  const flow = useAsked<Flow>('/flow', token, 300_000);
+  const projects = Object.entries(flow ?? {}).filter(([name]) => matches(filter, name));
+  return (
+    <Page title="Flow" description="For each project: how long a ready change takes to merge, and what waits for a review.">
+      <VStack gap={6}>
+        {!flow ? (
+          <Text color="secondary">Reading the log…</Text>
+        ) : !projects.length ? (
+          <EmptyState headingLevel={2} title={filter.trim() ? 'Nothing matches the filter' : 'No flow in the log yet'} description={filter.trim() ? 'Clear the filter to see everything.' : 'A project appears here once a change of it is ready.'} />
+        ) : (
+          projects.map(([name, f]) => (
+            <VStack key={name} gap={3}>
+              <Heading level={2}>{name}</Heading>
+              <Facts facts={flowFacts(f)} />
+              <Sheet rows={f.waiting.map(w => ({...w, key: `${w.pr}`}))} columns={COLUMNS} filter="" empty={['No PR waits for a review', 'A READY PR is listed here until its review posts, oldest first.']} />
+            </VStack>
+          ))
+        )}
+      </VStack>
+    </Page>
+  );
+}
