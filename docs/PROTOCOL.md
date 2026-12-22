@@ -819,7 +819,8 @@ is refused. `--force` lifts none of these.
 
 The host starts a review only at a commit the PR holds, read from GitHub just before the spawn or the
 handoff. At any other sha it starts none and tells the worker (its lead when the worker is not up)
-`BLOCKED` once with the PR's head; with no answer from GitHub it asks again next tick. A refusal that
+`BLOCKED` once with the PR's head, and asks GitHub again after a minute: the review starts once the PR
+holds the sha. With no answer from GitHub it asks again next tick. A refusal that
 passes by itself (host over its limits, profile at its cap, quota) is told to the lead once per PR and sha,
 whatever the load in it, and the host tells `INFO` when it then starts the reviewer (#1316).
 
