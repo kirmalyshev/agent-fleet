@@ -1183,6 +1183,27 @@
           ],
           "type": "object"
         },
+        "LeadStopped": {
+          "additionalProperties": false,
+          "description": "The declaring host stops starting a standing lead (#1265): it kept going down, so a person\nlooks first. It holds until the lead comes up or its declaration changes.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "repo",
+            "why"
+          ],
+          "type": "object"
+        },
         "Level": {
           "description": "An agent's declared level of responsibility, low to high.",
           "enum": [
@@ -3829,6 +3850,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/LeadStopped"
+            },
+            "type": {
+              "const": "lead.stopped",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/TaskCreated"
             },
             "type": {
@@ -6254,6 +6291,187 @@
               "type": "string"
             }
           ]
+        },
+        "LeadPhase": {
+          "description": "What a declared lead is now. Data of one phase lives on that phase.",
+          "oneOf": [
+            {
+              "description": "Not up and not starting, since `since`; `why` says what is known.",
+              "properties": {
+                "phase": {
+                  "const": "missing",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "since",
+                "why"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The host asked for `request`; `answered` once its result came back ok.",
+              "properties": {
+                "answered": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "phase": {
+                  "const": "starting",
+                  "type": "string"
+                },
+                "request": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "request"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The holder is up.",
+              "properties": {
+                "phase": {
+                  "const": "up",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "since"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The holder is up and a handoff to `to` (spawn `request`) is in flight.",
+              "properties": {
+                "phase": {
+                  "const": "handing_over",
+                  "type": "string"
+                },
+                "request": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "request",
+                "to"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Not started again until a person starts it or the declaration changes.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "phase": {
+                  "const": "stopped",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "why",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "LeadSlot": {
+          "description": "One declared standing lead.",
+          "properties": {
+            "agent": {
+              "description": "The agent the declaration names.",
+              "type": "string"
+            },
+            "brief": {
+              "type": "string"
+            },
+            "holder": {
+              "description": "Who holds the lead now: the declared agent, or whom a handoff or a rename moved it to.",
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/LeadPhase"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "since": {
+              "description": "When this declaration was first folded.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "starts": {
+              "description": "The host's last starts of it, oldest first, at most `START_CAP`.",
+              "items": {
+                "$ref": "#/$defs/LeadStart"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "host",
+            "repo",
+            "agent",
+            "profile",
+            "brief",
+            "since",
+            "holder",
+            "starts",
+            "phase"
+          ],
+          "type": "object"
+        },
+        "LeadStart": {
+          "description": "One start the host wrote for a lead: its `spawn.requested` id and time.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "request": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "at"
+          ],
+          "type": "object"
         },
         "Level": {
           "description": "An agent's declared level of responsibility, low to high.",
@@ -9233,40 +9451,6 @@
           ],
           "type": "object"
         },
-        "StandingLead": {
-          "description": "A standing lead one host declared (#1265): that host starts it when it is missing.",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "brief": {
-              "type": "string"
-            },
-            "host": {
-              "type": "string"
-            },
-            "profile": {
-              "type": "string"
-            },
-            "repo": {
-              "type": "string"
-            },
-            "since": {
-              "description": "The declaring event's `ts`.",
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          "required": [
-            "host",
-            "repo",
-            "agent",
-            "profile",
-            "brief",
-            "since"
-          ],
-          "type": "object"
-        },
         "Stop": {
           "description": "An agent's stopped episode — the one record `agent.stuck` and `agent.signal` write.\n`until` lives on the cause; `session` is the `agent.up` the stop belongs to.",
           "oneOf": [
@@ -10971,10 +11155,10 @@
         },
         "standing_leads": {
           "additionalProperties": {
-            "$ref": "#/$defs/StandingLead"
+            "$ref": "#/$defs/LeadSlot"
           },
           "default": {},
-          "description": "The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case.\nWhat each is now (up, starting, missing) is derived: `standing::status`.",
+          "description": "The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:\neach one's holder, its last starts and its phase (`leads::LeadPhase`).",
           "type": "object"
         },
         "stuck": {
