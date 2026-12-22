@@ -1697,6 +1697,7 @@ mod tests {
             replaces: None,
             handoff: None,
             in_place: false,
+            mcp: Vec::new(),
             why: String::new(),
         };
         let mut st = State::default();
@@ -1778,6 +1779,7 @@ mod tests {
                 replaces: None,
                 handoff: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             crate::state::Spawn::requested(req, String::new(), String::new(), t(since))

@@ -309,6 +309,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
         let body = Known::RestartRequested(crate::event::RestartRequested {
             agent: id.clone(),
             host: up.host.clone(),
+            mcp: Vec::new(),
         });
         let e = Envelope::new(by.clone(), &ctx.cli.project, body);
         let request = e.id.clone();

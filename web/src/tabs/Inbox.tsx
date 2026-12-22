@@ -47,7 +47,7 @@ function moveTo(card: HTMLElement, answered?: HTMLElement) {
   movedAt = Date.now();
 }
 
-type Actions = {
+export type Actions = {
   choose: (item: Item, option: string) => void;
   send: (item: Item) => void;
   sendNote: (item: Item) => void;
@@ -72,7 +72,7 @@ function Linked({children}: {children: string}) {
   );
 }
 
-function Context({text}: {text?: string | null}) {
+export function Context({text}: {text?: string | null}) {
   return (
     <VStack gap={2}>
       {paragraphs(text).map((lines, p) => (
@@ -108,7 +108,7 @@ function Shot({ask, name, token}: {ask: string; name: string; token: string}) {
 }
 
 /** A long name keeps its start and its end; the tooltip has all of it. */
-function Name({children}: {children: string}) {
+export function Name({children}: {children: string}) {
   const cut = children.length > 20 ? children.length - 8 : children.length;
   const part = (text: string) => (
     <Text type="code" color="secondary" maxLines={1} hasTruncateTooltip={false}>{text}</Text>
@@ -163,7 +163,7 @@ function Who({item, board}: {item: Item; board: Board}) {
   );
 }
 
-function Options({item, current, onChoose, isDisabled}: {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean}) {
+export function Options({item, current, onChoose, isDisabled}: {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean}) {
   const options = item.ask.options ?? [];
   const recommended = recommendedIndex(options, item.ask.recommendation);
   const at = currentIndex(options, current);
@@ -209,7 +209,7 @@ function Options({item, current, onChoose, isDisabled}: {item: Item; current?: s
   );
 }
 
-function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
+export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
   const {draft = '', note = ''} = kept;
   return (
     <VStack gap={2}>
@@ -265,7 +265,7 @@ function TimeLeft({until, skew}: {until: string; skew: number}) {
 }
 
 /** What a folded card says about the answer on its way, and what can still be done about it. */
-function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer; skew: number; answer: NonNullable<ReturnType<typeof folded>>}) {
+export function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer; skew: number; answer: NonNullable<ReturnType<typeof folded>>}) {
   const {held, until} = answer;
   const isWithdrawing = mine?.phase === 'withdrawing';
   const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
@@ -283,6 +283,9 @@ function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer; skew: 
     />
   );
 }
+
+/** What an Undo that lost the race says, in the Inbox and on a Kanban card. */
+export const lateLine = (mine?: Answer) => (mine?.phase === 'late' ? `Undo came too late: “${mine.answer}” was already sent.` : null);
 
 /** A card folded to one line: the question, then what became of the answer. */
 function Folded({item, status, dot, action}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode}) {
@@ -319,7 +322,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   const {id, ask, answer} = item;
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} />;
-  const late = mine?.phase === 'late' ? `Undo came too late: “${mine.answer}” was already sent.` : null;
+  const late = lateLine(mine);
   // A change that was not saved opens the card again, to say so.
   if (answer && !kept.isChanging && mine?.phase !== 'failed') {
     return (
@@ -363,19 +366,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
           <Who item={item} board={board} />
         </VStack>
         {late && <Text wordBreak="break-word">{late}</Text>}
-        {mine?.phase === 'failed' && (
-          <Banner
-            status="error"
-            title={`Not saved: ${mine.error}`}
-            description={`Your choice is kept: “${mine.answer}”`}
-            endContent={
-              <HStack gap={2} wrap="wrap">
-                <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />
-                <Button label="Discard" variant="ghost" onClick={() => answers.discard(id)} />
-              </HStack>
-            }
-          />
-        )}
+        {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
         {urlsIn(ask.question).map(url => (
           <Link key={url} href={url} isExternalLink>
             {url}
@@ -408,73 +399,44 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   );
 }
 
-/** Keeps the first open card in view where it is when a refresh adds, folds or moves one above it. */
-function useAnchor() {
-  const anchor = useRef<{id: string; top: number} | null>(null);
-  // An open card first: an answered one moves to "Answered", and the page must not follow it.
-  const visible = cardElements().filter(card => card.getBoundingClientRect().bottom > 0 && card.getBoundingClientRect().top < innerHeight);
-  const first = visible.find(card => card.dataset.open !== undefined) ?? visible[0];
-  anchor.current = first ? {id: first.dataset.card!, top: first.getBoundingClientRect().top} : null;
-  useLayoutEffect(() => {
-    const was = anchor.current;
-    const card = was && cardElement(was.id);
-    if (!was || !card) return;
-    let scroller = card.parentElement;
-    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
-    const moved = card.getBoundingClientRect().top - was.top;
-    if (moved) (scroller ?? document.scrollingElement)!.scrollTop += moved;
-  });
+/** A press the hub did not take: the choice is kept, to send again or drop. */
+export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; actions: Actions}) {
+  return (
+    <Banner
+      status="error"
+      title={`Not saved: ${mine.error}`}
+      description={`Your choice is kept: “${mine.answer}”`}
+      endContent={
+        <HStack gap={2} wrap="wrap">
+          <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />
+          <Button label="Discard" variant="ghost" onClick={() => answers.discard(item.id)} />
+        </HStack>
+      }
+    />
+  );
 }
 
-export function InboxTab({board, token, skew, askedAt, address}: {board: Board; token: string; skew: number; askedAt: number; address: {card: string | null}}) {
-  const all = useMemo(() => board.inbox ?? [], [board]);
-  const kept = useKept();
-  const mine = useAnswers();
-  useAnchor();
-
-  useEffect(() => {
-    answers.seen(all, askedAt);
-    prune(all);
-    keepPictures(board.images ?? {});
-  }, [all, board, mine, askedAt]);
-
-  // #inbox/<ask id>: that card, once per visit of its address. An unknown id is just the Inbox.
-  const [marked, setMarked] = useState<string | null>(null);
-  useEffect(() => {
-    const card = address.card ? cardElement(address.card) : undefined;
-    setMarked(card?.dataset.open === undefined ? null : address.card);
-    if (card?.dataset.open !== undefined) moveTo(card);
-  }, [address]);
-
-  // After an answer the focus goes to the next open card, once.
-  const [from, setFrom] = useState<string | null>(null);
-  useLayoutEffect(() => {
-    if (from === null) return;
-    setFrom(null);
-    const next = pickNext(cardElements().map(card => ({id: card.dataset.card!, open: card.dataset.open !== undefined})), from);
-    const card = next === null ? undefined : cardElement(next);
-    if (card) moveTo(card, cardElement(from));
-  }, [from]);
-
+/** What a press does, in the Inbox and on a Kanban card. `onPressed` runs once the card folds. */
+export function useActions(onPressed?: (ask: string) => void): Actions {
   // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
   const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId()) => {
     if (!answers.press({ask: item.id, press: id, answer, approve, replaces})) return;
+    // The card folds and what is below moves under the pointer: the second click of a double one must not answer it.
+    movedAt = Date.now();
     setCard(item.id, {isConfirming: false, isChanging: false, note: undefined});
-    setFrom(item.id);
+    onPressed?.(item.id);
   };
   const unsettled = () => !settling(Date.now(), movedAt, false);
   const draftOf = (item: Item) => (cardOf(item.id).draft ?? '').trim();
-  const actions: Actions = {
+  return {
     choose(item, option) {
       if (!unsettled()) return;
       const note = draftOf(item);
       // An option that needs a note and has none opens the field instead of sending (#1239).
       if (needsNote(option, item.ask) && !note) {
+        const host = document.activeElement?.closest('[data-card], .astryx-card');
         setCard(item.id, {note: option, isConfirming: false});
-        requestAnimationFrame(() => {
-          const field = cardElement(item.id)?.querySelector('textarea');
-          field?.focus({preventScroll: true});
-        });
+        requestAnimationFrame(() => (cardElement(item.id) ?? host)?.querySelector('textarea')?.focus({preventScroll: true}));
         return;
       }
       press(item, note ? `${option} — ${note}` : option, false);
@@ -494,6 +456,64 @@ export function InboxTab({board, token, skew, askedAt, address}: {board: Board; 
       if (failed) press(item, failed.answer, failed.approve, failed.replaces, failed.press);
     },
   };
+}
+
+/** Keeps the first open card in view where it is when a refresh adds, folds or moves one above it. */
+function useAnchor() {
+  const anchor = useRef<{id: string; top: number} | null>(null);
+  // An open card first: an answered one moves to "Answered", and the page must not follow it.
+  const visible = cardElements().filter(card => card.getBoundingClientRect().bottom > 0 && card.getBoundingClientRect().top < innerHeight);
+  const first = visible.find(card => card.dataset.open !== undefined) ?? visible[0];
+  anchor.current = first ? {id: first.dataset.card!, top: first.getBoundingClientRect().top} : null;
+  useLayoutEffect(() => {
+    const was = anchor.current;
+    const card = was && cardElement(was.id);
+    if (!was || !card) return;
+    let scroller = card.parentElement;
+    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+    const moved = card.getBoundingClientRect().top - was.top;
+    if (moved) (scroller ?? document.scrollingElement)!.scrollTop += moved;
+  });
+}
+
+/** What the hub's board says settles the presses and drops the state of cards it no longer lists. */
+export function useBoardTruth(board: Board, askedAt: number) {
+  const mine = useAnswers();
+  useEffect(() => {
+    const all = board.inbox ?? [];
+    answers.seen(all, askedAt);
+    prune(all);
+    keepPictures(board.images ?? {});
+  }, [board, mine, askedAt]);
+}
+
+export function InboxTab({board, token, skew, askedAt, address}: {board: Board; token: string; skew: number; askedAt: number; address: {card: string | null}}) {
+  const all = useMemo(() => board.inbox ?? [], [board]);
+  const kept = useKept();
+  const mine = useAnswers();
+  useAnchor();
+
+  useBoardTruth(board, askedAt);
+
+  // #inbox/<ask id>: that card, once per visit of its address. An unknown id is just the Inbox.
+  const [marked, setMarked] = useState<string | null>(null);
+  useEffect(() => {
+    const card = address.card ? cardElement(address.card) : undefined;
+    setMarked(card?.dataset.open === undefined ? null : address.card);
+    if (card?.dataset.open !== undefined) moveTo(card);
+  }, [address]);
+
+  // After an answer the focus goes to the next open card, once.
+  const [from, setFrom] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (from === null) return;
+    setFrom(null);
+    const next = pickNext(cardElements().map(card => ({id: card.dataset.card!, open: card.dataset.open !== undefined})), from);
+    const card = next === null ? undefined : cardElement(next);
+    if (card) moveTo(card, cardElement(from));
+  }, [from]);
+
+  const actions = useActions(setFrom);
 
   useEffect(() => {
     // Esc closes a note field wherever the focus is, when which one is plain.

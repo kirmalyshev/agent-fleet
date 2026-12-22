@@ -447,6 +447,7 @@ pub(crate) mod tests {
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: "test".into(),
             },
             "agent:h/s/coord".into(),
