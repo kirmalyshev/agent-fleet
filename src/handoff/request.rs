@@ -1660,6 +1660,27 @@ mod tests {
         assert_eq!(n2, "dv-directory-sort-new-options-2");
     }
 
+    /// #1271: the successor does the same work, so it needs the servers named for it. A program
+    /// that cannot keep them by name gets none: its spawn would be refused.
+    #[test]
+    fn a_handoff_carries_the_named_mcp_servers_to_a_claude_successor() {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "@@NAME@@").unwrap();
+        let mut r = req(Some("/w".into()));
+        r.profile = "opus".into();
+        r.mcp = vec!["db".into(), "logs".into()];
+        let sp = spawn_of(r);
+        let to = |profile: &str| {
+            let s = State::default();
+            handoff_request(&s, &c, dir.path(), &sp, profile, "", "", None)
+                .unwrap()
+                .mcp
+        };
+        assert_eq!(to("sonnet"), ["db", "logs"]);
+        assert!(to("devin").is_empty());
+    }
+
     #[test]
     fn a_handoff_never_targets_the_same_id() {
         let c = cfg(CFG).unwrap();
