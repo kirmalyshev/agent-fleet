@@ -28,7 +28,7 @@ const COLUMNS: Column<Row>[] = [
   )},
   {key: 'report', header: 'Last report', width: 100, end: true, cell: h => <Value standsOut={h.isLate}>{`${ago(h.ts)} ago`}</Value>},
   {key: 'up', header: 'Up', width: 70, end: true, cell: h => <Plain>{h.up}</Plain>},
-  {key: 'own', header: 'Host memory', width: 90, end: true, cell: h => <Plain>{h.ownMemory}</Plain>},
+  {key: 'own', header: 'Host memory', width: 120, end: true, cell: h => <Plain>{h.ownMemory}</Plain>},
   {key: 'rings', header: 'Rings', width: 90, end: true, cell: h => (
     <HStack gap={1} vAlign="center" hAlign="end" wrap="wrap">
       <Plain>{h.rings}</Plain>
