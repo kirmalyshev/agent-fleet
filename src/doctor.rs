@@ -5464,7 +5464,7 @@ mod tests {
         )
         .unwrap();
         let fold = |s: &mut State, ty: &str, data: serde_json::Value| {
-            let body: Known =
+            let body: crate::event::Known =
                 serde_json::from_value(serde_json::json!({ "type": ty, "data": data })).unwrap();
             let actor = crate::event::Actor {
                 kind: crate::event::ActorKind::Host,
