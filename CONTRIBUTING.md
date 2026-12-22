@@ -64,7 +64,9 @@ branch, PR, commits not in `origin/main`, uncommitted files, and what `clean` wo
 `./dev agents` and `./dev prs` show the agents in this repository and your open PRs with their
 health.
 `./dev clean` removes the worktrees of merged or closed PRs (after their `dev down --release`),
-stops the processes left there, and deletes the finished local branches; it deletes at once. It needs `gh` for PR states.
+stops the processes left there, and deletes the finished local branches; it deletes at once. It
+also removes a clean, pushed worktree nobody owns that has been idle for 3 days. It needs `gh`
+for PR states.
 
 ## Code map
 
@@ -135,7 +137,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/stuck.rs` | Why a stuck agent is stuck, read off its screen (and, for agy and devin, off the program's own log: `agy_logs`, `devin_logs`), and the once-per-episode actions. The host's `stuck` pass (stall pushes and escalations, worn-out and lead handoffs) and its never-started pass `handoffs`. |
 | `src/stall.rs` | One up agent's folded stall push/escalation ladder (`Classified -> Pushed -> Escalated`) and never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or `Started`), keyed by full agent id and session. |
 | `src/cache.rs` | Legacy agent-named cache dirs under `~/.cache`: spawn-proof attribution, sizing and removal only when no process has one open. |
-| `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
+| `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/tree.rs` | A worktree's ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
 | `src/top.rs` | `top`: this host's process table by owner and kind (agent CLI, MCP server by name, browser, dev server, tests, build, other), resident memory summed; unowned processes last. Read locally, nothing on the wire (#245). |
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
@@ -170,7 +172,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
-| `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. |
+| `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
