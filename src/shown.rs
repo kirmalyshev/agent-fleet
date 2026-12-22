@@ -7,12 +7,18 @@
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The hook shows a tell at most this often; then it stays unread for `agent-fleet read` and the
-/// host's ring. A harness whose transcript this cannot read must not repeat a tell for ever.
+/// The hook shows a tell at most this often, then marks it read and says so in the host's log
+/// (`log`): a harness whose transcript this cannot read must neither repeat a tell for ever nor
+/// hold it unread.
 pub const MAX_SHOWS: u32 = 3;
+
+/// Minutes a transcript may say nothing of a printed tell; then it counts as lost. A transcript
+/// in a format this does not know says nothing for ever.
+pub const WAIT_MIN: i64 = 2;
 
 /// One tell the hook printed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,6 +30,8 @@ pub struct Handed {
     /// is written after it.
     pub transcript: PathBuf,
     pub offset: u64,
+    /// When the hook last printed it.
+    pub at: DateTime<Utc>,
 }
 
 /// What the transcript says of a tell the hook printed.
@@ -31,7 +39,7 @@ pub struct Handed {
 pub enum Fate {
     /// Its text is in the session.
     Shown,
-    /// The agent went on without it.
+    /// The agent went on without it, or nothing was heard of it for `WAIT_MIN`.
     Lost,
     /// Neither yet: the calls of one turn end one by one, and the entry may not be written.
     Waiting,
@@ -39,7 +47,9 @@ pub enum Fate {
 
 /// The transcript's length, or `None` when there is none to prove anything with.
 pub fn length(transcript: &Path) -> Option<u64> {
-    std::fs::metadata(transcript).ok().map(|m| m.len())
+    // Opened, not only looked at: one that cannot be read proves nothing either.
+    let m = std::fs::File::open(transcript).ok()?.metadata().ok()?;
+    m.is_file().then(|| m.len())
 }
 
 /// The part of `transcript` written after `offset`; empty when it cannot be read.
@@ -81,8 +91,11 @@ fn fate_in(tail: &str, id: &str) -> Fate {
 }
 
 impl Handed {
-    pub fn fate(&self) -> Fate {
-        fate_in(&tail(&self.transcript, self.offset), &self.id)
+    pub fn fate(&self, now: DateTime<Utc>) -> Fate {
+        match fate_in(&tail(&self.transcript, self.offset), &self.id) {
+            Fate::Waiting if (now - self.at).num_minutes() >= WAIT_MIN => Fate::Lost,
+            fate => fate,
+        }
     }
 }
 
@@ -112,12 +125,42 @@ pub fn save(file: &Path, handed: &[Handed]) -> std::io::Result<()> {
 pub fn take(file: &Path) -> Vec<String> {
     let (shown, rest): (Vec<_>, Vec<_>) = load(file)
         .into_iter()
-        .partition(|h| h.fate() == Fate::Shown);
+        .partition(|h| h.fate(Utc::now()) == Fate::Shown);
     if !shown.is_empty() {
         // A file that cannot be written acks the same tell again: a duplicate the hub drops.
         let _ = save(file, &rest);
     }
     shown.into_iter().map(|h| h.id).collect()
+}
+
+/// Where a hook leaves lines for the host's log: it has no log of its own.
+fn log_file(dir: &Path) -> PathBuf {
+    dir.join("unread.log")
+}
+
+/// Leaves `line` for the log of the host with data dir `dir`. Best effort.
+pub fn log(dir: &Path, line: &str) {
+    use std::io::Write;
+    let file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(log_file(dir));
+    if let Ok(mut f) = file {
+        let _ = f.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// The lines the hooks left in `dir`, once each.
+pub fn drain_log(dir: &Path) -> Vec<String> {
+    let file = log_file(dir);
+    // Moved aside first, so a line written meanwhile starts a new file.
+    let aside = file.with_extension("log.taken");
+    if std::fs::rename(&file, &aside).is_err() {
+        return Vec::new();
+    }
+    let text = std::fs::read_to_string(&aside).unwrap_or_default();
+    let _ = std::fs::remove_file(&aside);
+    text.lines().map(str::to_string).collect()
 }
 
 #[cfg(test)]
@@ -191,6 +234,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_transcript_that_says_nothing_for_two_minutes_lost_the_tell() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("t.jsonl");
+        let at = Utc::now();
+        let h = Handed {
+            id: "01A".into(),
+            shows: 1,
+            transcript: transcript.clone(),
+            offset: 0,
+            at,
+        };
+        let later = at + chrono::Duration::minutes(WAIT_MIN);
+        // Gone, or in a format this does not know.
+        assert_eq!((h.fate(at), h.fate(later)), (Fate::Waiting, Fate::Lost));
+        std::fs::write(&transcript, "{\"v\":9,\"added\":\"(event 01A)\"}\n").unwrap();
+        assert_eq!((h.fate(at), h.fate(later)), (Fate::Waiting, Fate::Lost));
+        std::fs::write(&transcript, context("(event 01A)")).unwrap();
+        assert_eq!(h.fate(later), Fate::Shown);
+    }
+
+    #[test]
     fn take_hands_out_the_shown_tells_once_and_keeps_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let (file, transcript) = (dir.path().join("shown"), dir.path().join("t.jsonl"));
@@ -202,6 +266,7 @@ pub(crate) mod tests {
             shows: 1,
             transcript: transcript.clone(),
             offset: length(&transcript).unwrap(),
+            at: Utc::now(),
         };
         let both = [handed("01A"), handed("01B")];
         save(&file, &both).unwrap();

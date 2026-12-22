@@ -985,6 +985,9 @@ impl Host {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    for line in crate::shown::drain_log(&self.cfg.data_dir) {
+                        eprintln!("agent-fleet host: {line}");
+                    }
                     if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps).await {
                         bump(&self.n.herdr_errors);
                         eprintln!("agent-fleet host: scan: {err:#}");

@@ -1916,9 +1916,11 @@ The hook keeps what it printed in `unread.handed.<agent>` in the data dir, with 
 session's transcript (`transcript_path` of its input). A `msg.read` is written only when a
 `hook_additional_context` entry after that point names the tell's event id: by the next `hook
 unread`, by `hook signal` (the turn's end), and by `agent-fleet read` and a report tell before
-they look for unread ones. When the transcript has a later assistant entry and not the text, the next
-call prints the tell again; after 3 prints it is left to the ring and `agent-fleet read`. So a
-tell may show twice, never zero times. Without a transcript the hook prints nothing. With none, a hub that does not answer, outside
+they look for unread ones. When the transcript has a later assistant entry and not the text, or says nothing of
+the tell for 2 minutes (a format the hook does not know), the next call prints it again; after 3
+prints the next call marks it read and leaves a line in `unread.log` in the data dir, which the
+host moves to its own log. With no transcript to read, a tell is marked read as it is printed. So
+no tell is held unread or printed for ever. With no unread tells, a hub that does not answer, outside
 herdr, for a Claude Code subagent (its hook input has `agent_id`), for a pane whose agent is not
 `claude` (Devin keeps `hook mail`: both would show a tell twice) or on any error it prints nothing
 and exits 0, never 2: it never blocks a tool. A check that found nothing is not repeated for that
