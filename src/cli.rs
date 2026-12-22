@@ -602,6 +602,7 @@ pub(crate) enum Cmd {
     /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
     /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
+    /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
