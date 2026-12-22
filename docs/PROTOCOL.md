@@ -2999,8 +2999,8 @@ than starting the agent with no servers at all; a missing file is no servers. A 
 with `browser = false` may not pass the switches the host sets (claude's `--mcp-config`,
 `--strict-mcp-config`, `--chrome`, `--no-chrome`; a codex `mcp_servers` override): fleet.toml
 fails to load, naming the profile. For claude and codex the brief ends with the line
-`browser tools: off (profile)`. `browser = true`, the default, starts the agent unchanged, with
-no line.
+`browser tools: off (profile)`. `browser = true`, the default, keeps the browser tools, with
+no such line.
 
 ### MCP servers by name
 
@@ -3012,6 +3012,10 @@ agent's `.claude.json` that has it: the local scope of the worktree, the local s
 repository's main checkout (claude keys that scope by path, so a worktree never sees it), the user
 scope. A name none of them has fails the spawn, naming the scopes searched; `mcp` on another
 program's profile does not load, and on its spawn fails it.
+
+The brief of a claude agent ends with a line naming the servers of those scopes it was started
+without, browser ones aside: the agent asks its lead for one it needs, and does not work round it
+in a browser. With none dropped there is no line.
 
 A restart adds the servers the agent's profile and spawn name by then, and those in `mcp` of the
 `restart.requested`: the same lookup, written before `/exit` to the `mcp.json` it was started with.
