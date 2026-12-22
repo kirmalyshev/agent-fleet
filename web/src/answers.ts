@@ -18,7 +18,9 @@ export type Reply =
 export type Undone = {kind: 'undone'} | {kind: 'late'; answer?: string};
 
 export type Phase = 'saving' | 'saved' | 'sent' | 'failed' | 'withdrawing' | 'withdrawn' | 'late';
-export type Answer = Press & {phase: Phase; attempt: number; held?: string; until?: string; error?: string; isOthers?: boolean};
+export type Answer = Press & {phase: Phase; attempt: number; held?: string; until?: string; error?: string; isOthers?: boolean;
+  /** When the hub last answered about it: a board asked for later than this has seen it. */
+  heardAt?: number};
 
 export type Move = 'press' | 'held' | 'sent' | 'fail' | 'undo' | 'undone' | 'late' | 'keep' | 'seen' | 'discard';
 /** The whole lifecycle. A move not listed here is refused. `null` is nothing in flight. */
@@ -38,9 +40,6 @@ export const MOVES: Record<Move, {from: (Phase | null)[]; to: Phase | null}> = {
 };
 export const allowed = (move: Move, phase: Phase | null) => MOVES[move].from.includes(phase);
 
-/** A saved answer the board never showed is let go this long after its deadline. */
-const LOST_MS = 10_000;
-
 /** The answer a card folds over, or nothing when the card is open. */
 export function folded(item: Item, mine?: Answer): {answer: string; approve: boolean; held?: string; until?: string} | null {
   if (mine?.phase === 'failed') return null;
@@ -56,12 +55,13 @@ export type Deps = {
   /** Failed presses survive a reload. */
   keep?: (answers: Readonly<Record<string, Answer>>) => void;
   kept?: Record<string, Answer>;
+  now?: () => number;
 };
 
 const UNCONFIRMED = 'The page closed before the hub confirmed it.';
 const said = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-export function answerStore({post, undo, keep, kept = {}}: Deps) {
+export function answerStore({post, undo, keep, kept = {}, now = Date.now}: Deps) {
   // A press the last page never heard about reads as failed; the board clears it if it arrived.
   let all: Readonly<Record<string, Answer>> = Object.fromEntries(
     Object.entries(kept).map(([ask, a]) => [ask, a.phase === 'saving' ? {...a, phase: 'failed' as const, error: UNCONFIRMED} : a]),
@@ -82,6 +82,7 @@ export function answerStore({post, undo, keep, kept = {}}: Deps) {
     if (!allowed(move, was?.phase ?? null) || (attempt !== undefined && was?.attempt !== attempt)) return false;
     const to = MOVES[move].to;
     const next = {...all};
+    change = {...change, heardAt: now()};
     if (to === null) delete next[ask];
     else next[ask] = {...(was as Answer), ...change, phase: to};
     set(next);
@@ -132,20 +133,22 @@ export function answerStore({post, undo, keep, kept = {}}: Deps) {
       );
     },
     discard: (ask: string) => void make(ask, 'discard'),
-    /** The board has caught up: it is the truth about these asks again. */
-    seen(inbox: Item[], now: number) {
+    /**
+     * `askedAt` is when the board's last answered poll began. One begun after the hub's reply is the
+     * truth, but for a failed Undo still pending there, which stays said. An older one may not know yet.
+     */
+    seen(inbox: Item[], askedAt: number) {
       for (const {id, answer, pending} of inbox) {
         const mine = all[id];
         if (!mine) continue;
-        const arrived = answer && (answer.answer === mine.answer || answer.answer !== mine.replaces);
+        const isNewer = mine.heardAt !== undefined && askedAt > mine.heardAt;
+        const isShown = mine.held !== undefined && pending?.held === mine.held;
         const isSeen =
-          mine.phase === 'sent'
-            ? arrived
+          mine.phase === 'failed'
+            ? pending?.answer === mine.answer || answer?.answer === mine.answer
             : mine.phase === 'saved'
-              ? !mine.error && (pending?.held === mine.held || arrived || (!pending && now - Date.parse(mine.until ?? '') > LOST_MS))
-              : mine.phase === 'failed'
-                ? pending?.answer === mine.answer || answer?.answer === mine.answer
-                : mine.phase === 'withdrawn' && pending?.held !== mine.held;
+              ? mine.error === undefined ? isShown || isNewer : !isShown && isNewer
+              : (mine.phase === 'sent' || mine.phase === 'withdrawn') && isNewer;
         if (isSeen) make(id, 'seen');
       }
     },

@@ -69,11 +69,12 @@ export const setFilter = (filter: string) => set({...kept, filter});
 export const setCard = (ask: string, change: Card) => set({...kept, cards: {...kept.cards, [ask]: {...kept.cards[ask], ...change}}});
 export const cardOf = (ask: string): Card => kept.cards[ask] ?? {};
 
-/** A card's state goes with an ask that left the Inbox, or that is answered and not being changed. */
+/** A card's state goes with an ask that left the Inbox, or that is answered with nothing under way. */
 export function prune(inbox: {id: string; answer?: unknown}[]) {
   const open = new Set(inbox.filter(i => !i.answer).map(i => i.id));
   const listed = new Set(inbox.map(i => i.id));
-  const stays = ([ask, card]: [string, Card]) => open.has(ask) || (listed.has(ask) && card.isChanging);
+  // A press on its way keeps the note: Undo of a change brings it back.
+  const stays = ([ask, card]: [string, Card]) => open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
   const cards = Object.entries(kept.cards);
   if (!cards.every(stays)) set({...kept, cards: Object.fromEntries(cards.filter(stays))});
 }

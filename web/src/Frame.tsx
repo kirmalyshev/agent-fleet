@@ -1,11 +1,12 @@
 import {useEffect, useState} from 'react';
-import {AppShell} from '@astryxdesign/core/AppShell';
+import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
+import {Link} from '@astryxdesign/core/Link';
 import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
@@ -89,7 +90,7 @@ function AppearanceToggle({onChoose}: {onChoose: (mode: 'light' | 'dark') => voi
   );
 }
 
-function View({tab, token, address, live: {data, skew, error}}: {tab: Tab; token: string; address: {card: string | null}; live: Live}) {
+function View({tab, token, address, live: {data, skew, askedAt, error}}: {tab: Tab; token: string; address: {card: string | null}; live: Live}) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
   if (!data) {
     return (
@@ -100,7 +101,7 @@ function View({tab, token, address, live: {data, skew, error}}: {tab: Tab; token
       </VStack>
     );
   }
-  if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} address={address} />;
+  if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
   const {label, icon} = VIEWS[tab];
   return (
     <EmptyState
@@ -108,8 +109,19 @@ function View({tab, token, address, live: {data, skew, error}}: {tab: Tab; token
       headingLevel={2}
       title={`${label} is not in the new design yet`}
       description="It moves here in one of the next updates. Until then it is on the current board."
-      actions={<Button label={`Open ${label} on the current board`} href={`/#${tab}`} target="_blank" rel="noopener" />}
+      actions={<Button label={`Open ${label} on the current board`} href={`/#tab=${tab}`} target="_blank" rel="noopener" />}
     />
+  );
+}
+
+/** A phone hides the menu, so what waits is counted in its one top row. */
+function Waiting({count}: {count: number}) {
+  const {isMobile} = useAppShellMobile();
+  if (!isMobile || !count) return null;
+  return (
+    <Link href="#inbox" label={`Inbox: ${count} waiting`}>
+      <Badge label={count} variant="warning" />
+    </Link>
   );
 }
 
@@ -151,6 +163,7 @@ export function Frame({
           header={<SideNavHeading heading="agent-fleet" headingHref="#inbox" icon={<Icon icon={Ship} size="lg" />} />}
           footerIcons={
             <>
+              <Waiting count={counts.inbox ?? 0} />
               <IconButton label="Sign out" tooltip="Sign out: forget the token in this browser" variant="ghost" size="sm" icon={<Icon icon={LogOut} />} onClick={onSignOut} />
               <AppearanceToggle onChoose={onAppearance} />
             </>

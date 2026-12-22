@@ -17,6 +17,7 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Token} from '@astryxdesign/core/Token';
+import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {PencilLine, Search} from 'lucide-react';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
@@ -34,8 +35,14 @@ const cardElement = (ask: string) => cardElements().find(card => card.dataset.ca
 /** When the focus last moved to another card: no answer is taken right after. */
 let movedAt = 0;
 
-function moveTo(card: HTMLElement) {
-  card.scrollIntoView({block: 'start'});
+/** Focuses `card` at the top of the view; the line of an answer just given just above it stays in view (its Undo). */
+function moveTo(card: HTMLElement, answered?: HTMLElement) {
+  const above = answered ? card.getBoundingClientRect().top - answered.getBoundingClientRect().top : -1;
+  const top = answered && above > 0 && above < innerHeight / 2 ? answered : card;
+  // A phone's header lies over the page's top: stop below it.
+  const bar = document.querySelector('.astryx-app-shell-header')?.getBoundingClientRect().bottom ?? 0;
+  top.style.scrollMarginTop = `calc(${Math.max(0, bar)}px + var(--spacing-2))`;
+  top.scrollIntoView({block: 'start'});
   card.focus({preventScroll: true, focusVisible: true} as FocusOptions);
   movedAt = Date.now();
 }
@@ -100,6 +107,23 @@ function Shot({ask, name, token}: {ask: string; name: string; token: string}) {
   );
 }
 
+/** A long name keeps its start and its end; the tooltip has all of it. */
+function Name({children}: {children: string}) {
+  const cut = children.length > 20 ? children.length - 8 : children.length;
+  const part = (text: string) => (
+    <Text type="code" color="secondary" maxLines={1} hasTruncateTooltip={false}>{text}</Text>
+  );
+  if (cut === children.length) return part(children);
+  return (
+    <Tooltip content={children}>
+      <HStack gap={0} style={{minWidth: 0}}>
+        {part(children.slice(0, cut))}
+        <StackItem>{part(children.slice(cut))}</StackItem>
+      </HStack>
+    </Tooltip>
+  );
+}
+
 /** Who leads the work, how old the question is, and the work itself. */
 function Who({item, board}: {item: Item; board: Board}) {
   const {lead} = item;
@@ -111,9 +135,15 @@ function Who({item, board}: {item: Item; board: Board}) {
   return (
     <VStack gap={0.5}>
       <HStack gap={1.5} vAlign="center" wrap="wrap">
-        <Text type="supporting" color="secondary">{lead ? 'Lead' : 'lead not named · asked by'}</Text>
-        <Text type="code" color="secondary" wordBreak="break-all">{short(lead?.agent ?? item.ask.by)}</Text>
-        <Text type="supporting" color="secondary" hasTabularNumbers>{`· ${age(Date.now() - Date.parse(item.ask.since))} ago`}</Text>
+        <HStack gap={1.5} vAlign="center" maxWidth="100%" style={{minWidth: 0}}>
+          <StackItem>
+            <Text type="supporting" color="secondary">{lead ? 'Lead' : 'lead not named ·'}</Text>
+          </StackItem>
+          <Name>{short(lead?.agent ?? item.ask.by)}</Name>
+          <StackItem>
+            <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{`· ${age(Date.now() - Date.parse(item.ask.since))} ago`}</Text>
+          </StackItem>
+        </HStack>
         {item.blocks && !item.answer && <Token size="sm" color="red" label="Blocks work" />}
       </HStack>
       {(title || link) && (
@@ -256,19 +286,21 @@ function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer; skew: 
 
 /** A card folded to one line: the question, then what became of the answer. */
 function Folded({item, status, dot, action}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode}) {
+  // While something can still be done, a line below the view stays at its foot: the focus may have gone up.
+  const stays = dot === 'accent' && action ? ({position: 'sticky', bottom: 'var(--spacing-3)', zIndex: 1} as const) : undefined;
   return (
-    <Card padding={3} data-card={item.id} tabIndex={-1}>
+    <Card padding={3} data-card={item.id} tabIndex={-1} style={stays}>
       <HStack gap={3} vAlign="center">
         <StatusDot variant={dot} label={dot === 'accent' ? 'Sending' : 'Answered'} isPulsing={dot === 'accent'} />
-        <StackItem size="fill">
+        <StackItem size="fill" style={{minWidth: 0}}>
           <VStack gap={0.5}>
-            <Text maxLines={1}>{item.ask.question}</Text>
+            <Text display="block" wordBreak="break-word">{item.ask.question}</Text>
             <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">
               {status}
             </Text>
           </VStack>
         </StackItem>
-        {action}
+        {action && <StackItem style={{flexShrink: 0}}>{action}</StackItem>}
       </HStack>
     </Card>
   );
@@ -288,7 +320,8 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} />;
   const late = mine?.phase === 'late' ? `Undo came too late: “${mine.answer}” was already sent.` : null;
-  if (answer && !kept.isChanging) {
+  // A change that was not saved opens the card again, to say so.
+  if (answer && !kept.isChanging && mine?.phase !== 'failed') {
     return (
       <Folded
         item={item}
@@ -375,10 +408,12 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   );
 }
 
-/** Keeps the first card in view where it is when a refresh adds or folds one above it. */
+/** Keeps the first open card in view where it is when a refresh adds, folds or moves one above it. */
 function useAnchor() {
   const anchor = useRef<{id: string; top: number} | null>(null);
-  const first = cardElements().find(card => card.getBoundingClientRect().bottom > 0);
+  // An open card first: an answered one moves to "Answered", and the page must not follow it.
+  const visible = cardElements().filter(card => card.getBoundingClientRect().bottom > 0 && card.getBoundingClientRect().top < innerHeight);
+  const first = visible.find(card => card.dataset.open !== undefined) ?? visible[0];
   anchor.current = first ? {id: first.dataset.card!, top: first.getBoundingClientRect().top} : null;
   useLayoutEffect(() => {
     const was = anchor.current;
@@ -391,17 +426,17 @@ function useAnchor() {
   });
 }
 
-export function InboxTab({board, token, skew, address}: {board: Board; token: string; skew: number; address: {card: string | null}}) {
+export function InboxTab({board, token, skew, askedAt, address}: {board: Board; token: string; skew: number; askedAt: number; address: {card: string | null}}) {
   const all = useMemo(() => board.inbox ?? [], [board]);
   const kept = useKept();
   const mine = useAnswers();
   useAnchor();
 
   useEffect(() => {
-    answers.seen(all, Date.now() + skew);
+    answers.seen(all, askedAt);
     prune(all);
     keepPictures(board.images ?? {});
-  }, [all, board, mine, skew]);
+  }, [all, board, mine, askedAt]);
 
   // #inbox/<ask id>: that card, once per visit of its address. An unknown id is just the Inbox.
   const [marked, setMarked] = useState<string | null>(null);
@@ -418,13 +453,13 @@ export function InboxTab({board, token, skew, address}: {board: Board; token: st
     setFrom(null);
     const next = pickNext(cardElements().map(card => ({id: card.dataset.card!, open: card.dataset.open !== undefined})), from);
     const card = next === null ? undefined : cardElement(next);
-    if (card) moveTo(card);
+    if (card) moveTo(card, cardElement(from));
   }, [from]);
 
   // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
   const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId()) => {
     if (!answers.press({ask: item.id, press: id, answer, approve, replaces})) return;
-    setCard(item.id, {isConfirming: false, note: undefined});
+    setCard(item.id, {isConfirming: false, isChanging: false, note: undefined});
     setFrom(item.id);
   };
   const unsettled = () => !settling(Date.now(), movedAt, false);
