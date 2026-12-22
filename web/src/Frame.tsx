@@ -1,6 +1,4 @@
 import {useEffect, useState, type ComponentType} from 'react';
-import {AppShell} from '@astryxdesign/core/AppShell';
-import {useEffect, useState} from 'react';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
