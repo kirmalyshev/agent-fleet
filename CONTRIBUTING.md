@@ -177,7 +177,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
 | `src/ui.rs`, `src/board.html` | Text views and the browser board. |
-| `web/`, `src/board-next.html` | The board's next version (#1253), served at `/?next`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/tabs/` one file per tab, `src/theme/` the theme. The Inbox: `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. |
+| `web/`, `src/board-next.html` | The board's next version (#1253), served at `/?next`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/tabs/` one file per tab, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. |
 | `src/tui.rs` | The operator's screen. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |

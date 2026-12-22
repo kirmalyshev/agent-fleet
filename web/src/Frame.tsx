@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useState, type ComponentType} from 'react';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -32,12 +32,15 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import {TABS, type Address, type Tab} from './address.ts';
+import {Alerts} from './Alerts.tsx';
 import {age, tabCounts} from './board.ts';
 import {folded} from './answers.ts';
-import {useAnswers} from './inboxStore.ts';
+import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {useTabScroll} from './scroll.ts';
+import {Findings} from './tabs/Findings.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
 import {KanbanTab} from './tabs/Kanban.tsx';
+import type {TabProps} from './tabs/tab.ts';
 import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
@@ -52,6 +55,11 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   flow: {label: 'Flow', icon: Activity},
   doorbells: {label: 'Doorbells', icon: Bell},
   hosts: {label: 'Hosts', icon: Server},
+};
+
+/** The tabs that have moved to the new design, each with the width of its column. */
+const MOVED: Partial<Record<Tab, {View: ComponentType<TabProps>; width?: number}>> = {
+  findings: {View: Findings, width: 1000},
 };
 
 /** Milliseconds since `then`, counted on every second. */
@@ -91,7 +99,19 @@ function AppearanceToggle({onChoose}: {onChoose: (mode: 'light' | 'dark') => voi
   );
 }
 
-function View({tab, token, address, live: {data, skew, askedAt, error}}: {tab: Tab; token: string; address: {card: string | null}; live: Live}) {
+function View({
+  tab,
+  token,
+  address,
+  filter,
+  live: {data, skew, askedAt, error},
+}: {
+  tab: Tab;
+  token: string;
+  address: {card: string | null};
+  filter: string;
+  live: Live;
+}) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
   if (!data) {
     return (
@@ -104,6 +124,8 @@ function View({tab, token, address, live: {data, skew, askedAt, error}}: {tab: T
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
   if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
+  const moved = MOVED[tab];
+  if (moved) return <moved.View title={VIEWS[tab].label} board={data} filter={filter} onFilter={setFilter} />;
   const {label, icon} = VIEWS[tab];
   return (
     <EmptyState
@@ -149,8 +171,9 @@ export function Frame({
   const open = (live.data?.inbox ?? []).filter(i => !i.answer);
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const scroller = useTabScroll(tab, live.data !== null, address.card !== null);
-  // A tab that has moved draws its own header.
-  const hasOwnHeader = (tab === 'inbox' || tab === 'kanban') && live.data !== null;
+  // A tab that has moved draws its own header, once there is a board to draw.
+  const hasOwnHeading = live.data !== null && (tab === 'inbox' || tab === 'kanban' || !!MOVED[tab]);
+  const {filter} = useKept();
   const {label} = VIEWS[tab];
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
@@ -191,13 +214,14 @@ export function Frame({
       }>
       <Layout
         height="fill"
-        contentWidth={tab === 'inbox' ? 760 : undefined}
+        contentWidth={tab === 'inbox' ? 760 : MOVED[tab]?.width}
         content={
           <LayoutContent ref={scroller} padding={4}>
             <VStack gap={6}>
-              {!hasOwnHeader && <Heading level={1}>{label}</Heading>}
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-              <View tab={tab} token={token} address={address} live={live} />
+              {live.data && <Alerts board={live.data} tab={tab} />}
+              {!hasOwnHeading && <Heading level={1}>{label}</Heading>}
+              <View tab={tab} token={token} address={address} filter={filter} live={live} />
             </VStack>
           </LayoutContent>
         }

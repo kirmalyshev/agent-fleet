@@ -4921,6 +4921,16 @@ console.log("ok");
             "{kinds:?}"
         );
         let kinds: Vec<&String> = kinds.iter().collect();
+        // The next version carries its own copy (#1253): the same rows must hold there.
+        let next = include_str!("../web/src/findings.ts");
+        let next = &next[next.find("export const FINDING_PLAIN").unwrap()..];
+        let next = &next[next.find(" = {").unwrap()..next.find("\n};\n").unwrap() + 3];
+        let next = format!("const FINDING_PLAIN{next}");
+        assert_eq!(
+            next,
+            board_const("FINDING_PLAIN").trim_end(),
+            "the words differ between board.html and web/src/findings.ts"
+        );
         let harness = format!(
             r#"
 const assert = (ok, name) => {{ if (!ok) throw new Error(name); }};
