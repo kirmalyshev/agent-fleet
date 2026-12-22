@@ -26,6 +26,8 @@ async function open(run: Run, {hash = '', width = 1440, height = 900, holdMs = 1
     const page = await context.newPage();
     await page.goto(`${hub.url}#tab=inbox&token=good`);
     await page.getByRole('heading', {level: 1, name: 'Inbox'}).waitFor();
+    // The heading is there before the board is; the cards and the counts come with it.
+    await page.locator('[data-card]').first().waitFor();
     if (hash) await page.goto(hub.url + hash);
     await run(page, hub, context);
     assert.deepEqual(problems, []);
@@ -391,10 +393,10 @@ test("line 10: each tab's scroll comes back, on Back and on reload", () =>
 test('line 12: one highlighted number, and it counts what waits; a phone has one row of header', async () => {
   await open(async page => {
     const inbox = page.getByRole('link', {name: /^Inbox/});
-    assert.match(await inbox.innerText(), /3/);
+    await inbox.filter({hasText: '3'}).waitFor();
     await option(page, 'first', 'Yearly first').click();
     await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
-    assert.match(await inbox.innerText(), /2/);
+    await inbox.filter({hasText: '2'}).waitFor();
   });
   await open(
     async page => {
