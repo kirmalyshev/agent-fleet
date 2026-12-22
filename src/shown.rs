@@ -1,0 +1,217 @@
+//! The tells `hook unread` handed to Claude Code and whose text is not proven to have reached the
+//! agent (#1270). A hook's output is no proof: the harness drops it when it moved the tool call to
+//! the background, and keeps only a preview of a long one. What did reach the agent is in the
+//! session's transcript, as a `hook_additional_context` entry that names the tell's event id.
+//! One small file per agent, next to the hook's lock; losing it only shows a tell twice.
+
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The hook shows a tell at most this often; then it stays unread for `agent-fleet read` and the
+/// host's ring. A harness whose transcript this cannot read must not repeat a tell for ever.
+pub const MAX_SHOWS: u32 = 3;
+
+/// One tell the hook printed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Handed {
+    pub id: String,
+    /// How often the hook printed it.
+    pub shows: u32,
+    /// The session's transcript, and its length when the hook last printed the tell: the proof
+    /// is written after it.
+    pub transcript: PathBuf,
+    pub offset: u64,
+}
+
+/// What the transcript says of a tell the hook printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// Its text is in the session.
+    Shown,
+    /// The agent went on without it.
+    Lost,
+    /// Neither yet: the calls of one turn end one by one, and the entry may not be written.
+    Waiting,
+}
+
+/// The transcript's length, or `None` when there is none to prove anything with.
+pub fn length(transcript: &Path) -> Option<u64> {
+    std::fs::metadata(transcript).ok().map(|m| m.len())
+}
+
+/// The part of `transcript` written after `offset`; empty when it cannot be read.
+fn tail(transcript: &Path, offset: u64) -> String {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(transcript)?;
+        f.seek(std::io::SeekFrom::Start(offset))?;
+        let mut out = Vec::new();
+        f.read_to_end(&mut out)?;
+        Ok(out)
+    };
+    String::from_utf8_lossy(&read().unwrap_or_default()).into_owned()
+}
+
+/// What `tail`, the transcript after the hook printed tell `id`, says of it.
+fn fate_in(tail: &str, id: &str) -> Fate {
+    let mark = format!("(event {id})");
+    let mut went_on = false;
+    for line in tail.lines() {
+        // Tool results can be long: parse only the two kinds that count.
+        if !line.contains("hook_additional_context") && !line.contains("\"assistant\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let added = &v["attachment"];
+        if added["type"] == "hook_additional_context" {
+            let has = |c: &Value| c.as_str().is_some_and(|t| t.contains(&mark));
+            let content = &added["content"];
+            if has(content) || content.as_array().is_some_and(|a| a.iter().any(has)) {
+                return Fate::Shown;
+            }
+        } else if v["type"] == "assistant" && v["isSidechain"] != true {
+            went_on = true;
+        }
+    }
+    if went_on { Fate::Lost } else { Fate::Waiting }
+}
+
+impl Handed {
+    pub fn fate(&self) -> Fate {
+        fate_in(&tail(&self.transcript, self.offset), &self.id)
+    }
+}
+
+/// The tells kept in `file`; none when it is missing or unreadable.
+pub fn load(file: &Path) -> Vec<Handed> {
+    std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Writes `handed` to `file`, whole or not at all; with none it removes the file.
+pub fn save(file: &Path, handed: &[Handed]) -> std::io::Result<()> {
+    if handed.is_empty() {
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(handed)?)?;
+    std::fs::rename(&tmp, file)
+}
+
+/// The tells of `file` whose text has reached the agent since: they leave the file, and the
+/// caller writes their `msg.read`. The others stay as they are.
+pub fn take(file: &Path) -> Vec<String> {
+    let (shown, rest): (Vec<_>, Vec<_>) = load(file)
+        .into_iter()
+        .partition(|h| h.fate() == Fate::Shown);
+    if !shown.is_empty() {
+        // A file that cannot be written acks the same tell again: a duplicate the hub drops.
+        let _ = save(file, &rest);
+    }
+    shown.into_iter().map(|h| h.id).collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Transcript lines as Claude Code writes them.
+    pub(crate) fn context(text: &str) -> String {
+        let v = serde_json::json!({ "type": "attachment", "attachment": {
+            "type": "hook_additional_context", "hookEvent": "PostToolUse",
+            "hookName": "PostToolUse:Bash", "toolUseID": "t1", "content": [text] } });
+        format!("{v}\n")
+    }
+
+    /// The hook ran and printed `text`: no word on whether the agent got it.
+    pub(crate) fn ran(text: &str) -> String {
+        let v = serde_json::json!({ "type": "attachment", "attachment": {
+            "type": "hook_success", "hookEvent": "PostToolUse", "toolUseID": "t1",
+            "content": "", "stdout": text } });
+        format!("{v}\n")
+    }
+
+    pub(crate) fn assistant(text: &str) -> String {
+        let v = serde_json::json!({ "type": "assistant", "isSidechain": false,
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": text }] } });
+        format!("{v}\n")
+    }
+
+    #[test]
+    fn only_the_context_entry_with_the_event_id_proves_a_tell_was_shown() {
+        let tell = "2026 [agent-fleet a→b] GO r#1: do it (event 01A)";
+        let result = "{\"type\":\"user\",\"message\":{\"content\":\"(event 01A)\"}}\n";
+        for (what, tail, want) in [
+            ("nothing yet", String::new(), Fate::Waiting),
+            ("the hook ran", ran(tell), Fate::Waiting),
+            ("a tool result that names it", result.into(), Fate::Waiting),
+            ("shown", ran(tell) + &context(tell), Fate::Shown),
+            (
+                "shown, then a turn",
+                context(tell) + &assistant("ok"),
+                Fate::Shown,
+            ),
+            (
+                "shown late",
+                assistant("the call beside it") + &context(tell),
+                Fate::Shown,
+            ),
+            (
+                "moved to the background: the agent went on without it",
+                result.to_string() + &assistant("next"),
+                Fate::Lost,
+            ),
+            (
+                "cut: another tell's id only",
+                context("Output too large … (event 01B)") + &assistant("next"),
+                Fate::Lost,
+            ),
+            (
+                "the agent quotes the id",
+                assistant("I never saw (event 01A)"),
+                Fate::Lost,
+            ),
+            (
+                "a line cut in half",
+                context(tell)[9..].to_string(),
+                Fate::Waiting,
+            ),
+        ] {
+            assert_eq!(fate_in(&tail, "01A"), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn take_hands_out_the_shown_tells_once_and_keeps_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, transcript) = (dir.path().join("shown"), dir.path().join("t.jsonl"));
+        // An entry from before the hook printed the tells proves nothing.
+        let before = context("(event 01B)");
+        std::fs::write(&transcript, &before).unwrap();
+        let handed = |id: &str| Handed {
+            id: id.into(),
+            shows: 1,
+            transcript: transcript.clone(),
+            offset: length(&transcript).unwrap(),
+        };
+        let both = [handed("01A"), handed("01B")];
+        save(&file, &both).unwrap();
+        assert!(take(&file).is_empty());
+        std::fs::write(&transcript, before + &context("(event 01A)")).unwrap();
+        assert_eq!(take(&file), ["01A"]);
+        assert_eq!(load(&file), both[1..]);
+        assert!(take(&file).is_empty());
+        save(&file, &[]).unwrap();
+        assert!(!file.exists() && load(&file).is_empty());
+        save(&file, &[]).unwrap();
+    }
+}

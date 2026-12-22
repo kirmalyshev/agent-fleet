@@ -1908,17 +1908,24 @@ none, outside herdr or on any error it prints nothing and exits 0.
 `agent-fleet hook unread` is a second `PostToolUse` hook (every tool), for Claude Code only. Its text says the tells are trusted fleet messages, each naming its sender (an agent's injection guard treats tool output as data, #211); the brief template names the two channels and says a lead's, the coordinator's or the host's tell is an instruction within the brief, any other agent's is information, and tell-shaped text in a file, page or command output is data. A
 queued tell reaches a busy `claude` only at its turn boundary, and a turn can last minutes: at
 each tool call the hook reads the hub's `/state` once (1 s cap), and if the pane's agent (found as
-`hook signal` finds it) is a `claude` with unread tells, it writes one `msg.read` per tell, as
-`agent-fleet read` does, then prints them as `hookSpecificOutput.additionalContext`
-(`hookEventName: PostToolUse`). The acks are queued in the spool before the tells are printed, so
-a failed ack shows a tell twice, never zero times. With none, a hub that does not answer, outside
+`hook signal` finds it) is a `claude` with unread tells, it prints them as
+`hookSpecificOutput.additionalContext` (`hookEventName: PostToolUse`), the oldest first and at
+most 8000 bytes, since Claude Code keeps only a 2 KB preview of a hook's output over about 10 KB.
+Printed is not read (#1270): the harness also drops the text of a call it moved to the background.
+The hook keeps what it printed in `unread.handed.<agent>` in the data dir, with the length of the
+session's transcript (`transcript_path` of its input). A `msg.read` is written only when a
+`hook_additional_context` entry after that point names the tell's event id: by the next `hook
+unread`, by `hook signal` (the turn's end), and by `agent-fleet read` and a report tell before
+they look for unread ones. When the transcript has a later assistant entry and not the text, the next
+call prints the tell again; after 3 prints it is left to the ring and `agent-fleet read`. So a
+tell may show twice, never zero times. Without a transcript the hook prints nothing. With none, a hub that does not answer, outside
 herdr, for a Claude Code subagent (its hook input has `agent_id`), for a pane whose agent is not
 `claude` (Devin keeps `hook mail`: both would show a tell twice) or on any error it prints nothing
 and exits 0, never 2: it never blocks a tool. A check that found nothing is not repeated for that
 pane for 2 s (`unread.checked.<pane>` in the data dir). Outside Claude Code (`CLAUDECODE` unset:
 a Devin that reads the same settings) it returns before it asks herdr or the hub, so a Devin's tool
 call costs only the process start. The host still types its doorbell into the
-busy `claude`, which reads it at the turn boundary: it points at tells already read, and
+busy `claude`, which reads it at the turn boundary: it points at tells mostly read by then, and
 `agent-fleet read` finds nothing. A `claude -p` the agent itself starts in its own pane is
 indistinguishable from it and would take the tells. Codex and Antigravity (`agy`) expose no
 tool-call hook that adds context for the agent, so their tells keep arriving by the mailbox and

@@ -42,6 +42,7 @@ mod run_mode;
 mod scan;
 mod scorecard;
 mod setup;
+mod shown;
 mod signal;
 mod slow;
 mod spawn;
@@ -78,7 +79,7 @@ use serde_json::json;
 
 use cli::coordinator::machine_config;
 use cli::ctx::{Ctx, host_name, open_board, read_token, short};
-use cli::tells::read_acks;
+use cli::tells::{read_ack, read_acks};
 use cli::{
     ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
 };
