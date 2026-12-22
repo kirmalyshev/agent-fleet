@@ -878,6 +878,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let body = Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: question.clone(),
                 options: options.clone(),
                 recommendation: recommendation.clone(),
