@@ -354,13 +354,8 @@ impl LeadSlot {
 impl State {
     /// Whether the slot's host has been silent for so long that its claim no longer stands.
     pub fn claim_lapsed(&self, slot: &LeadSlot, now: DateTime<Utc>) -> bool {
-        self.lead_host_gone(&slot.host, now) && now - slot.since > CLAIM_LAPSE
-    }
-
-    fn lead_host_gone(&self, host: &str, now: DateTime<Utc>) -> bool {
-        self.hosts
-            .get(host)
-            .is_none_or(|h| now - h.ts > CLAIM_LAPSE)
+        let heard = self.hosts.get(&slot.host).map(|h| h.ts);
+        now - heard.map_or(slot.since, |h| h.max(slot.since)) > CLAIM_LAPSE
     }
 
     /// The up domain leads that hold no slot and that no handoff replaced.
@@ -406,7 +401,13 @@ impl State {
             return None;
         }
         self.free_leads()
-            .filter(|id| !self.lead_host_gone(&self.agents[id.as_str()].host, now))
+            // One on a host silent for a day proves nothing; a host never heard of may run it.
+            .filter(|id| {
+                self.agents
+                    .get(id)
+                    .and_then(|a| self.hosts.get(&a.host))
+                    .is_none_or(|h| now - h.ts <= CLAIM_LAPSE)
+            })
             .find(|id| self.leads_repo(id, &slot.repo) != Some(false))
             .map(String::as_str)
     }
@@ -423,7 +424,7 @@ impl State {
             return now.clone();
         }
         self.free_leads()
-            .filter(|id| self.agents[id.as_str()].host == host)
+            .filter(|id| self.agents.get(id).is_some_and(|a| a.host == host))
             .find(|id| {
                 self.spawn_of(id)
                     .is_some_and(|sp| sp.request.repo.eq_ignore_ascii_case(&l.repo))
