@@ -57,7 +57,7 @@ pub struct Hub {
     events: u64,
     /// This hub process's unique start, part of `/board`'s ETag across restarts.
     board_start: String,
-    /// Uncompressed `/board` bodies by their ETag; the tag names state, mode, time bucket and images.
+    /// Uncompressed `/board` bodies without their `now`, by their ETag; the tag names state, mode, time bucket and images.
     board_cache: BTreeMap<String, Bytes>,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
@@ -363,7 +363,7 @@ impl Hub {
             .asks
             .iter()
             .filter(|(_, a)| match a {
-                AskState::Open(_) => false,
+                AskState::Open(_) | AskState::Pending(_) => false,
                 AskState::Answered(a) => a.at < cutoff,
                 AskState::Withdrawn(w) => w.at < cutoff,
             })
@@ -408,9 +408,9 @@ impl Hub {
         if !canonical(ask) {
             return Err(Reject::BadRequest(format!("{ask:?} is not an ask id")));
         }
-        let open = match self.state.asks.get(ask) {
-            Some(crate::state::AskState::Open(a)) => a,
-            Some(_) => return Err(Reject::Conflict(format!("{ask} is answered or withdrawn"))),
+        let open = match self.state.asks.get(ask).map(|a| a.open()) {
+            Some(Some(a)) => a,
+            Some(None) => return Err(Reject::Conflict(format!("{ask} is answered or withdrawn"))),
             None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
         let asker = event::Actor {
@@ -575,9 +575,10 @@ impl Hub {
                     return Err(Reject::Conflict(format!("{ask} is already withdrawn")));
                 }
                 None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
-                Some(crate::state::AskState::Open(a))
-                    if !self.state.may_withdraw(&e.actor.id, a) =>
-                {
+                Some(
+                    crate::state::AskState::Open(a)
+                    | crate::state::AskState::Pending(crate::state::Pending { ask: a, .. }),
+                ) if !self.state.may_withdraw(&e.actor.id, a) => {
                     return Err(Reject::Forbidden(format!(
                         "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator)",
                         e.actor.id
@@ -594,6 +595,12 @@ impl Hub {
         if self.store.append(&e).map_err(internal)? {
             self.events += 1;
         }
+        self.applied(e)
+    }
+
+    /// Folds an event the log now holds and tells the followers.
+    fn applied(&mut self, e: event::Event) -> Result<Accepted, Reject> {
+        let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         self.state.apply(&e);
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
         let _ = self.tx.send((e.id.clone(), json));
@@ -605,7 +612,7 @@ impl Hub {
 
     /// The board's human channel: the operator answers an open Inbox question, or changes an
     /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
-    /// one. Appends the doorbell to the asker and then `ask.answered` naming it, under one lock,
+    /// one. Appends the doorbell to the asker and `ask.answered` naming it in one transaction,
     /// so an answer is never recorded without its message. `approve` makes it an approval of the
     /// exact question text. `replaces` is the answer the card held when it was rendered; a
     /// re-answer that names anything else is a conflict, so a stale tab cannot silently replace
@@ -619,12 +626,39 @@ impl Hub {
         approve: bool,
         replaces: Option<&str>,
     ) -> Result<Accepted, Reject> {
+        let now = chrono::Utc::now();
+        self.send_due(now);
+        match self.answerable(ask, answer, approve, replaces)? {
+            Answerable::Duplicate(id) => Ok(Accepted {
+                id,
+                duplicate: true,
+            }),
+            Answerable::New { open, prior } => {
+                let events =
+                    self.answer_events(ask, &open, prior.as_deref(), answer.trim(), approve, now)?;
+                self.append_answer(events)
+            }
+        }
+    }
+
+    /// Whether the operator may answer `ask` with `answer` now; writes nothing.
+    fn answerable(
+        &self,
+        ask: &str,
+        answer: &str,
+        approve: bool,
+        replaces: Option<&str>,
+    ) -> Result<Answerable, Reject> {
         let (open, prior) = match self.state.asks.get(ask) {
-            Some(crate::state::AskState::Answered(a)) => (
-                a.ask.clone(),
-                Some((a.answer.clone(), a.approve, a.msg.clone())),
-            ),
-            Some(crate::state::AskState::Open(a)) => (a.clone(), None),
+            Some(AskState::Answered(a)) => (&a.ask, Some(a)),
+            Some(AskState::Open(a)) => (a, None),
+            // The first press wins, whichever device it came from (#1269).
+            Some(AskState::Pending(p)) => {
+                return Err(Reject::Conflict(format!(
+                    "{ask} is already answered (\"{}\"); undo that answer first",
+                    p.answer
+                )));
+            }
             _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
         if !self.state.inbox().iter().any(|i| i.id == ask) {
@@ -637,32 +671,17 @@ impl Hub {
         if answer.is_empty() {
             return Err(Reject::BadRequest("the answer is empty".into()));
         }
-        // An implementer acts on the first answer (its lead may have answered it already, or
-        // the operator on another tab): a second one is refused, a repeat of it is a duplicate.
-        let implementer = self
-            .state
-            .roles
-            .get(&open.by)
-            .is_some_and(|r| r.level == event::Level::Implementer);
-        if let Some((held, held_approve, held_msg)) = &prior
-            && implementer
-        {
-            if answer == *held && approve == *held_approve {
-                return Ok(Accepted {
-                    id: held_msg.clone(),
-                    duplicate: true,
-                });
+        if let Some(a) = prior {
+            let held = &a.answer;
+            if answer == *held && approve == a.approve {
+                return Ok(Answerable::Duplicate(a.msg.clone()));
             }
-            return Err(Reject::Conflict(format!(
-                "{ask} is already answered (\"{held}\"); an implementer's ask takes one answer"
-            )));
-        }
-        if let Some((held, held_approve, held_msg)) = &prior {
-            if answer == *held && approve == *held_approve {
-                return Ok(Accepted {
-                    id: held_msg.clone(),
-                    duplicate: true,
-                });
+            // An implementer acts on the first answer (its lead may have answered it already, or
+            // the operator on another tab): a second one is refused.
+            if self.is_implementer(&open.by) {
+                return Err(Reject::Conflict(format!(
+                    "{ask} is already answered (\"{held}\"); an implementer's ask takes one answer"
+                )));
             }
             if replaces != Some(held.as_str()) {
                 return Err(Reject::Conflict(format!(
@@ -670,54 +689,71 @@ impl Hub {
                 )));
             }
         }
-        let operator = event::Actor {
-            kind: event::ActorKind::Human,
-            id: "human:board".into(),
+        Ok(Answerable::New {
+            open: Box::new(open.clone()),
+            prior: prior.map(|a| a.answer.clone()),
+        })
+    }
+
+    fn is_implementer(&self, agent: &str) -> bool {
+        self.state
+            .roles
+            .get(agent)
+            .is_some_and(|r| r.level == event::Level::Implementer)
+    }
+
+    /// What an answer to `ask` writes: the tell to the asker, the one to an implementer's lead,
+    /// and the `ask.answered`, last.
+    fn answer_events(
+        &self,
+        ask: &str,
+        open: &crate::state::Ask,
+        prior: Option<&str>,
+        answer: &str,
+        approve: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<event::Event>, Reject> {
+        let tell = |to: &str, kind: &str, text: String| {
+            board_event(
+                open,
+                now,
+                Known::MsgSent(event::MsgSent {
+                    to: to.into(),
+                    kind: kind.into(),
+                    reference: ask.into(),
+                    text,
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
         };
         let mut text = if approve {
             format!("{answer} (approves: {})", open.question)
         } else {
             answer.to_string()
         };
-        if let Some((old, _, _)) = &prior {
+        if let Some(old) = prior {
             text = format!("{text} (replaces: {old})");
         }
-        let msg = event::Envelope::new(
-            operator.clone(),
-            open.project.clone(),
-            Known::MsgSent(event::MsgSent {
-                to: open.by.clone(),
-                kind: if approve { "APPROVED" } else { "ANSWER" }.into(),
-                reference: ask.into(),
-                text,
-                closes: Vec::new(),
-                group: None,
-            }),
-        );
+        let msg = tell(&open.by, if approve { "APPROVED" } else { "ANSWER" }, text);
         // The implementer's lead hears what the operator told it.
-        let lead_msg = implementer
+        let lead_msg = self
+            .is_implementer(&open.by)
             .then(|| self.state.roles.get(&open.by).and_then(|r| r.lead.clone()))
             .flatten()
             .map(|lead| {
-                event::Envelope::new(
-                    operator.clone(),
-                    open.project.clone(),
-                    Known::MsgSent(event::MsgSent {
-                        to: lead,
-                        kind: "FYI".into(),
-                        reference: ask.into(),
-                        text: format!(
-                            "the operator answered {}'s ask \"{}\": {answer}",
-                            open.by, open.question
-                        ),
-                        closes: Vec::new(),
-                        group: None,
-                    }),
+                tell(
+                    &lead,
+                    "FYI",
+                    format!(
+                        "the operator answered {}'s ask \"{}\": {answer}",
+                        open.by, open.question
+                    ),
                 )
             });
-        let mut answered = event::Envelope::new(
-            operator,
-            open.project.clone(),
+        let mut answered = board_event(
+            open,
+            now,
             Known::AskAnswered(event::AskAnswered {
                 answer: answer.into(),
                 approve,
@@ -727,20 +763,223 @@ impl Hub {
         )
         .re(ask);
         answered.task = open.task.clone();
-        // Through the same parser as every write, with the human channel open.
-        for e in [Some(msg.clone()), lead_msg.clone(), Some(answered.clone())]
+        [Some(msg), lead_msg, Some(answered)]
             .into_iter()
             .flatten()
-        {
-            let raw = serde_json::to_value(&e).map_err(|err| Reject::Internal(err.to_string()))?;
-            event::parse_human(&raw)?;
-        }
-        self.append(msg.into_event())?;
-        if let Some(m) = lead_msg {
-            self.append(m.into_event())?;
-        }
-        self.append(answered.into_event())
+            .map(checked)
+            .collect()
     }
+
+    /// Appends an answer's events together: the log has the answer and its tell, or neither.
+    fn append_answer(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
+        self.store
+            .bulk(&events)
+            .map_err(|e| Reject::Internal(e.to_string()))?;
+        self.events += events.len() as u64;
+        let mut last = Err(Reject::Internal("an answer writes no event".into()));
+        for e in events {
+            last = self.applied(e);
+        }
+        last
+    }
+
+    /// Saves the operator's answer without sending it (#1269): `send_due` sends it `HOLD` later,
+    /// unless `undo` takes it back first. The same `press` again is the same press, also after
+    /// the send.
+    pub fn hold(
+        &mut self,
+        ask: &str,
+        answer: &str,
+        approve: bool,
+        replaces: Option<&str>,
+        press: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Held, Reject> {
+        if press.is_empty() || press.chars().count() > MAX_PRESS {
+            return Err(Reject::BadRequest(format!(
+                "a held answer needs `press`: 1 to {MAX_PRESS} characters"
+            )));
+        }
+        self.send_due(now);
+        let known = match self.state.asks.get(ask) {
+            Some(AskState::Pending(p)) => Some(&p.hold),
+            Some(AskState::Answered(a)) => a.hold.as_ref(),
+            _ => None,
+        };
+        if let Some(h) = known.filter(|h| h.press == press) {
+            return Ok(Held {
+                hold: Some(h.clone()),
+                duplicate: true,
+            });
+        }
+        let (open, prior) = match self.answerable(ask, answer, approve, replaces)? {
+            // The answer in force already says this: there is nothing to hold or to undo.
+            Answerable::Duplicate(_) => {
+                return Ok(Held {
+                    hold: None,
+                    duplicate: true,
+                });
+            }
+            Answerable::New { open, prior } => (open, prior),
+        };
+        let answer = answer.trim();
+        // What the deadline will write is checked now, while the operator can still be told.
+        self.answer_events(ask, &open, prior.as_deref(), answer, approve, now)?;
+        let until = now + HOLD;
+        let e = checked(
+            board_event(
+                &open,
+                now,
+                Known::AnswerHeld(event::AnswerHeld {
+                    answer: answer.into(),
+                    approve,
+                    replaces: prior,
+                    press: press.into(),
+                    until,
+                }),
+            )
+            .re(ask),
+        )?;
+        let held = self.append(e)?.id;
+        Ok(Held {
+            hold: Some(crate::state::AnswerHold {
+                held,
+                press: press.into(),
+                until,
+            }),
+            duplicate: false,
+        })
+    }
+
+    /// Takes back the held answer `held` before it is sent (#1269): the ask is open again, or
+    /// has the answer it had before. A conflict once it was sent, or when another one is held.
+    pub fn undo(
+        &mut self,
+        ask: &str,
+        held: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), Reject> {
+        // One whose time is up is sent first, so a late Undo hears what stands.
+        self.send_due(now);
+        let state = self
+            .state
+            .asks
+            .get(ask)
+            .ok_or_else(|| Reject::BadRequest(format!("no ask {ask}")))?;
+        let Some(p) = state.pending().filter(|_| {
+            state
+                .next(&crate::state::AskMove::Undone { held, at: now })
+                .is_some()
+        }) else {
+            return Err(Reject::Conflict(match state {
+                AskState::Answered(a) => {
+                    format!("too late to undo: the answer \"{}\" was sent", a.answer)
+                }
+                AskState::Pending(p) => format!(
+                    "that is not the answer waiting to be sent, or its time is up: \"{}\"",
+                    p.answer
+                ),
+                AskState::Open(_) => "there is no answer to undo".into(),
+                AskState::Withdrawn(_) => {
+                    "there is no answer to undo: the ask was withdrawn".into()
+                }
+            }));
+        };
+        let e = checked(
+            board_event(
+                &p.ask,
+                now,
+                Known::AnswerUndone(event::AnswerUndone { held: held.into() }),
+            )
+            .re(ask),
+        )?;
+        self.append(e).map(drop)
+    }
+
+    /// Sends every held answer whose time is up at `now`, the oldest deadline first (#1269).
+    /// Returns whether all of them went out; one that did not stays pending and is tried again.
+    fn send_due(&mut self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let mut due: Vec<(String, crate::state::Pending)> = self
+            .state
+            .asks
+            .iter()
+            .filter_map(|(id, a)| Some((id, a.pending()?)))
+            .filter(|(_, p)| p.hold.until <= now)
+            .map(|(id, p)| (id.clone(), p.clone()))
+            .collect();
+        due.sort_by_key(|(_, p)| p.hold.until);
+        let mut all = true;
+        for (ask, p) in due {
+            let prior = p.prior.as_ref().map(|a| a.answer.as_str());
+            let sent = self
+                .answer_events(&ask, &p.ask, prior, &p.answer, p.approve, now)
+                .and_then(|events| self.append_answer(events));
+            if let Err(e) = sent {
+                eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
+                all = false;
+            }
+        }
+        all
+    }
+}
+
+/// How long a held answer waits for an Undo before the hub sends it (#1269).
+const HOLD: chrono::Duration = chrono::Duration::seconds(10);
+
+/// The longest press id a page may send.
+const MAX_PRESS: usize = 64;
+
+/// How often the hub looks for held answers whose time is up, and how soon it tries again after
+/// one could not be written. Polled by the wall clock: a sleep to the deadline would stand still
+/// while the machine does.
+const SEND_POLL: Duration = Duration::from_millis(250);
+const SEND_RETRY: Duration = Duration::from_secs(5);
+
+async fn send_due_forever(hub: Shared) {
+    loop {
+        let all = hub.lock().unwrap().send_due(chrono::Utc::now());
+        tokio::time::sleep(if all { SEND_POLL } else { SEND_RETRY }).await;
+    }
+}
+
+/// What `Hub::hold` did. `hold` is `None` only when the answer in force already says the same.
+#[derive(Debug, PartialEq)]
+pub struct Held {
+    hold: Option<crate::state::AnswerHold>,
+    duplicate: bool,
+}
+
+/// What an answer the operator may give would do.
+enum Answerable {
+    /// The answer in force says the same: the id of its tell.
+    Duplicate(String),
+    New {
+        open: Box<crate::state::Ask>,
+        /// The answer it replaces.
+        prior: Option<String>,
+    },
+}
+
+/// An event the board's operator writes about the ask `open`.
+fn board_event(
+    open: &crate::state::Ask,
+    now: chrono::DateTime<chrono::Utc>,
+    body: Known,
+) -> event::Envelope<Known> {
+    let operator = event::Actor {
+        kind: ActorKind::Human,
+        id: "human:board".into(),
+    };
+    let mut e = event::Envelope::new(operator, open.project.clone(), body);
+    e.ts = now;
+    e
+}
+
+/// Through the same parser as every write, with the human channel open.
+fn checked(e: event::Envelope<Known>) -> Result<event::Event, Reject> {
+    let raw = serde_json::to_value(&e).map_err(|err| Reject::Internal(err.to_string()))?;
+    event::parse_human(&raw)?;
+    Ok(e.into_event())
 }
 
 /// Which actors a bearer token may post as.
@@ -1297,7 +1536,9 @@ pub async fn serve(
     }
     // Pictures live beside the log, one directory per ask (#761).
     let images = db.with_file_name("ask-images");
-    let hub = Hub::new(Store::open(db)?)?.with_images(images);
+    let mut hub = Hub::new(Store::open(db)?)?.with_images(images);
+    // A held answer whose time ran out while no hub ran goes out before any request (#1269).
+    hub.send_due(chrono::Utc::now());
     {
         use std::os::fd::AsRawFd;
         let socks = listeners
@@ -1334,6 +1575,7 @@ pub async fn serve(
     let opener = open_asks.then(|| format!("{local}/#tab=inbox"));
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
+    tokio::spawn(send_due_forever(shared.clone()));
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -1463,6 +1705,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/flow", get(get_flow))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
+        .route("/board/undo", post(post_undo))
         .route(
             "/asks/{ask}/images",
             post(post_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
@@ -1565,6 +1808,15 @@ async fn get_board(
         };
         (body, etag)
     };
+    // The clock is this answer's, not the cached body's: the page counts a held answer's
+    // seconds down from it (#1269).
+    let mut stamped = Vec::with_capacity(body.len() + 48);
+    if let Err(r) = put(&mut stamped, b"{\"now\":", &now) {
+        return reject(r);
+    }
+    stamped.push(b',');
+    stamped.extend_from_slice(&body[1..]);
+    let body = Bytes::from(stamped);
 
     let gzip = accepts_gzip(&headers);
     let body = if gzip {
@@ -1688,7 +1940,7 @@ fn gzip_body(body: &[u8]) -> Result<Vec<u8>, Reject> {
         .map_err(|e| Reject::Internal(e.to_string()))
 }
 
-/// `/board` without its pictures. `findings`, `worktree_of` and the Inbox are computed from
+/// `/board` without its pictures and its `now`. `findings`, `worktree_of` and the Inbox are computed from
 /// the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
@@ -1704,10 +1956,9 @@ fn board_json(
     let inbox = s.inbox();
     let projected = s.board_projection(now, all_tasks);
     let mut body = Vec::with_capacity(64 * 1024);
-    put(&mut body, b"{\"now\":", &now)?;
     put(
         &mut body,
-        b",\"findings\":",
+        b"{\"findings\":",
         &crate::doctor::findings(s, now),
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
@@ -1732,13 +1983,18 @@ fn put<T: serde::Serialize + ?Sized>(body: &mut Vec<u8>, key: &[u8], v: &T) -> R
     serde_json::to_writer(body, v).map_err(|e| Reject::Internal(e.to_string()))
 }
 
-fn reject(r: Reject) -> Response {
+fn reject_parts(r: Reject) -> (StatusCode, String) {
     match r {
-        Reject::BadRequest(m) => error(StatusCode::BAD_REQUEST, &m),
-        Reject::Forbidden(m) => error(StatusCode::FORBIDDEN, &m),
-        Reject::Conflict(m) => error(StatusCode::CONFLICT, &m),
-        Reject::Internal(m) => error(StatusCode::INTERNAL_SERVER_ERROR, &m),
+        Reject::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+        Reject::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+        Reject::Conflict(m) => (StatusCode::CONFLICT, m),
+        Reject::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
     }
+}
+
+fn reject(r: Reject) -> Response {
+    let (status, m) = reject_parts(r);
+    error(status, &m)
 }
 
 /// `agent-fleet ask --image`: the asker's client attaches a picture to its open ask (#761).
@@ -1796,28 +2052,99 @@ struct AnswerBody {
     /// The answer the card held, on a re-answer; a re-answer naming anything else is refused.
     #[serde(default)]
     replaces: Option<String>,
+    /// Save it now and send it after the Undo time (#1269).
+    #[serde(default)]
+    hold: bool,
+    /// The page's id of this press, with `hold`.
+    #[serde(default)]
+    press: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UndoBody {
+    ask: String,
+    held: String,
+}
+
+/// Refuses a scoped token on the board's human channel: it is a host's or an agent's, never the
+/// operator's.
+fn operator_only(scope: &Scope) -> Result<(), Reject> {
+    match scope {
+        Scope::Shared(_) => Ok(()),
+        _ => Err(Reject::Forbidden(
+            "only the shared token answers the board".into(),
+        )),
+    }
+}
+
+/// `r` in the hub's error shape with the hub's clock, and `extra`'s fields on a conflict.
+fn board_reject(r: Reject, now: chrono::DateTime<chrono::Utc>, extra: Value) -> Response {
+    let conflict = matches!(r, Reject::Conflict(_));
+    let (status, m) = reject_parts(r);
+    let mut body = json!({ "error": m, "now": now });
+    if let (true, Value::Object(extra), Some(body)) = (conflict, extra, body.as_object_mut()) {
+        body.extend(extra);
+    }
+    (status, Json(body)).into_response()
 }
 
 /// The one way a human writes: the holder of the shared token answers an Inbox question from
-/// the board. A scoped token is a host's or an agent's, never the operator's.
+/// the board. With `hold` the answer is saved at once and sent after the Undo time.
 async fn post_answer(
     AxState(hub): AxState<Shared>,
     Extension(scope): Extension<Scope>,
     Json(b): Json<AnswerBody>,
 ) -> Response {
-    if !matches!(scope, Scope::Shared(_)) {
-        return error(
-            StatusCode::FORBIDDEN,
-            "only the shared token answers the board",
-        );
+    let mut hub = hub.lock().unwrap();
+    let now = chrono::Utc::now();
+    let replaces = b.replaces.as_deref();
+    let done = operator_only(&scope).and_then(|()| {
+        if b.hold {
+            let press = b.press.as_deref().unwrap_or("");
+            let h = hub.hold(&b.ask, &b.answer, b.approve, replaces, press, now)?;
+            Ok(json!({
+                "held": h.hold.as_ref().map(|x| &x.held),
+                "until": h.hold.as_ref().map(|x| x.until),
+                "duplicate": h.duplicate,
+                "now": now,
+            }))
+        } else {
+            let a = hub.answer(&b.ask, &b.answer, b.approve, replaces)?;
+            Ok(json!({ "id": a.id, "duplicate": a.duplicate, "now": now }))
+        }
+    });
+    match done {
+        Ok(v) => Json(v).into_response(),
+        Err(r) => {
+            // Another device's press waits: this one hears what it says.
+            let extra = match hub.state.asks.get(&b.ask).and_then(|a| a.pending()) {
+                Some(p) => json!({ "pending": crate::state::PendingAnswer::from(p) }),
+                None => json!({}),
+            };
+            board_reject(r, now, extra)
+        }
     }
-    let result = hub
-        .lock()
-        .unwrap()
-        .answer(&b.ask, &b.answer, b.approve, b.replaces.as_deref());
-    match result {
-        Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate })).into_response(),
-        Err(r) => reject(r),
+}
+
+/// Takes back a held answer within its time (#1269); later, a 409 names the answer that stands.
+async fn post_undo(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Json(b): Json<UndoBody>,
+) -> Response {
+    let mut hub = hub.lock().unwrap();
+    let now = chrono::Utc::now();
+    match operator_only(&scope).and_then(|()| hub.undo(&b.ask, &b.held, now)) {
+        Ok(()) => Json(json!({ "undone": true, "now": now })).into_response(),
+        Err(r) => {
+            let (answer, at) = match hub.state.asks.get(&b.ask) {
+                Some(AskState::Answered(a)) => (Some(&a.answer), Some(a.at)),
+                Some(AskState::Pending(p)) => (Some(&p.answer), Some(p.at)),
+                _ => (None, None),
+            };
+            let extra = json!({ "answer": answer, "at": at });
+            board_reject(r, now, extra)
+        }
     }
 }
 
@@ -5534,6 +5861,324 @@ console.log("ok");
         assert!(h.state.asks[&ask].answered().is_some());
     }
 
+    fn secs(n: i64) -> chrono::Duration {
+        chrono::Duration::seconds(n)
+    }
+
+    /// The id of what `hold` saved.
+    fn held(h: &Held) -> String {
+        h.hold.as_ref().unwrap().held.clone()
+    }
+
+    #[test]
+    fn a_held_answer_is_sent_at_its_deadline_and_not_before() {
+        let (mut h, lead, t0) = (hub(), "agent:h/s/lead", chrono::Utc::now());
+        let ask = lead_asks(&mut h, lead, Level::DomainLead);
+        let first = h.hold(&ask, " b ", true, None, "p1", t0).unwrap();
+        assert_eq!(first.hold.as_ref().unwrap().until, t0 + secs(10));
+        assert!(h.send_due(t0 + secs(9)));
+        assert!(h.state.msgs().is_empty(), "the asker is told nothing yet");
+        assert!(h.state.asks[&ask].open().is_some(), "it still waits");
+        assert!(h.send_due(t0 + secs(10)));
+        let a = h.state.asks[&ask].answered().unwrap().clone();
+        assert_eq!((a.answer.as_str(), a.approve), ("b", true));
+        assert_eq!(a.approves.as_deref(), Some("which one?"));
+        let m = h.state.msgs()[&a.msg].clone();
+        assert_eq!(
+            (m.to.as_str(), m.kind.as_str(), m.text.as_str()),
+            (lead, "APPROVED", "b (approves: which one?)")
+        );
+        h.send_due(t0 + secs(20));
+        assert_eq!(h.state.msgs().len(), 1, "sent once");
+    }
+
+    #[test]
+    fn an_undo_after_the_send_is_refused_and_the_answer_stands() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let id = held(&h.hold(&ask, "b", false, None, "p1", t0).unwrap());
+        // At the deadline itself, before the loop came round: it is sent, then refused.
+        assert!(matches!(
+            h.undo(&ask, &id, t0 + secs(10)),
+            Err(Reject::Conflict(_))
+        ));
+        assert_eq!(h.state.asks[&ask].answered().unwrap().answer, "b");
+        assert_eq!(h.state.msgs().len(), 1);
+    }
+
+    #[test]
+    fn an_undo_in_time_opens_the_ask_and_nothing_is_sent() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let id = held(&h.hold(&ask, "b", false, None, "p1", t0).unwrap());
+        assert!(matches!(
+            h.undo(&ask, "another", t0),
+            Err(Reject::Conflict(_))
+        ));
+        h.undo(&ask, &id, t0 + secs(9)).unwrap();
+        h.send_due(t0 + secs(60));
+        assert!(matches!(h.state.asks[&ask], AskState::Open(_)));
+        assert!(h.state.msgs().is_empty());
+        // The id of the undone press does not undo the next one.
+        h.hold(&ask, "c", false, None, "p2", t0 + secs(61)).unwrap();
+        assert!(matches!(
+            h.undo(&ask, &id, t0 + secs(62)),
+            Err(Reject::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn the_same_press_twice_is_one_also_after_the_send() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let first = h.hold(&ask, "b", false, None, "p1", t0).unwrap();
+        assert!(!first.duplicate);
+        let events = h.events;
+        for at in [1, 5] {
+            let again = h.hold(&ask, "b", false, None, "p1", t0 + secs(at)).unwrap();
+            assert!(again.duplicate);
+            assert_eq!(again.hold, first.hold);
+        }
+        assert_eq!(h.events, events, "nothing more is written");
+        let late = h.hold(&ask, "b", false, None, "p1", t0 + secs(11)).unwrap();
+        assert_eq!((late.duplicate, &late.hold), (true, &first.hold));
+        assert_eq!(h.state.msgs().len(), 1);
+        for press in ["", &"x".repeat(65)] {
+            assert!(matches!(
+                h.hold(&ask, "c", false, Some("b"), press, t0 + secs(12)),
+                Err(Reject::BadRequest(_))
+            ));
+        }
+        h.hold(&ask, "c", false, Some("b"), &"x".repeat(64), t0 + secs(12))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_held_change_names_the_answer_at_the_click_and_an_undo_restores_it() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        h.answer(&ask, "a", false, None).unwrap();
+        let before = h.state.asks[&ask].clone();
+        for stale in [None, Some("b")] {
+            assert!(matches!(
+                h.hold(&ask, "c", false, stale, "p1", t0),
+                Err(Reject::Conflict(_))
+            ));
+        }
+        assert_eq!(h.state.asks[&ask], before);
+        let id = held(&h.hold(&ask, "c", false, Some("a"), "p1", t0).unwrap());
+        let item = h.state.inbox().remove(0);
+        assert_eq!(item.answer.unwrap().answer, "a");
+        assert_eq!(item.pending.unwrap().answer, "c");
+        h.undo(&ask, &id, t0 + secs(1)).unwrap();
+        assert_eq!(h.state.asks[&ask], before);
+        h.hold(&ask, "c", false, Some("a"), "p2", t0).unwrap();
+        h.send_due(t0 + secs(10));
+        let a = h.state.asks[&ask].answered().unwrap();
+        assert_eq!(h.state.msgs()[&a.msg].text, "c (replaces: a)");
+    }
+
+    #[test]
+    fn a_withdrawal_ends_a_held_answer_and_nothing_is_sent() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let lead = "agent:h/s/lead";
+        let ask = lead_asks(&mut h, lead, Level::DomainLead);
+        h.hold(&ask, "b", false, None, "p1", t0).unwrap();
+        assert!(matches!(
+            withdraw(&mut h, "agent:h/s/other", &ask),
+            Err(Reject::Forbidden(_))
+        ));
+        withdraw(&mut h, lead, &ask).unwrap();
+        h.send_due(t0 + secs(10));
+        assert!(h.state.asks[&ask].withdrawal().is_some());
+        assert!(h.state.msgs().is_empty());
+    }
+
+    #[test]
+    fn a_hub_restart_keeps_the_deadline_and_sends_overdue_answers_once_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let open = || Hub::new(Store::open(&db).unwrap()).unwrap();
+        let t0 = chrono::Utc::now();
+        let (one, two) = {
+            let mut h = open();
+            let one = lead_asks(&mut h, "agent:h/s/one", Level::DomainLead);
+            let two = lead_asks(&mut h, "agent:h/s/two", Level::DomainLead);
+            h.hold(&two, "a", false, None, "p2", t0).unwrap();
+            h.hold(&one, "b", false, None, "p1", t0 + secs(1)).unwrap();
+            (one, two)
+        };
+        {
+            let mut h = open();
+            assert_eq!(
+                h.state.asks[&two].pending().unwrap().hold.until,
+                t0 + secs(10)
+            );
+            h.send_due(t0 + secs(9));
+            assert!(h.state.msgs().is_empty(), "not before the deadline");
+        }
+        for _ in 0..2 {
+            let mut h = open();
+            h.send_due(t0 + secs(60));
+            let sent: Vec<String> = h
+                .store
+                .after(None, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::AskAnswered(_))))
+                .filter_map(|e| e.re)
+                .collect();
+            assert_eq!(sent, [two.clone(), one.clone()]);
+            assert_eq!(h.state.msgs().len(), 2);
+        }
+    }
+
+    #[test]
+    fn only_the_board_writes_a_held_or_an_undone_answer() {
+        let mut h = hub();
+        let lead = "agent:h/s/lead";
+        let ask = lead_asks(&mut h, lead, Level::DomainLead);
+        let human = Actor {
+            kind: ActorKind::Human,
+            id: "human:board".into(),
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        for who in [agent(lead), host, human] {
+            for body in [
+                Known::AnswerHeld(AnswerHeld {
+                    answer: "b".into(),
+                    approve: false,
+                    replaces: None,
+                    press: "p".into(),
+                    until: chrono::Utc::now(),
+                }),
+                Known::AnswerUndone(AnswerUndone { held: "x".into() }),
+            ] {
+                let e = Envelope::new(who.clone(), "p", body).re(&ask);
+                assert!(matches!(
+                    h.submit(&serde_json::to_value(e).unwrap()),
+                    Err(Reject::Forbidden(_))
+                ));
+            }
+        }
+        assert!(matches!(h.state.asks[&ask], AskState::Open(_)));
+    }
+
+    /// #1269 over HTTP: the Bearer token alone, a reload right after the press, a second device,
+    /// an Undo, a late one, and the loop that sends.
+    #[tokio::test]
+    async fn a_press_survives_a_reload_and_the_first_device_wins() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("tokens");
+        std::fs::write(&table, "host:h hosttok\nagent:h agenttok\n").unwrap();
+        let app = router_shared(shared.clone(), Tokens::load("tok".into(), &table).unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let post = async |path: &str, token: &str, body: Value| {
+            let r = http
+                .post(format!("{base}{path}"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap())
+        };
+        let board = async || {
+            let r = http.get(format!("{base}/board")).bearer_auth("tok").send();
+            r.await.unwrap().json::<Value>().await.unwrap()
+        };
+        let time = |v: &Value| {
+            v.as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        };
+        let press = |id: &str, answer: &str| json!({ "ask": ask, "answer": answer, "hold": true, "press": id });
+
+        // Bearer only: no token in the URL or a cookie, and not a host's or an agent's.
+        for path in ["/board/answer", "/board/undo"] {
+            let r = http
+                .post(format!("{base}{path}?token=tok"))
+                .header(header::COOKIE, "token=tok")
+                .json(&press("p1", "b"))
+                .send();
+            assert_eq!(r.await.unwrap().status(), 401);
+            for t in ["hosttok", "agenttok"] {
+                let body =
+                    json!({ "ask": ask, "answer": "b", "hold": true, "press": "p1", "held": "x" });
+                assert_eq!(post(path, t, body).await.0, 403);
+            }
+        }
+
+        // The board is read and cached first; the press shows on the very next read.
+        assert!(board().await["inbox"][0]["pending"].is_null());
+        let (status, first) = post("/board/answer", "tok", press("p1", "b")).await;
+        assert_eq!(status, 200);
+        assert_eq!(time(&first["until"]) - time(&first["now"]), secs(10));
+        let b = board().await;
+        let pending = b["inbox"][0]["pending"].clone();
+        assert_eq!(pending["answer"], "b");
+        assert_eq!(pending["held"], first["held"]);
+        assert_eq!(pending["until"], first["until"]);
+        assert!(b["inbox"][0]["answer"].is_null());
+        // A cached body still carries this read's clock.
+        let events = shared.lock().unwrap().events;
+        assert!(time(&board().await["now"]) > time(&b["now"]));
+        assert_eq!(shared.lock().unwrap().events, events);
+
+        let (status, again) = post("/board/answer", "tok", press("p1", "b")).await;
+        assert_eq!((status, &again["held"]), (200, &first["held"]));
+        assert_eq!(again["until"], first["until"]);
+        assert!(again["now"].is_string());
+
+        // The second device hears what stands, with a hold or without.
+        for body in [press("p2", "c"), json!({ "ask": ask, "answer": "c" })] {
+            let (status, no) = post("/board/answer", "tok", body).await;
+            assert_eq!((status, &no["pending"]), (409, &pending));
+            assert!(no["error"].is_string() && no["now"].is_string());
+        }
+
+        let undo = json!({ "ask": ask, "held": first["held"] });
+        let (status, ok) = post("/board/undo", "tok", undo.clone()).await;
+        assert_eq!((status, &ok["undone"]), (200, &json!(true)));
+        assert!(ok["now"].is_string());
+        assert!(board().await["inbox"][0]["pending"].is_null());
+
+        // Pressed 10 s ago by the hub's clock: the loop sends it, and the Undo is too late.
+        let old = shared
+            .lock()
+            .unwrap()
+            .hold(&ask, "c", false, None, "p3", chrono::Utc::now() - secs(10))
+            .unwrap();
+        let sender = tokio::spawn(send_due_forever(shared.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while board().await["inbox"][0]["answer"].is_null() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the loop sends it");
+        sender.abort();
+        let (status, late) = post(
+            "/board/undo",
+            "tok",
+            json!({ "ask": ask, "held": held(&old) }),
+        )
+        .await;
+        assert_eq!((status, &late["answer"]), (409, &json!("c")));
+        assert!(late["at"].is_string() && late["now"].is_string());
+    }
+
     /// #1252: each `/board` inbox item carries `lead: {agent, title, url, reference}`; an old
     /// ask's item has no `lead`.
     #[test]
@@ -5576,6 +6221,30 @@ console.log("ok");
             })
         );
         assert!(item(&json!(old)).get("lead").is_none());
+        // #1269: a pending card names the same lead, for a first answer and for a change.
+        let (named, id) = (
+            item(&ask["id"])["lead"].clone(),
+            ask["id"].as_str().unwrap(),
+        );
+        let pending = |h: &Hub| {
+            let all = serde_json::to_value(h.state.inbox()).unwrap();
+            let all = all.as_array().unwrap().clone();
+            all.into_iter().find(|i| i["id"] == ask["id"]).unwrap()
+        };
+        let t0 = chrono::Utc::now();
+        h.hold(id, "a", false, None, "p1", t0).unwrap();
+        let first = pending(&h);
+        assert_eq!(
+            (&first["pending"]["answer"], &first["lead"]),
+            (&json!("a"), &named)
+        );
+        h.hold(id, "b", false, Some("a"), "p2", t0 + secs(10))
+            .unwrap();
+        let change = pending(&h);
+        assert_eq!(
+            (&change["pending"]["answer"], &change["lead"]),
+            (&json!("b"), &named)
+        );
     }
 
     #[tokio::test]

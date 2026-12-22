@@ -43,6 +43,37 @@ pub struct Answered {
     pub at: DateTime<Utc>,
     /// When the host saw the asker take the message; `None` while it is only sent.
     pub acked: Option<DateTime<Utc>>,
+    /// The hold it was sent from (#1269); `None` for an answer sent at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<AnswerHold>,
+}
+
+/// The identity of a held answer (#1269).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AnswerHold {
+    /// The `answer.held` id: what an Undo names.
+    pub held: String,
+    /// The page's id of the press.
+    pub press: String,
+    /// When the hub sends it, by the hub's clock.
+    pub until: DateTime<Utc>,
+}
+
+/// An answer the operator pressed that the hub has not sent yet (#1269).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Pending {
+    pub ask: Ask,
+    #[serde(flatten)]
+    pub hold: AnswerHold,
+    pub answer: String,
+    pub approve: bool,
+    /// The answer the card held at the press, on a change.
+    pub replaces: Option<String>,
+    /// The actor that pressed.
+    pub by: String,
+    pub at: DateTime<Utc>,
+    /// The answer in force until this one is sent: an Undo goes back to it.
+    pub prior: Option<Box<Answered>>,
 }
 
 /// An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the
@@ -56,21 +87,35 @@ pub struct Withdrawn {
     pub at: DateTime<Utc>,
 }
 
-/// An `ask.raised` and how far it got, as one state. The wire writes the three as the
-/// `asks`/`answers`/`withdrawn` maps it always had.
+/// An `ask.raised` and how far it got, as one state. The wire writes them as the
+/// `asks`/`answers`/`withdrawn` maps it always had, and a pending one also in `pending`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AskState {
     /// Open on the board.
     Open(Ask),
+    /// The operator pressed an answer; it is saved, the asker is not told yet, and an Undo takes
+    /// it back until its deadline.
+    Pending(Pending),
     /// The operator answered; `acked` flips when the asker's host saw it take the tell.
     Answered(Answered),
     /// Withdrawn unanswered: the record alone.
     Withdrawn(Withdrawn),
 }
 
-/// What may move an ask: the `ask.answered`/`ask.withdrawn` bodies, or a `msg.delivered` of
-/// the answer's own tell (`msg` is its event id).
+/// What may move an ask: the `answer.held`/`answer.undone`/`ask.answered`/`ask.withdrawn`
+/// bodies, or a `msg.delivered` of the answer's own tell (`msg` is its event id).
 pub enum AskMove<'a> {
+    Held {
+        /// The `answer.held` event's id.
+        held: &'a str,
+        d: &'a crate::event::AnswerHeld,
+        by: &'a str,
+        at: DateTime<Utc>,
+    },
+    Undone {
+        held: &'a str,
+        at: DateTime<Utc>,
+    },
     Answered {
         d: &'a crate::event::AskAnswered,
         at: DateTime<Utc>,
@@ -89,9 +134,69 @@ pub enum AskMove<'a> {
 impl AskState {
     /// The transition table; `None`: refused — a withdrawn ask moves no more. An answered one
     /// takes a new answer (it replaces the old and waits for its own tell's ack) or the one
-    /// `msg.delivered` of its own tell that flips the ack.
+    /// `msg.delivered` of its own tell that flips the ack. A pending answer (#1269) is taken back
+    /// only by its own id and before its deadline, is sent as it was pressed, and refuses another
+    /// press: the first one wins.
     pub fn next(&self, e: &AskMove) -> Option<AskState> {
+        let pend = |ask: &Ask, prior: Option<&Answered>, e: &AskMove| match e {
+            AskMove::Held { held, d, by, at } => Some(AskState::Pending(Pending {
+                ask: ask.clone(),
+                hold: AnswerHold {
+                    held: (*held).into(),
+                    press: d.press.clone(),
+                    until: d.until,
+                },
+                answer: d.answer.clone(),
+                approve: d.approve,
+                replaces: d.replaces.clone(),
+                by: (*by).into(),
+                at: *at,
+                prior: prior.cloned().map(Box::new),
+            })),
+            _ => None,
+        };
         match (self, e) {
+            (AskState::Open(ask), AskMove::Held { .. }) => pend(ask, None, e),
+            // A change names the answer it replaces, so a stale card changes nothing.
+            (AskState::Answered(a), AskMove::Held { d, .. })
+                if d.replaces.as_ref() == Some(&a.answer) =>
+            {
+                pend(&a.ask, Some(a), e)
+            }
+            (AskState::Pending(p), AskMove::Undone { held, at })
+                if p.hold.held == *held && *at < p.hold.until =>
+            {
+                Some(match &p.prior {
+                    Some(a) => AskState::Answered((**a).clone()),
+                    None => AskState::Open(p.ask.clone()),
+                })
+            }
+            (AskState::Pending(p), AskMove::Answered { d, at })
+                if d.answer == p.answer && d.approve == p.approve =>
+            {
+                Some(AskState::Answered(Answered {
+                    ask: p.ask.clone(),
+                    answer: d.answer.clone(),
+                    approve: d.approve,
+                    approves: d.approves.clone(),
+                    msg: d.msg.clone(),
+                    at: *at,
+                    acked: None,
+                    hold: Some(p.hold.clone()),
+                }))
+            }
+            // The tell of the answer in force may still be acked meanwhile.
+            (AskState::Pending(p), AskMove::Delivered { msg, at }) => {
+                let prior = AskState::Answered(p.prior.as_deref()?.clone());
+                let AskState::Answered(a) = prior.next(&AskMove::Delivered { msg, at: *at })?
+                else {
+                    return None;
+                };
+                Some(AskState::Pending(Pending {
+                    prior: Some(Box::new(a)),
+                    ..p.clone()
+                }))
+            }
             (
                 AskState::Open(ask) | AskState::Answered(Answered { ask, .. }),
                 AskMove::Answered { d, at },
@@ -103,15 +208,17 @@ impl AskState {
                 msg: d.msg.clone(),
                 at: *at,
                 acked: None,
+                hold: None,
             })),
-            (AskState::Open(ask), AskMove::Withdrawn { reason, by, at }) => {
-                Some(AskState::Withdrawn(Withdrawn {
-                    ask: ask.clone(),
-                    reason: (*reason).into(),
-                    by: (*by).into(),
-                    at: *at,
-                }))
-            }
+            (
+                AskState::Open(ask) | AskState::Pending(Pending { ask, .. }),
+                AskMove::Withdrawn { reason, by, at },
+            ) => Some(AskState::Withdrawn(Withdrawn {
+                ask: ask.clone(),
+                reason: (*reason).into(),
+                by: (*by).into(),
+                at: *at,
+            })),
             (AskState::Answered(a), AskMove::Delivered { msg, at })
                 if a.msg == *msg && a.acked.is_none() =>
             {
@@ -128,15 +235,26 @@ impl AskState {
     pub fn ask(&self) -> &Ask {
         match self {
             AskState::Open(a) => a,
+            AskState::Pending(p) => &p.ask,
             AskState::Answered(a) => &a.ask,
             AskState::Withdrawn(w) => &w.ask,
         }
     }
 
-    /// While it is still open.
+    /// While the asker still waits for an answer: open, or a first answer is pending (the asker
+    /// is told only when it is sent).
     pub fn open(&self) -> Option<&Ask> {
         match self {
             AskState::Open(a) => Some(a),
+            AskState::Pending(p) if p.prior.is_none() => Some(&p.ask),
+            _ => None,
+        }
+    }
+
+    /// The answer waiting for its deadline, if there is one.
+    pub fn pending(&self) -> Option<&Pending> {
+        match self {
+            AskState::Pending(p) => Some(p),
             _ => None,
         }
     }
@@ -161,7 +279,8 @@ impl AskState {
 }
 
 // `State.asks` on the wire: the three maps it always was, so an older peer and a rollback
-// read them; one enum inside. `//`, not `///`: flattened, a doc comment here would describe
+// read them; one enum inside. A pending ask stays in the map it was in, for older readers, and
+// is also in `pending`, which wins here. `//`, not `///`: flattened, a doc comment here would describe
 // the whole `/state`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 pub struct AskWire {
@@ -173,6 +292,9 @@ pub struct AskWire {
     /// Asks withdrawn; kept for 24 h.
     #[serde(default)]
     pub withdrawn: BTreeMap<String, Withdrawn>,
+    /// Asks with an answer pressed and not sent yet (#1269).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending: BTreeMap<String, Pending>,
 }
 
 pub mod ask_wire {
@@ -188,6 +310,13 @@ pub mod ask_wire {
             match a {
                 AskState::Open(ask) => {
                     w.asks.insert(id.clone(), ask.clone());
+                }
+                AskState::Pending(p) => {
+                    match &p.prior {
+                        Some(a) => drop(w.answers.insert(id.clone(), (**a).clone())),
+                        None => drop(w.asks.insert(id.clone(), p.ask.clone())),
+                    }
+                    w.pending.insert(id.clone(), p.clone());
                 }
                 AskState::Answered(a) => {
                     w.answers.insert(id.clone(), a.clone());
@@ -216,6 +345,11 @@ pub mod ask_wire {
                 .into_iter()
                 .map(|(id, x)| (id, AskState::Withdrawn(x))),
         );
+        out.extend(
+            w.pending
+                .into_iter()
+                .map(|(id, p)| (id, AskState::Pending(p))),
+        );
         Ok(out)
     }
 }
@@ -231,6 +365,9 @@ pub struct InboxItem {
     pub level: Level,
     pub ask: Ask,
     pub answer: Option<Answered>,
+    /// The answer pressed and not sent yet (#1269); `answer` is then the one it would replace.
+    #[serde(default)]
+    pub pending: Option<PendingAnswer>,
     /// Whether answering it unblocks work (#1239): a host's escalation, or an ask on a task that
     /// another open task waits on. Such cards come first.
     #[serde(default)]
@@ -254,6 +391,30 @@ pub struct InboxLead {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+}
+
+/// A pending answer as the board reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingAnswer {
+    pub answer: String,
+    pub approve: bool,
+    pub held: String,
+    pub until: DateTime<Utc>,
+    pub by: String,
+    pub at: DateTime<Utc>,
+}
+
+impl From<&Pending> for PendingAnswer {
+    fn from(p: &Pending) -> Self {
+        Self {
+            answer: p.answer.clone(),
+            approve: p.approve,
+            held: p.hold.held.clone(),
+            until: p.hold.until,
+            by: p.by.clone(),
+            at: p.at,
+        }
+    }
 }
 
 impl State {
@@ -292,14 +453,25 @@ impl State {
                     level: level(&ask.by)?,
                     ask: ask.clone(),
                     answer: None,
+                    pending: None,
                     blocks: self.ask_blocks(ask),
                     lead: self.ask_lead(ask),
+                }),
+                AskState::Pending(p) => Some(InboxItem {
+                    id: id.clone(),
+                    level: level(&p.ask.by)?,
+                    ask: p.ask.clone(),
+                    answer: p.prior.as_deref().cloned(),
+                    pending: Some(p.into()),
+                    blocks: p.prior.is_none() && self.ask_blocks(&p.ask),
+                    lead: self.ask_lead(&p.ask),
                 }),
                 AskState::Answered(a) => Some(InboxItem {
                     id: id.clone(),
                     level: level(&a.ask.by)?,
                     ask: a.ask.clone(),
                     answer: Some(a.clone()),
+                    pending: None,
                     blocks: false,
                     lead: self.ask_lead(&a.ask),
                 }),
@@ -368,7 +540,8 @@ impl State {
 }
 
 impl State {
-    /// The fold of the events only asks read: an ask raised, answered or withdrawn.
+    /// The fold of the events only asks read: an ask raised, answered or withdrawn, and an
+    /// answer held or undone.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_asks(&mut self, e: &Event, k: &Known) {
@@ -408,6 +581,30 @@ impl State {
                     && let Some(next) = ask.next(&AskMove::Withdrawn {
                         reason: &d.reason,
                         by: &e.actor.id,
+                        at: ts,
+                    })
+                {
+                    *ask = next;
+                }
+            }
+            Known::AnswerHeld(d) => {
+                if let Some(re) = &e.re
+                    && let Some(ask) = self.asks.get_mut(re)
+                    && let Some(next) = ask.next(&AskMove::Held {
+                        held: &e.id,
+                        d,
+                        by: &e.actor.id,
+                        at: ts,
+                    })
+                {
+                    *ask = next;
+                }
+            }
+            Known::AnswerUndone(d) => {
+                if let Some(re) = &e.re
+                    && let Some(ask) = self.asks.get_mut(re)
+                    && let Some(next) = ask.next(&AskMove::Undone {
+                        held: &d.held,
                         at: ts,
                     })
                 {
@@ -950,5 +1147,213 @@ mod tests {
         assert!(h.asks["a2"].answered().unwrap().approve);
         assert_eq!(h.asks["a3"].withdrawal().unwrap().reason, "moot");
         assert_eq!(serde_json::to_value(&h).unwrap(), old);
+    }
+
+    /// #1269: every state against every input; a pair the legal list lacks is refused.
+    #[test]
+    fn the_ask_table_allows_only_the_listed_moves() {
+        let t0 = chrono::Utc::now();
+        let until = t0 + chrono::Duration::seconds(10);
+        let late = until;
+        let raised = ask_by("agent:h/s/dl", "q?");
+        let mut s = State::default();
+        s.apply(&raised);
+        let open = s.asks[&raised.id].clone();
+        let ask = open.ask().clone();
+        let given = |answer: &str, msg: &str, hold: Option<AnswerHold>| Answered {
+            ask: ask.clone(),
+            answer: answer.into(),
+            approve: false,
+            approves: None,
+            msg: msg.into(),
+            at: t0,
+            acked: None,
+            hold,
+        };
+        let hold = |held: &str| AnswerHold {
+            held: held.into(),
+            press: "p".into(),
+            until,
+        };
+        let pend = |held: &str, answer: &str, prior: Option<Answered>| {
+            AskState::Pending(Pending {
+                ask: ask.clone(),
+                hold: hold(held),
+                answer: answer.into(),
+                approve: false,
+                replaces: prior.as_ref().map(|a| a.answer.clone()),
+                by: "human:board".into(),
+                at: t0,
+                prior: prior.map(Box::new),
+            })
+        };
+        let acked = |a: Answered| Answered {
+            acked: Some(t0),
+            ..a
+        };
+        let old = given("old", "m-old", None);
+        let withdrawn = AskState::Withdrawn(Withdrawn {
+            ask: ask.clone(),
+            reason: "r".into(),
+            by: "agent:h/s/dl".into(),
+            at: t0,
+        });
+        let states = [
+            ("open", open.clone()),
+            ("pending", pend("h1", "b", None)),
+            ("change", pend("h1", "b", Some(old.clone()))),
+            ("answered", AskState::Answered(old.clone())),
+            ("withdrawn", withdrawn.clone()),
+        ];
+
+        let held = |replaces: Option<&str>| AnswerHeld {
+            answer: "c".into(),
+            approve: false,
+            replaces: replaces.map(str::to_string),
+            press: "p".into(),
+            until,
+        };
+        let answered = |answer: &str| AskAnswered {
+            answer: answer.into(),
+            approve: false,
+            approves: None,
+            msg: "m-new".into(),
+        };
+        let (first, change, stale) = (held(None), held(Some("old")), held(Some("other")));
+        let (same, other) = (answered("b"), answered("z"));
+        let press = |d| AskMove::Held {
+            held: "h2",
+            d,
+            by: "human:board",
+            at: t0,
+        };
+        let undo = |held, at| AskMove::Undone { held, at };
+        let moves = [
+            ("press", press(&first)),
+            ("press-change", press(&change)),
+            ("press-stale", press(&stale)),
+            ("undo", undo("h1", t0)),
+            ("undo-late", undo("h1", late)),
+            ("undo-other", undo("h0", t0)),
+            ("send", AskMove::Answered { d: &same, at: t0 }),
+            ("send-other", AskMove::Answered { d: &other, at: t0 }),
+            (
+                "withdraw",
+                AskMove::Withdrawn {
+                    reason: "r",
+                    by: "agent:h/s/dl",
+                    at: t0,
+                },
+            ),
+            (
+                "ack-old",
+                AskMove::Delivered {
+                    msg: "m-old",
+                    at: t0,
+                },
+            ),
+            (
+                "ack-new",
+                AskMove::Delivered {
+                    msg: "m-new",
+                    at: t0,
+                },
+            ),
+        ];
+
+        let sent = |answer: &str, hold| AskState::Answered(given(answer, "m-new", hold));
+        let legal = [
+            // A press names what it replaces only on a change; on an open ask it is ignored.
+            (("open", "press"), pend("h2", "c", None)),
+            (("open", "press-change"), pend("h2", "c", None)),
+            (("open", "press-stale"), pend("h2", "c", None)),
+            (("open", "send"), sent("b", None)),
+            (("open", "send-other"), sent("z", None)),
+            (("open", "withdraw"), withdrawn.clone()),
+            (("pending", "undo"), open.clone()),
+            (("pending", "send"), sent("b", Some(hold("h1")))),
+            (("pending", "withdraw"), withdrawn.clone()),
+            (("change", "undo"), AskState::Answered(old.clone())),
+            (("change", "send"), sent("b", Some(hold("h1")))),
+            (("change", "withdraw"), withdrawn.clone()),
+            (
+                ("change", "ack-old"),
+                pend("h1", "b", Some(acked(old.clone()))),
+            ),
+            (
+                ("answered", "press-change"),
+                pend("h2", "c", Some(old.clone())),
+            ),
+            (("answered", "send"), sent("b", None)),
+            (("answered", "send-other"), sent("z", None)),
+            (("answered", "ack-old"), AskState::Answered(acked(old))),
+        ];
+        let mut seen = 0;
+        for (sn, state) in &states {
+            for (mn, mv) in &moves {
+                let want = legal.iter().find(|(k, _)| *k == (*sn, *mn)).map(|(_, w)| {
+                    seen += 1;
+                    // The press itself is kept as the event said, whatever the ask held.
+                    match (w, mv) {
+                        (AskState::Pending(p), AskMove::Held { d, .. }) => {
+                            AskState::Pending(Pending {
+                                replaces: d.replaces.clone(),
+                                ..p.clone()
+                            })
+                        }
+                        _ => w.clone(),
+                    }
+                });
+                assert_eq!(state.next(mv), want, "{sn} + {mn}");
+            }
+        }
+        assert_eq!(seen, legal.len(), "every legal pair was tried");
+    }
+
+    /// #1269: an older reader finds a pending ask where it was; a newer one reads it back whole.
+    #[test]
+    fn a_pending_ask_stays_in_its_old_map_and_round_trips() {
+        let mut s = State::default();
+        let (first, change) = (ask_by("agent:h/s/dl", "1"), ask_by("agent:h/s/dl", "2"));
+        let press = |re: &str, replaces: Option<&str>| {
+            ev(
+                ActorKind::Human,
+                Known::AnswerHeld(AnswerHeld {
+                    answer: "b".into(),
+                    approve: false,
+                    replaces: replaces.map(str::to_string),
+                    press: "p".into(),
+                    until: chrono::Utc::now() + chrono::Duration::seconds(10),
+                }),
+            )
+            .re(re)
+            .into_event()
+        };
+        s.apply(&first);
+        s.apply(&change);
+        s.apply(
+            &ev(
+                ActorKind::Human,
+                Known::AskAnswered(AskAnswered {
+                    answer: "a".into(),
+                    approve: false,
+                    approves: None,
+                    msg: "m".into(),
+                }),
+            )
+            .re(&change.id)
+            .into_event(),
+        );
+        s.apply(&press(&first.id, None));
+        s.apply(&press(&change.id, Some("a")));
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["asks"][&first.id]["question"], "1");
+        assert_eq!(v["answers"][&change.id]["answer"], "a");
+        assert_eq!(v["pending"].as_object().unwrap().len(), 2);
+        let back: State = serde_json::from_value(v).unwrap();
+        assert_eq!(back.asks, s.asks);
+        assert!(back.asks.values().all(|a| a.pending().is_some()));
+        assert!(back.asks[&first.id].open().is_some(), "the asker waits on");
+        assert!(back.asks[&change.id].open().is_none());
     }
 }
