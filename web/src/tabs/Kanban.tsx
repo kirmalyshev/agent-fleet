@@ -143,7 +143,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
                 {ask.recommendation && <Small>{`Recommended: ${ask.recommendation}`}</Small>}
               </>
             )}
-            {item && going && <OnTheWay item={item} mine={mine} skew={skew} answer={going} />}
+            {item && going && <OnTheWay item={item} mine={mine} skew={skew} answer={going} isUnderQuestion />}
             {!going && (late ? <Text display="block" wordBreak="break-word">{late}</Text> : item?.answer && <Small>{`Answered: ${item.answer.answer}`}</Small>)}
             {item && !item.answer && !going && (
               <>
