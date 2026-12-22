@@ -487,6 +487,9 @@ async fn approved(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String> {
     let (x, by) = verdict(a.repo, a.pr, state).map_err(|e| anyhow!("#{}: {e}", a.pr))?;
+    if let Some(why) = state.and_then(|s| own_head(s, a.repo, a.pr, by, &[head, x])) {
+        bail!("#{}: {why}", a.pr);
+    }
     // A READY still counts when the head only moved by clean merges of the base.
     let at = if x.eq_ignore_ascii_case(head) {
         head.to_string()
@@ -497,6 +500,39 @@ async fn approved(
     };
     say(format!("#{}: READY at {} by {}", a.pr, sha8(&at), by));
     Ok(at)
+}
+
+/// #1265: a PR the hub knows no implementer of (opened by hand, no `READY` tell) has no author
+/// for the fold to refuse a verdict from. Then the READY's writer must not be the agent whose
+/// worktree holds the PR's head (or the READY's sha): that agent pushed it. `Some` says why not.
+fn own_head(
+    s: &crate::state::State,
+    repo: &str,
+    pr: u64,
+    by: &str,
+    shas: &[&str],
+) -> Option<String> {
+    if s.implementer_of(repo, pr).is_some() {
+        return None;
+    }
+    s.worktrees.values().find_map(|w| {
+        let st = &w.state;
+        if !shas.iter().any(|x| x.eq_ignore_ascii_case(&st.head)) {
+            return None;
+        }
+        let holds = s
+            .assigned_worktrees(&st.host)
+            .into_iter()
+            .any(|(agent, tree)| agent == by && tree.as_deref() == Some(st.path.as_str()));
+        holds.then(|| {
+            format!(
+                "the hub knows no author of this PR (opened by hand, no READY tell), and the READY's writer {by} holds its head {} in {}:{}: it pushed what it approved. Another agent writes the verdict: its reviewer or a lead",
+                sha8(&st.head),
+                st.host,
+                st.path
+            )
+        })
+    })
 }
 
 /// The first 9 chars of a sha, for messages.
