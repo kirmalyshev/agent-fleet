@@ -670,6 +670,9 @@ fleet.toml it opens the page in that machine's browser. Add `[hub]` only after e
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
 
+The board is moving to a new design, one tab at a time. Add `?next` to the hub's address
+(`http://127.0.0.1:7710/?next`) to see it; a tab that has not moved yet links to the current board.
+
 ## Configuration
 
 Flags or environment:

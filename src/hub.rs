@@ -1477,21 +1477,27 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .with_state(hub)
 }
 
-async fn board_page() -> Response {
+#[derive(Deserialize)]
+struct PageQuery {
+    next: Option<String>,
+}
+
+/// `/` is the board; `/?next` the one that replaces it, tab by tab (#1253).
+async fn board_page(Query(q): Query<PageQuery>) -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
             (header::CONTENT_SECURITY_POLICY, BOARD_CSP),
         ],
-        BOARD,
+        if q.next.is_some() { BOARD_NEXT } else { BOARD },
     )
         .into_response()
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
-/// framed by another page.
-const BOARD_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// framed by another page. Its fonts are inlined, hence `font-src data:`.
+const BOARD_CSP: &str = "default-src 'self'; font-src data:; img-src 'self' blob: data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// What the board shows: the state its views render, `doctor`'s findings, and which worktree
 /// each agent is in. An unchanged answer is a 304 before any JSON is built.
@@ -2099,6 +2105,8 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
 }
 
 const BOARD: &str = include_str!("board.html");
+/// Built from `web/` and committed, so `cargo build` needs no Node; CI fails while it is stale.
+const BOARD_NEXT: &str = include_str!("board-next.html");
 
 #[cfg(test)]
 mod tests {
@@ -3707,7 +3715,13 @@ mod tests {
         let http = reqwest::Client::new();
         let page = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(page.status(), 200);
-        assert!(page.text().await.unwrap().contains("agent-fleet board"));
+        assert_eq!(page.text().await.unwrap(), super::BOARD);
+        let next = http.get(format!("{base}/?next")).send().await.unwrap();
+        let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("font-src data:"), "{csp}");
+        assert_eq!(next.text().await.unwrap(), super::BOARD_NEXT);
         let anon = http.get(format!("{base}/board")).send().await.unwrap();
         assert_eq!(anon.status(), 401);
         let board: Value = http

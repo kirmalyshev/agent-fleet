@@ -1,0 +1,5 @@
+src/board-next.html -diff linguist-generated
+src/board-next.licenses.md linguist-generated
+web/src/theme/fleet.css linguist-generated
+web/src/theme/fleet.js linguist-generated
+web/package-lock.json linguist-generated
