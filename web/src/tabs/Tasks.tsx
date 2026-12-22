@@ -1,0 +1,112 @@
+import {Button} from '@astryxdesign/core/Button';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
+import {proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {age, taskState, TERMINAL} from '../board.ts';
+import {Cell, State, Tag} from '../Cells.tsx';
+import {shortId} from '../findings.ts';
+import {webUrl} from '../inbox.ts';
+import {Page} from '../Page.tsx';
+import {gateRows, taskRows, type GateRow, type TaskRow} from '../tables.ts';
+import type {TabProps} from './tab.ts';
+
+type Row = TaskRow & Record<string, unknown>;
+type Run = GateRow & Record<string, unknown>;
+
+const COLUMNS: TableColumn<Row>[] = [
+  {key: 'id', header: 'Task', width: proportional(2, {minWidth: 180}), renderCell: t => <Cell isCode>{t.id.replace(/^task:/, '')}</Cell>},
+  {key: 'state', header: 'State', width: proportional(1, {minWidth: 130}), renderCell: t => <State state={t.state} />},
+  {key: 'owner', header: 'Owner', width: proportional(1, {minWidth: 140}), renderCell: t => <Cell isCode>{shortId(t.owner) || '–'}</Cell>},
+  {
+    key: 'blockers',
+    header: 'Blockers',
+    align: 'end',
+    width: proportional(1, {minWidth: 80}),
+    renderCell: t => (t.blockers.length ? <Tag label={String(t.blockers.length)} detail={t.blockers.join('\n')} color="yellow" /> : '0'),
+  },
+  {key: 'since', header: 'For', align: 'end', width: proportional(1, {minWidth: 70}), renderCell: t => age(Date.now() - Date.parse(t.since))},
+  {
+    key: 'title',
+    header: 'Title',
+    width: proportional(3, {minWidth: 220}),
+    // An address from data is a link only when it is a web address.
+    renderCell: t =>
+      webUrl(t.url) ? (
+        <Link href={t.url!} isExternalLink>
+          {t.title}
+        </Link>
+      ) : (
+        <Cell>{t.title}</Cell>
+      ),
+  },
+];
+
+const LANES: Record<string, 'green' | 'red'> = {green: 'green', red: 'red'};
+
+const GATE_COLUMNS: TableColumn<Run>[] = [
+  {key: 'gate', header: 'Gate', width: proportional(2, {minWidth: 160}), renderCell: g => <Cell isCode>{`${g.project} ${g.gate}`}</Cell>},
+  {
+    key: 'verdict',
+    header: 'Verdict',
+    width: proportional(1, {minWidth: 100}),
+    renderCell: g =>
+      g.state === 'finished' ? (
+        <Tag label={g.verdict ?? ''} color={g.verdict === 'green' ? 'green' : g.isLatest ? 'red' : 'default'} />
+      ) : (
+        <Tag label="running" color="yellow" />
+      ),
+  },
+  {key: 'sha', header: 'Sha', width: proportional(1, {minWidth: 110}), renderCell: g => <Cell isCode>{(g.sha ?? '').slice(0, 10) || '–'}</Cell>},
+  {
+    key: 'lanes',
+    header: 'Lanes',
+    width: proportional(3, {minWidth: 200}),
+    renderCell: g => (
+      <HStack gap={1} wrap="wrap">
+        {Object.entries(g.lanes).map(([name, lane]) => (
+          <Tag key={name} label={name} detail={`${lane.result}, ${lane.secs}s`} color={lane.result === 'red' && !g.isLatest ? 'default' : (LANES[lane.result] ?? 'default')} />
+        ))}
+      </HStack>
+    ),
+  },
+  {key: 'since', header: 'Age', align: 'end', width: proportional(1, {minWidth: 70}), renderCell: g => age(Date.now() - Date.parse(g.since))},
+];
+
+export function Tasks({title, board, filter, onFilter, all}: TabProps) {
+  const {rows, matched} = taskRows(board, filter, all.isShown, Date.now());
+  const gates = gateRows(board, filter) as Run[];
+  const total = board.task_window?.total ?? Object.keys(board.state.tasks).length;
+  const open = Object.values(board.state.tasks).filter(t => !TERMINAL.includes(taskState(t) ?? '')).length;
+  const hasMore = all.isAsked || matched > rows.length || total > (board.task_window?.shipped ?? total);
+  return (
+    <Page title={title} summary={`${open} open, ${total} in all.`} filter={filter} onFilter={onFilter}>
+      {gates.length > 0 && (
+        <VStack gap={2}>
+          <Heading level={2}>Release gates</Heading>
+          <Table density="compact" idKey="id" data={gates} columns={GATE_COLUMNS} verticalAlign="top" />
+        </VStack>
+      )}
+      {rows.length > 0 ? (
+        <Table density="compact" hasHover idKey="id" data={rows as Row[]} columns={COLUMNS} verticalAlign="top" />
+      ) : total === 0 ? (
+        <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />
+      ) : (
+        <EmptyState
+          headingLevel={2}
+          title={filter.trim() ? 'Nothing open or recent matches' : 'Nothing open or ended in the last 7 days'}
+          description="Older tasks sit behind the show-all button below."
+        />
+      )}
+      {hasMore && (
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Text type="supporting" color="secondary">
+            {all.isShown ? `Showing all ${total} tasks.` : 'Open, plus ended in the last 7 days.'}
+          </Text>
+          <Button size="sm" variant="ghost" isLoading={all.isAsked && !all.isShown} label={all.isAsked ? 'show the last 7 days' : `show all ${total}`} onClick={all.toggle} />
+        </HStack>
+      )}
+    </Page>
+  );
+}

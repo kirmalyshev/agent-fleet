@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import type {Board} from '../src/board.ts';
+import {agentRows, findingTags, gateRows, megabytes, taskRows} from '../src/tables.ts';
+
+const NOW = Date.parse('2026-01-31T00:00:00Z');
+const day = (n: number) => new Date(NOW - n * 864e5).toISOString();
+const owned = (owner: string) => ({kind: 'owned', owner, sub: 'working'});
+const ended = (last_owner: string) => ({kind: 'finished', outcome: 'completed', last_owner});
+
+const board: Board = {
+  state: {
+    agents: {
+      'agent:h/r/idle': {state: 'idle', host: 'h', since: day(1)},
+      'agent:h/r/stopped': {state: 'blocked', host: 'h', since: day(1), usage: {cpu_pct: 3, rss_kb: 2048}},
+      'agent:h/r/busy': {state: 'working', host: 'h', since: day(1)},
+    },
+    roles: {'agent:h/r/busy': {level: 'implementer', domain: 'web', lead: 'agent:h/r/idle'}},
+    episodes: {'agent:h/r/stopped': {program: {cause: 'question'}}},
+    tasks: {
+      'task:r/1': {phase: owned('agent:h/r/busy'), since: day(30), title: 'Open and old'},
+      'task:r/2': {phase: ended('agent:h/r/busy'), since: day(2), title: 'Ended this week'},
+      'task:r/3': {phase: ended('agent:h/r/busy'), since: day(20), title: 'Ended long ago'},
+    } as Board['state']['tasks'],
+    blockers: {b1: {task: 'task:r/1', what: 'quota'}},
+    worktrees: {w: {state: {host: 'h', repo: '/src/shop', branch: 'fix-cart'}}},
+    resources: {},
+    mail: {},
+    hosts: {},
+    gates: {
+      g1: {gate: 'release', project: 'shop', state: 'finished', verdict: 'red', since: day(3), lanes: {}},
+      g2: {gate: 'release', project: 'shop', state: 'finished', verdict: 'red', since: day(1), lanes: {}},
+    },
+  },
+  findings: [
+    {kind: 'stale', subject: 'agent:h/r/idle', detail: 'one'},
+    {kind: 'stale', subject: 'agent:h/r/idle + agent:h/r/busy', detail: 'two'},
+    {kind: 'bug', subject: 'agent:h/r/busy', detail: 'three'},
+  ],
+  worktree_of: {'agent:h/r/busy': 'w'},
+};
+
+test('findings about a subject are one tag per kind, counted, also when two share one', () => {
+  assert.deepEqual(findingTags(board.findings, 'agent:h/r/idle'), [{kind: 'stale', label: 'stale ×2', details: ['one', 'two'], needsYou: false}]);
+  assert.deepEqual(findingTags(board.findings, 'agent:h/r/busy').map(t => [t.label, t.needsYou]), [['stale', false], ['bug', true]]);
+});
+
+test('agents: blocked first, with their open task, role, lead and branch', () => {
+  const rows = agentRows(board, '');
+  assert.deepEqual(rows.map(r => r.id), ['agent:h/r/stopped', 'agent:h/r/busy', 'agent:h/r/idle']);
+  assert.deepEqual(rows[0].stuck, {cause: 'question'});
+  const busy = rows[1];
+  assert.deepEqual([busy.task, busy.role, busy.lead, busy.branch], ['task:r/1', 'implementer · web', 'agent:h/r/idle', 'fix-cart']);
+  assert.deepEqual(agentRows(board, 'WEB').map(r => r.id), ['agent:h/r/busy']);
+});
+
+test('tasks: open first, then ended; a week of ended ones unless all are shown', () => {
+  const week = taskRows(board, '', false, NOW);
+  assert.deepEqual(week.rows.map(r => r.id), ['task:r/1', 'task:r/2']);
+  assert.equal(week.matched, 3);
+  assert.deepEqual(week.rows[0].blockers, ['quota']);
+  assert.equal(week.rows[1].owner, 'agent:h/r/busy');
+  assert.deepEqual(taskRows(board, '', true, NOW).rows.map(r => r.id), ['task:r/1', 'task:r/2', 'task:r/3']);
+  assert.deepEqual(taskRows(board, 'long ago', false, NOW), {rows: [], matched: 1});
+});
+
+test('gate runs are newest first, and only the newest of a gate is current', () => {
+  assert.deepEqual(gateRows(board, '').map(g => [g.id, g.isLatest]), [['g2', true], ['g1', false]]);
+  assert.deepEqual(gateRows(board, 'no such'), []);
+});
+
+test('memory reads as on the old board', () => {
+  assert.deepEqual([megabytes(2048), megabytes(3 * 1048576)], ['2 MB', '3.0 GB']);
+});

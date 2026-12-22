@@ -9,10 +9,12 @@ export type Board = {
   state: {
     episodes?: Record<string, {program?: {cause: string; since?: string; detail?: string}}>;
     asks?: Record<string, {by?: string; since?: string; question: string}>;
-    roles?: Record<string, {level?: string; lead?: string | null}>;
+    roles?: Record<string, {level?: string; lead?: string | null; domain?: string | null}>;
+    blockers?: Record<string, {task?: string | null; what: string}>;
+    gates?: Record<string, unknown>;
     agents: Record<string, unknown>;
     tasks: Record<string, Task>;
-    worktrees: Record<string, {state: {host: string; repo: string}}>;
+    worktrees: Record<string, {state: {host: string; repo: string; branch?: string | null}}>;
     resources: Record<string, {holder?: unknown}>;
     mail: Record<string, {mail: {state: string}}>;
     hosts: Record<string, unknown>;
@@ -20,6 +22,9 @@ export type Board = {
   findings: Finding[];
   inbox?: Item[];
   images?: Record<string, string[]>;
+  worktree_of?: Record<string, string>;
+  /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
+  task_window?: {total: number; shipped: number};
 };
 
 export const TERMINAL = ['completed', 'failed', 'canceled'];

@@ -45,3 +45,28 @@ export const LONG: Board = {
   ],
   inbox: [],
 };
+
+const ago = (days: number) => new Date(Date.now() - days * 864e5).toISOString();
+const builder = 'agent:studio/acme/checkout-address-form-implementer';
+const tasks = {
+  'task:acme/shop#7': {phase: {kind: 'owned', owner: builder, sub: 'working'}, since: ago(1), title: 'Cart totals', url: 'https://github.com/acme/shop/issues/7'},
+  'task:acme/shop#8': {phase: {kind: 'queued'}, since: ago(1), title: 'not a web address', url: 'javascript:alert(1)'},
+};
+
+/** Invented data for the Agents and Tasks tables. */
+export const TABLES: Board = {
+  state: {
+    ...BOARD.state,
+    agents: {[builder]: {state: 'working', host: 'studio', since: ago(0.1), usage: {cpu_pct: 12, rss_kb: 524288}}},
+    tasks,
+    gates: {g1: {gate: 'release', project: 'shop', sha: '0123456789abcdef', state: 'finished', verdict: 'green', since: ago(1), lanes: {tests: {result: 'green', secs: 90}}}},
+  },
+  findings: [],
+  inbox: [],
+  task_window: {total: 3, shipped: 2},
+};
+export const EVERY_TASK: Board = {
+  ...TABLES,
+  state: {...TABLES.state, tasks: {...tasks, 'task:acme/shop#1': {phase: {kind: 'finished', outcome: 'completed'}, since: ago(40), title: 'Ended long ago'}} as Board['state']['tasks']},
+  task_window: {total: 3, shipped: 3},
+};

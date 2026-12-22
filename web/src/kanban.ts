@@ -26,7 +26,7 @@ const FOR_YOU = ['question', 'permission'];
 
 export const taskOwner = (t: KTask) => (!t.phase ? t.owner : t.phase.kind === 'owned' ? t.phase.owner : null);
 const previousOwner = (t: KTask) => (t.phase?.kind === 'orphaned' ? t.phase.last_owner : null);
-const ownerOrFinisher = (t: KTask) => (!t.phase ? t.owner : t.phase.kind === 'owned' ? t.phase.owner : t.phase.kind === 'finished' ? t.phase.last_owner : null);
+export const ownerOrFinisher = (t: KTask) => (!t.phase ? t.owner : t.phase.kind === 'owned' ? t.phase.owner : t.phase.kind === 'finished' ? t.phase.last_owner : null);
 const isOver = (t: KTask) => TERMINAL.includes(taskState(t) ?? '');
 const short = (id: string) => id.replace(/^task:/, '');
 

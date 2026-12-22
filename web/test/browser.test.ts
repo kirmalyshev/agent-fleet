@@ -5,7 +5,7 @@ import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
-import {BOARD, LONG} from './fixture.ts';
+import {BOARD, EVERY_TASK, LONG, TABLES} from './fixture.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = read('../../src/board-next.html');
@@ -26,6 +26,7 @@ const server = createServer((request, reply) => {
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
   if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
+  if (request.url!.includes('all=1')) return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(EVERY_TASK));
   const etag = `"${version}"`;
   if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
   return reply.writeHead(200, {'content-type': 'application/json', etag}).end(JSON.stringify(served));
@@ -188,6 +189,35 @@ test('a bar that waits for you and the line under the title never say opposite t
       await tab.getByText(/^Waiting for you: /).waitFor();
       await tab.getByText('No finding needs you. The fleet handles the one itself.').waitFor();
       assert.equal(await tab.getByText(/Nothing needs you|the principal/).count(), 0);
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
+test('Agents and Tasks are tables with the old columns; a phone drops Branch and Host', async () => {
+  serve(TABLES);
+  try {
+    await open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+      await tab.getByRole('table').waitFor();
+      const head = () => tab.getByRole('columnheader').allInnerTexts();
+      assert.deepEqual(await head(), ['Agent', 'State', 'For', 'CPU', 'Memory', 'Task', 'Role', 'Lead', 'Branch', 'Host', 'Findings']);
+      await tab.getByRole('link', {name: /^Tasks\b/}).click();
+      await tab.getByRole('heading', {level: 2, name: 'Release gates'}).waitFor();
+      assert.equal(await tab.getByRole('link', {name: /Cart totals/}).getAttribute('href'), 'https://github.com/acme/shop/issues/7');
+      assert.equal(await tab.getByRole('link', {name: /not a web address/}).count(), 0);
+      assert.equal(await tab.getByText('Ended long ago').count(), 0);
+      await tab.getByRole('button', {name: 'show all 3'}).click();
+      await tab.getByText('Ended long ago').waitFor();
+      await tab.getByRole('button', {name: 'show the last 7 days'}).click();
+      await tab.getByText('Ended long ago').waitFor({state: 'detached'});
+    });
+    await open('#tab=agents&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+      await tab.getByRole('table').waitFor();
+      const head = await tab.getByRole('columnheader').allInnerTexts();
+      assert.ok(!head.includes('Branch') && !head.includes('Host'), head.join());
+      // The table scrolls inside itself, not the page.
+      assert.ok(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     });
   } finally {
     serve(BOARD);
