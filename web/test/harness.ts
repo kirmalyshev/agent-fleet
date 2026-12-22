@@ -73,15 +73,13 @@ export const overflow = (page: Page) =>
         const {overflowX} = getComputedStyle(parent);
         if (overflowX === 'auto' || overflowX === 'scroll') scrolls = parent.scrollWidth > parent.clientWidth && parent.tagName !== 'MAIN' && !!parent.querySelector('table');
         if (scrolls) break;
-        if (overflowX === 'hidden' && parent.getBoundingClientRect().width > 1) {
-          clip = parent.getBoundingClientRect();
-          break;
-        }
+        // The first box that cuts, such as a table's cell. Go on: the table around it may scroll.
+        if (overflowX === 'hidden' && !clip && parent.getBoundingClientRect().width > 1) clip = parent.getBoundingClientRect();
       }
-      if (scrolls) continue;
       const isText = [...node.childNodes].some(c => c.nodeType === 3 && c.textContent?.trim());
       const isControl = /^(BUTTON|INPUT|svg)$/.test(node.tagName);
-      if (box.right > innerWidth + 1 || ((isText || isControl) && clip && box.right > clip.right + 1)) out.push(node.outerHTML.slice(0, 160));
+      // Past the window's side is fine inside a scrolling table; cut off by its own box never is.
+      if ((!scrolls && box.right > innerWidth + 1) || ((isText || isControl) && clip && box.right > clip.right + 1)) out.push(node.outerHTML.slice(0, 160));
     }
     return [...new Set(out)];
   });
