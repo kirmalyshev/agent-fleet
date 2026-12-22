@@ -1,0 +1,145 @@
+import type {Board, Finding} from './board.ts';
+
+// A finding in plain words (#1239): who handles it and what happens next, each sentence as the
+// code that acts on the kind does it (doctor.rs, the host's watch, GUIDE.md). `you` only where a
+// person must act now; the fleet's own findings are not red. A test in `src/hub.rs` fails while a
+// kind `doctor` emits has no row here.
+export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, you?: boolean]> = {
+  // Agents
+  stale: ["the agent's lead", "Idle, done or blocked this long; the detail says what to do with it: give it work or retire it."],
+  stalled: ["the agent's lead", "Its host read why it stopped and told its lead (see the detail); the lead answers or reassigns it."],
+  held: ["the agent's lead", "It waits on something outside the fleet; its lead follows it up and asks you only if a person is needed."],
+  heavy: ["the agent's lead", "Over the memory or CPU limit; reported, nothing is stopped."],
+  context: ["the agent's lead", "Past the context limit; the detail has the handoff, or it rotates."],
+  duplicate: ["the agents' leads", "Two agents in one worktree, or changing the same files; their leads decide who goes on. Nothing is stopped."],
+  role: ["the coordinator", "A role that does not hold (its lead is down, or ranks below it, or two roots are up); the coordinator sets the roles again."],
+  unmanaged: ["the coordinator", "Started by hand, outside spawn: nothing retires or caps it. Reported only."],
+  "unknown-pane": ["the coordinator", "An agent the hub does not know; the detail has the `agent-fleet adopt` that brings it in."],
+  name: ["the coordinator", "herdr names the pane differently from the fleet; the detail has the rename, or why it is refused."],
+  seat: ["the agent's lead", "It holds a profile's seat while work waits for one; its lead frees the seat."],
+  "review-capacity": ["the coordinator", "No reviewer can start now; the detail says why."],
+  // Processes
+  hung: ["the agent or its lead", "The host sent HUNG with an `agent-fleet kill` command; the agent or its lead runs it after a look. The host restarts nothing."],
+  orphan: ["the host", "Its agent or worktree is gone. The host stops a proven orphan after a grace period; one in a live agent's tree is reported only."],
+  hog: ["the host", "A process group over 50% CPU for 15 min that no agent owns. The host stops it only when every member is a proven orphan; otherwise it is reported only."],
+  foreign: ["nobody in the fleet", "Another user's or the system's process; reported only."],
+  kept: ["the agent that kept it", "Declared intentional with `agent-fleet keep`; nothing stops it while the keep holds."],
+  refused: ["the agent named", "agent-fleet refused its kill or its typing into a pane; the detail says what and why. Reported only."],
+  browser: ["the agent's host", "A browser tab or renderer outlived its agent; the detail has the command that closes it."],
+  // Work and messages
+  queued: ["the fleet", "Waiting in a resource's queue; it goes on when the holder lets go."],
+  waiting: ["the fleet", "Waiting in the heavy queue; it starts when a seat frees."],
+  breach: ["the resource's holders", "More holders than a capacity rule allows; reported, nothing is stopped."],
+  undelivered: ["the recipient's host", "Tells wait while the recipient is busy; its host types them in when it is free."],
+  unanswered: ["the one it waits on", "It waits for a reply to the message named; its host rang the recipient again. If none comes, its lead follows it up."],
+  spawn: ["the requester", "A spawn no host picked up, or one that failed; its requester retries or picks another host."],
+  quota: ["the fleet", "Out of quota, or close to it; new spawns take a profile with quota left until it resets."],
+  "orphan-pr": ["the repository's lead", "An open pull request no agent works on; its lead takes it over or closes it."],
+  // Worktrees and disk
+  forgotten: ["the repository's lead", "A worktree no agent holds. A clean one goes with `dev clean` or the host's sweep; one with unsaved work waits for its lead."],
+  unpushed: ["the branch's agent or lead", "Commits on no remote; reported until they are pushed."],
+  tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
+  temp: ["the host's sweep", "A large folder in a temp root, with its owner if proven; reported only."],
+  scratchpad: ["the host's sweep", "An agent's scratch folder, with its size and owner; reported only."],
+  cache: ["the host", "A down agent's cache; `doctor --apply` removes it once nothing has it open."],
+  target: ["the worktree's agent", "A large build folder; the detail has the `cargo clean` that shrinks it."],
+  // Hosts and the fleet itself
+  host: ["the fleet", "The machine is over a limit (disk, memory or load): new spawns go to other hosts until it is back under, and under the disk floor the host deletes regenerable data itself."],
+  swap: ["the host", "Swap in use over its limit; the detail names the largest holders. Reported only."],
+  build: ["the coordinator", "Hosts run different or old builds; a self-update brings them level."],
+  update: ["the coordinator", "A self-update failed or got no answer; the coordinator looks and asks again."],
+  watch: ["the host's owner", "One of the host's checks failed; the detail says which. Reported only."],
+  lead: ["the lead's host", "A declared standing lead is not up; its host starts it, or tells the coordinator once why it cannot and tries again. One that is stopped is not started again until it comes up by hand or its [leads] entry changes."],
+  path: ["the host's owner", "The `agent-fleet` on this host's PATH is not the one it runs; the detail says which."],
+  "fleet-toml": ["the repository's lead", "This checkout's fleet.toml lags the default branch, and the host reads the checkout: pull it."],
+  hooks: ["the machine's owner", "A hook agent-fleet needs is missing; the detail names the file and the line to add."],
+  rotate: ["the coordinator, then you", "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.", true],
+  bug: ["you", "agent-fleet caught a bug in itself: please file an issue with this line.", true],
+};
+
+export type Plain = {who: string | null; next: string; you: boolean};
+
+export function findingPlain(kind: string): Plain {
+  const words = Object.hasOwn(FINDING_PLAIN, kind) ? FINDING_PLAIN[kind] : undefined;
+  if (!words) return {who: null, next: 'No rule for this kind yet; see the detail.', you: false};
+  return {who: words[0], next: words[1], you: !!words[2]};
+}
+
+/** The plain words cut at their backticks: every odd part is code. */
+export const codeParts = (text: string) => text.split(/`([^`]+)`/);
+
+/** A home directory reads as `~/`. */
+export const home = (path: string | null | undefined) => (path ?? '').replace(/(^|[\s:+])\/(home|Users)\/[^/]+\//g, '$1~/');
+
+/** `filter` is what was typed; it matches what the old tab matches. */
+export function matches(filter: string, ...parts: unknown[]): boolean {
+  const wanted = filter.trim().toLowerCase();
+  return !wanted || parts.join(' ').toLowerCase().includes(wanted);
+}
+
+/** What a person must act on, one by one, and the rest by kind, in the order `doctor` gave them. */
+export function groupFindings(findings: Finding[]): {you: Finding[]; kinds: [kind: string, rows: Finding[]][]} {
+  const you: Finding[] = [];
+  const kinds = new Map<string, Finding[]>();
+  for (const finding of findings) {
+    if (findingPlain(finding.kind).you) you.push(finding);
+    else if (kinds.has(finding.kind)) kinds.get(finding.kind)!.push(finding);
+    else kinds.set(finding.kind, [finding]);
+  }
+  return {you, kinds: [...kinds]};
+}
+
+/** The line under the title, over every finding, filtered or not. It speaks of findings only: a bar above may wait for the reader. */
+export function findingsSummary(findings: Finding[]): string {
+  const all = findings.length;
+  const you = findings.filter(finding => findingPlain(finding.kind).you).length;
+  if (!all) return 'No findings.';
+  const rest = all - you;
+  if (!you) return `No finding needs you. The fleet handles ${all === 1 ? 'the one' : `all ${all}`} itself.`;
+  const need = you === 1 ? 'One finding needs you.' : `${you} findings need you.`;
+  return rest ? `${need} The fleet handles the other ${rest} itself.` : need;
+}
+
+export const shortId = (id: string | null | undefined) => (id ?? '').split('/').pop()!;
+
+/**
+ * Whom a waiting ask is for. The Inbox holds only asks from a host or an implementation lead or
+ * higher (State::inbox); an implementer's ask waits for whom `slow::ask_target` told: its lead
+ * when up, else the root.
+ */
+export function waitsFor({agents, roles = {}}: Board['state'], by?: string): string {
+  const role = by ? roles[by] : undefined;
+  if (!by || by.startsWith('host:') || (role && role.level !== 'implementer')) return 'you';
+  const up = (id?: string | null) => !!id && !!agents[id];
+  const root = Object.keys(roles).find(id => roles[id].level === 'root-coordinator' && up(id));
+  return shortId(up(role?.lead) ? role!.lead! : root || 'the coordinator');
+}
+
+export type Alert = {wait: true; who: string; by?: string; since?: string; text: string} | ({wait: false} & Finding);
+
+/**
+ * The bars above a tab (#1239). The Inbox holds only what the operator decides: no bars there.
+ * Elsewhere: what waits for a person (an agent stopped on a question; an ask with no Inbox card,
+ * since a card already asks it) first, then up to three findings of the kinds that break work.
+ * The Findings tab shows every one of those itself, so it gets none of them as bars.
+ */
+export function boardAlerts({state: s, findings, inbox}: Board, tab: string): Alert[] {
+  if (tab === 'inbox') return [];
+  const carded = new Set((inbox ?? []).map(item => item.id));
+  const waits: Alert[] = [
+    ...Object.entries(s.episodes ?? {})
+      .filter(([id, stop]) => stop.program?.cause === 'question' && s.agents[id])
+      .map(([id, stop]) => ({wait: true as const, who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
+    ...Object.entries(s.asks ?? {})
+      .filter(([id]) => !carded.has(id))
+      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: ask.question})),
+  ];
+  const found =
+    tab === 'findings'
+      ? []
+      : findings
+          .filter(finding => findingPlain(finding.kind).you)
+          .slice(0, 3)
+          .map(finding => ({wait: false as const, ...finding}));
+  return [...waits.reverse(), ...found];
+}

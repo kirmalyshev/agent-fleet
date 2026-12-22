@@ -838,6 +838,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         recommendation,
         context,
         images,
+        lead,
+        reference,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -875,9 +877,33 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             if pictures.len() > hub::MAX_ASK_IMAGES {
                 bail!("an ask carries at most {} pictures", hub::MAX_ASK_IMAGES);
             }
+            let lead = match lead {
+                Some(l) => Some(ctx.resolve_agent(l).await?),
+                None => None,
+            };
+            let (lead, reference) = match ctx.state().await {
+                Ok(s) => {
+                    let me = ctx.me().await?.id;
+                    let (lead, reference, fallback) =
+                        s.ask_names(&me, &ctx.task_id(task), lead, reference.clone());
+                    if fallback {
+                        eprintln!(
+                            "agent-fleet: no lead is known for this work, so the card names you; name another with --lead <agent>"
+                        );
+                    }
+                    (lead, reference)
+                }
+                // No hub and no replica: the ask is still spooled, with what was given.
+                Err(e) => {
+                    eprintln!("agent-fleet: the lead is not looked up ({e:#})");
+                    (lead, reference.clone())
+                }
+            };
             let body = Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead,
+                reference,
                 question: question.clone(),
                 options: options.clone(),
                 recommendation: recommendation.clone(),
@@ -919,6 +945,88 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1252: `ask` writes the caller's lead and its task's issue; the root, whose task names
+    /// no lead, is named itself: an ask is never refused for a missing lead.
+    #[tokio::test]
+    async fn ask_writes_the_lead_and_the_reference_and_falls_back_to_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let (root, lead, worker) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/s/w");
+        let seed = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let by = |id: &str, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: id.into(),
+            };
+            Envelope::new(actor, "r", body).task("task:r/7")
+        };
+        let role = |agent: &str, level, lead: Option<&str>| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(str::to_string),
+                domain: None,
+            })
+        };
+        for e in [
+            by(root, role(root, Level::RootCoordinator, None)),
+            by(root, role(worker, Level::Implementer, Some(lead))),
+            by(
+                root,
+                Known::TaskCreated(TaskCreated {
+                    title: "t".into(),
+                    url: Some("https://github.com/o/r/issues/7".into()),
+                }),
+            ),
+        ] {
+            seed.write_exclusive(&e).await.unwrap();
+        }
+        let run = |me: &str, extra: &[&str]| {
+            let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(["--as", me, "--project", "r", "ask", "task:r/7", "q"]);
+            args.extend(extra);
+            Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            }
+        };
+        let now = Utc::now();
+        ask(&run(worker, &[]), now).await.unwrap();
+        ask(&run(root, &[]), now).await.unwrap();
+        let named = run(root, &["--lead", "agent:h/s/x", "--ref", "o/r#9"]);
+        ask(&named, now).await.unwrap();
+        let events = seed.all_events().await.unwrap();
+        let raised: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::AskRaised(d)) => {
+                    Some((d.lead.as_deref(), d.reference.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            raised,
+            [
+                (Some(lead), Some("o/r#7")),
+                (Some(root), Some("o/r#7")),
+                (Some("agent:h/s/x"), Some("o/r#9"))
+            ]
+        );
+        server.abort();
+    }
 
     /// #608: a dep on a task a spooled event creates is not refused offline.
     #[tokio::test]

@@ -317,7 +317,7 @@ fn waiting(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> Option<(
     }
     if s.asks
         .values()
-        .any(|a| matches!(a, crate::state::AskState::Open(a) if a.by == owner && this(&a.task)))
+        .any(|a| a.open().is_some_and(|a| a.by == owner && this(&a.task)))
     {
         // An ask waits on whoever answers — the owner's lead — never on the asker; the root
         // hears an old one as a DECISION of its own either way.
@@ -1116,6 +1116,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
         };
         let settled = s.asks.values().any(|x| match x {
             crate::state::AskState::Open(a) => mine(a),
+            crate::state::AskState::Pending(p) => mine(&p.ask),
             crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
             crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
         });
@@ -1227,6 +1228,8 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
                     note_options: vec![],
                     not_urgent: false,
+                    lead: None,
+                    reference: None,
                     question,
                     options: Vec::new(),
                     recommendation: Some(action),
@@ -1415,6 +1418,7 @@ mod tests {
                     seconds,
                     source: ExpectSource::Flag,
                 }),
+                mcp: Vec::new(),
                 why: "w".into(),
             })),
         )
@@ -2118,6 +2122,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "ship it?".into(),
                 options: Vec::new(),
                 recommendation: None,
@@ -2711,6 +2717,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: question.clone(),
                 options: Vec::new(),
                 recommendation: Some(action.clone()),
@@ -3068,6 +3076,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                lead: None,
+                reference: None,
                 question: "q".into(),
                 options: Vec::new(),
                 recommendation: None,

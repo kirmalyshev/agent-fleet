@@ -1,0 +1,46 @@
+import {home, matches} from '../src/findings.ts';
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+
+import {webUrl} from '../src/inbox.ts';
+import {treeRows} from '../src/tree.ts';
+import {worktreeRows} from '../src/worktrees.ts';
+import {fleet} from './fleetFixture.ts';
+
+test('the tree: worktrees by weight, quiet ones folded, counts, loose agents, unowned tasks', () => {
+  const {repos, loose, unowned} = treeRows(fleet(), '');
+  assert.equal(repos.length, 1);
+  const [repo] = repos;
+  assert.deepEqual([repo.name, repo.worktrees, repo.agents, repo.working, repo.unsaved, repo.findings], ['storefront-checkout-and-payments-service', 4, 2, 1, 2, 3]);
+  assert.deepEqual(repo.active.map(w => [w.key, w.weight, w.isOpen]), [['w1', 0, true], ['w4', 2, true]]);
+  assert.deepEqual(repo.quiet.map(w => w.key), ['w3', 'w2']);
+  assert.equal(repo.quiet[1].isMain, true);
+  assert.deepEqual(repo.active[0].agents[0].tasks.map(t => [t.name, t.state, t.blockers.length]), [['acme/storefront#418', 'working', 1]]);
+  assert.deepEqual(loose.map(a => a.name), ['export-helper']);
+  assert.deepEqual(unowned.map(t => t.name), ['acme/storefront#421']);
+});
+
+test('the tree filter matches a repository by its branches and agents, and loose rows by their own words', () => {
+  const byBranch = treeRows(fleet(), 'MONTHLY-reports');
+  assert.equal(byBranch.repos.length, 1);
+  assert.deepEqual([byBranch.loose, byBranch.unowned], [[], []]);
+  const byAgent = treeRows(fleet(), 'export-helper');
+  assert.deepEqual([byAgent.repos.length, byAgent.loose.length], [0, 1]);
+  assert.equal(treeRows(fleet(), 'delivery price').unowned.length, 1);
+});
+
+test('the worktrees: quiet ones fold, processes of a deleted worktree get a row', () => {
+  const {shown, quiet} = worktreeRows(fleet(), '');
+  assert.deepEqual(shown.map(r => r.key), ['w1', 'w4', 'gone']);
+  assert.deepEqual(quiet.map(r => r.key), ['w2', 'w3']);
+  assert.deepEqual([shown[2].branch, shown[2].host, shown[2].worktree], ['worktree deleted', 'mini', undefined]);
+  assert.deepEqual(shown[0].agents, ['checkout-implementer-with-a-very-long-name', 'payments-reviewer']);
+  assert.deepEqual(worktreeRows(fleet(), 'old-seasonal').quiet.map(r => r.key), ['w3']);
+});
+
+test('paths show ~/, only http(s) is a link, an empty filter matches all', () => {
+  assert.equal(home('/Users/dev/code/x + /home/ci/y'), '~/code/x + ~/y');
+  assert.equal(webUrl('javascript:alert(1)'), false);
+  assert.equal(webUrl('HTTPS://example.com'), true);
+  assert.equal(matches('  ', 'anything'), true);
+});

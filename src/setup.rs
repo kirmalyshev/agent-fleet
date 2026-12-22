@@ -600,6 +600,8 @@ struct Machine {
     heavy: Option<crate::heavy::Config>,
     #[serde(default)]
     locks: Vec<LockEntry>,
+    #[serde(default)]
+    leads: BTreeMap<String, crate::fleet_config::LeadDecl>,
     /// `retire` as a raw value: the scalar hook path or the `[retire]` table. Kept loose so a
     /// shape `FleetConfig` would reject does not break the machine-only readers.
     #[serde(default)]
@@ -711,6 +713,18 @@ fn coordinator_config(dir: &Path) -> Result<CoordinatorConfig> {
     let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
     m.coordinator.check()?;
     Ok(m.coordinator)
+}
+
+/// The standing leads the machine's `[leads]` declares (#1265), none when there is no fleet.toml.
+pub fn leads(dir: &Path) -> Result<BTreeMap<String, crate::fleet_config::LeadDecl>> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    Ok(m.leads)
 }
 
 /// The machine's `[doctor]` heavy limits, the built-in ones for what it leaves unset.
@@ -1150,9 +1164,10 @@ pub fn coordinator_argv(
 /// settings and MCP files in `<cfg_dir>/lean`.
 pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     let c = coordinator_config(cfg_dir)?;
-    let keep = crate::spawn::Root {
+    let keep = crate::spawn::Keep {
         mcp: &c.mcp,
         connectors: c.connectors,
+        checkout: None,
     };
     crate::spawn::lean_claude_args(&cfg_dir.join("lean"), &keep).context("lean start")
 }
@@ -1390,6 +1405,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(temp_min_bytes(dir.path()).unwrap(), 50 << 20);
+    }
+
+    #[test]
+    fn the_machine_leads_are_read_from_a_file_with_no_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(leads(dir.path()).unwrap().is_empty());
+        let f = dir.path().join("fleet.toml");
+        std::fs::write(&f, "[doctor]\nheavy_cpu_pct = 300\n").unwrap();
+        assert!(leads(dir.path()).unwrap().is_empty());
+        let lead = "[leads.\"o/r\"]\nname = \"lead-x\"\nprofile = \"claude\"\nhost = \"h\"\n";
+        std::fs::write(&f, format!("{lead}brief = \"~/b.md\"\n")).unwrap();
+        assert_eq!(leads(dir.path()).unwrap()["o/r"].name, "lead-x");
+        std::fs::write(&f, lead).unwrap();
+        assert!(leads(dir.path()).is_err(), "no brief");
     }
 
     #[test]

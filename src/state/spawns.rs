@@ -872,7 +872,24 @@ impl State {
         }
         if replaced {
             self.inherit_delivered(&d.agent);
+            self.succeed(&target, &d.agent);
         }
+    }
+
+    /// Records that `new` runs the work of the agent the spawn `target` started (#1252), unless
+    /// that id was spawned again since. Whoever handed over to it before is `new`'s too.
+    fn succeed(&mut self, target: &str, new: &str) {
+        let Some(old) = self.spawns.get(target).map(|s| s.request.agent.clone()) else {
+            return;
+        };
+        if old == new || self.spawn_entry_of(&old).is_none_or(|(id, _)| id != target) {
+            return;
+        }
+        for now in self.successors.values_mut().filter(|now| **now == old) {
+            *now = new.into();
+        }
+        self.successors.remove(new);
+        self.successors.insert(old, new.into());
     }
 
     /// A `spawn.requested` naming the queue entry `re` closes it `started`, and so may exist;
@@ -935,6 +952,7 @@ impl State {
         if let Some(w) = d.worktree.clone() {
             self.given.insert((d.host.clone(), w));
         }
+        self.successors.remove(&d.agent);
         let spawn = Spawn::requested(d, by, project, at);
         self.spawns.insert(id.to_string(), spawn);
         if let Some(sp) = target.and_then(|t| self.spawns.get_mut(&t))

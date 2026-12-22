@@ -256,6 +256,10 @@ pub enum Known {
     PaneRefused(PaneRefused),
     #[serde(rename = "watch.reported")]
     WatchReported(WatchReported),
+    #[serde(rename = "lead.declared")]
+    LeadDeclared(LeadDeclared),
+    #[serde(rename = "lead.stopped")]
+    LeadStopped(LeadStopped),
     #[serde(rename = "task.created")]
     TaskCreated(TaskCreated),
     #[serde(rename = "task.assigned")]
@@ -280,6 +284,10 @@ pub enum Known {
     AskAnswered(AskAnswered),
     #[serde(rename = "ask.withdrawn")]
     AskWithdrawn(AskWithdrawn),
+    #[serde(rename = "answer.held")]
+    AnswerHeld(AnswerHeld),
+    #[serde(rename = "answer.undone")]
+    AnswerUndone(AnswerUndone),
     #[serde(rename = "msg.sent")]
     MsgSent(MsgSent),
     #[serde(rename = "msg.delivered")]
@@ -322,6 +330,8 @@ pub enum Known {
     ReviewVerdict(ReviewVerdict),
     #[serde(rename = "review.posted")]
     ReviewPosted(ReviewPosted),
+    #[serde(rename = "review.named")]
+    ReviewerNamed(ReviewerNamed),
     #[serde(rename = "review.handoff")]
     ReviewHandoff(ReviewHandoff),
     #[serde(rename = "agent.unmanaged")]
@@ -1129,6 +1139,36 @@ pub struct WatchReported {
     pub line: String,
 }
 
+/// A host's whole set of standing leads, as its machine fleet.toml `[leads]` declares them
+/// (#1265). It replaces that host's earlier set, so a removed declaration goes with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadDeclared {
+    pub host: String,
+    pub leads: Vec<DeclaredLead>,
+}
+
+/// The declaring host stops starting a standing lead (#1265): it kept going down, so a person
+/// looks first. It holds until the lead comes up or its declaration changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadStopped {
+    pub host: String,
+    pub repo: String,
+    pub why: String,
+}
+
+/// One standing lead: the repository it leads, its agent id on the declaring host, the profile
+/// it starts with and the brief file it is given there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredLead {
+    pub repo: String,
+    pub agent: String,
+    pub profile: String,
+    pub brief: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorktreeGone {
@@ -1270,6 +1310,14 @@ pub struct AskRaised {
     /// Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_urgent: bool,
+    /// The lead who runs the work the question is about (#1252), an agent id: most asks are
+    /// raised by the root coordinator for somebody else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// The work the question is about (#1252), `owner/repo#n`: its task names the lead when
+    /// `lead` does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches
@@ -1298,6 +1346,34 @@ pub struct AskAnswered {
 pub struct AskWithdrawn {
     /// Why the ask no longer needs an answer.
     pub reason: String,
+}
+
+/// An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet
+/// (#1269): the hub sends it at `until`, unless an `answer.undone` names this event first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerHeld {
+    /// A chosen option or free text.
+    pub answer: String,
+    /// An approval, not just an answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approve: bool,
+    /// For a change of an answer already given: the answer it replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    /// The page's own id of the press: the same one again is the same press.
+    pub press: String,
+    /// When the hub sends it, by the hub's clock.
+    pub until: DateTime<Utc>,
+}
+
+/// The operator took back the held answer `held` of the ask named by `re` before it was sent
+/// (#1269): the ask is open again, or has the answer it had before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerUndone {
+    /// The id of the `answer.held`.
+    pub held: String,
 }
 
 /// A doorbell: a short prompt pointing at an event or a task.
@@ -1708,6 +1784,10 @@ pub struct SpawnRequested {
     /// change does not rewrite history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
+    /// MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host
+    /// looks them up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
     /// Every step of the routing decision, for the views.
     pub why: String,
 }
@@ -1906,6 +1986,9 @@ pub struct RestartRequested {
     pub agent: String,
     /// The host that runs it: the agent's.
     pub host: String,
+    /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
 }
 
 /// How a restart ended.
@@ -2039,6 +2122,20 @@ pub struct ReviewPosted {
     pub sha: String,
     /// The findings count the review comment's last line carries.
     pub findings: u64,
+}
+
+/// A lead or the root names the reviewer of a PR (#1265). It holds for every later head of
+/// that PR until it ends; a later naming replaces it. The fold keeps it only from a lead or the
+/// root, and never names the PR's implementer, a predecessor of it, its READY writer or the
+/// namer itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerNamed {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The full agent id of the reviewer.
+    pub reviewer: String,
 }
 
 /// A host hands a PR's new sha to the reviewer that already reviewed it (#454): the reviewer is
@@ -2272,6 +2369,8 @@ impl Known {
             Self::KillRefused(_) => "kill.refused",
             Self::PaneRefused(_) => "pane.refused",
             Self::WatchReported(_) => "watch.reported",
+            Self::LeadDeclared(_) => "lead.declared",
+            Self::LeadStopped(_) => "lead.stopped",
             Self::TaskCreated(_) => "task.created",
             Self::TaskRenamed(_) => "task.renamed",
             Self::TaskAssigned(_) => "task.assigned",
@@ -2284,6 +2383,8 @@ impl Known {
             Self::AskRaised(_) => "ask.raised",
             Self::AskAnswered(_) => "ask.answered",
             Self::AskWithdrawn(_) => "ask.withdrawn",
+            Self::AnswerHeld(_) => "answer.held",
+            Self::AnswerUndone(_) => "answer.undone",
             Self::MsgSent(_) => "msg.sent",
             Self::MsgDelivered(_) => "msg.delivered",
             Self::MsgRead(_) => "msg.read",
@@ -2305,6 +2406,7 @@ impl Known {
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
             Self::ReviewPosted(_) => "review.posted",
+            Self::ReviewerNamed(_) => "review.named",
             Self::ReviewHandoff(_) => "review.handoff",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
@@ -2334,8 +2436,8 @@ impl Known {
     }
 
     /// Actor kinds allowed to write this type. `human` appears only where the board's answer
-    /// channel writes it (`ask.answered`, and the `msg.sent` that carries it); `POST /events`
-    /// refuses every human actor.
+    /// channel writes it (`ask.answered`, the `msg.sent` that carries it, `answer.held` and
+    /// `answer.undone`); `POST /events` refuses every human actor.
     pub fn writers(&self) -> &'static [ActorKind] {
         use ActorKind::*;
         match self {
@@ -2362,6 +2464,8 @@ impl Known {
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
             | Self::WatchReported(_)
+            | Self::LeadDeclared(_)
+            | Self::LeadStopped(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)
             | Self::SpawnStarted(_)
@@ -2385,6 +2489,7 @@ impl Known {
             | Self::ProcessKilled(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
+            | Self::ReviewerNamed(_)
             | Self::RotateStarted(_) => &[Agent],
             Self::RotateNudged(_) => &[Host],
             Self::GateStarted(_) | Self::GateLane(_) | Self::GateFinished(_) => &[Agent],
@@ -2395,7 +2500,7 @@ impl Known {
             Self::PrState(_) => &[Agent, Host],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
-            Self::AskAnswered(_) => &[Human],
+            Self::AskAnswered(_) | Self::AnswerHeld(_) | Self::AnswerUndone(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
             Self::TaskRenamed(_) => &[Agent],
             _ => &[Agent, Host],
@@ -2424,6 +2529,8 @@ impl Known {
             Self::BlockerResolved(_)
                 | Self::AskAnswered(_)
                 | Self::AskWithdrawn(_)
+                | Self::AnswerHeld(_)
+                | Self::AnswerUndone(_)
                 | Self::MsgDelivered(_)
                 | Self::MsgRead(_)
                 | Self::SpawnStarted(_)
@@ -3245,6 +3352,26 @@ mod tests {
             Err(Reject::BadRequest(_))
         ));
         assert!(parse_strict(&verdict("abcdef1")).is_ok());
+    }
+
+    /// #1271, wire phase 1: `mcp` is read, and an empty one is not written.
+    #[test]
+    fn a_spawn_and_a_restart_request_without_mcp_keep_the_old_shape() {
+        let old = serde_json::json!({ "agent": "agent:h/s/a", "host": "h" });
+        let mut r: RestartRequested = serde_json::from_value(old.clone()).unwrap();
+        assert!(r.mcp.is_empty());
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
+        r.mcp = vec!["db".into()];
+        let new = serde_json::to_value(&r).unwrap();
+        assert_eq!(new["mcp"], serde_json::json!(["db"]));
+        assert_eq!(serde_json::from_value::<RestartRequested>(new).unwrap(), r);
+
+        let old = serde_json::json!({ "name": "a", "agent": "agent:h/s/a", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "b", "profile": "p", "brief": "x",
+            "why": "w" });
+        let r: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
+        assert!(r.mcp.is_empty());
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
     }
 
     #[test]

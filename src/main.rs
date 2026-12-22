@@ -46,6 +46,7 @@ mod signal;
 mod slow;
 mod spawn;
 mod stall;
+mod standing;
 mod state;
 mod stats;
 mod store;
@@ -761,6 +762,9 @@ async fn main() -> Result<()> {
             {
                 f.extend(doctor::context_findings(&state, t));
             }
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                f.extend(doctor::lead_findings(&state, &setup::leads(&d)?));
+            }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
@@ -1198,6 +1202,7 @@ async fn main() -> Result<()> {
         Cmd::Retire { .. } => return cli::teardown::retire(&ctx).await,
         Cmd::Restart { .. } => return cli::teardown::restart(&ctx).await,
         Cmd::Verdict { .. } => return cli::merges::verdict(&ctx).await,
+        Cmd::Reviewer { .. } => return cli::merges::name_reviewer(&ctx).await,
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
         Cmd::Read => return cli::tells::read(&ctx).await,

@@ -1,0 +1,591 @@
+import {Fragment, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Button} from '@astryxdesign/core/Button';
+import {AspectRatio} from '@astryxdesign/core/AspectRatio';
+import {Card} from '@astryxdesign/core/Card';
+import {ClickableCard} from '@astryxdesign/core/ClickableCard';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Icon} from '@astryxdesign/core/Icon';
+import {Kbd} from '@astryxdesign/core/Kbd';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {Lightbox} from '@astryxdesign/core/Lightbox';
+import {Link} from '@astryxdesign/core/Link';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {Skeleton} from '@astryxdesign/core/Skeleton';
+import {StatusDot} from '@astryxdesign/core/StatusDot';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {TextArea} from '@astryxdesign/core/TextArea';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {Token} from '@astryxdesign/core/Token';
+import {Tooltip} from '@astryxdesign/core/Tooltip';
+import {PencilLine, Search} from 'lucide-react';
+import {folded, pressId, type Answer} from '../answers.ts';
+import {age, type Board} from '../board.ts';
+import {
+  currentIndex, deurl, hostOf, inboxItems, inboxOrder, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
+  type Item,
+} from '../inbox.ts';
+import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
+import {keepPictures, usePicture} from '../pictures.ts';
+
+const short = (id: string) => id.split('/').pop() ?? id;
+const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
+const cardElement = (ask: string) => cardElements().find(card => card.dataset.card === ask);
+
+/** When the focus last moved to another card: no answer is taken right after. */
+let movedAt = 0;
+
+/** Focuses `card` at the top of the view; the line of an answer just given just above it stays in view (its Undo). */
+function moveTo(card: HTMLElement, answered?: HTMLElement) {
+  const above = answered ? card.getBoundingClientRect().top - answered.getBoundingClientRect().top : -1;
+  const top = answered && above > 0 && above < innerHeight / 2 ? answered : card;
+  // A phone's header lies over the page's top: stop below it.
+  const bar = document.querySelector('.astryx-app-shell-header')?.getBoundingClientRect().bottom ?? 0;
+  top.style.scrollMarginTop = `calc(${Math.max(0, bar)}px + var(--spacing-2))`;
+  top.scrollIntoView({block: 'start'});
+  card.focus({preventScroll: true, focusVisible: true} as FocusOptions);
+  movedAt = Date.now();
+}
+
+export type Actions = {
+  choose: (item: Item, option: string) => void;
+  send: (item: Item) => void;
+  sendNote: (item: Item) => void;
+  approve: (item: Item) => void;
+  retry: (item: Item) => void;
+};
+
+/** An asker's line: text, and a link for each http(s) address in it. */
+function Linked({children}: {children: string}) {
+  return (
+    <>
+      {linkify(children).map((part, i) =>
+        part.url ? (
+          <Link key={i} href={part.url} isExternalLink tooltip={hostOf(part.url)} type="inherit">
+            {part.text}
+          </Link>
+        ) : (
+          <Fragment key={i}>{part.text}</Fragment>
+        ),
+      )}
+    </>
+  );
+}
+
+export function Context({text}: {text?: string | null}) {
+  return (
+    <VStack gap={2}>
+      {paragraphs(text).map((lines, p) => (
+        <VStack key={p} gap={0}>
+          {lines.map((line, i) => (
+            <Text key={i} display="block" wordBreak="break-word">
+              <Linked>{line}</Linked>
+            </Text>
+          ))}
+        </VStack>
+      ))}
+    </VStack>
+  );
+}
+
+/** A picture as wide as the card, whole; a click opens it full size. Its box keeps its height while it loads. */
+function Shot({ask, name, token}: {ask: string; name: string; token: string}) {
+  const {src, isFailed} = usePicture(ask, name, token);
+  const [isOpen, setOpen] = useState(false);
+  return (
+    <VStack gap={1}>
+      <ClickableCard label={`Open ${name} full size`} padding={0} variant="muted" onClick={() => src && setOpen(true)}>
+        <AspectRatio ratio={16 / 10} fit="contain">
+          {src ? <img src={src} alt={name} /> : <Skeleton width="100%" height="100%" />}
+        </AspectRatio>
+      </ClickableCard>
+      <Text type="supporting" color="secondary" wordBreak="break-word">
+        {isFailed ? `${name} did not load; retrying` : name}
+      </Text>
+      {src && <Lightbox isOpen={isOpen} onOpenChange={setOpen} media={{src, alt: name, caption: name}} hasZoom />}
+    </VStack>
+  );
+}
+
+/** A long name keeps its start and its end; the tooltip has all of it. */
+export function Name({children}: {children: string}) {
+  const cut = children.length > 20 ? children.length - 8 : children.length;
+  const part = (text: string) => (
+    <Text type="code" color="secondary" maxLines={1} hasTruncateTooltip={false}>{text}</Text>
+  );
+  if (cut === children.length) return part(children);
+  return (
+    <Tooltip content={children}>
+      <HStack gap={0} style={{minWidth: 0}}>
+        {part(children.slice(0, cut))}
+        <StackItem>{part(children.slice(cut))}</StackItem>
+      </HStack>
+    </Tooltip>
+  );
+}
+
+/** Who leads the work, how old the question is, and the work itself. */
+function Who({item, board}: {item: Item; board: Board}) {
+  const {lead} = item;
+  // With no lead named, the asker and the asker's task are what is known.
+  const task = item.ask.task ? (board.state.tasks[item.ask.task] as {title?: string; url?: string | null} | undefined) : undefined;
+  const title = lead ? lead.title : (task?.title ?? item.ask.task?.replace(/^task:/, ''));
+  const url = lead ? lead.url : task?.url;
+  const link = url && webUrl(url) ? url : undefined;
+  return (
+    <VStack gap={0.5}>
+      <HStack gap={1.5} vAlign="center" wrap="wrap">
+        <HStack gap={1.5} vAlign="center" maxWidth="100%" style={{minWidth: 0}}>
+          <StackItem>
+            <Text type="supporting" color="secondary">{lead ? 'Lead' : 'lead not named ·'}</Text>
+          </StackItem>
+          <Name>{short(lead?.agent ?? item.ask.by)}</Name>
+          <StackItem>
+            <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{`· ${age(Date.now() - Date.parse(item.ask.since))} ago`}</Text>
+          </StackItem>
+        </HStack>
+        {item.blocks && !item.answer && <Token size="sm" color="red" label="Blocks work" />}
+      </HStack>
+      {(title || link) && (
+        <Text type="supporting" color="secondary" wordBreak="break-word">
+          {title}
+          {link && (
+            <>
+              {title && ' · '}
+              <Link type="supporting" href={link} isExternalLink tooltip={hostOf(link)}>
+                {lead?.reference ?? refLabel(link)}
+              </Link>
+            </>
+          )}
+        </Text>
+      )}
+    </VStack>
+  );
+}
+
+export function Options({item, current, onChoose, isDisabled}: {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean}) {
+  const options = item.ask.options ?? [];
+  const recommended = recommendedIndex(options, item.ask.recommendation);
+  const at = currentIndex(options, current);
+  const links = options.flatMap((option, i) => urlsIn(option).map(url => ({url, number: i + 1})));
+  return (
+    <VStack gap={2}>
+      {options.length > 0 && (
+        <List density="compact" edge="flush" hasDividers>
+          {options.map((option, i) => {
+            const {label, detail} = optParts(option);
+            const marks = [
+              i === recommended && <Token key="rec" size="sm" color="green" label="Recommended" />,
+              i === at && <Token key="current" size="sm" color="blue" label="current" />,
+              needsNote(option, item.ask) && <Token key="note" size="sm" label="Write a note" icon={<Icon icon={PencilLine} size="xsm" />} />,
+            ].filter(Boolean);
+            return (
+              <ListItem
+                key={i}
+                align="first-line"
+                isDisabled={isDisabled}
+                onClick={() => onChoose(option)}
+                startContent={<Kbd keys={String(i + 1)} />}
+                label={<Text display="block" textWrap="wrap" wordBreak="break-word">{deurl(label)}</Text>}
+                description={detail ? <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{deurl(detail)}</Text> : undefined}
+                endContent={marks.length ? <VStack gap={1} hAlign="end">{marks}</VStack> : undefined}
+              />
+            );
+          })}
+        </List>
+      )}
+      {links.map(({url, number}) => (
+        <Text key={`${number} ${url}`} type="supporting" color="secondary" wordBreak="break-all">
+          {`${number}: `}
+          <Link type="supporting" href={url} isExternalLink tooltip={hostOf(url)}>
+            {url}
+          </Link>
+        </Text>
+      ))}
+      {item.ask.recommendation && recommended < 0 && (
+        <Text type="supporting" color="secondary" wordBreak="break-word">{`Recommended: ${item.ask.recommendation}`}</Text>
+      )}
+    </VStack>
+  );
+}
+
+export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
+  const {draft = '', note = ''} = kept;
+  return (
+    <VStack gap={2}>
+      <TextArea label="What should change?" description={deurl(optParts(note).label)} rows={3} width="100%" value={draft} onChange={value => setCard(item.id, {draft: value})} />
+      <HStack gap={2} wrap="wrap">
+        <Button label="Send with this note" variant="primary" isDisabled={!draft.trim()} onClick={() => actions.sendNote(item)} />
+        <Button label="Back to the options" variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
+      </HStack>
+    </VStack>
+  );
+}
+
+function Reply({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
+  const {draft = '', isConfirming} = kept;
+  const hasOptions = (item.ask.options?.length ?? 0) > 0;
+  return (
+    <VStack gap={2}>
+      <TextArea
+        label={hasOptions ? 'A note with your pick, or a free answer' : 'Reply'}
+        rows={2}
+        width="100%"
+        value={draft}
+        onChange={value => setCard(item.id, {draft: value})}
+      />
+      <HStack gap={2} hAlign="between" wrap="wrap">
+        <Button label="Send" variant="secondary" isDisabled={!draft.trim()} onClick={() => actions.send(item)} />
+        {!isConfirming && (
+          <Button label="Approve as written…" variant="ghost" tooltip="Signs off on the exact question text, not an option" onClick={() => setCard(item.id, {isConfirming: true})} />
+        )}
+      </HStack>
+      {isConfirming && (
+        <VStack gap={2}>
+          <Text type="supporting" color="secondary" wordBreak="break-word">{`Approve exactly: “${item.ask.question}”`}</Text>
+          <HStack gap={2} wrap="wrap">
+            <Button label="Confirm approval" variant="primary" onClick={() => actions.approve(item)} />
+            <Button label="Cancel" variant="ghost" onClick={() => setCard(item.id, {isConfirming: false})} />
+          </HStack>
+        </VStack>
+      )}
+    </VStack>
+  );
+}
+
+/** The time left to Undo, by the hub's clock. It shows the deadline; the hub acts on it. */
+function TimeLeft({until, skew}: {until: string; skew: number}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, []);
+  const left = Math.ceil((Date.parse(until) - now - skew) / 1000);
+  return <>{left > 0 ? ` Undo for ${left} s.` : ' Sending…'}</>;
+}
+
+/** What a folded card says about the answer on its way, and what can still be done about it. */
+export function OnTheWay({item, mine, skew, answer, isUnderQuestion}: {
+  item: Item;
+  mine?: Answer;
+  skew: number;
+  answer: NonNullable<ReturnType<typeof folded>>;
+  /** The question already stands above the line, so it is not said again. */
+  isUnderQuestion?: boolean;
+}) {
+  const {held, until} = answer;
+  const isWithdrawing = mine?.phase === 'withdrawing';
+  const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
+  const status =
+    mine?.phase === 'saving' ? `Saving “${answer.answer}”…`
+    : mine?.phase === 'sent' ? `Sent “${answer.answer}”`
+    : isWithdrawing ? `Taking back “${answer.answer}”…`
+    : <>{chose} “{answer.answer}”.{until && <TimeLeft until={until} skew={skew} />}{mine?.error && ` Undo did not reach the hub: ${mine.error}`}</>;
+  return (
+    <Folded
+      item={item}
+      dot="accent"
+      status={status}
+      isUnderQuestion={isUnderQuestion}
+      action={held && !isWithdrawing && <Button label="Undo" size="sm" onClick={() => answers.undo(item.id, answer)} />}
+    />
+  );
+}
+
+/** What an Undo that lost the race says, in the Inbox and on a Kanban card. */
+export const lateLine = (mine?: Answer) => (mine?.phase === 'late' ? `Undo came too late: “${mine.answer}” was already sent.` : null);
+
+/** A card folded to one line: the question, then what became of the answer. */
+function Folded({item, status, dot, action, isUnderQuestion}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode; isUnderQuestion?: boolean}) {
+  // While something can still be done, a line below the view stays at its foot: the focus may have gone up.
+  const stays = dot === 'accent' && action ? ({position: 'sticky', bottom: 'var(--spacing-3)', zIndex: 1} as const) : undefined;
+  return (
+    <Card padding={3} data-card={item.id} tabIndex={-1} style={stays}>
+      <HStack gap={3} vAlign="center">
+        <StatusDot variant={dot} label={dot === 'accent' ? 'Sending' : 'Answered'} isPulsing={dot === 'accent'} />
+        <StackItem size="fill" style={{minWidth: 0}}>
+          <VStack gap={0.5}>
+            {!isUnderQuestion && <Text display="block" wordBreak="break-word">{item.ask.question}</Text>}
+            <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">
+              {status}
+            </Text>
+          </VStack>
+        </StackItem>
+        {action && <StackItem style={{flexShrink: 0}}>{action}</StackItem>}
+      </HStack>
+    </Card>
+  );
+}
+
+function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
+  item: Item;
+  board: Board;
+  token: string;
+  skew: number;
+  kept: Kept;
+  mine?: Answer;
+  isMarked: boolean;
+  actions: Actions;
+}) {
+  const {id, ask, answer} = item;
+  const going = folded(item, mine);
+  if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} />;
+  const late = lateLine(mine);
+  // A change that was not saved opens the card again, to say so.
+  if (answer && !kept.isChanging && mine?.phase !== 'failed') {
+    return (
+      <Folded
+        item={item}
+        dot="success"
+        status={
+          <>
+            {late ?? `${answer.approve ? 'Approved' : 'Answered'}: ${answer.answer}`}{' '}
+            <Token size="sm" color={answer.acked ? 'green' : 'orange'} label={answer.acked ? 'acked' : 'sent'} description={answer.acked ? 'the agent took it' : 'waiting for the agent to read it'} />
+          </>
+        }
+        action={<Button label="Change" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: true})} />}
+      />
+    );
+  }
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing || target.closest('input, textarea')) return;
+    if (event.key === 'Enter' && target === event.currentTarget) {
+      event.preventDefault();
+      event.currentTarget.querySelector('textarea')?.focus();
+      return;
+    }
+    const option = kept.note === undefined ? ask.options?.[Number(event.key) - 1] : undefined;
+    if (option === undefined || settling(Date.now(), movedAt, event.repeat)) return;
+    event.preventDefault();
+    actions.choose(item, option);
+  };
+  const shots = board.images?.[id] ?? [];
+  return (
+    <Card data-card={id} data-open="" tabIndex={-1} padding={5} elevation={isMarked ? 'med' : 'none'} onKeyDown={onKeyDown}>
+      <VStack gap={4}>
+        <VStack gap={2}>
+          <Heading level={2}>
+            <Link href={`#inbox/${encodeURIComponent(id)}`} type="inherit" weight="semibold" color="primary">
+              {ask.question}
+            </Link>
+          </Heading>
+          <Who item={item} board={board} />
+        </VStack>
+        {late && <Text wordBreak="break-word">{late}</Text>}
+        {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
+        {urlsIn(ask.question).map(url => (
+          <Link key={url} href={url} isExternalLink>
+            {url}
+          </Link>
+        ))}
+        {ask.context && <Context text={ask.context} />}
+        {shots.length > 0 && (
+          <VStack gap={3}>
+            {shots.map(name => (
+              <Shot key={name} ask={id} name={name} token={token} />
+            ))}
+          </VStack>
+        )}
+        {answer && (
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <Text type="supporting" color="secondary">Changing your answer: the asker gets a new tell saying it replaces the last one.</Text>
+            <Button label="Keep it" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
+          </HStack>
+        )}
+        {kept.note === undefined ? (
+          <>
+            <Options item={item} current={answer?.answer} isDisabled={false} onChoose={option => actions.choose(item, option)} />
+            <Reply item={item} kept={kept} actions={actions} />
+          </>
+        ) : (
+          <NoteBox item={item} kept={kept} actions={actions} />
+        )}
+      </VStack>
+    </Card>
+  );
+}
+
+/** A press the hub did not take: the choice is kept, to send again or drop. */
+export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; actions: Actions}) {
+  return (
+    <Banner
+      status="error"
+      title={`Not saved: ${mine.error}`}
+      description={`Your choice is kept: “${mine.answer}”`}
+      endContent={
+        <HStack gap={2} wrap="wrap">
+          <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />
+          <Button label="Discard" variant="ghost" onClick={() => answers.discard(item.id)} />
+        </HStack>
+      }
+    />
+  );
+}
+
+/** What a press does, in the Inbox and on a Kanban card. `onPressed` runs once the card folds. */
+export function useActions(onPressed?: (ask: string) => void): Actions {
+  // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
+  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId()) => {
+    if (!answers.press({ask: item.id, press: id, answer, approve, replaces})) return;
+    // The card folds and what is below moves under the pointer: the second click of a double one must not answer it.
+    movedAt = Date.now();
+    setCard(item.id, {isConfirming: false, isChanging: false, note: undefined});
+    onPressed?.(item.id);
+  };
+  const unsettled = () => !settling(Date.now(), movedAt, false);
+  const draftOf = (item: Item) => (cardOf(item.id).draft ?? '').trim();
+  return {
+    choose(item, option) {
+      if (!unsettled()) return;
+      const note = draftOf(item);
+      // An option that needs a note and has none opens the field instead of sending (#1239).
+      if (needsNote(option, item.ask) && !note) {
+        const host = document.activeElement?.closest('[data-card], .astryx-card');
+        setCard(item.id, {note: option, isConfirming: false});
+        requestAnimationFrame(() => (cardElement(item.id) ?? host)?.querySelector('textarea')?.focus({preventScroll: true}));
+        return;
+      }
+      press(item, note ? `${option} — ${note}` : option, false);
+    },
+    send(item) {
+      if (unsettled() && draftOf(item)) press(item, draftOf(item), false);
+    },
+    sendNote(item) {
+      const {note} = cardOf(item.id);
+      if (unsettled() && note !== undefined && draftOf(item)) press(item, `${note} — ${draftOf(item)}`, false);
+    },
+    approve(item) {
+      if (unsettled()) press(item, draftOf(item) || 'approved', true);
+    },
+    retry(item) {
+      const failed = answers.get()[item.id];
+      if (failed) press(item, failed.answer, failed.approve, failed.replaces, failed.press);
+    },
+  };
+}
+
+/** Keeps the first open card in view where it is when a refresh adds, folds or moves one above it. */
+function useAnchor() {
+  const anchor = useRef<{id: string; top: number} | null>(null);
+  // An open card first: an answered one moves to "Answered", and the page must not follow it.
+  const visible = cardElements().filter(card => card.getBoundingClientRect().bottom > 0 && card.getBoundingClientRect().top < innerHeight);
+  const first = visible.find(card => card.dataset.open !== undefined) ?? visible[0];
+  anchor.current = first ? {id: first.dataset.card!, top: first.getBoundingClientRect().top} : null;
+  useLayoutEffect(() => {
+    const was = anchor.current;
+    const card = was && cardElement(was.id);
+    if (!was || !card) return;
+    let scroller = card.parentElement;
+    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+    const moved = card.getBoundingClientRect().top - was.top;
+    if (moved) (scroller ?? document.scrollingElement)!.scrollTop += moved;
+  });
+}
+
+/** What the hub's board says settles the presses and drops the state of cards it no longer lists. */
+export function useBoardTruth(board: Board, askedAt: number) {
+  const mine = useAnswers();
+  useEffect(() => {
+    const all = board.inbox ?? [];
+    answers.seen(all, askedAt);
+    prune(all);
+    keepPictures(board.images ?? {});
+  }, [board, mine, askedAt]);
+}
+
+export function InboxTab({board, token, skew, askedAt, address}: {board: Board; token: string; skew: number; askedAt: number; address: {card: string | null}}) {
+  const all = useMemo(() => board.inbox ?? [], [board]);
+  const kept = useKept();
+  const mine = useAnswers();
+  useAnchor();
+
+  useBoardTruth(board, askedAt);
+
+  // #inbox/<ask id>: that card, once per visit of its address. An unknown id is just the Inbox.
+  const [marked, setMarked] = useState<string | null>(null);
+  useEffect(() => {
+    const card = address.card ? cardElement(address.card) : undefined;
+    setMarked(card?.dataset.open === undefined ? null : address.card);
+    if (card?.dataset.open !== undefined) moveTo(card);
+  }, [address]);
+
+  // After an answer the focus goes to the next open card, once.
+  const [from, setFrom] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (from === null) return;
+    setFrom(null);
+    const next = pickNext(cardElements().map(card => ({id: card.dataset.card!, open: card.dataset.open !== undefined})), from);
+    const card = next === null ? undefined : cardElement(next);
+    if (card) moveTo(card, cardElement(from));
+  }, [from]);
+
+  const actions = useActions(setFrom);
+
+  useEffect(() => {
+    // Esc closes a note field wherever the focus is, when which one is plain.
+    const onEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const open = cardElements().map(card => card.dataset.card!).filter(ask => cardOf(ask).note !== undefined);
+      const here = document.activeElement?.closest<HTMLElement>('[data-card]')?.dataset.card;
+      const ask = here && open.includes(here) ? here : open.length === 1 ? open[0] : undefined;
+      if (ask) setCard(ask, {note: undefined});
+    };
+    // A held key's repeats never press a button on a card (#1254).
+    const onRepeat = (event: globalThis.KeyboardEvent) => {
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ') && (event.target as HTMLElement).closest('[data-card] button')) event.preventDefault();
+    };
+    document.addEventListener('keydown', onEscape);
+    document.addEventListener('keydown', onRepeat, true);
+    return () => {
+      document.removeEventListener('keydown', onEscape);
+      document.removeEventListener('keydown', onRepeat, true);
+    };
+  }, []);
+
+  const {live, sent} = inboxItems(all, kept.filter, Date.now());
+  const {now, later} = inboxOrder(live);
+  const waiting = live.filter(i => !folded(i, mine[i.id])).length;
+  const cards = (items: Item[]) =>
+    items.map(item => (
+      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} />
+    ));
+  const section = (title: string, items: Item[]) =>
+    items.length > 0 && (
+      <>
+        <Heading level={4} accessibilityLevel={2} color="secondary">{title}</Heading>
+        {cards(items)}
+      </>
+    );
+
+  return (
+    <VStack gap={6}>
+      <HStack gap={3} vAlign="center" wrap="wrap">
+        <StackItem size="fill">
+          <VStack gap={1}>
+            <Heading level={1}>Inbox</Heading>
+            <Text color="secondary">
+              {waiting === 1 ? '1 question waits' : `${waiting} questions wait`} for your answer. What blocks work comes first.
+            </Text>
+          </VStack>
+        </StackItem>
+        <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={kept.filter} onChange={setFilter} />
+      </HStack>
+      {!live.length && !sent.length ? (
+        kept.filter.trim() ? (
+          <EmptyState headingLevel={2} title="Nothing matches the filter" />
+        ) : (
+          <EmptyState headingLevel={2} title="Nothing is waiting for you" description="Questions from agents and the root coordinator (agent-fleet ask) show up here." />
+        )
+      ) : (
+        <VStack gap={4}>
+          {live.length > 0 && waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
+          {cards(now)}
+          {section('Not urgent', later)}
+          {section('Answered', sent)}
+        </VStack>
+      )}
+    </VStack>
+  );
+}

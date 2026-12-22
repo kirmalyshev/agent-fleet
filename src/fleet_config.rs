@@ -118,6 +118,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[leads."owner/repo"]`: the repository's standing lead (#1265). Read only from the
+    /// machine's own fleet.toml: by its host (`standing::serve`), which declares it to the hub and
+    /// starts it when it is missing, and by `doctor` (`setup::leads`). Ignored in a checkout's.
+    #[serde(default)]
+    pub leads: BTreeMap<String, LeadDecl>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
     /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
     /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
@@ -309,6 +314,10 @@ pub struct Profile {
     /// Chrome. `false` drops them for a profile that has a reason to.
     #[serde(default = "browser_on")]
     pub browser: bool,
+    /// Claude only: MCP servers its agents keep, by exact name, from the user scope and the
+    /// local scopes of the worktree and the main checkout; the rest stay dropped (#1271).
+    #[serde(default)]
+    pub mcp: Vec<String>,
     /// For a worker that cannot run review subagents: at its `READY <slug>#<pr> ... <sha>` the
     /// host spawns one reviewer of this profile for that PR and sha (`review::due`). A list names
     /// candidates in order: the first that is not the author's profile and has a seat, quota and
@@ -356,7 +365,25 @@ pub(crate) fn handmade_review_note(
         return None;
     }
     Some(format!(
-        "no `review` profile applies to this hand-spawned reviewer: its verdict will not count; set `review = \"{reviewer_profile}\"` on the worker's profile, or the lead gives the verdict"
+        "no `review` profile applies to this hand-spawned reviewer: its verdict will not count; set `review = \"{reviewer_profile}\"` on the worker's profile, start it with `agent-fleet spawn --reviews <owner/repo>#<pr>`, or the lead gives the verdict"
+    ))
+}
+
+/// Why a `--title` spawn that says it reviews a PR (`review ... #7`) is refused: with any profile
+/// but `reviewer` its verdict would not count (#1268). It names the command that starts one that
+/// counts.
+pub(crate) fn uncounted_review(repo: &str, title: &str, profile: &str) -> Option<String> {
+    let mut words = title.split_whitespace();
+    if profile == "reviewer" || !words.next()?.eq_ignore_ascii_case("review") {
+        return None;
+    }
+    let (slug, pr) = words.find_map(|w| {
+        let (slug, n) = w.trim_matches(crate::state::PUNCT).split_once('#')?;
+        let slug = if slug.contains('/') { slug } else { repo };
+        Some((slug, n.parse::<u64>().ok()?))
+    })?;
+    Some(format!(
+        "the title says this agent reviews {slug}#{pr}, but its verdict would not count; run `agent-fleet spawn {repo} --reviews {slug}#{pr} --profile {profile}`"
     ))
 }
 
@@ -380,6 +407,20 @@ pub struct Rule {
     /// The `agent.role` level declared for the new agent [default: implementer].
     #[serde(default)]
     pub level: Option<Level>,
+}
+
+/// One `[leads."owner/repo"]` entry (#1265).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadDecl {
+    /// The agent's name; its id is `agent:<host>/<session>/<name>`.
+    pub name: String,
+    /// The profile it starts with.
+    pub profile: String,
+    /// The host it runs on: only that host starts it.
+    pub host: String,
+    /// The brief file it is given, `~/…` allowed.
+    pub brief: String,
 }
 
 pub(crate) fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -590,6 +631,18 @@ impl FleetConfig {
             {
                 bail!(
                     "fleet.toml: profile {name:?} passes {a:?}, which the host sets itself to keep browser tools off: drop it, or set browser = true{}",
+                    line_of(src, &format!("[profiles.{name}]"))
+                );
+            }
+            if !p.mcp.is_empty() && p.kind != "claude" {
+                bail!(
+                    "fleet.toml: profile {name:?} sets mcp, which only claude reads{}",
+                    line_of(src, &format!("[profiles.{name}]"))
+                );
+            }
+            if p.mcp.iter().any(|n| n.trim().is_empty()) {
+                bail!(
+                    "fleet.toml: profile {name:?} has an empty name in mcp{}",
                     line_of(src, &format!("[profiles.{name}]"))
                 );
             }
@@ -909,6 +962,32 @@ pub(crate) mod tests {
         assert!(handmade_review_note(&cfg, "rv-7", "fix the bug", "opus").is_none());
     }
 
+    /// #1268: a title that says it reviews a PR is refused with the command that counts; work
+    /// that names no PR, or only mentions one, is not.
+    #[test]
+    fn a_title_that_reviews_a_pr_is_refused_unless_it_counts() {
+        for (title, pr) in [
+            ("review #7", "o/r#7"),
+            ("Review PR x/y#12, again", "x/y#12"),
+        ] {
+            let why = uncounted_review("o/r", title, "opus").expect(title);
+            assert!(
+                why.contains(&format!(
+                    "`agent-fleet spawn o/r --reviews {pr} --profile opus`"
+                )),
+                "{why}"
+            );
+            assert_eq!(uncounted_review("o/r", title, "reviewer"), None);
+        }
+        for title in [
+            "review the docs",
+            "fix the review of #7",
+            "review: #7 crashes",
+        ] {
+            assert_eq!(uncounted_review("o/r", title, "opus"), None, "{title}");
+        }
+    }
+
     #[test]
     fn the_ios_preset_is_on_when_any_served_checkout_turns_it_on() {
         let write = |d: &Path, extra: &str| {
@@ -1048,6 +1127,13 @@ digest_sec = 0
     }
 
     #[test]
+    fn a_config_with_a_leads_table_is_accepted_and_a_misspelled_key_in_it_is_not() {
+        let lead = "\n[leads.\"o/r\"]\nname = \"lead-x\"\nprofile = \"claude\"\nhost = \"h\"\nbrief = \"~/b.md\"\n";
+        assert_eq!(cfg(&format!("{CFG}{lead}")).unwrap().leads.len(), 1);
+        assert!(cfg(&format!("{CFG}{lead}hosts = \"h\"\n")).is_err());
+    }
+
+    #[test]
     fn config_validation_names_the_wrong_line() {
         assert!(cfg(CFG).is_ok());
         let e = cfg(&CFG.replace("profile = \"opus\"", "profile = \"nope\""))
@@ -1121,6 +1207,22 @@ digest_sec = 0
         let off =
             cfg(&CFG.replace("[profiles.devin]", "[profiles.devin]\nbrowser = false")).unwrap();
         assert!(!off.profiles["devin"].browser);
+    }
+
+    #[test]
+    fn mcp_names_servers_of_a_claude_profile_only() {
+        let with = |kind: &str, mcp: &str| {
+            cfg(&format!(
+                "brief = \"b.md\"\n[profiles.p]\nkind = \"{kind}\"\n{mcp}\n[[rules]]\nprofile = \"p\"\n"
+            ))
+        };
+        assert!(with("claude", "").unwrap().profiles["p"].mcp.is_empty());
+        let c = with("claude", "mcp = [\"db\"]").unwrap();
+        assert_eq!(c.profiles["p"].mcp, ["db"]);
+        for (kind, names) in [("codex", "\"db\""), ("claude", "\" \"")] {
+            let e = format!("{:#}", with(kind, &format!("mcp = [{names}]")).unwrap_err());
+            assert!(e.contains("mcp") && e.contains("\"p\""), "{e}");
+        }
     }
 
     #[test]

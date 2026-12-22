@@ -1,0 +1,258 @@
+import {useMemo, type ReactNode} from 'react';
+import {Badge} from '@astryxdesign/core/Badge';
+import {Button} from '@astryxdesign/core/Button';
+import {Card} from '@astryxdesign/core/Card';
+import {Collapsible} from '@astryxdesign/core/Collapsible';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Grid} from '@astryxdesign/core/Grid';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {Token} from '@astryxdesign/core/Token';
+import {Tooltip} from '@astryxdesign/core/Tooltip';
+import {Search} from 'lucide-react';
+import {folded} from '../answers.ts';
+import {age, taskState, TERMINAL, type Board} from '../board.ts';
+import {hostOf, optParts, refLabel, webUrl} from '../inbox.ts';
+import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
+import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
+import {Context, FailedPress, NoteBox, OnTheWay, Options, lateLine, Name, useActions, useBoardTruth} from './Inbox.tsx';
+
+const short = (id: string) => id.split('/').pop() ?? id;
+const since = (at: string) => age(Date.now() - Date.parse(at));
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+/** A reason this short is a Token; a longer one is text that wraps. */
+const TOKEN_LENGTH = 40;
+
+const Small = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">{children}</Text>;
+
+function Reason({text}: {text?: string}) {
+  if (!text) return null;
+  return text.length <= TOKEN_LENGTH ? (
+    <HStack>
+      <Token size="sm" color="orange" label={text} />
+    </HStack>
+  ) : (
+    <Text type="supporting" wordBreak="break-word">{text}</Text>
+  );
+}
+
+function Head({name, url, at}: {name: string; url?: string | null; at: string}) {
+  return (
+    <HStack gap={2} hAlign="between" vAlign="start">
+      <StackItem size="fill">
+        {url && webUrl(url) ? (
+          <Link type="code" href={url} isExternalLink tooltip={hostOf(url)}>{name}</Link>
+        ) : (
+          <Text type="code" wordBreak="break-all">{name}</Text>
+        )}
+      </StackItem>
+      <Small>{since(at)}</Small>
+    </HStack>
+  );
+}
+
+function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
+  const {task, spawn} = card;
+  const who = card.who ? short(card.who) : null;
+  const agent = card.who ? fleet.agents[card.who] : undefined;
+  if (spawn) {
+    const tries = spawn.phase?.tries || spawn.phase?.attempt || 0;
+    return (
+      <Card padding={3}>
+        <VStack gap={1}>
+          <Head name={spawn.request.target} at={card.since} />
+          <Small>{[spawn.request.host, `asked by ${who}`, tries > 1 && `try ${tries}`].filter(Boolean).join(' · ')}</Small>
+          <Reason text={card.reason} />
+        </VStack>
+      </Card>
+    );
+  }
+  const lead = task?.lead || (card.who ? fleet.roles?.[card.who]?.lead : null);
+  const name = task ? card.id!.replace(/^task:/, '') : short(card.agent!);
+  const title = !task ? 'no task' : task.title !== card.id ? task.title : undefined;
+  const where = task ? (who ? (agent?.host ?? 'gone') : null) : agent?.host;
+  const outcome = card.col === 'done' && task ? taskState(task) : undefined;
+  return (
+    <Card padding={3}>
+      <VStack gap={1}>
+        <Head name={name} url={task?.url} at={card.since} />
+        {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
+        <HStack gap={1} vAlign="center">
+          {task && (who ? <Name>{who}</Name> : <Small>no owner</Small>)}
+          {where && (
+            <StackItem style={{flexShrink: 0}}>
+              <Small>{task ? `· ${where}` : where}</Small>
+            </StackItem>
+          )}
+        </HStack>
+        {lead && <Small>{`lead ${short(lead)}`}</Small>}
+        {outcome && outcome !== 'completed' && (
+          <HStack>
+            <Token size="sm" color={outcome === 'failed' ? 'red' : 'default'} label={outcome} />
+          </HStack>
+        )}
+        <Reason text={card.reason} />
+      </VStack>
+    </Card>
+  );
+}
+
+type Asked = {board: Board; fleet: Fleet; skew: number};
+
+/** A question opens in place. The Inbox's own rows and rules answer it; an implementer's is its lead's. */
+function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; isOpen: boolean}) {
+  const id = card.askId!;
+  const ask = card.ask!;
+  const item = board.inbox?.find(i => i.id === id);
+  const mine = useAnswers()[id];
+  const kept = useKept().cards[id] ?? {};
+  const actions = useActions();
+  const task = ask.task ? fleet.tasks[ask.task] : undefined;
+  const url = item?.lead?.url ?? task?.url;
+  const reference = item?.lead?.reference ?? (url && webUrl(url) ? refLabel(url) : ask.task?.replace(/^task:/, ''));
+  const going = item && folded(item, mine);
+  const late = lateLine(mine);
+  const pictures = board.images?.[id]?.length ?? 0;
+  return (
+    <Card padding={3}>
+      <Collapsible isOpen={isOpen} onOpenChange={open => setOpen(`ask:${id}`, open)} trigger={
+        // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
+        <VStack gap={1} style={{contain: 'inline-size'}}>
+          <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word">{ask.question}</Text>
+          <Name>{short(item?.lead?.agent ?? ask.by)}</Name>
+          <Small>{[reference, since(ask.since)].filter(Boolean).join(' · ')}</Small>
+          {!item && <Small>Its lead answers this one.</Small>}
+        </VStack>
+      }>
+        {isOpen && (
+          <VStack gap={3} paddingBlockStart={3}>
+            {ask.context && <Context text={ask.context} />}
+            {pictures > 0 && (
+              <Text display="block">
+                {plural(pictures, 'picture')}
+                {item && <>, <Link href={`#inbox/${encodeURIComponent(id)}`}>open it in the Inbox</Link></>}
+              </Text>
+            )}
+            {!item && (
+              <>
+                {ask.options?.map((option, i) => (
+                  <Text key={i} display="block" wordBreak="break-word">{`${i + 1}. ${optParts(option).label}`}</Text>
+                ))}
+                {ask.recommendation && <Small>{`Recommended: ${ask.recommendation}`}</Small>}
+              </>
+            )}
+            {item && going && <OnTheWay item={item} mine={mine} skew={skew} answer={going} isUnderQuestion />}
+            {!going && (late ? <Text display="block" wordBreak="break-word">{late}</Text> : item?.answer && <Small>{`Answered: ${item.answer.answer}`}</Small>)}
+            {item && !item.answer && !going && (
+              <>
+                {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
+                {kept.note === undefined ? (
+                  <>
+                    {!item.ask.options?.length && <Small>No options: write your answer in the Inbox.</Small>}
+                    <Options item={item} isDisabled={false} onChoose={option => actions.choose(item, option)} />
+                    {kept.draft?.trim() && <Small>{`Your note goes with the pick: “${kept.draft.trim()}”`}</Small>}
+                  </>
+                ) : (
+                  <NoteBox item={item} kept={kept} actions={actions} />
+                )}
+              </>
+            )}
+            {item && <Link href={`#inbox/${encodeURIComponent(id)}`}>Open in the Inbox</Link>}
+          </VStack>
+        )}
+      </Collapsible>
+    </Card>
+  );
+}
+
+/** A column or a group: its cards are built only while it is open, and only so many at first. */
+function Group({id, label, cards, isOpenAtFirst, yours, card}: {id: string; label: string; cards: KCard[]; isOpenAtFirst: boolean; yours?: number; card: (c: KCard) => ReactNode}) {
+  const {open} = useKept();
+  const isOpen = open[id] ?? isOpenAtFirst;
+  const shown = open[`all:${id}`] ? cards : cards.slice(0, COLUMN_CAP);
+  return (
+    <Card variant="muted" padding={3}>
+      <Collapsible chevronPosition="start" isOpen={isOpen} onOpenChange={next => setOpen(id, next)} trigger={
+        <HStack gap={2} vAlign="center">
+          <Heading level={3} accessibilityLevel={2}>{label}</Heading>
+          <Badge label={yours ?? cards.length} variant={yours ? 'warning' : 'neutral'} />
+        </HStack>
+      }>
+        {isOpen && (
+          <VStack gap={2} paddingBlockStart={3}>
+            {shown.map(card)}
+            {!cards.length && <Small>–</Small>}
+            {cards.length > shown.length && <Button label={`show all ${cards.length}`} variant="ghost" onClick={() => setOpen(`all:${id}`, true)} />}
+          </VStack>
+        )}
+      </Collapsible>
+    </Card>
+  );
+}
+
+export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; askedAt: number}) {
+  useBoardTruth(board, askedAt);
+  const fleet = board.state as unknown as Fleet;
+  const {filter, open} = useKept();
+  const mine = useAnswers();
+  // As the Inbox's number: a question that is answered, or whose answer is on its way, waits no more.
+  const inbox = board.inbox ?? [];
+  const onTheWay = new Set(inbox.filter(i => i.answer || folded(i, mine[i.id])).map(i => i.id));
+  const all = useMemo(() => kanbanCards(fleet, Date.now()), [fleet]);
+  const cards = matching(all, fleet, filter);
+  const agents = Object.values(fleet.agents);
+  const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
+  const openTasks = Object.values(fleet.tasks).filter(t => !TERMINAL.includes(taskState(t) ?? '')).length;
+  const draw = (c: KCard) =>
+    c.ask ? (
+      <QuestionCard key={c.askId} card={c} board={board} fleet={fleet} skew={skew} isOpen={open[`ask:${c.askId}`] ?? false} />
+    ) : (
+      <WorkCard key={c.id ?? c.agent} card={c} fleet={fleet} />
+    );
+  const owner = column(cards, 'owner');
+  const idle = column(cards, 'idle');
+  return (
+    <VStack gap={6}>
+      <HStack gap={3} vAlign="center" wrap="wrap">
+        <StackItem size="fill">
+          <VStack gap={1}>
+            <Heading level={1}>Kanban</Heading>
+            <Text color="secondary">
+              {plural(agents.length, 'agent')}: {count('working')} working, {count('idle', 'done')} idle{count('blocked') ? `, ${count('blocked')} blocked` : ''}. {plural(openTasks, 'open task')}.
+            </Text>
+          </VStack>
+        </StackItem>
+        <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={filter} onChange={setFilter} />
+      </HStack>
+      {!cards.length ? (
+        filter.trim() ? (
+          <EmptyState headingLevel={2} title="Nothing matches the filter" />
+        ) : (
+          <EmptyState headingLevel={2} title="No tasks and no agents" description="Tasks appear when agents run agent-fleet task add; agents as soon as a host agent sees them." />
+        )
+      ) : (
+        <>
+          <Grid columns={{minWidth: 320, repeat: 'fill'}} gap={4} align="start">
+            {COLUMNS.map(([col, label]) => {
+              const you = col === 'you' ? yoursFirst(column(cards, col), new Set(inbox.map(i => i.id)), onTheWay) : undefined;
+              return <Group key={col} id={col} label={label} cards={you?.cards ?? column(cards, col)} yours={you?.yours} isOpenAtFirst={col !== 'done'} card={draw} />;
+            })}
+          </Grid>
+          {owner.length > 0 && <Group id="owner" label="Needs an owner" cards={owner} isOpenAtFirst={false} card={draw} />}
+          {idle.length > 0 && (
+            <HStack gap={1.5} wrap="wrap">
+              <Small>Idle, no task:</Small>
+              {idle.map(c => (
+                <Tooltip key={c.agent} content={`${fleet.agents[c.agent!].host} · ${fleet.agents[c.agent!].state} for ${since(c.since)}`}>
+                  <Name>{short(c.agent!)}</Name>
+                </Tooltip>
+              ))}
+            </HStack>
+          )}
+        </>
+      )}
+    </VStack>
+  );
+}

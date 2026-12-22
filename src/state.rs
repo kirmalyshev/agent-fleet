@@ -21,11 +21,15 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+#[cfg(test)]
+pub(crate) use leads::CLAIM_LAPSE;
+pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 pub use restarts::Restart;
 
 mod asks;
 mod episodes;
 mod gates;
+mod leads;
 mod mail;
 mod org;
 pub(crate) mod pr;
@@ -131,6 +135,10 @@ pub struct State {
     /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
+    /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:
+    /// each one's holder, its last starts and its phase (`leads::LeadPhase`).
+    #[serde(default)]
+    pub standing_leads: BTreeMap<String, LeadSlot>,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -279,6 +287,11 @@ pub struct State {
     /// now under the current one, so a queued tell or a late task write still lands.
     #[serde(default)]
     pub renamed: BTreeMap<String, String>,
+    /// Agents a handoff replaced, old id -> the agent that runs its work now (#1252). The spawn
+    /// records that prove the handoff prune with the old agent; this stays while the successor
+    /// is known. An id that is spawned again leaves it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub successors: BTreeMap<String, String>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -1221,7 +1234,7 @@ impl State {
             quotas: self.quotas.clone(),
             tasks,
             blockers: self.blockers.clone(),
-            asks: cloned_entries(&self.asks, |_, a| matches!(a, AskState::Open(_))),
+            asks: cloned_entries(&self.asks, |_, a| a.open().is_some()),
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
             worktrees: self.worktrees.clone(),
             worktree_procs: self.worktree_procs.clone(),
@@ -1543,6 +1556,15 @@ impl State {
                 if self.agents.contains_key(&d.agent)
                     && self.same_session(&d.agent, d.session.as_deref())
         );
+        // Likewise the outcome of the retire a result answers, for the leads' fold.
+        let retire_was = match (k, &e.re) {
+            (Known::RetireResult(_), Some(re)) => self
+                .retires
+                .get(re)
+                .and_then(|r| r.closed())
+                .map(|(outcome, _)| outcome),
+            _ => None,
+        };
         let ts = e.ts;
         // A new holder of an id a rename replaced ends its alias (#711).
         let holder = match k {
@@ -1860,6 +1882,7 @@ impl State {
                 );
             }
             Known::WatchReported(_) => {}
+            Known::LeadDeclared(_) | Known::LeadStopped(_) => self.fold_leads(e, k),
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 self.worktrees.remove(&key);
@@ -2069,9 +2092,11 @@ impl State {
             | Known::BlockerRaised(_)
             | Known::BlockerResolved(_)
             | Known::Handoff(_) => self.fold_tasks(e, k),
-            Known::AskRaised(_) | Known::AskAnswered(_) | Known::AskWithdrawn(_) => {
-                self.fold_asks(e, k)
-            }
+            Known::AskRaised(_)
+            | Known::AskAnswered(_)
+            | Known::AskWithdrawn(_)
+            | Known::AnswerHeld(_)
+            | Known::AnswerUndone(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)
@@ -2742,7 +2767,7 @@ impl State {
                 }
             }
             // The lifecycle fold carries review reports; no flat state keeps one.
-            Known::ReviewPosted(_) | Known::ReviewHandoff(_) => {}
+            Known::ReviewPosted(_) | Known::ReviewHandoff(_) | Known::ReviewerNamed(_) => {}
             // Only the rotating coordinator's own session-and-attempt report, or its host's,
             // counts. A legacy report without either is ambiguous by design — it can be the late
             // report of an old incarnation — so the fold leaves it in the log but changes no
@@ -2767,6 +2792,7 @@ impl State {
             }
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
+        self.apply_leads(e, k, agent_down_counted, retire_was);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -2817,7 +2843,7 @@ impl State {
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
         self.asks.retain(|_, a| match a {
-            AskState::Open(_) => true,
+            AskState::Open(_) | AskState::Pending(_) => true,
             AskState::Answered(a) => e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT,
             AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
         });
@@ -2899,6 +2925,16 @@ impl State {
             agents.contains_key(&s.request.agent)
                 || agents.returning(&s.request.agent)
                 || e.ts - s.answered().unwrap_or(s.since) <= SPAWN_KEPT
+        });
+        // A successor whose spawn is answered may not be up yet: its record counts too.
+        // ponytail: runs on every event and scans the spawns for a successor that is not up.
+        // Fine while the map holds a few standing leads; index the spawns by agent if it grows
+        // (#1235).
+        let spawns = &self.spawns;
+        self.successors.retain(|_, now| {
+            agents.contains_key(now)
+                || agents.away_since(now).is_some()
+                || spawns.values().any(|s| s.request.agent == *now)
         });
         self.spawn_started
             .retain(|id, _| self.spawns.contains_key(id));
@@ -7378,6 +7414,7 @@ mod tests {
             include_str!("state/asks.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
+            include_str!("state/leads.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
             include_str!("state/restarts.rs"),

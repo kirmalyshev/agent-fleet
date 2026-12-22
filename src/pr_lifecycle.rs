@@ -45,6 +45,11 @@ pub struct OpenPr {
     /// worker it replaced an independent reviewer of that same work.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implementer_predecessors: Vec<String>,
+    /// The PR's authors while no implementer is bound (#1265): each lead or root that sent a
+    /// READY tell on it (they never bind), and whoever a handoff put in the place of one. Kept
+    /// here because the spawn records that prove a handoff expire. Read through `lead_author`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_authors: Vec<String>,
     /// That implementer's newest READY evidence. Unlike `State.reports`, a later ordinary tell
     /// does not overwrite it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,10 +83,22 @@ pub struct OpenPr {
     /// `Gone` or the reviewer retired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reviewer: Option<String>,
+    /// The reviewer a lead or the root named (`review.named`, #1265): its post settles the
+    /// review due at any later head, and its verdict counts, until the PR ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_reviewer: Option<NamedReviewer>,
     #[serde(default)]
     pub verdict: VerdictState,
     #[serde(default)]
     pub merge: MergeState,
+}
+
+/// Who named the PR's reviewer, and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NamedReviewer {
+    pub reviewer: String,
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -362,6 +379,12 @@ pub enum PrEvent {
         repo: String,
         lead: Option<String>,
     },
+    /// A lead or the root is this PR's author (#1265): it sent a READY tell on it or, with
+    /// `replaces`, a handoff put it in the place of such an author.
+    LeadAuthor {
+        agent: String,
+        replaces: Option<String>,
+    },
     ReviewerSpawn {
         id: String,
         worker: String,
@@ -382,6 +405,12 @@ pub enum PrEvent {
     ReviewPosted {
         sha: String,
         findings: u64,
+        by: String,
+        at: DateTime<Utc>,
+    },
+    /// A lead or the root named the PR's reviewer (#1265); the fold checked the writer's rank.
+    ReviewerNamed {
+        reviewer: String,
         by: String,
         at: DateTime<Utc>,
     },
@@ -488,10 +517,112 @@ pub(crate) fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) 
             .any(|old| old == reviewer)
 }
 
+/// Whether `agent` is the PR's author as a lead or the root (#1265). With an implementer bound
+/// that one is the author, and a lead's READY tell only passes it on.
+pub(crate) fn lead_author(open: &OpenPr, agent: &str) -> bool {
+    open.implementer.is_none() && open.lead_authors.iter().any(|a| a == agent)
+}
+
+/// Why a lead that is the author of `key` gives no verdict on it.
+pub(crate) fn lead_author_refusal(key: &str, agent: &str) -> String {
+    format!(
+        "{agent} is {key}'s author: it sent the READY tell on it, or replaced the agent that did; its reviewer, or a lead or the root that did not write it, may give the verdict"
+    )
+}
+
+/// Why `reviewer` cannot be this PR's named reviewer: it is the PR's implementer, a predecessor
+/// of it, a worker that wrote a READY for it, its author as a lead, or the one naming it. `None`
+/// when it can.
+pub(crate) fn naming_refused(open: &OpenPr, reviewer: &str, by: &str) -> Option<String> {
+    if reviewer == by {
+        return Some(format!("{by} cannot name itself the reviewer"));
+    }
+    let worker = open.ready.as_ref().map(|r| r.worker.as_str());
+    if !independent_reviewer(open, reviewer, worker.unwrap_or(""))
+        || lead_author(open, reviewer)
+        || open.ready_evidence.iter().any(|r| {
+            r.worker == reviewer && (r.implementer_candidate || open.implementer.is_none())
+        })
+    {
+        return Some(format!("{reviewer} is the PR's author"));
+    }
+    None
+}
+
+/// What makes `agent`'s refused review or verdict at `sha` count, to end the refusal with
+/// (#1268): the command that names it the PR's reviewer or, when it is already named, the READY
+/// that is missing. Empty when it can never be the reviewer: it is the PR's author.
+pub(crate) fn naming_hint(
+    open: Option<&OpenPr>,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    agent: &str,
+) -> String {
+    if open.is_some_and(|o| naming_refused(o, agent, "").is_some()) {
+        return String::new();
+    }
+    let named = open
+        .and_then(|o| o.named_reviewer.as_ref())
+        .is_some_and(|n| n.reviewer == agent);
+    if !named {
+        return format!(
+            "; to make {agent} the reviewer, a lead or the root runs `agent-fleet reviewer {repo}#{pr} {agent}`, then it writes this again"
+        );
+    }
+    match open.and_then(|o| o.ready.as_ref()) {
+        Some(ready) if same_sha(&ready.sha, sha) => String::new(),
+        Some(ready) => format!(
+            "; {agent} is the named reviewer, but the newest READY is at {}: the implementer tells READY at {} first",
+            short_sha(&ready.sha),
+            short_sha(sha)
+        ),
+        None => format!(
+            "; {agent} is the named reviewer, but no READY is logged: the implementer tells READY at {} first",
+            short_sha(sha)
+        ),
+    }
+}
+
+/// A post of the named reviewer at the due sha, written after the READY that made it due,
+/// settles the review whatever the host spawned (#1265). The naming is checked again here: the
+/// implementer may have been bound after it.
+fn settle_named(open: &mut OpenPr) {
+    let Some(named) = open.named_reviewer.clone() else {
+        return;
+    };
+    let (sha, since) = match &open.review {
+        ReviewState::Due { sha, since, .. }
+        | ReviewState::Requested { sha, since, .. }
+        | ReviewState::Running { sha, since, .. }
+        | ReviewState::Gone { sha, at: since, .. } => (sha.clone(), *since),
+        _ => return,
+    };
+    let ready_at = open.ready.as_ref().map_or(since, |r| r.at);
+    if naming_refused(open, &named.reviewer, &named.by).is_some() {
+        return;
+    }
+    let post = open
+        .review_posts
+        .iter()
+        .find(|p| p.by == named.reviewer && same_sha(&p.sha, &sha) && p.at >= ready_at)
+        .cloned();
+    if let Some(post) = post {
+        open.review = ReviewState::Reviewed {
+            sha: post.sha,
+            findings: post.findings,
+            by: post.by,
+            at: post.at,
+        };
+        remember_review(open);
+    }
+}
+
 /// Promote a folded post only when the running review attempt proves both the writer and that
 /// the post belongs to this attempt. `since` is the attempt's spawn request or handoff time, so
 /// a spooled post of a prior same-sha attempt cannot satisfy a later one.
 fn settle_review(open: &mut OpenPr) {
+    settle_named(open);
     let ReviewState::Running {
         sha,
         worker,
@@ -545,9 +676,12 @@ fn remember_review(open: &mut OpenPr) {
     }
 }
 
-fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
-    let implementer =
-        || format!("{worker} is {key}'s implementer; the lead or the root may give the verdict");
+fn implementer_refusal(key: &str, worker: &str) -> String {
+    format!("{worker} is {key}'s implementer; the lead or the root may give the verdict")
+}
+
+/// Refuses the kept READY verdict of `worker`, which has just become an author of the PR.
+fn refuse_verdict(verdict: &mut VerdictState, worker: &str, why: String) {
     match verdict.clone() {
         VerdictState::Ready {
             sha,
@@ -557,7 +691,7 @@ fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
         } if by == worker => {
             *verdict = VerdictState::Refused {
                 sha,
-                why: implementer(),
+                why,
                 by,
                 at,
                 at_head,
@@ -572,7 +706,7 @@ fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
         } if by == worker => {
             *verdict = VerdictState::Refused {
                 sha,
-                why: implementer(),
+                why,
                 by,
                 at,
                 at_head,
@@ -804,7 +938,21 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                     }
                     apply_ready(open.as_mut(), key, &evidence);
                 }
-                refuse_verdict(&mut open.verdict, key, new);
+                refuse_verdict(&mut open.verdict, new, implementer_refusal(key, new));
+            }
+        }
+        PrEvent::LeadAuthor { agent, replaces } => {
+            // A bound implementer is the author; a replacement takes over only from one.
+            let takes_over = replaces
+                .as_deref()
+                .is_none_or(|old| lead_author(&open, old));
+            if open.implementer.is_none() && takes_over && !open.lead_authors.contains(agent) {
+                open.lead_authors.push(agent.clone());
+                // A replacement carries the author's work on, so its earlier READY falls. A lead
+                // that sends a tell after its own verdict keeps that one.
+                if replaces.is_some() {
+                    refuse_verdict(&mut open.verdict, agent, lead_author_refusal(key, agent));
+                }
             }
         }
         PrEvent::ReviewerSpawn {
@@ -1136,6 +1284,16 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             };
             open.review = ReviewState::Gone { sha, why, at: *at };
         }
+        PrEvent::ReviewerNamed { reviewer, by, at } => {
+            let newer = open.named_reviewer.as_ref().is_none_or(|n| n.at <= *at);
+            if newer && naming_refused(&open, reviewer, by).is_none() {
+                open.named_reviewer = Some(NamedReviewer {
+                    reviewer: reviewer.clone(),
+                    by: by.clone(),
+                    at: *at,
+                });
+            }
+        }
         PrEvent::ReviewerHandoff {
             sha,
             reviewer,
@@ -1393,6 +1551,14 @@ mod tests {
     fn the_review_table_lists_every_legal_move_and_no_other() {
         const DV: &str = "agent:h/s/dv";
         const RV: &str = "agent:h/s/rv";
+        const NM: &str = "agent:h/s/nm";
+        const LEAD: &str = "agent:h/s/lead";
+        let named_posted = || PrEvent::ReviewPosted {
+            sha: SHA.into(),
+            findings: 0,
+            by: NM.into(),
+            at: at(6),
+        };
         let kind = |s: &PrLifecycle| match s {
             PrLifecycle::Open(o) => match o.review {
                 ReviewState::NotRequired => "NotRequired",
@@ -1493,6 +1659,23 @@ mod tests {
                     at: at(5),
                 }),
             ),
+            (
+                "lead author",
+                Box::new(|| PrEvent::LeadAuthor {
+                    agent: LEAD.into(),
+                    replaces: None,
+                }),
+            ),
+            // Named by nobody here: it moves nothing (the named table is below).
+            ("named posted", Box::new(named_posted)),
+            (
+                "reviewer named",
+                Box::new(|| PrEvent::ReviewerNamed {
+                    reviewer: NM.into(),
+                    by: LEAD.into(),
+                    at: at(5),
+                }),
+            ),
         ];
         // (from, event, to): every other pair keeps its state.
         let legal: [(&str, &str, &str); 17] = [
@@ -1524,6 +1707,30 @@ mod tests {
                 assert_eq!(to, want, "{from} + {name}");
             }
         }
+        // With a named reviewer (#1265), its post settles any review still owed at the READY's
+        // sha, whatever the host spawned or lost; nothing else.
+        let named_legal = ["Due", "Requested", "Running", "Gone"];
+        for (from, state) in &sources {
+            let named = step(
+                state,
+                PrEvent::ReviewerNamed {
+                    reviewer: NM.into(),
+                    by: LEAD.into(),
+                    at: at(1),
+                },
+            );
+            assert_eq!(kind(&named), *from, "naming alone moves nothing: {from}");
+            let want = if named_legal.contains(from) {
+                "Reviewed"
+            } else {
+                *from
+            };
+            assert_eq!(
+                kind(&step(&named, named_posted())),
+                want,
+                "{from} + named posted"
+            );
+        }
         // merge.done ends every state.
         for (from, state) in &sources {
             let done = PrEvent::MergeDone {
@@ -1534,6 +1741,209 @@ mod tests {
             };
             assert_eq!(kind(&step(state, done)), "Ended", "{from}");
         }
+    }
+
+    /// #1265: a named reviewer is never the PR's author or its namer, and it holds for later
+    /// heads: its post at a new READY's sha settles that review too.
+    #[test]
+    fn a_named_reviewer_is_never_the_author_and_holds_for_later_heads() {
+        const DV: &str = "agent:h/s/dv";
+        const NM: &str = "agent:h/s/nm";
+        const LEAD: &str = "agent:h/s/lead";
+        const NEXT: &str = "fedcba9876543210fedcba9876543210fedcba98";
+        let name = |reviewer: &str, by: &str, s: i64| PrEvent::ReviewerNamed {
+            reviewer: reviewer.into(),
+            by: by.into(),
+            at: at(s),
+        };
+        let named = |s: &PrLifecycle| match s {
+            PrLifecycle::Open(o) => o.named_reviewer.as_ref().map(|n| n.reviewer.clone()),
+            PrLifecycle::Ended(_) => None,
+        };
+        let mut s = next("o/r#7", &PrLifecycle::default(), &ready(DV, SHA, 1, true));
+        for (reviewer, by) in [(DV, LEAD), (LEAD, LEAD)] {
+            assert_eq!(
+                named(&next("o/r#7", &s, &name(reviewer, by, 2))),
+                None,
+                "{reviewer}"
+            );
+        }
+        s = next("o/r#7", &s, &name(NM, LEAD, 2));
+        assert_eq!(named(&s).as_deref(), Some(NM));
+        // An older naming folding late does not replace a newer one.
+        assert_eq!(
+            named(&next("o/r#7", &s, &name("agent:h/s/x", LEAD, 1))).as_deref(),
+            Some(NM)
+        );
+        let post = |sha: &str, t: i64| PrEvent::ReviewPosted {
+            sha: sha.into(),
+            findings: 2,
+            by: NM.into(),
+            at: at(t),
+        };
+        s = next("o/r#7", &s, &post(SHA, 3));
+        assert!(
+            matches!(&s, PrLifecycle::Open(o) if matches!(&o.review, ReviewState::Reviewed { by, .. } if by == NM))
+        );
+        // A new head: the old post does not count for it; a new one does.
+        s = next("o/r#7", &s, &ready(DV, NEXT, 10, true));
+        assert!(matches!(&s, PrLifecycle::Open(o) if matches!(o.review, ReviewState::Due { .. })));
+        assert_eq!(named(&s).as_deref(), Some(NM));
+        s = next("o/r#7", &s, &post(NEXT, 11));
+        assert!(
+            matches!(&s, PrLifecycle::Open(o) if matches!(&o.review, ReviewState::Reviewed { sha, .. } if sha == NEXT))
+        );
+    }
+
+    /// #1268: a reviewer named before the PR's implementer is known counts once it is; one that
+    /// turns out to be the implementer does not.
+    #[test]
+    fn a_reviewer_named_before_the_first_ready_counts_unless_it_is_the_implementer() {
+        const DV: &str = "agent:h/s/dv";
+        const NM: &str = "agent:h/s/nm";
+        let named = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &PrEvent::ReviewerNamed {
+                reviewer: NM.into(),
+                by: "agent:h/s/lead".into(),
+                at: at(1),
+            },
+        );
+        let post = PrEvent::ReviewPosted {
+            sha: SHA.into(),
+            findings: 0,
+            by: NM.into(),
+            at: at(3),
+        };
+        for (worker, counts) in [(DV, true), (NM, false)] {
+            let s = next("o/r#7", &named, &ready(worker, SHA, 2, true));
+            let s = next("o/r#7", &s, &post);
+            let PrLifecycle::Open(o) = &s else {
+                panic!("the PR is open");
+            };
+            assert_eq!(
+                matches!(o.review, ReviewState::Reviewed { .. }),
+                counts,
+                "{worker}"
+            );
+        }
+    }
+
+    /// #1292: a post written before the naming, but after the READY, settles the review when the
+    /// naming folds: the reviewer need not post again. One written before the READY does not.
+    #[test]
+    fn a_post_before_the_naming_settles_the_review_at_the_naming() {
+        const NM: &str = "agent:h/s/nm";
+        let due = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &ready("agent:h/s/dv", SHA, 2, true),
+        );
+        for (posted, settles) in [(3, true), (1, false)] {
+            let s = next(
+                "o/r#7",
+                &due,
+                &PrEvent::ReviewPosted {
+                    sha: SHA.into(),
+                    findings: 0,
+                    by: NM.into(),
+                    at: at(posted),
+                },
+            );
+            let s = next(
+                "o/r#7",
+                &s,
+                &PrEvent::ReviewerNamed {
+                    reviewer: NM.into(),
+                    by: "agent:h/s/lead".into(),
+                    at: at(4),
+                },
+            );
+            let PrLifecycle::Open(o) = &s else {
+                panic!("the PR is open");
+            };
+            assert_eq!(
+                matches!(o.review, ReviewState::Reviewed { .. }),
+                settles,
+                "posted at {posted}"
+            );
+        }
+    }
+
+    /// #1265: a lead is the author only while no implementer is bound, a replacement only of an
+    /// author, and an author or its replacement is never the named reviewer.
+    #[test]
+    fn a_lead_is_the_author_only_while_no_implementer_is_bound() {
+        const A: &str = "agent:h/s/lead";
+        const B: &str = "agent:h/s/lead-2";
+        const C: &str = "agent:h/s/other";
+        let author = |agent: &str, replaces: Option<&str>| PrEvent::LeadAuthor {
+            agent: agent.into(),
+            replaces: replaces.map(str::to_string),
+        };
+        let fold = |events: &[PrEvent]| {
+            let s = events
+                .iter()
+                .fold(PrLifecycle::default(), |s, e| next("o/r#7", &s, e));
+            let PrLifecycle::Open(open) = s else {
+                panic!("the PR is open");
+            };
+            open
+        };
+        let open = fold(&[author(A, None), author(B, Some(A)), author(B, Some(C))]);
+        assert_eq!(open.lead_authors, [A, B]);
+        for (agent, is) in [(A, true), (B, true), (C, false)] {
+            assert_eq!(lead_author(&open, agent), is, "{agent}");
+            assert_eq!(naming_refused(&open, agent, "").is_some(), is, "{agent}");
+        }
+        // Nobody's replacement: `other` wrote nothing.
+        assert!(fold(&[author(B, Some(C))]).lead_authors.is_empty());
+        // The worker's READY binds it, before or after the lead's tell: the lead passed it on.
+        let worker = || ready("agent:h/s/dv", SHA, 1, true);
+        let relay = || ready(A, SHA, 2, false);
+        for events in [
+            [worker(), relay(), author(A, None)],
+            [relay(), author(A, None), worker()],
+        ] {
+            let open = fold(&events);
+            assert_eq!(open.implementer.as_deref(), Some("agent:h/s/dv"));
+            assert!(!lead_author(&open, A));
+            assert_eq!(naming_refused(&open, A, ""), None);
+            assert!(naming_refused(&open, "agent:h/s/dv", "").is_some());
+        }
+    }
+
+    /// #1268: a refusal names the command that makes the reviewer count, never for the author,
+    /// and the missing READY once it is named.
+    #[test]
+    fn a_refusal_names_the_command_that_names_the_reviewer() {
+        const DV: &str = "agent:h/s/dv";
+        const NM: &str = "agent:h/s/nm";
+        let cmd = "`agent-fleet reviewer o/r#7 agent:h/s/nm`";
+        assert!(naming_hint(None, "o/r", 7, SHA, NM).contains(cmd));
+        let s = next("o/r#7", &PrLifecycle::default(), &ready(DV, SHA, 1, true));
+        let PrLifecycle::Open(o) = &s else {
+            panic!("the PR is open");
+        };
+        assert!(naming_hint(Some(o), "o/r", 7, SHA, NM).contains(cmd));
+        assert_eq!(naming_hint(Some(o), "o/r", 7, SHA, DV), "");
+        let s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerNamed {
+                reviewer: NM.into(),
+                by: "agent:h/s/lead".into(),
+                at: at(2),
+            },
+        );
+        let PrLifecycle::Open(o) = &s else {
+            panic!("the PR is open");
+        };
+        assert_eq!(naming_hint(Some(o), "o/r", 7, SHA, NM), "");
+        let moved = naming_hint(Some(o), "o/r", 7, OTHER, NM);
+        assert!(moved.contains("the newest READY is at 01234567"), "{moved}");
+        assert!(!moved.contains("agent-fleet reviewer"), "{moved}");
     }
 
     /// #883: the reviewer is who the host's answer names, so a post from the host that ran it

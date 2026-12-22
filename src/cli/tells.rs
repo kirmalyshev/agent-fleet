@@ -207,6 +207,58 @@ pub(crate) async fn broadcast(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Why a READY that names no `<owner/repo>#<pr>` is refused, with the right form (#1268): no
+/// review would start for it, and nobody would be told. `repo` is the sender's own repository; it
+/// fills the form in when `reference` gives the number and names that repository or none.
+fn ready_unmatched(reference: &str, repo: Option<&str>) -> String {
+    let named = reference.split_whitespace().find_map(|w| {
+        let (name, n) = w.trim_matches(state::PUNCT).split_once('#')?;
+        Some((name, n.parse::<u64>().ok()?))
+    });
+    let own = repo.and_then(|r| Some((r, r.split_once('/')?.1)));
+    let form = match (named, own) {
+        (Some((name, n)), Some((slug, short)))
+            if name.is_empty() || name.eq_ignore_ascii_case(short) =>
+        {
+            format!("{slug}#{n}")
+        }
+        (Some((_, n)), _) => format!("<owner/repo>#{n}"),
+        (None, _) => "<owner/repo>#<pr>".into(),
+    };
+    format!(
+        "READY refused: `{reference}` names no pull request, so no review would start; use `{form}` as the reference (work without a pull request: tell DONE)"
+    )
+}
+
+/// The text of a READY of `<slug>#<pr>`, made to start its review at the PR's `head` on GitHub, or
+/// why it is refused (#1268, #1316). The fold opens the review at the text's last full sha, so
+/// when that is not the head (a short sha, or another commit named after it) the head is added at
+/// the end. A text that never names the head is refused: its writer means another commit. `head`
+/// is `None` when GitHub did not answer: any full sha passes, and the host checks it.
+fn ready_text(slug: &str, pr: u64, said: &str, head: Option<&str>) -> Result<String, String> {
+    let last = state::sha_of(said);
+    let Some(head) = head.map(str::to_ascii_lowercase) else {
+        return last.map(|_| said.to_string()).ok_or_else(|| {
+            format!(
+                "READY refused: its text holds no full commit sha (40 hex digits), so no review would start; tell `READY {slug}#{pr} <what is done> <full head sha>`"
+            )
+        });
+    };
+    if last.as_deref() == Some(head.as_str()) {
+        return Ok(said.to_string());
+    }
+    let named = said
+        .split_whitespace()
+        .map(|w| w.trim_matches(state::PUNCT).to_ascii_lowercase())
+        .any(|w| w.len() >= 7 && head.starts_with(&w));
+    if named {
+        return Ok(format!("{said} (head: {head})"));
+    }
+    Err(format!(
+        "READY refused: its text does not name the PR's head, so the review would start at a wrong commit or at none. The head on GitHub now is {head}: check that it is the commit you mean, then tell `READY {slug}#{pr} <what is done> {head}`"
+    ))
+}
+
 pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     let Cmd::Tell {
         agent,
@@ -227,7 +279,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: {note}");
     }
     let mut to = tell_to(&state, agent)?;
-    let said = text.join(" ");
+    let mut said = text.join(" ");
     let mut rerouted = false;
     {
         // An agent under a domain lead reports to it, not to the root (#803).
@@ -289,14 +341,18 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
-    // #1215: a READY opens a PR lifecycle, so it must not name an issue.
-    if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready
-        && let Some((slug, n)) = state::pr_of(reference, &said)
-    {
+    // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.
+    if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready {
+        let Some((slug, n)) = state::pr_of(reference, &said) else {
+            let repo = state::find_spawn(&state, &me.id).map(|sp| sp.request.repo.as_str());
+            anyhow::bail!("{}", ready_unmatched(reference, repo));
+        };
         let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
         if crate::tick::not_a_pr(&gh, &slug, n).await {
             anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR");
         }
+        let head = crate::merge::live_head(&gh, &slug, n).await.ok();
+        said = ready_text(&slug, n, &said, head.as_deref()).map_err(anyhow::Error::msg)?;
     }
     // The replica never sees the acks `read` spooled, so it cannot gate: let it through.
     let gated = if replica.is_some() {
@@ -351,9 +407,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     short(&to)
                 ));
                 let event = if ask {
+                    let (lead, reference, _) = state.ask_names(&me.id, &task, None, None);
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
+                        lead,
+                        reference,
                         question: said.clone(),
                         options: Vec::new(),
                         recommendation: None,
@@ -417,6 +476,89 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1268: a READY whose reference lacks the owner started no review and nobody was told. Its
+    /// refusal gives the right form, filled in only as far as the reference and the sender's own
+    /// repository prove it.
+    #[test]
+    fn a_ready_that_names_no_pr_is_refused_with_the_right_form() {
+        let own = Some("o/repo");
+        for (reference, repo, form) in [
+            ("repo#4985", own, "`o/repo#4985`"),
+            ("Repo#4985", own, "`o/repo#4985`"),
+            ("#4985", own, "`o/repo#4985`"),
+            ("other#4985", own, "`<owner/repo>#4985`"),
+            ("repo#4985", None, "`<owner/repo>#4985`"),
+            ("task:repo/x", own, "`<owner/repo>#<pr>`"),
+        ] {
+            assert_eq!(state::pr_of(reference, "ready at the head"), None);
+            let why = ready_unmatched(reference, repo);
+            assert!(why.contains(&format!("use {form} as")), "{why}");
+        }
+        // One named in full, in the reference or in the text, still goes out.
+        assert!(state::pr_of("o/repo#4985", "").is_some());
+        assert!(state::pr_of("task:repo/x", "PR o/repo#4985").is_some());
+    }
+
+    /// #1268, #1316: a READY goes out only when its review starts at the PR's head. The test asks
+    /// the fold itself where the review starts, so the two cannot drift apart.
+    #[test]
+    fn a_ready_starts_its_review_at_the_prs_head_or_is_refused() {
+        use crate::pr_lifecycle::ReviewState;
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let foreign = "fedcba9876543210fedcba9876543210fedcba98";
+        let starts_at = |text: &str| {
+            let mut s = State::default();
+            s.apply(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: "agent:h/s/dv".into(),
+                    },
+                    "p",
+                    Known::MsgSent(MsgSent {
+                        to: "agent:h/s/lead".into(),
+                        kind: "READY".into(),
+                        reference: "o/r#7".into(),
+                        text: text.into(),
+                        closes: Vec::new(),
+                        group: None,
+                    }),
+                )
+                .into_event(),
+            );
+            s.open_pr("o/r", 7).and_then(|o| match &o.review {
+                ReviewState::Due { sha, .. } => Some(sha.clone()),
+                _ => None,
+            })
+        };
+        for said in [
+            format!("done. Head: {head}"),
+            format!("`{}`, tests green", head.to_uppercase()),
+            format!("done at {}", &head[..8]),
+            format!("at {head}, after x/y merged {foreign}"),
+        ] {
+            let text = ready_text("o/r", 7, &said, Some(head)).expect(&said);
+            assert!(text.starts_with(&said), "{text}");
+            assert_eq!(starts_at(&text).as_deref(), Some(head), "{said}");
+        }
+        for said in [
+            "done, tests green".to_string(),
+            format!("done at {foreign}"),
+            format!("done at {}", &foreign[..8]),
+        ] {
+            let why = ready_text("o/r", 7, &said, Some(head)).expect_err(&said);
+            assert!(why.contains(&format!("now is {head}")), "{why}");
+        }
+        // GitHub did not answer: the text must start a review by itself.
+        for (said, ok) in [
+            (format!("done at {foreign}"), true),
+            (format!("done at {}", &head[..8]), false),
+        ] {
+            assert_eq!(starts_at(&said).is_some(), ok, "{said}");
+            assert_eq!(ready_text("o/r", 7, &said, None).is_ok(), ok, "{said}");
+        }
+    }
 
     /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
     /// acks it, so it is read and never rung again; one left unacked is due for a retransmit.

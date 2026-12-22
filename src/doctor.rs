@@ -102,8 +102,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path` and `lead` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -749,6 +749,29 @@ pub fn stale_fleet_toml_findings(
                     ),
                 )
             })
+        })
+        .collect()
+}
+
+/// `lead`: each standing lead the machine's fleet.toml declares (`[leads]`, #1265) that is not up,
+/// and that the hub has no slot for yet; once its host declared it, `standing::findings` tells.
+pub fn lead_findings(
+    s: &State,
+    leads: &std::collections::BTreeMap<String, crate::fleet_config::LeadDecl>,
+) -> Vec<Finding> {
+    leads
+        .iter()
+        .filter(|(repo, _)| !s.standing_leads.contains_key(&repo.to_ascii_lowercase()))
+        .filter(|(repo, d)| !s.declared_lead_up(repo, &d.host, &d.name))
+        .map(|(repo, d)| {
+            finding(
+                "lead",
+                &d.name,
+                format!(
+                    "the standing lead of {repo} (fleet.toml [leads], host {}) is not up: start it, profile {}, brief {}",
+                    d.host, d.profile, d.brief
+                ),
+            )
         })
         .collect()
 }
@@ -2178,6 +2201,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 p.command
             ),
         ));
+    }
+    for (agent, detail) in crate::standing::findings(s, now) {
+        out.push(finding("lead", agent, detail));
     }
     for w in s.watches.values().filter(|w| !w.ok) {
         out.push(finding(
@@ -5433,6 +5459,60 @@ mod tests {
         );
         assert!(f[0].detail.contains("5h 95% used until"), "{}", f[0].detail);
         assert!(f[1].detail.contains("out of quota"), "{}", f[1].detail);
+    }
+
+    #[test]
+    fn a_declared_lead_that_is_not_up_is_named_and_one_up_under_another_name_is_not() {
+        let decl = crate::fleet_config::LeadDecl {
+            name: "lead-x".into(),
+            profile: "claude".into(),
+            host: "h".into(),
+            brief: "~/b.md".into(),
+        };
+        let leads = BTreeMap::from([("o/r".to_string(), decl)]);
+        let fold = |s: &mut State, ty: &str, data: serde_json::Value| {
+            let body: crate::event::Known =
+                serde_json::from_value(serde_json::json!({ "type": ty, "data": data })).unwrap();
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            s.apply(&crate::event::Envelope::new(actor, "p", body).into_event());
+        };
+        let up = |s: &mut State, agent: &str| {
+            let data = serde_json::json!({ "agent": agent, "host": "h", "state": "idle" });
+            fold(s, "agent.up", data);
+        };
+        let f = lead_findings(&State::default(), &leads);
+        assert_eq!(
+            (f.len(), f[0].kind, f[0].subject.as_str()),
+            (1, "lead", "lead-x")
+        );
+        assert!(f[0].detail.contains("o/r") && f[0].detail.contains("not up"));
+        // Declared by its host: its slot speaks for it, so one lead is never named twice.
+        let mut s = State::default();
+        let declared = serde_json::json!({ "host": "h", "leads": [{ "repo": "O/R",
+            "agent": "agent:h/s/lead-x", "profile": "claude", "brief": "~/b.md" }] });
+        fold(&mut s, "lead.declared", declared);
+        assert!(lead_findings(&s, &leads).is_empty());
+        // The same name on another host is another agent.
+        let mut s = State::default();
+        up(&mut s, "agent:k/s/lead-x");
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
+        up(&mut s, "agent:h/s/lead-x");
+        assert!(lead_findings(&s, &leads).is_empty());
+        // Up under a new name, as a handoff leaves it: known by its domain.
+        let mut s = State::default();
+        up(&mut s, "agent:h/s/lead-x-2");
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
+        let role = |domain: &str| {
+            serde_json::json!({ "agent": "agent:h/s/lead-x-2", "level": "domain-lead",
+                "domain": domain })
+        };
+        fold(&mut s, "agent.role", role("elsewhere"));
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
+        fold(&mut s, "agent.role", role("o/r"));
+        assert!(lead_findings(&s, &leads).is_empty());
     }
 
     #[test]

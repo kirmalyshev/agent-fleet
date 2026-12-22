@@ -1,0 +1,143 @@
+// A hub for the Inbox's browser tests: it saves a press at once, holds it until its deadline,
+// takes it back on Undo, and serves the built page under the hub's own policy (#1269). Invented data.
+import {readFileSync} from 'node:fs';
+import {createServer} from 'node:http';
+import type {AddressInfo} from 'node:net';
+import type {Board} from '../src/board.ts';
+import type {Item} from '../src/inbox.ts';
+import {BOARD} from './fixture.ts';
+
+const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+
+const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+export const LEAD = 'agent:studio/acme/pricing-page-and-plan-comparison-lead';
+const PICTURE = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="750"><rect width="1200" height="750" fill="#dfe3ff"/><rect x="80" y="90" width="480" height="560" fill="#fff"/><rect x="640" y="90" width="480" height="560" fill="#fff"/><text x="120" y="180" font-size="56" font-family="sans-serif">Yearly first</text><text x="680" y="180" font-size="56" font-family="sans-serif">Monthly first</text></svg>`;
+
+export function inbox(): Item[] {
+  return [
+    {
+      id: 'first',
+      blocks: true,
+      lead: {agent: LEAD, title: 'Pricing page: monthly and yearly plans, compared side by side', url: 'https://github.com/acme/storefront-and-checkout/issues/88', reference: 'acme/storefront-and-checkout#88'},
+      ask: {
+        by: 'agent:studio/acme/coordinator',
+        question: 'Which plan should the pricing page show first?',
+        options: ['Yearly first — the saving is shown next to the price', 'Monthly first — keep it as it is today', 'Something else — say what to change'],
+        recommendation: 'Yearly first',
+        context: 'Both versions are built. Yearly first shows the lower price; monthly first is what visitors see today.\n\nNothing is public until you choose.\nPreview: https://example.com/preview/pricing-page-and-plan-comparison',
+        since: ago(158),
+      },
+    },
+    {
+      id: 'second',
+      lead: {agent: 'agent:mini/acme/storage-and-imports-cleanup-lead-second', title: 'Storage: clean up old imports', url: 'https://github.com/acme/data/issues/31', reference: 'acme/data#31'},
+      ask: {
+        by: 'agent:mini/acme/coordinator',
+        question: 'Delete the 2024 import files?',
+        options: ['Yes, delete them — the archive copy stays', 'Keep them — ask again in January'],
+        recommendation: '1',
+        context: 'They take 48 GB. A copy is in the archive, checked today.',
+        since: ago(72),
+      },
+    },
+    {
+      id: 'third',
+      ask: {
+        by: 'agent:mini/acme/release-notes-and-changelog-writer-implementer',
+        question: 'Publish the release notes for the new checkout today?',
+        options: ['Publish', 'Wait until Monday'],
+        since: ago(9),
+      },
+    },
+  ];
+}
+
+/** A real hub's state has every map, and its task a `blocked_by`: the old page reads them all. */
+const MAPS = ['agents', 'asks', 'blockers', 'episodes', 'gates', 'hosts', 'limits', 'mail', 'queued', 'quotas', 'replace', 'resources', 'roles', 'tasks', 'worktree_procs', 'worktrees'];
+const whole = (state: Board['state']) => ({
+  ...Object.fromEntries(MAPS.map(name => [name, {}])),
+  ...state,
+  tasks: Object.fromEntries(Object.entries(state.tasks ?? {}).map(([id, task]) => [id, {blocked_by: [], ...task}])),
+});
+
+/** As `doctor` sends them: the old page reads each finding's `subject`. */
+const FINDINGS = ['cart', 'export', 'search'].map(name => ({kind: 'stale', subject: `agent:studio/acme/${name}`, detail: 'nothing new for 2 hours'}));
+
+export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = {}) {
+  let items = inbox();
+  let version = 0;
+  let isUnreachable = false;
+  const posts: Record<string, unknown>[] = [];
+  const delivered: {ask: string; answer: string}[] = [];
+  const timers = new Set<NodeJS.Timeout>();
+  const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![1];
+  const find = (id: unknown) => items.find(i => i.id === id)!;
+  const deliver = (id: string, held: string) => {
+    const item = find(id);
+    if (item.pending?.held !== held) return;
+    item.answer = {answer: item.pending.answer, approve: item.pending.approve, acked: null};
+    delivered.push({ask: id, answer: item.pending.answer});
+    item.pending = null;
+    version += 1;
+  };
+  let holds = 0;
+
+  const server = createServer(async (request, reply) => {
+    const {pathname: path, searchParams} = new URL(request.url!, 'http://hub');
+    const json = (status: number, body: object, headers: Record<string, string> = {}) =>
+      reply.writeHead(status, {'content-type': 'application/json', ...headers}).end(JSON.stringify(body));
+    if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(read(searchParams.has('old') ? '../../src/board.html' : '../../src/board-next.html'));
+    if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
+    if (path.startsWith('/asks/')) return reply.writeHead(200, {'content-type': 'image/svg+xml'}).end(PICTURE);
+    if (path === '/board') {
+      const etag = `"${version}"`;
+      if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
+      const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
+      return json(200, board, {etag});
+    }
+    if (request.method !== 'POST') return reply.writeHead(404).end();
+    let text = '';
+    for await (const chunk of request) text += chunk;
+    const body = JSON.parse(text);
+    if (isUnreachable) return request.socket.destroy();
+    const item = find(body.ask);
+    if (path === '/board/undo') {
+      if (item.pending?.held !== body.held) return json(409, {error: 'Already sent.', answer: item.answer?.answer});
+      item.pending = null;
+      version += 1;
+      return json(200, {undone: true});
+    }
+    posts.push(body);
+    if (item.pending) {
+      const {answer, held, until} = item.pending;
+      return answer === body.answer ? json(200, {held, until}) : json(409, {error: 'Another answer is pending.', pending: {answer, held, until}});
+    }
+    if (item.answer && item.answer.answer !== body.replaces) return json(409, {error: 'This question was answered elsewhere.'});
+    const held = `h${++holds}`;
+    const until = new Date(Date.now() + holdMs).toISOString();
+    item.pending = {answer: body.answer, approve: body.approve, held, until};
+    version += 1;
+    timers.add(setTimeout(deliver, holdMs, item.id, held));
+    return json(200, {held, until});
+  });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/?next`,
+    posts,
+    delivered,
+    item: find,
+    /** A change the next poll sees. */
+    change(edit: (items: Item[]) => Item[] | void) {
+      items = edit(items) ?? items;
+      version += 1;
+    },
+    set unreachable(value: boolean) {
+      isUnreachable = value;
+    },
+    close() {
+      timers.forEach(clearTimeout);
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+}

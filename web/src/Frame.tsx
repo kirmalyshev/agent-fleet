@@ -1,11 +1,11 @@
-import {useEffect, useState} from 'react';
-import {AppShell} from '@astryxdesign/core/AppShell';
+import {useEffect, useState, type ComponentType} from 'react';
+import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
+import {Link} from '@astryxdesign/core/Link';
 import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
@@ -30,8 +30,18 @@ import {
   Sun,
   type LucideIcon,
 } from 'lucide-react';
-import {TABS, type Tab} from './address.ts';
+import {TABS, type Address, type Tab} from './address.ts';
+import {Alerts} from './Alerts.tsx';
 import {age, tabCounts} from './board.ts';
+import {TreeTab} from './tabs/Tree.tsx';
+import {WorktreesTab} from './tabs/Worktrees.tsx';
+import {folded} from './answers.ts';
+import {setFilter, useAnswers, useKept} from './inboxStore.ts';
+import {useTabScroll} from './scroll.ts';
+import {Findings} from './tabs/Findings.tsx';
+import {InboxTab} from './tabs/Inbox.tsx';
+import {KanbanTab} from './tabs/Kanban.tsx';
+import type {TabProps} from './tabs/tab.ts';
 import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
@@ -46,6 +56,13 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   flow: {label: 'Flow', icon: Activity},
   doorbells: {label: 'Doorbells', icon: Bell},
   hosts: {label: 'Hosts', icon: Server},
+};
+
+/** The tabs that have moved to the new design, each with the width of its column. */
+const MOVED: Partial<Record<Tab, {View: ComponentType<TabProps>; width?: number}>> = {
+  tree: {View: TreeTab},
+  worktrees: {View: WorktreesTab},
+  findings: {View: Findings, width: 1000},
 };
 
 /** Milliseconds since `then`, counted on every second. */
@@ -85,7 +102,19 @@ function AppearanceToggle({onChoose}: {onChoose: (mode: 'light' | 'dark') => voi
   );
 }
 
-function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
+function View({
+  tab,
+  token,
+  address,
+  filter,
+  live: {data, skew, askedAt, error},
+}: {
+  tab: Tab;
+  token: string;
+  address: {card: string | null};
+  filter: string;
+  live: Live;
+}) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
   if (!data) {
     return (
@@ -96,34 +125,50 @@ function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
       </VStack>
     );
   }
-  const {label, icon} = VIEWS[tab];
+  if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
+  if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
+  const moved = MOVED[tab];
+  if (moved) return <moved.View title={VIEWS[tab].label} board={data} filter={filter} onFilter={setFilter} />;
+  // Any other tab is on the old board: the page is already on its way there.
+  return null;
+}
+
+/** A phone hides the menu, so what waits is counted in its one top row. */
+function Waiting({count}: {count: number}) {
+  const {isMobile} = useAppShellMobile();
+  if (!isMobile || !count) return null;
   return (
-    <EmptyState
-      icon={<Icon icon={icon} size="lg" />}
-      headingLevel={2}
-      title={`${label} is not in the new design yet`}
-      description="It moves here in one of the next updates. Until then it is on the current board."
-      actions={<Button label={`Open ${label} on the current board`} href={`/#${tab}`} />}
-    />
+    <Link href="#inbox" label={`Inbox: ${count} waiting`}>
+      <Badge label={count} variant="warning" />
+    </Link>
   );
 }
 
 /** The library's side-nav shell. Every tab is a link, so Back, Forward, reload and Cmd-click work. */
 export function Frame({
-  tab,
+  address,
   token,
   onRefused,
   onSignOut,
   onAppearance,
 }: {
-  tab: Tab;
+  address: Address;
   token: string;
   onRefused: () => void;
   onSignOut: () => void;
   onAppearance: (mode: 'light' | 'dark') => void;
 }) {
+  const {tab} = address;
   const live = useBoard(token, onRefused);
+  const mine = useAnswers();
   const counts = live.data ? tabCounts(live.data) : {};
+  // A question with an answer on its way no longer waits for the person.
+  const open = (live.data?.inbox ?? []).filter(i => !i.answer);
+  if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
+  const scroller = useTabScroll(tab, live.data !== null, address.card !== null);
+  // A tab that has moved draws its own header, once there is a board to draw.
+  const hasOwnHeading = live.data !== null && (tab === 'inbox' || tab === 'kanban' || !!MOVED[tab]);
+  const {filter} = useKept();
   const {label} = VIEWS[tab];
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
@@ -139,6 +184,7 @@ export function Frame({
           header={<SideNavHeading heading="agent-fleet" headingHref="#inbox" icon={<Icon icon={Ship} size="lg" />} />}
           footerIcons={
             <>
+              <Waiting count={counts.inbox ?? 0} />
               <IconButton label="Sign out" tooltip="Sign out: forget the token in this browser" variant="ghost" size="sm" icon={<Icon icon={LogOut} />} onClick={onSignOut} />
               <AppearanceToggle onChoose={onAppearance} />
             </>
@@ -163,12 +209,14 @@ export function Frame({
       }>
       <Layout
         height="fill"
+        contentWidth={tab === 'inbox' ? 760 : MOVED[tab]?.width}
         content={
-          <LayoutContent padding={4}>
+          <LayoutContent ref={scroller} padding={4}>
             <VStack gap={6}>
-              <Heading level={1}>{label}</Heading>
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-              <View tab={tab} live={live} />
+              {live.data && <Alerts board={live.data} tab={tab} />}
+              {!hasOwnHeading && <Heading level={1}>{label}</Heading>}
+              <View tab={tab} token={token} address={address} filter={filter} live={live} />
             </VStack>
           </LayoutContent>
         }

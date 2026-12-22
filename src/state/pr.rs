@@ -315,27 +315,26 @@ impl State {
                 d.repo, d.pr
             ));
         }
-        // #1265: whoever sent a READY tell on the PR wrote it, lead or root included (they never
-        // bind as implementer), unless it was made this PR's reviewer. With no author known at
-        // all, the verdict is taken only from a reviewer proven for the PR.
-        let authors: Vec<&str> = self
-            .open_pr(&d.repo, d.pr)
-            .map(|open| {
-                open.ready_evidence
-                    .iter()
-                    .map(|r| r.worker.as_str())
-                    .filter(|w| !self.made_reviewer_before(&d.repo, d.pr, w, at))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if authors.contains(&writer) {
-            return Some(format!(
-                "{writer} sent a READY tell on {}#{}, so it is the PR's author; its reviewer, or a lead or the root that did not write it, may give the verdict",
-                d.repo, d.pr
-            ));
+        // #1265: a lead or root that sent the READY tell of a PR with no implementer wrote it, and
+        // whoever replaced it carries that work on. With no author known at all, rank proves no
+        // independence either: only the PR's reviewer, spawned or named, counts.
+        let open = self.open_pr(&d.repo, d.pr);
+        if open.is_some_and(|o| crate::pr_lifecycle::lead_author(o, writer)) {
+            let key = format!("{}#{}", d.repo, d.pr);
+            return Some(crate::pr_lifecycle::lead_author_refusal(&key, writer));
         }
-        let author_known = implementer.is_some() || !authors.is_empty();
+        let author_known =
+            implementer.is_some() || open.is_some_and(|o| !o.lead_authors.is_empty());
         if author_known && self.lead_or_root_before(writer, at) {
+            return None;
+        }
+        // The named reviewer, at any head after its naming (#1265).
+        if self.open_pr(&d.repo, d.pr).is_some_and(|open| {
+            open.named_reviewer
+                .as_ref()
+                .is_some_and(|n| n.reviewer == writer && n.at <= at)
+                && crate::pr_lifecycle::naming_refused(open, writer, "").is_none()
+        }) {
             return None;
         }
         let spawn_proved_at_verdict = self
@@ -382,17 +381,24 @@ impl State {
             return None;
         }
         if !author_known && self.lead_or_root_before(writer, at) {
+            let (repo, pr) = (&d.repo, d.pr);
             return Some(format!(
-                "{}#{} has no known author (nobody sent a READY tell on it), so only a reviewer spawned for it may give the verdict; {writer} is none",
-                d.repo, d.pr
+                "{repo}#{pr} has no known author: nobody sent a READY tell on it, so the verdict of {writer}, a lead or the root, does not count by rank. Start its reviewer with `agent-fleet spawn {repo} --reviews {repo}#{pr}`; or a lead or the root names another agent that did not write it with `agent-fleet reviewer {repo}#{pr} <agent>`; or its author tells READY"
             ));
         }
         Some(format!(
-            "{writer} is no reviewer, lead or root for {}#{} at {}: {}; the lead or the root may give the verdict",
+            "{writer} is no reviewer, lead or root for {}#{} at {}: {}; the lead or the root may give the verdict{}",
             d.repo,
             d.pr,
             crate::pr_lifecycle::short_sha(&d.sha),
-            self.verdict_lifecycle_cause(d, at)
+            self.verdict_lifecycle_cause(d, at),
+            crate::pr_lifecycle::naming_hint(
+                self.open_pr(&d.repo, d.pr),
+                &d.repo,
+                d.pr,
+                &d.sha,
+                writer
+            )
         ))
     }
 
@@ -489,6 +495,19 @@ impl State {
                             at: ts,
                         },
                     ));
+                    // A lead or the root never binds as implementer; its tell makes it the author
+                    // unless it was made this PR's reviewer (#1265).
+                    if self.lead_or_root(&worker)
+                        && !self.made_reviewer_before(&slug, pr, &worker, ts)
+                    {
+                        one.push((
+                            key.clone(),
+                            PrEvent::LeadAuthor {
+                                agent: worker,
+                                replaces: None,
+                            },
+                        ));
+                    }
                     one.extend(observed.map(|o| (key, o)));
                 }
             }
@@ -592,6 +611,17 @@ impl State {
                     PrEvent::ReviewPosted {
                         sha: d.sha.clone(),
                         findings: d.findings,
+                        by: e.actor.id.clone(),
+                        at: ts,
+                    },
+                ));
+            }
+            // Only a lead or the root names a reviewer (#1265).
+            Known::ReviewerNamed(d) if self.lead_or_root_before(&e.actor.id, ts) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::ReviewerNamed {
+                        reviewer: d.reviewer.clone(),
                         by: e.actor.id.clone(),
                         at: ts,
                     },
@@ -836,6 +866,21 @@ impl State {
                         continue;
                     };
                     let Some(old) = open.implementer.clone() else {
+                        // The same proof moves a lead author's work to its replacement (#1265).
+                        let mut after = before.clone();
+                        for old in &open.lead_authors {
+                            if let Some(new) = self.successful_replacement_of(old) {
+                                let event = PrEvent::LeadAuthor {
+                                    agent: new.to_string(),
+                                    replaces: Some(old.clone()),
+                                };
+                                after = crate::pr_lifecycle::next(&key, &after, &event);
+                            }
+                        }
+                        if after != before {
+                            self.prs.insert(key, after);
+                            moved = true;
+                        }
                         continue;
                     };
                     let Some(new) = self.successful_replacement_of(&old) else {
@@ -972,6 +1017,7 @@ impl State {
                 | Known::TaskAssigned(_)
                 | Known::AgentUp(_)
                 | Known::ReviewPosted(_)
+                | Known::ReviewerNamed(_)
         ) || matches!(
             k,
             Known::MsgSent(d)
@@ -2255,80 +2301,336 @@ mod tests {
         );
     }
 
-    /// #1265 (#1267's review): who wrote a PR is decided on the log, not on worktrees. A lead
-    /// that sent a READY tell on its PR is its author, wherever its trees are, after it goes
-    /// down or switches branch; an independent lead is not. A reviewer spawned for the PR stays
-    /// a reviewer even if it says READY. With no author known, only that reviewer counts.
-    #[test]
-    fn a_lead_that_sent_the_ready_tell_cannot_approve_its_pr_and_no_author_means_reviewer_only() {
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        let ok = |s: &State, who: &str| {
-            s.verdict_refused(who, &ready_verdict(sha), Utc::now())
-                .is_none()
-        };
+    const PR_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// A root and two leads; nobody has sent a READY tell on o/r#7.
+    fn leads() -> State {
         let mut s = State::default();
         s.apply(&role("agent:h/s/root", Level::RootCoordinator));
         for lead in ["agent:h/s/lead", "agent:h/s/other"] {
             s.apply(&role_led(lead, Level::DomainLead, Some("agent:h/s/root")));
         }
-        // No READY tell on o/r#7: no author is known; a lead and the root are refused.
-        for who in ["agent:h/s/lead", "agent:h/s/root"] {
-            let why = s
-                .verdict_refused(who, &ready_verdict(sha), Utc::now())
-                .expect("no author: a lead's verdict is refused");
-            assert!(why.contains("no known author"), "{why}");
-        }
-        // The lead's READY tell makes it the author; no implementer binds (it is a lead).
-        s.apply(&ready_by("agent:h/s/lead", "o/r", 7, sha));
-        assert_eq!(s.implementer_of("o/r", 7), None);
-        let why = s
-            .verdict_refused("agent:h/s/lead", &ready_verdict(sha), Utc::now())
-            .expect("the author's verdict is refused");
-        assert!(why.contains("is the PR's author"), "{why}");
-        // The author's down changes nothing; the other lead and the root may approve.
-        s.apply(
-            &from(
-                "host:h",
-                Known::AgentDown(crate::event::AgentDown {
-                    agent: "agent:h/s/lead".into(),
-                    reason: None,
-                    session: None,
-                }),
-            )
-            .into_event(),
+        s
+    }
+
+    fn refusal(s: &State, who: &str) -> Option<String> {
+        s.verdict_refused(who, &ready_verdict(PR_SHA), Utc::now())
+    }
+
+    fn naming(by: &str, reviewer: &str) -> Event {
+        let mut e = ev(
+            ActorKind::Agent,
+            Known::ReviewerNamed(crate::event::ReviewerNamed {
+                repo: "o/r".into(),
+                pr: 7,
+                reviewer: reviewer.into(),
+            }),
         );
-        assert!(!ok(&s, "agent:h/s/lead"));
-        assert!(ok(&s, "agent:h/s/other"));
-        assert!(ok(&s, "agent:h/s/root"));
-        // A reviewer spawned for the PR that says READY is still its reviewer.
-        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
-            "name": "v-7", "agent": "agent:h/s/v-7", "host": "h", "session": "s",
-            "repo": "o/r", "branch": "v-7", "profile": "reviewer", "brief": "x",
+        e.actor.id = by.into();
+        e.into_event()
+    }
+
+    /// A spawn by `by` with its ok answer: a replacement of `replaces`, or a reviewer of o/r#7.
+    fn spawned(by: &str, agent: &str, replaces: Option<&str>) -> [Event; 2] {
+        let name = agent.rsplit('/').next().unwrap();
+        let mut request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": name, "profile": "reviewer", "brief": "x",
             "why": "Review PR #7 at 01234567"
         }))
         .unwrap();
+        if let Some(old) = replaces {
+            request.replaces = Some(old.into());
+            request.profile = "claude".into();
+            request.why = "handoff".into();
+        }
         let mut req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request)));
-        req.actor.id = "agent:h/s/other".into();
+        req.actor.id = by.into();
         let req = req.into_event();
-        let id = req.id.clone();
-        s.apply(&req);
-        s.apply(
-            &from(
-                "host:h",
-                Known::SpawnResult(SpawnResult {
-                    branch: None,
-                    agent: "agent:h/s/v-7".into(),
-                    ok: true,
-                    pane: None,
-                    worktree: None,
-                    error: None,
-                }),
-            )
-            .re(&id)
-            .into_event(),
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: agent.into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&req.id)
+        .into_event();
+        [req, result]
+    }
+
+    fn agent_up(id: &str) -> Event {
+        ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: id.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Working,
+                pane: Some(format!("w:{id}")),
+            }),
+        )
+        .into_event()
+    }
+
+    /// #1265: a lead that sent the READY tell of a PR with no implementer is its author, also
+    /// after it goes down; an independent lead and the root are not.
+    #[test]
+    fn a_lead_that_sent_the_ready_tell_of_its_own_pr_cannot_approve_it() {
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/lead", "o/r", 7, PR_SHA));
+        assert_eq!(s.implementer_of("o/r", 7), None);
+        for down in [false, true] {
+            if down {
+                let gone = Known::AgentDown(crate::event::AgentDown {
+                    agent: "agent:h/s/lead".into(),
+                    reason: None,
+                    session: None,
+                });
+                s.apply(&from("host:h", gone).into_event());
+            }
+            let why = refusal(&s, "agent:h/s/lead").expect("the author's verdict is refused");
+            assert!(why.contains("agent:h/s/lead is o/r#7's author"), "{why}");
+            assert_eq!(refusal(&s, "agent:h/s/other"), None);
+            assert_eq!(refusal(&s, "agent:h/s/root"), None);
+        }
+        // Its CHANGES still counts: a veto is anyone's.
+        let mut changes = ready_verdict(PR_SHA);
+        changes.verdict = crate::event::Verdict::Changes;
+        assert_eq!(
+            s.verdict_refused("agent:h/s/lead", &changes, Utc::now()),
+            None
         );
-        s.apply(&ready_by("agent:h/s/v-7", "o/r", 7, sha));
-        assert!(ok(&s, "agent:h/s/v-7"));
+    }
+
+    /// #1265: a lead that passes its worker's READY on is not the author, whichever tell folds
+    /// first and whether it gives its verdict before or after its own tell.
+    #[test]
+    fn a_lead_that_relays_its_workers_ready_may_approve_it() {
+        let tell = |who: &str| ready_by(who, "o/r", 7, PR_SHA);
+        let verdict = || verdict_by("agent:h/s/lead", crate::event::Verdict::Ready, PR_SHA);
+        let (dv, lead) = ("agent:h/s/dv", "agent:h/s/lead");
+        for events in [
+            [tell(dv), tell(lead), verdict()],
+            [tell(lead), tell(dv), verdict()],
+            [tell(dv), verdict(), tell(lead)],
+        ] {
+            let mut s = leads();
+            for e in &events {
+                s.apply(e);
+            }
+            assert_eq!(s.implementer_of("o/r", 7), Some(dv));
+            assert!(
+                matches!(
+                    s.verdict_of("o/r", 7),
+                    Some(crate::pr_lifecycle::VerdictState::Ready { by, .. }) if by == lead
+                ),
+                "{:?}",
+                s.verdict_of("o/r", 7)
+            );
+            assert!(refusal(&s, dv).is_some());
+        }
+    }
+
+    /// #1265: the replacement of an author lead carries its work on, so its verdict is refused
+    /// too: one written before the handoff was proved, a later one, one after the spawn records
+    /// are gone, and its own replacement's.
+    #[test]
+    fn an_author_leads_replacement_cannot_approve_the_pr() {
+        let (a, b, c) = ("agent:h/s/lead", "agent:h/s/lead-2", "agent:h/s/lead-3");
+        for ready_last in [false, true] {
+            let mut s = leads();
+            for next in [b, c] {
+                s.apply(&role_led(next, Level::DomainLead, Some("agent:h/s/root")));
+            }
+            let mut ready = ready_by(a, "o/r", 7, PR_SHA);
+            ready.ts -= chrono::Duration::seconds(30);
+            s.apply(&prior_spawn_req_ev(a));
+            s.apply(&agent_up(a));
+            if !ready_last {
+                s.apply(&ready);
+                assert_eq!(refusal(&s, b), None, "no handoff yet");
+                s.apply(&verdict_by(b, crate::event::Verdict::Ready, PR_SHA));
+            }
+            for (old, new) in [(a, b), (b, c)] {
+                let [req, result] = spawned("agent:h/s/root", new, Some(old));
+                for e in [req, agent_up(new), result] {
+                    s.apply(&e);
+                }
+            }
+            if ready_last {
+                s.apply(&ready);
+            } else {
+                assert!(
+                    matches!(
+                        s.verdict_of("o/r", 7),
+                        Some(crate::pr_lifecycle::VerdictState::Refused { by, .. }) if by == b
+                    ),
+                    "{:?}",
+                    s.verdict_of("o/r", 7)
+                );
+            }
+            s.spawns.clear();
+            for who in [a, b, c] {
+                let why = refusal(&s, who).unwrap_or_else(|| panic!("{who} may approve"));
+                assert!(why.contains("o/r#7's author"), "{why}");
+            }
+            assert_eq!(refusal(&s, "agent:h/s/other"), None);
+        }
+    }
+
+    /// #1265: with no READY tell nobody is known to have written the PR, so a lead's or the
+    /// root's rank does not count; the refusal names both commands, and each opens the way.
+    #[test]
+    fn a_pr_nobody_announced_takes_only_its_reviewers_verdict_and_says_how() {
+        let mut s = leads();
+        for who in ["agent:h/s/lead", "agent:h/s/root"] {
+            let why = refusal(&s, who).expect("no author is known");
+            for part in [
+                "no known author",
+                "`agent-fleet spawn o/r --reviews o/r#7`",
+                "`agent-fleet reviewer o/r#7 <agent>`",
+            ] {
+                assert!(why.contains(part), "{part}: {why}");
+            }
+        }
+        // Named by a lead: a plain agent, or another lead. Nobody names itself.
+        let mut named = s.clone();
+        named.apply(&naming("agent:h/s/lead", "agent:h/s/lead"));
+        assert!(refusal(&named, "agent:h/s/lead").is_some());
+        for reviewer in ["agent:h/s/v", "agent:h/s/other"] {
+            named.apply(&naming("agent:h/s/lead", reviewer));
+            assert_eq!(refusal(&named, reviewer), None);
+            assert!(refusal(&named, "agent:h/s/lead").is_some());
+        }
+        // Spawned for it with the reviewer profile; its own READY tell makes it no author.
+        for e in spawned("agent:h/s/other", "agent:h/s/v-7", None) {
+            s.apply(&e);
+        }
+        assert_eq!(refusal(&s, "agent:h/s/v-7"), None);
+        s.apply(&ready_by("agent:h/s/v-7", "o/r", 7, PR_SHA));
+        assert_eq!(refusal(&s, "agent:h/s/v-7"), None);
+        assert!(refusal(&s, "agent:h/s/lead").is_some());
+    }
+
+    /// A state from before `lead_authors` loads, and one with it keeps it.
+    #[test]
+    fn an_open_pr_from_before_the_lead_authors_loads() {
+        let mut s = leads();
+        s.apply(&ready_by("agent:h/s/lead", "o/r", 7, PR_SHA));
+        let mut v = serde_json::to_value(&s).unwrap();
+        let again: State = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(again.prs, s.prs);
+        let text = v["prs"].to_string();
+        assert!(text.contains("lead_authors"), "{text}");
+        let text = text.replace("\"lead_authors\":[\"agent:h/s/lead\"],", "");
+        assert!(!text.contains("lead_authors"), "{text}");
+        v["prs"] = serde_json::from_str(&text).unwrap();
+        let old: State = serde_json::from_value(v).unwrap();
+        assert!(
+            old.open_pr("o/r", 7)
+                .is_some_and(|o| o.lead_authors.is_empty())
+        );
+    }
+
+    /// #1265: a lead or the root names the reviewer, logged; its verdict counts at this head
+    /// and later ones. Nobody below lead can name one, and the author never is one.
+    #[test]
+    fn a_reviewer_named_by_a_lead_or_root_counts_at_every_later_head() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let later = "fedcba9876543210fedcba9876543210fedcba98";
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(
+            "agent:h/s/x",
+            Level::Implementer,
+            Some("agent:h/s/root"),
+        ));
+        s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+        let name = |by: &str, reviewer: &str| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "O/R".into(),
+                    pr: 7,
+                    reviewer: reviewer.into(),
+                }),
+            );
+            e.actor.id = by.into();
+            e.into_event()
+        };
+        let named = |s: &State| {
+            s.open_pr("o/r", 7)
+                .and_then(|o| o.named_reviewer.as_ref())
+                .map(|n| n.reviewer.clone())
+        };
+        let counts = |s: &State, who: &str, at: &str| {
+            s.verdict_refused(who, &ready_verdict(at), Utc::now())
+                .is_none()
+        };
+        // An implementer cannot name one; the root cannot name the author.
+        s.apply(&name("agent:h/s/x", "agent:h/s/pal"));
+        s.apply(&name("agent:h/s/root", "agent:h/s/x"));
+        assert_eq!(named(&s), None);
+        assert!(!counts(&s, "agent:h/s/pal", sha));
+        // The refusal names the command that fixes it (#1268), but not to the author.
+        let why = |who: &str| s.verdict_refused(who, &ready_verdict(sha), Utc::now());
+        assert!(
+            why("agent:h/s/v")
+                .is_some_and(|w| w.contains("`agent-fleet reviewer o/r#7 agent:h/s/v`"))
+        );
+        assert!(why("agent:h/s/x").is_some_and(|w| !w.contains("agent-fleet reviewer")));
+        s.apply(&name("agent:h/s/root", "agent:h/s/v"));
+        assert_eq!(named(&s).as_deref(), Some("agent:h/s/v"));
+        assert!(counts(&s, "agent:h/s/v", sha));
+        // A new head: the naming holds.
+        s.apply(&ready_by("agent:h/s/x", "o/r", 7, later));
+        assert!(counts(&s, "agent:h/s/v", later));
+        // The author's own verdict is still refused.
+        assert!(!counts(&s, "agent:h/s/x", later));
+    }
+
+    /// #1268: a naming counts for a verdict written after it, in whichever order the two fold; a
+    /// naming made after the verdict does not make that verdict count.
+    #[test]
+    fn a_naming_counts_only_for_a_verdict_written_after_it() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let t0 = Utc::now();
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+        let mut verdict = verdict_by("agent:h/s/v", crate::event::Verdict::Ready, sha);
+        verdict.ts = t0 + chrono::Duration::seconds(10);
+        s.apply(&verdict);
+        let named_at = |secs: i64| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: "agent:h/s/v".into(),
+                }),
+            );
+            e.actor.id = "agent:h/s/root".into();
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e.into_event()
+        };
+        let ready = |s: &State| {
+            matches!(
+                s.verdict_of("o/r", 7),
+                Some(crate::pr_lifecycle::VerdictState::Ready { .. })
+            )
+        };
+        assert!(!ready(&s));
+        let mut after = s.clone();
+        after.apply(&named_at(20));
+        assert!(!ready(&after));
+        s.apply(&named_at(5));
+        assert!(ready(&s));
     }
 
     #[test]
@@ -2569,6 +2871,7 @@ mod tests {
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {}; profile devin has review = \"sonnet\"",
                     &sha[..8]
@@ -2613,6 +2916,7 @@ mod tests {
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {}; profile devin has review = \"sonnet\"",
                     &sha[..8]
@@ -2675,6 +2979,7 @@ mod tests {
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
                 ),
@@ -2902,6 +3207,9 @@ mod tests {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let mut s = State::default();
         s.apply(&role("agent:h/s/lead", Level::DomainLead));
+        // Nobody announced the PR yet, so the root names the lead its reviewer (#1265).
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&naming("agent:h/s/root", "agent:h/s/lead"));
         s.apply(&verdict_by(
             "agent:h/s/lead",
             crate::event::Verdict::Ready,

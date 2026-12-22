@@ -483,7 +483,8 @@ pub fn decide(
     };
     let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
     // Review backlog (#565): queued like a load refusal, retried until a merge or review drains
-    // it. Reviewers never come through here; leads are not implementers.
+    // it. The host's reviewers never come through here, and `spawn --reviews` sets no `max_waiting`;
+    // leads are not implementers.
     if level == Level::Implementer
         && let Some(max) = cfg.review.max_waiting
         && let Some(w) =
@@ -1092,6 +1093,7 @@ host = ["rule-a", "rule-b"]
             replaces: None,
             handoff: None,
             in_place: false,
+            mcp: Vec::new(),
             why: String::new(),
         };
         let at = |t| crate::state::Spawn::requested(req.clone(), "a".into(), "o/r".into(), t);
@@ -1184,6 +1186,7 @@ profile = "work"
                 replaces: None,
                 handoff: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             s.apply(
@@ -1379,6 +1382,7 @@ profile = ["devin", "codex", "agy"]
                 replaces: None,
                 handoff: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             let req_ev = Envelope::new(

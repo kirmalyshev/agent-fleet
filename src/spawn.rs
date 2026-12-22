@@ -32,7 +32,7 @@ mod programs;
 /// `<scratch>/fleet-settings.json`, no user plugins, skills, MCP servers, CLAUDE.md or browser server.
 pub(crate) fn lean_claude_args(
     scratch: &std::path::Path,
-    keep: &programs::Root<'_>,
+    keep: &programs::Keep<'_>,
 ) -> anyhow::Result<Vec<String>> {
     // A test never reads the operator's own configs.
     let home = if cfg!(test) {
@@ -669,6 +669,80 @@ fn host_profile(
     Ok((cfg, p))
 }
 
+/// Refuses MCP servers named for an agent whose program cannot keep them by name (#1271): the
+/// CLI before it writes the request, the host before it makes anything.
+pub(crate) fn check_mcp_kind(profile: &str, kind: &str, mcp: &[String]) -> Result<()> {
+    if !mcp.is_empty() && kind != "claude" {
+        bail!(
+            "mcp: profile {profile:?} runs {kind}; only a claude agent keeps MCP servers by name"
+        );
+    }
+    Ok(())
+}
+
+/// The config file `prof`'s program reads in its pane; a test never sees the operator's env.
+fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
+    agent_config(&prof.kind, &prof.unset_env, &prof.env, home, |v| {
+        std::env::var_os(v).filter(|_| !cfg!(test))
+    })
+}
+
+/// What a restart gives an agent that runs with `args` so that it has the MCP servers its
+/// profile and its spawn `r` name now, and the ones `asked` for (#1271): its own `mcp.json` and
+/// that file's new servers. `None` with nothing to add. Nothing is written here.
+pub(crate) fn restart_mcp(
+    host: &Host,
+    r: Option<&SpawnRequested>,
+    wt: &str,
+    args: &[String],
+    asked: &[String],
+) -> Result<Option<(PathBuf, serde_json::Map<String, Value>)>> {
+    let own = r.and_then(|r| {
+        let file = crate::tmpdir::dir(&r.agent)?.join("mcp.json");
+        let is = |w: &[String]| w[0] == "--mcp-config" && Path::new(&w[1]) == file;
+        args.windows(2).any(is).then_some((r, file))
+    });
+    let Some((r, file)) = own else {
+        if asked.is_empty() {
+            return Ok(None);
+        }
+        bail!("mcp: it was not started with an mcp.json of the fleet");
+    };
+    let load = || -> Result<(PathBuf, Profile)> {
+        let checkout = host.cfg.checkouts_now()?.remove(&r.repo);
+        let checkout = checkout.ok_or_else(|| no_checkout(&r.repo))?;
+        let (_, prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
+        Ok((checkout, prof))
+    };
+    let (checkout, prof) = match load() {
+        Ok(found) => found,
+        // A restart that asks for no server needs no profile: the agent keeps what it has.
+        Err(e) if asked.is_empty() => {
+            eprintln!(
+                "agent-fleet host: restart of {}: its mcp.json stays: {e:#}",
+                r.name
+            );
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut names = prof.mcp.clone();
+    names.extend(r.mcp.iter().chain(asked).cloned());
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    };
+    let config = home
+        .and_then(|h| pane_config(&prof, &h))
+        .context("mcp: no claude config")?;
+    let servers = mcp_with(&file, &config, wt, &checkout, &names)?;
+    Ok(Some((file, servers)))
+}
+
 /// No checkout of `repo` on this host: how to connect one.
 pub fn no_checkout(repo: &str) -> anyhow::Error {
     anyhow!("no checkout for {repo} on this host: run `agent-fleet repo add {repo} <dir>` there")
@@ -794,6 +868,7 @@ async fn run_spawn(
         agy_log_arg(host, &r.name, &mut prof)?;
     }
     check_wire_fields(&checkout, r).await?;
+    check_mcp_kind(&r.profile, &prof.kind, &r.mcp)?;
     if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
     }
@@ -814,11 +889,7 @@ async fn run_spawn(
     } else {
         directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
     };
-    let config = home.and_then(|h| {
-        agent_config(&prof.kind, &prof.unset_env, &prof.env, &h, |v| {
-            std::env::var_os(v).filter(|_| !cfg!(test))
-        })
-    });
+    let config = home.and_then(|h| pane_config(&prof, &h));
     // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused before any
     // tree or pane is made when the config Claude reads would ask to trust the tree; the screen
     // read stays the second guard. A fresh tree's path is herdr's to pick unless a handoff plans
@@ -1245,7 +1316,14 @@ async fn run_spawn(
             None
         }
         (Some(config), Some(scratch)) => {
-            browser_launch(&mut prof, &config, &wt, &scratch).context("lean start")?
+            let mut mcp = prof.mcp.clone();
+            mcp.extend(r.mcp.iter().filter(|n| !prof.mcp.contains(n)).cloned());
+            let keep = Keep {
+                mcp: &mcp,
+                checkout: Some(&checkout),
+                connectors: false,
+            };
+            browser_launch(&mut prof, &config, &wt, &scratch, &keep).context("lean start")?
         }
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
@@ -3014,6 +3092,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut review_warned: HashSet<String> = HashSet::new();
     let mut review_open_checks = std::collections::BTreeMap::new();
     let mut chores_seen = crate::chores::Seen::default();
+    let mut leads_seen = crate::standing::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
     // Names this process in every `spawn.started` it writes, so a restart can tell them apart.
     let run = ulid::Ulid::new().to_string();
@@ -3114,6 +3193,8 @@ pub async fn spawn_loop(host: Arc<Host>) {
         still_waiting(&host, state).await;
         idle(&host, state).await;
         slow(&host, state, events).await;
+        // A missing standing lead goes ahead of reviewers and the queue (#1265).
+        crate::standing::serve(&host, state, &mut leads_seen).await;
         crate::review::serve(&host, state, &mut review_warned, &mut review_open_checks).await;
         crate::chores::serve(&host, state, &mut chores_seen).await;
         crate::queued::serve(&host, state, &mut queued_seen).await;
@@ -3514,6 +3595,7 @@ pub(crate) mod tests {
             replaces: None,
             handoff: None,
             in_place: false,
+            mcp: Vec::new(),
             why: String::new(),
         };
         let actor = || Actor {
@@ -3802,6 +3884,7 @@ profile = "devin"
             replaces: None,
             handoff: None,
             in_place: false,
+            mcp: Vec::new(),
             why: "t".into(),
         }
     }
@@ -6726,6 +6809,26 @@ profile = "devin"
         let res = result(&host).unwrap();
         assert!(!res.ok && res.error.unwrap().contains("mutually exclusive"));
         assert!(stub.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_for_a_program_that_is_not_claude_is_refused_before_anything_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, stub) = run(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.profile = "devin".into();
+        r.mcp = vec!["db".into()];
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let res = result(&host).unwrap();
+        let why = res.error.unwrap();
+        let want =
+            "mcp: profile \"devin\" runs devin; only a claude agent keeps MCP servers by name";
+        assert!(!res.ok && why.contains(want), "{why}");
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        // The CLI asks the same before it writes the request.
+        assert!(check_mcp_kind("sonnet", "claude", &["db".into()]).is_ok());
+        assert!(check_mcp_kind("devin", "devin", &[]).is_ok());
     }
 
     #[tokio::test]

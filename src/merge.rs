@@ -1600,6 +1600,12 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
 
 /// Whether `sha` is the PR's head on GitHub right now. Err: why the head could not be read.
 pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Result<bool, String> {
+    let head = live_head(gh_bin, repo, pr).await?;
+    Ok(head.eq_ignore_ascii_case(sha))
+}
+
+/// The PR's head sha on GitHub right now. Err: why it could not be read.
+pub async fn live_head(gh_bin: &str, repo: &str, pr: u64) -> Result<String, String> {
     let n = pr.to_string();
     let args = [
         "pr",
@@ -1614,7 +1620,7 @@ pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Resul
     ];
     // Well inside the client's 10 s write timeout.
     match tokio::time::timeout(std::time::Duration::from_secs(5), gh(gh_bin, &args, &[])).await {
-        Ok(Ok(head)) if !head.trim().is_empty() => Ok(head.trim().eq_ignore_ascii_case(sha)),
+        Ok(Ok(head)) if !head.trim().is_empty() => Ok(head.trim().to_string()),
         Ok(Ok(_)) => Err("gh answered no head sha".into()),
         Ok(Err(e)) => Err(format!("{e:#}")),
         Err(_) => Err("gh pr view timed out".into()),
@@ -2140,9 +2146,25 @@ esac
         );
     }
 
-    /// A hub state whose kept verdict for o/r#7 is `v` at `sha`, written by a lead.
+    /// A hub state whose kept verdict for o/r#7 is `v` at `sha`, written by a lead. Nobody sent a
+    /// READY tell on it, so the root names that lead its reviewer first (#1265).
     fn verdict_state_at(v: crate::event::Verdict, sha: &str) -> crate::state::State {
         let mut state = crate::state::State::default();
+        let root = "agent:h/s/root";
+        let role = crate::event::Known::AgentRole(crate::event::AgentRole {
+            agent: root.into(),
+            level: Some(crate::event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        let named = crate::event::Known::ReviewerNamed(crate::event::ReviewerNamed {
+            repo: "o/r".into(),
+            pr: 7,
+            reviewer: "agent:h/s/lead".into(),
+        });
+        for body in [role, named] {
+            apply_agent(&mut state, root, body);
+        }
         apply_lead_verdict(&mut state, v, sha);
         state
     }
@@ -2492,6 +2514,7 @@ esac
                 replaces: None,
                 handoff: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {sha8}; profile devin has review = \"sonnet\""
                 ),

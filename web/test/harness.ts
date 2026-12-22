@@ -1,0 +1,85 @@
+// The built page in a real browser, under the hub's own Content-Security-Policy, against a fake hub.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createServer} from 'node:http';
+import type {AddressInfo} from 'node:net';
+import {after, before} from 'node:test';
+import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
+
+const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+
+/** `answers` gives the body for a path such as `/board`; `undefined` is a 404. */
+export function fakeHub(answers: (path: string) => unknown) {
+  const page = read('../../src/board-next.html');
+  const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![1];
+  const asked: string[] = [];
+  const server = createServer((request, reply) => {
+    const {pathname} = new URL(request.url!, 'http://hub');
+    if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
+    asked.push(pathname);
+    const body = answers(pathname);
+    if (body === undefined) return reply.writeHead(404).end();
+    return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
+  });
+  let browser: Browser;
+  let base: string;
+  before(async () => {
+    await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/?next`;
+    browser = await chromium.launch();
+  });
+  after(async () => {
+    await browser.close();
+    server.close();
+  });
+
+  /** Opens the page and fails on a script error, a policy violation, or a request to anywhere else. */
+  async function open(hash: string, options: BrowserContextOptions, run: (page: Page) => Promise<void>) {
+    const context = await browser.newContext(options);
+    const problems: string[] = [];
+    try {
+      const tab = await context.newPage();
+      tab.on('pageerror', error => problems.push(error.message));
+      tab.on('console', said => {
+        if (said.type() === 'error' || /Content Security Policy/.test(said.text())) problems.push(said.text());
+      });
+      tab.on('request', request => {
+        if (!/^(data|blob):/.test(request.url()) && !request.url().startsWith(new URL(base).origin)) problems.push(request.url());
+      });
+      await tab.goto(base + hash);
+      await run(tab);
+      assert.deepEqual(problems, []);
+    } finally {
+      await context.close();
+    }
+  }
+  return {open, asked};
+}
+
+/**
+ * What runs over an edge: anything past the window's side, and text or a control cut off by the box
+ * it is in. A box that scrolls, such as a table, keeps its own content.
+ */
+export const overflow = (page: Page) =>
+  page.evaluate(() => {
+    const out: string[] = [];
+    for (const node of document.querySelectorAll('main *, [role=main] *, body *')) {
+      const box = node.getBoundingClientRect();
+      if (box.width <= 1 || box.height <= 1 || box.left >= innerWidth) continue;
+      let parent = node.parentElement;
+      let clip: DOMRect | null = null;
+      let scrolls = false;
+      for (; parent; parent = parent.parentElement) {
+        const {overflowX} = getComputedStyle(parent);
+        if (overflowX === 'auto' || overflowX === 'scroll') scrolls = parent.scrollWidth > parent.clientWidth && parent.tagName !== 'MAIN' && !!parent.querySelector('table');
+        if (scrolls) break;
+        // The first box that cuts, such as a table's cell. Go on: the table around it may scroll.
+        if (overflowX === 'hidden' && !clip && parent.getBoundingClientRect().width > 1) clip = parent.getBoundingClientRect();
+      }
+      const isText = [...node.childNodes].some(c => c.nodeType === 3 && c.textContent?.trim());
+      const isControl = /^(BUTTON|INPUT|svg)$/.test(node.tagName);
+      // Past the window's side is fine inside a scrolling table; cut off by its own box never is.
+      if ((!scrolls && box.right > innerWidth + 1) || ((isText || isControl) && clip && box.right > clip.right + 1)) out.push(node.outerHTML.slice(0, 160));
+    }
+    return [...new Set(out)];
+  });
