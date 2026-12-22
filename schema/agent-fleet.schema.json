@@ -6519,8 +6519,22 @@
               "type": "object"
             },
             {
-              "description": "The holder is up and a handoff to `to` (spawn `request`) is in flight.",
+              "description": "A handoff of the holder to `to` (spawn `request`) is in flight; `answered` once its\nresult came back ok, `holder_down` once the old holder went down before `to` came up.",
               "properties": {
+                "answered": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "holder_down": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "phase": {
                   "const": "handing_over",
                   "type": "string"
@@ -6536,6 +6550,28 @@
                 "phase",
                 "request",
                 "to"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`retire --replace-lead` of the holder (`request`) waits for its result: up or down, it\nis not started.",
+              "properties": {
+                "phase": {
+                  "const": "retiring",
+                  "type": "string"
+                },
+                "request": {
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "request",
+                "since"
               ],
               "type": "object"
             },
@@ -6567,7 +6603,7 @@
           "description": "One declared standing lead.",
           "properties": {
             "agent": {
-              "description": "The agent the declaration names.",
+              "description": "The agent the declaration names. It is the file's: no rename moves it (`State::rename`).",
               "type": "string"
             },
             "brief": {
@@ -6595,11 +6631,15 @@
               "type": "string"
             },
             "starts": {
-              "description": "The host's last starts of it, oldest first, at most `START_CAP`.",
+              "description": "The host's last starts of it, oldest first, at most `DAY_CAP`.",
               "items": {
                 "$ref": "#/$defs/LeadStart"
               },
               "type": "array"
+            },
+            "was_up": {
+              "description": "A holder has been up in this slot. Until then another lead of the repository, from\nbefore the declaration, may be the one (`State::other_lead`).",
+              "type": "boolean"
             }
           },
           "required": [
@@ -6611,6 +6651,7 @@
             "since",
             "holder",
             "starts",
+            "was_up",
             "phase"
           ],
           "type": "object"
