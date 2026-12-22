@@ -371,11 +371,18 @@ impl State {
             return None;
         }
         Some(format!(
-            "{writer} is no reviewer, lead or root for {}#{} at {}: {}; the lead or the root may give the verdict",
+            "{writer} is no reviewer, lead or root for {}#{} at {}: {}; the lead or the root may give the verdict{}",
             d.repo,
             d.pr,
             crate::pr_lifecycle::short_sha(&d.sha),
-            self.verdict_lifecycle_cause(d, at)
+            self.verdict_lifecycle_cause(d, at),
+            crate::pr_lifecycle::naming_hint(
+                self.open_pr(&d.repo, d.pr),
+                &d.repo,
+                d.pr,
+                &d.sha,
+                writer
+            )
         ))
     }
 
@@ -2290,6 +2297,13 @@ mod tests {
         s.apply(&name("agent:h/s/root", "agent:h/s/x"));
         assert_eq!(named(&s), None);
         assert!(!counts(&s, "agent:h/s/pal", sha));
+        // The refusal names the command that fixes it (#1268), but not to the author.
+        let why = |who: &str| s.verdict_refused(who, &ready_verdict(sha), Utc::now());
+        assert!(
+            why("agent:h/s/v")
+                .is_some_and(|w| w.contains("`agent-fleet reviewer o/r#7 agent:h/s/v`"))
+        );
+        assert!(why("agent:h/s/x").is_some_and(|w| !w.contains("agent-fleet reviewer")));
         s.apply(&name("agent:h/s/root", "agent:h/s/v"));
         assert_eq!(named(&s).as_deref(), Some("agent:h/s/v"));
         assert!(counts(&s, "agent:h/s/v", sha));
