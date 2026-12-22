@@ -84,10 +84,50 @@ fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
     }
 }
 
+/// The PR `--reviews` names.
+fn reviewed_pr(target: &str) -> Result<(String, u64)> {
+    match spawn::parse_target(target)? {
+        (slug, Some(pr)) => Ok((slug, pr)),
+        _ => bail!("--reviews takes <owner/repo>#<pr>, not {target}"),
+    }
+}
+
+/// Why `by` cannot start `agent` as the reviewer of the PR, checked before the spawn is written
+/// (#1268); `None` when it can.
+fn review_spawn_refused(s: &State, slug: &str, pr: u64, agent: &str, by: &str) -> Option<String> {
+    if !s.lead_or_root(by) {
+        return Some(format!(
+            "{by} is no lead or root; ask your lead or the root to run this spawn"
+        ));
+    }
+    if s.pr_ended(&State::verdict_key(slug, pr)) {
+        return Some("the PR is merged or closed".into());
+    }
+    s.open_pr(slug, pr)
+        .and_then(|o| crate::pr_lifecycle::naming_refused(o, agent, by))
+        .map(|why| format!("{why}; start another agent with --name"))
+}
+
+/// What a reviewer started with `--reviews` is told after the ordinary brief, which is written
+/// for an implementer.
+fn review_brief(slug: &str, pr: u64) -> String {
+    format!(
+        "## You review {slug}#{pr}\n\n\
+         You are the named reviewer of this pull request, at its head and every later one. This \
+         section goes before anything above that says to change code.\n\n\
+         - Read the diff at the PR's head. Change, commit, push and merge nothing.\n\
+         - Post your findings as a comment on the PR.\n\
+         - `agent-fleet review-posted {slug}#{pr} <full head sha> <number of findings>`\n\
+         - `agent-fleet verdict {slug}#{pr} READY|CHANGES <full head sha>`\n\
+         - After CHANGES, review the next head the same way.\n"
+    )
+}
+
 pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let Cmd::Spawn {
         target,
         title,
+        reviews,
         scope,
         name,
         branch,
@@ -107,6 +147,20 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     let (repo, issue_n) = spawn::parse_target(target)?;
+    let reviews = reviews.as_deref().map(reviewed_pr).transpose()?;
+    if let Some((slug, pr)) = &reviews
+        && issue_n.is_some()
+    {
+        bail!(
+            "--reviews {slug}#{pr} takes a target with no issue: `agent-fleet spawn {repo} --reviews {slug}#{pr}`"
+        );
+    }
+    // A reviewer needs no --title: the PR says what the work is.
+    let title = &title.clone().or_else(|| {
+        reviews
+            .as_ref()
+            .map(|(slug, pr)| format!("review {slug}#{pr}"))
+    });
     let issue = match (issue_n, title) {
         (Some(_), Some(_)) => bail!("--title is for a target with no issue"),
         (Some(n), None) => spawn::gh_issue(&repo, n).await?,
@@ -130,11 +184,22 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if let Some(n) = note {
         eprintln!("agent-fleet: {n}");
     }
+    let profile = profile
+        .as_deref()
+        .or_else(|| reviews.is_some().then_some("reviewer"));
+    if reviews.is_some()
+        && let Some(p) = profile
+        && !cfg.profiles.contains_key(p)
+    {
+        bail!(
+            "fleet.toml has no profile `{p}` to start the reviewer with; name one with --profile"
+        );
+    }
     let d = match spawn::decide(
         &cfg,
         &issue,
         &spawn::Overrides {
-            profile: profile.as_deref(),
+            profile,
             host: host.as_deref(),
             level: *level,
         },
@@ -211,10 +276,11 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     // conflicts with it) is a lead's opt-out back to a worktree.
     let in_place_flag = *in_place;
     let in_place = spawn::in_place(in_place_flag, branch, d.level);
-    let name = name.clone().unwrap_or_else(|| match issue_n {
-        Some(n) => format!("{}{n}", prof.prefix),
+    let name = name.clone().unwrap_or_else(|| match (issue_n, &reviews) {
+        (Some(n), _) => format!("{}{n}", prof.prefix),
+        (None, Some((_, pr))) => format!("{}rv{pr}", prof.prefix),
         // herdr caps an agent name at 32 characters.
-        None => format!(
+        (None, None) => format!(
             "{}{}",
             prof.prefix,
             spawn::title_slug(&issue.title, 32usize.saturating_sub(prof.prefix.len()))
@@ -223,7 +289,17 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if let Some(why) = spawn::name_problem(&name) {
         bail!("{why}");
     }
-    let handmade_review = spawn::handmade_review_note(&cfg, &name, &issue.title, &d.profile);
+    // A reviewer that --reviews names counts, so neither the refusal nor the warning is for it.
+    if reviews.is_none()
+        && issue_n.is_none()
+        && let Some(why) = spawn::uncounted_review(&repo, &issue.title, &d.profile)
+    {
+        bail!("{why}");
+    }
+    let handmade_review = reviews
+        .is_none()
+        .then(|| spawn::handmade_review_note(&cfg, &name, &issue.title, &d.profile))
+        .flatten();
     let branch_given = branch.is_some();
     let branch = branch.clone().unwrap_or_else(|| name.clone());
     let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
@@ -244,6 +320,12 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Err(_) if *dry_run => "?".into(),
         Err(e) => return Err(anyhow::anyhow!("{e:#}")),
     };
+    // Before anything is written: a naming the fold would refuse starts no agent.
+    if let (Some((slug, pr)), Ok(me)) = (&reviews, &me)
+        && let Some(why) = review_spawn_refused(&state, slug, *pr, &agent, &me.id)
+    {
+        bail!("--reviews {slug}#{pr} refused: {why}");
+    }
     let task = match issue_n {
         Some(n) => spawn::task_id(&repo, n),
         None => spawn::title_task_id(&repo, &name),
@@ -279,6 +361,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let brief = spawn::render(spawn::brief_body(&src), &vals)?;
     let machine = spawn::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+    let brief = match &reviews {
+        Some((slug, pr)) => format!("{brief}\n{}", review_brief(slug, *pr)),
+        None => brief,
+    };
     let brief = match brief_file {
         Some(f) => {
             std::fs::read_to_string(f).with_context(|| format!("read brief {}", f.display()))?
@@ -309,6 +395,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         println!("level     {}", d.level);
         println!("lead      {lead}");
         println!("task      {task}");
+        if let Some((slug, pr)) = &reviews {
+            println!("review    named the reviewer of {slug}#{pr}");
+        }
         if let Some(note) = &handmade_review {
             println!("review    {note}");
         }
@@ -377,14 +466,29 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         mcp: Vec::new(),
         why: d.why.clone(),
     };
-    let request = spawn_request(me, &ctx.cli.project, req, queued.as_deref());
+    let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
     let id = ctx.write(request).await?;
     if let Some(note) = &handmade_review {
         eprintln!("warning: {note}");
     }
+    // Named once the agent is up, so a failed spawn replaces no earlier naming; with --no-wait
+    // there is no later moment to do it.
+    let waited = if *no_wait {
+        Ok(())
+    } else {
+        spawn::wait_result(&ctx.client()?, &id).await
+    };
+    if let (Some((slug, pr)), Ok(())) = (&reviews, &waited)
+        && let Err(e) =
+            super::merges::write_naming(ctx, me.clone(), slug, *pr, agent_id.clone()).await
+    {
+        eprintln!(
+            "warning: {agent_id} is not named the reviewer of {slug}#{pr}, so its verdict will not count: {e:#}; run `agent-fleet reviewer {slug}#{pr} {agent_id}`"
+        );
+    }
+    waited?;
     // The host assigns the task on an ok `spawn.result`, issue or not (#376).
     if !no_wait {
-        spawn::wait_result(&ctx.client()?, &id).await?;
         // The host only logs a failed assignment: say it here, where someone reads it.
         // An unowned open task is assigned here, for a host older than #376; a 409 then
         // means the host did it after all.
@@ -625,6 +729,58 @@ mod tests {
         );
         assert!(unqueue_report(&s, "s", "o/r#1").is_err());
         assert!(unqueue_report(&s, "gone", "o/r#1").is_err());
+    }
+
+    /// #1268: `--reviews` names a PR in full, and takes neither the PR's own branch nor the host's
+    /// checkout, so its worktree never holds the PR's head.
+    #[test]
+    fn a_reviewer_spawn_names_a_pr_and_gets_its_own_tree() {
+        assert_eq!(reviewed_pr("o/r#7").unwrap(), ("o/r".to_string(), 7));
+        assert!(reviewed_pr("o/r").is_err());
+        let args = ["agent-fleet", "spawn", "o/r", "--reviews", "o/r#7"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for extra in [&["--branch", "b"][..], &["--in-place"]] {
+            assert!(Cli::try_parse_from(args.iter().chain(extra)).is_err());
+        }
+        let brief = review_brief("o/r", 7);
+        assert!(brief.contains("agent-fleet verdict o/r#7"), "{brief}");
+        assert!(brief.contains("agent-fleet review-posted o/r#7"), "{brief}");
+    }
+
+    /// #1268: a naming the fold would refuse starts no agent; a PR with no READY yet is fine.
+    #[test]
+    fn a_reviewer_spawn_the_fold_would_not_count_is_refused() {
+        use crate::pr_lifecycle::{OpenPr, PrLifecycle};
+        let (lead, dv, rv) = ("agent:h/s/lead", "agent:h/s/dv", "agent:h/s/rv7");
+        let mut s = State::default();
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: event::ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::AgentRole(event::AgentRole {
+                    agent: lead.into(),
+                    level: Some(Level::DomainLead),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let why = |s: &State, agent: &str, by: &str| review_spawn_refused(s, "o/r", 7, agent, by);
+        assert_eq!(why(&s, rv, lead), None);
+        assert!(why(&s, rv, dv).is_some_and(|w| w.contains("is no lead or root")));
+        s.prs.insert(
+            State::verdict_key("o/r", 7),
+            PrLifecycle::Open(Box::new(OpenPr {
+                implementer: Some(dv.into()),
+                ..Default::default()
+            })),
+        );
+        assert_eq!(why(&s, rv, lead), None);
+        assert!(why(&s, dv, lead).is_some_and(|w| w.contains("is the PR's author")));
     }
 
     /// #779: `handoff`'s tree flags, and clap refuses both at once.

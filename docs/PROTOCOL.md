@@ -2815,7 +2815,15 @@ agent name starts `rv` (`rv` itself, or a non-letter next) or whose title's firs
 `review` (`review:` is not one), while the decided profile is not the legacy `reviewer` profile
 and no profile's `review` names it, is a hand-made reviewer: the dry run prints a `review` note
 and a real spawn warns on stderr that its verdict will not count, to set `review = "<profile>"`
-on the worker's profile, or that the lead gives the verdict. Before
+on the worker's profile, to start it with `--reviews`, or that the lead gives the verdict. A
+`--title` spawn whose title starts with the word `review` and names a PR (`#7`, `<owner/repo>#7`) is refused
+instead, unless its profile is `reviewer`, with the `--reviews` command to run (#1268).
+`spawn <owner/repo> --reviews <owner/repo>#<pr>` starts the PR's reviewer: the profile defaults to
+`reviewer`, the title to `review <owner/repo>#<pr>`, the name to the prefix plus `rv<pr>`; the
+brief ends with what a reviewer does (not with `--brief`). Once the agent is up (at once with
+`--no-wait`) the CLI writes `review.named` for it as the spawner. It is refused before
+anything is written when the spawner is no lead or root, the PR has ended, or the agent is the
+PR's author; and with `--branch` or `--in-place`, so its tree never holds the PR's head. Before
 anything is written, the agent name (`--name`, or the one derived from the profile prefix) must
 pass herdr's rule — a lowercase letter first, then only lowercase letters, digits, `-` or `_`,
 1-32 characters — or the spawn is refused with the rule and an example (`r-1154, not r-1.1.54`)
