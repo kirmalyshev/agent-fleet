@@ -599,7 +599,7 @@ let focusNote = null;
 // these", "other") needs a note: it is never sent bare. Askers mark one by ending its label
 // with "…" (or, once every host reads it, `note_options`); until they all do, its wording marks
 // it. Each stem starts a word, so "отправка" and "справка" are not "правки".
-const NOTE_WORDS = /(?<!\p{L})(?:заметк|правк|переделат|доработ|изменени[яй]|напиш|впиш|допиш|другое(?!\p{L})|иначе(?!\p{L})|свой вариант|свою версию|свои слова)|(?<!\p{L})(?:changes? (?:requested|needed)|request(?:ing)? changes|needs? changes|other(?!\p{L})|something else|write (?:it|them|your)|your own|in the note|with a note|add a note)/iu;
+const NOTE_WORDS = /(?<!\p{L})(?:заметк|правк|переделат|доработ|изменени[яй]|напиш|впиш|допиш|другое(?!\p{L})|иначе(?!\p{L})|свой вариант|свою версию|свои слова)|^\s*other(?!\p{L})|(?<!\p{L})(?:changes? (?:requested|needed)|request(?:ing)? changes|needs? changes|something else|write (?:it|them|your)|your own|in the note|with a note|add a note)/iu;
 // "Оставить без изменений" keeps what is there: no note.
 const NO_NOTE = /(?<!\p{L})без изменени/iu;
 const needsNote = o => { const l = optParts(String(o)).label.trim(); return /(…|\.\.\.)$/.test(l) || (NOTE_WORDS.test(String(o)) && !NO_NOTE.test(String(o))); };
@@ -751,7 +751,10 @@ function hold(ask, answer, approve, opt) {
   p.timer = setTimeout(() => { if (pending[ask] === p) { delete pending[ask]; sendAnswer(ask, answer, approve, opt, replaces); } }, UNDO_MS);
   render();
 }
-function unhold(ask) { const p = pending[ask]; if (p) { clearTimeout(p.timer); delete pending[ask]; } }
+function unhold(ask) {
+  const p = pending[ask];
+  if (p) { clearTimeout(p.timer); delete pending[ask]; }
+}
 const undoLeft = p => Math.max(0, Math.ceil((p.at + UNDO_MS - Date.now()) / 1000));
 // The countdown changes only its own text: a redraw between a button's press and release
 // would drop the click (#1242).
