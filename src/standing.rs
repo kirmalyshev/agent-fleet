@@ -444,13 +444,15 @@ pub fn handover_facts(s: &State, now: DateTime<Utc>) -> String {
     let open: Vec<_> = s
         .asks
         .iter()
-        .filter(|(_, a)| matches!(a, crate::state::AskState::Open(_)))
+        .filter_map(|(id, a)| match a {
+            crate::state::AskState::Open(ask) => Some((id, ask)),
+            _ => None,
+        })
         .collect();
     if open.is_empty() {
         o.push_str("- none\n");
     }
-    for (id, a) in open {
-        let ask = a.ask();
+    for (id, ask) in open {
         let q: String = ask.question.chars().take(120).collect();
         o.push_str(&format!("- {id} by {}: {q}\n", ask.by));
     }
