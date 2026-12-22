@@ -29,7 +29,7 @@ const UNDELIVERED: Column<Row>[] = [
   {key: 'waiting', header: 'Waiting', width: 80, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
   ...NAMES,
   KIND,
-  {key: 'ref', header: 'Ref', width: 170, cell: m => <Words>{m.ref ?? ''}</Words>},
+  {key: 'ref', header: 'Ref', width: 170, cell: m => <Words whole={18}>{m.ref ?? ''}</Words>},
   TEXT,
 ];
 const UNREAD: Column<Row>[] = [
