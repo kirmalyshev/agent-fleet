@@ -24,8 +24,6 @@ pub struct Rec {
     pub verdict: Verdict,
     /// Why, as short clauses.
     pub reasons: Vec<String>,
-    /// The agent's profile when it idles on a seat that spawns queued behind a cap wait for.
-    pub seat: Option<String>,
 }
 
 impl Rec {
@@ -34,20 +32,8 @@ impl Rec {
             Verdict::Retire => "RETIRE",
             Verdict::Keep => "KEEP",
         };
-        let mut t = format!("{v}: {}", self.reasons.join("; "));
-        if let Some(p) = &self.seat {
-            t += &format!("; holds a {p} seat while a spawn queues for one");
-        }
-        t
+        format!("{v}: {}", self.reasons.join("; "))
     }
-}
-
-/// Queued spawns still waiting that were refused for `profile` being at its cap.
-fn seat_wanted(s: &State, profile: &str) -> bool {
-    let needle = format!("{profile} at cap");
-    s.queued
-        .values()
-        .any(|q| q.phase.open() && q.request.reason.contains(&needle))
 }
 
 /// One thing that still needs an agent, so it may not be retired.
@@ -153,14 +139,10 @@ pub fn recommend(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rec> {
     let a = s.agents.get(id)?;
     let keep: Vec<String> = keeps(s, id, a, now).iter().map(Keep::to_string).collect();
     let tree = worktree_of(s, a).map(|(_, w)| &w.state);
-    let seat = crate::spawn::find_spawn(s, id)
-        .map(|sp| sp.request.profile.clone())
-        .filter(|p| seat_wanted(s, p));
     if !keep.is_empty() {
         return Some(Rec {
             verdict: Verdict::Keep,
             reasons: keep,
-            seat,
         });
     }
     // Nothing needs it. Retire only with proof the work is done.
@@ -179,20 +161,18 @@ pub fn recommend(s: &State, id: &str, now: DateTime<Utc>) -> Option<Rec> {
         return Some(Rec {
             verdict: Verdict::Keep,
             reasons: vec!["nothing says its work is finished".into()],
-            seat,
         });
     }
     Some(Rec {
         verdict: Verdict::Retire,
         reasons: done,
-        seat,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{SpawnQueued, WorktreeState};
+    use crate::event::WorktreeState;
     use crate::state::{Agent, Usage, Worktree};
 
     const ID: &str = "agent:h/s/a";
@@ -272,60 +252,6 @@ mod tests {
         let r = recommend(&s, ID, Utc::now()).unwrap();
         assert_eq!(r.verdict, Verdict::Keep);
         assert_eq!(recommend(&s, "agent:h/s/none", Utc::now()), None);
-    }
-
-    #[test]
-    fn a_queued_spawn_behind_the_profile_cap_names_the_seat() {
-        let mut s = state(AgentState::Idle, 0, 0, true);
-        let req = crate::event::SpawnRequested {
-            expect: None,
-            name: "a".into(),
-            agent: ID.into(),
-            host: "h".into(),
-            session: "s".into(),
-            repo: "o/r".into(),
-            issue: Some(1),
-            branch: "b".into(),
-            profile: "devin".into(),
-            brief: String::new(),
-            level: None,
-            lead: None,
-            worktree: None,
-            replaces: None,
-            handoff: None,
-            in_place: false,
-            why: String::new(),
-        };
-        let actor = crate::event::Actor {
-            kind: crate::event::ActorKind::Agent,
-            id: "agent:h/s/x".into(),
-        };
-        let ev = crate::event::Envelope::new(
-            actor,
-            "p",
-            crate::event::Known::SpawnRequested(Box::new(req)),
-        )
-        .into_event();
-        let folded = State::fold(std::slice::from_ref(&ev));
-        s.spawns = folded.spawns;
-        let q = crate::queued::Queued {
-            request: SpawnQueued {
-                target: "o/r#1".into(),
-                args: vec![],
-                host: "h".into(),
-                dir: "/d".into(),
-                reason: "devin at cap 2; wait for one to free".into(),
-            },
-            by: "x".into(),
-            project: "o/r".into(),
-            since: Utc::now(),
-            phase: Default::default(),
-            tell_sent: false,
-        };
-        s.queued.insert("q".into(), q);
-        let r = recommend(&s, ID, Utc::now()).unwrap();
-        assert_eq!(r.seat.as_deref(), Some("devin"));
-        assert!(r.text().contains("holds a devin seat"), "{}", r.text());
     }
 
     /// #1221: a background job, and the lead role, keep an agent in every reader of `keeps`.
