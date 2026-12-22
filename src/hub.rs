@@ -4676,6 +4676,68 @@ console.log("ok");
         }
     }
 
+    /// #1252 point 5: every tab and card has an address, and a token in the hash is read once,
+    /// wiped with replaceState (never a history entry or an address), landing on the named tab.
+    #[test]
+    fn a_tab_has_an_address_and_a_token_in_the_hash_never_stays() {
+        assert!(
+            super::BOARD.contains("if (!toCard) window.scrollTo(0, scrollOf[tab] || 0);"),
+            "a tab's scroll comes back, but never over an asked-for card"
+        );
+        let refresh = board_fn("refresh");
+        assert!(
+            refresh.contains("const toCard = cardAt;")
+                && refresh.contains("if (!toCard && scrollOf[tab])")
+        );
+        let shell = board_fn("shell");
+        assert!(shell.contains(r##"<a href="#${t}""##), "tabs are links");
+        assert!(board_fn("inboxCard").contains(r##"href="#inbox/${encodeURIComponent(i.id)}""##));
+        let harness = r##"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const calls = [];
+let store = {};
+const localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+const location = { pathname: "/", search: "", hash: "" };
+const history = {
+  replaceState: (_, __, u) => { calls.push(["replace", u]); location.hash = u.slice(u.indexOf("#")); },
+  pushState: () => { throw new Error("no history entry"); },
+};
+let token = null, tab = "tree", cardAt = null;
+const go = (hash, saved) => { store = saved || {}; token = null; cardAt = null; tab = store[KEY + "-tab"] || "tree"; calls.length = 0; location.hash = hash; readHash(); };
+// The hub's new-ask link: token kept, wiped, lands on the inbox.
+go("#tab=inbox&token=s3cret");
+assert(token === "s3cret" && tab === "inbox", "token link lands on its tab");
+assert(location.hash === "#inbox" && calls.length === 1 && calls[0][0] === "replace", "wiped with one replaceState");
+assert(!calls.some(c => c[1].includes("s3cret")), "the token never becomes an address");
+// `agent-fleet ui`'s bare token link: the tab last shown.
+go("#token=abc", { [KEY + "-tab"]: "agents" });
+assert(token === "abc" && tab === "agents" && location.hash === "#agents", "bare token: the saved tab");
+// A card's address.
+go("#inbox/01ABC");
+assert(tab === "inbox" && cardAt === "01ABC" && calls.length === 0, "card address");
+go("#kanban");
+assert(tab === "kanban" && cardAt === null, "tab address");
+go("#nonsense");
+assert(tab === "inbox" && location.hash === "#inbox", "an unknown name opens Inbox");
+go("#%");
+assert(tab === "inbox" && location.hash === "#inbox", "a damaged address opens Inbox, no throw");
+go("", { [KEY + "-tab"]: "hosts" });
+assert(tab === "hosts", "no address: the saved tab");
+console.log("ok");
+"##;
+        let script = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            board_const("KEY"),
+            board_const("TABS"),
+            board_fn("readHash"),
+            board_fn("hashParts"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
     /// #1252: a "waiting on you" card in Kanban draws the board's chevron, not the browser's
     /// triangle, and keeps name, task and age on one line inside the card.
     #[test]

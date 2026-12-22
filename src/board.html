@@ -45,7 +45,7 @@ button { font: inherit; color: inherit; }
 .brand { display: flex; align-items: center; gap: 8px; font-size: var(--fs-title); font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; }
 .brand i { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
 .stats { display: flex; gap: 2px; flex-wrap: wrap; }
-.stat { display: inline-flex; align-items: baseline; gap: 6px; padding: 4px 10px; border: 0; background: none; border-radius: var(--r); cursor: pointer; color: var(--text-2); font-size: var(--fs-body); }
+.stat { text-decoration: none; display: inline-flex; align-items: baseline; gap: 6px; padding: 4px 10px; border: 0; background: none; border-radius: var(--r); cursor: pointer; color: var(--text-2); font-size: var(--fs-body); }
 .stat:hover { background: var(--hover); color: var(--text); }
 .stat b { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; font-size: var(--fs-ui); }
 .stat.ok b { color: var(--ok); } .stat.warn b { color: var(--warn); } .stat.bad b { color: var(--bad); }
@@ -58,10 +58,10 @@ button { font: inherit; color: inherit; }
 .bar-tabs { display: flex; align-items: flex-end; gap: 16px; padding: 0 20px; }
 nav { display: flex; gap: 4px; flex-wrap: wrap; scrollbar-width: none; flex: 1; min-width: 0; }
 nav::-webkit-scrollbar { display: none; }
-nav button { border: 0; background: none; padding: 9px 10px 10px; color: var(--text-2); cursor: pointer; white-space: nowrap; font-size: var(--fs-ui); border-bottom: 2px solid transparent; margin-bottom: -1px; display: flex; gap: 6px; align-items: baseline; }
-nav button:hover { color: var(--text); }
-nav button.on { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
-nav button .n { font-size: var(--fs-meta); color: var(--text-3); font-weight: 500; font-variant-numeric: tabular-nums; }
+nav a { text-decoration: none; border: 0; background: none; padding: 9px 10px 10px; color: var(--text-2); cursor: pointer; white-space: nowrap; font-size: var(--fs-ui); border-bottom: 2px solid transparent; margin-bottom: -1px; display: flex; gap: 6px; align-items: baseline; }
+nav a:hover { color: var(--text); }
+nav a.on { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+nav a .n { font-size: var(--fs-meta); color: var(--text-3); font-weight: 500; font-variant-numeric: tabular-nums; }
 .search { position: relative; margin: 6px 0 8px; }
 .search input { width: 240px; height: 30px; padding: 0 10px 0 30px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); color: var(--text); font: var(--fs-body) var(--sans); }
 .search input::placeholder { color: var(--text-3); }
@@ -175,6 +175,8 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .ic-ctx { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--fs-body); line-height: 1.5; display: grid; gap: 8px; }
 .ic-ctx p { margin: 0; }
 .ic-blocks { color: var(--bad); font-weight: 600; }
+.ic-at { color: inherit; text-decoration: none; } .ic-at:hover { text-decoration: underline; }
+.icard.at { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ic-note { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--accent); border-radius: var(--r); }
 .ic-note b { font-weight: 600; }
 .ic-note textarea { min-height: 72px; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
@@ -273,18 +275,54 @@ let token = null, data = null, stats = null, flow = null, flowAt = 0, tab = "tre
 let etags = {};
 let dataPath = null;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
-// `agent-fleet ui` opens /#token=…, the hub's new-ask link /#tab=inbox&token=…: the fragment never
-// reaches a server; keep it here, drop it from the address bar.
-{
-  const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("token")) {
-    token = h.get("token");
-    try { localStorage.setItem(KEY, token); } catch (_) {}
+// Every tab has its address (#1252): #tree, #inbox, and #inbox/<ask id> for one card, so Back,
+// Forward, reload and Cmd-click work. `agent-fleet ui` opens /#token=…, the hub's new-ask link
+// /#tab=inbox&token=…: a token is read once and wiped with replaceState, so it never becomes an
+// address, a copied link or a history entry; the page lands on the tab the link named.
+let cardAt = null;
+function readHash() {
+  const raw = location.hash.slice(1);
+  if (/(^|&)(token|tab)=/.test(raw)) {
+    const h = new URLSearchParams(raw);
+    if (h.get("token")) {
+      token = h.get("token");
+      try { localStorage.setItem(KEY, token); } catch (_) {}
+    }
+    const t = TABS.includes(h.get("tab")) ? h.get("tab") : tab;
+    history.replaceState(null, "", location.pathname + location.search + "#" + (TABS.includes(t) ? t : "tree"));
+    return readHash();
   }
-  if (h.get("tab")) tab = h.get("tab");
-  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+  const [t, card] = hashParts(raw);
+  // An address that names no tab, or a damaged one, opens Inbox (#1252 point 5).
+  if (raw && !t) { history.replaceState(null, "", location.pathname + location.search + "#inbox"); return readHash(); }
+  if (t) { tab = t; cardAt = card; try { localStorage.setItem(KEY + "-tab", tab); } catch (_) {} }
 }
+// `inbox/01ABC` → ["inbox", "01ABC"]; an unknown tab, or a damaged address such as `%`, → [null, null].
+function hashParts(raw) {
+  let text;
+  try { text = decodeURIComponent(raw || ""); } catch (_) { return [null, null]; }
+  const [t, ...rest] = text.split("/");
+  return TABS.includes(t) ? [t, rest.join("/") || null] : [null, null];
+}
+readHash();
 if (!TABS.includes(tab)) tab = "tree";
+// No address yet (a bare /): the tab shown gets one, without a history entry.
+if (!hashParts(location.hash.slice(1))[0]) history.replaceState(null, "", location.pathname + location.search + "#" + tab);
+// Each tab's scroll comes back with it (#1252 point 5): kept per tab for this browser tab.
+const scrollOf = (() => { try { return JSON.parse(sessionStorage.getItem(KEY + "-scroll")) || {}; } catch (_) { return {}; } })();
+const keepScroll = () => { scrollOf[tab] = window.scrollY; try { sessionStorage.setItem(KEY + "-scroll", JSON.stringify(scrollOf)); } catch (_) {} };
+if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+window.addEventListener("hashchange", () => {
+  const was = tab;
+  readHash();
+  // render() goes to an asked-for card and clears `cardAt`: remember it first (#1255).
+  const toCard = cardAt;
+  if (tab === was) { render(); return; }
+  render();
+  if (!toCard) window.scrollTo(0, scrollOf[tab] || 0);
+});
+window.addEventListener("scroll", () => keepScroll(), { passive: true });
+window.addEventListener("pagehide", keepScroll);
 
 const ICON = {
   chev: `<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>`,
@@ -478,9 +516,15 @@ async function refresh() {
   } catch (e) { err = e.message || "The hub is unreachable."; }
   // Nothing new: leave the DOM alone, so a scroll, a selection or an open details survives;
   // only the "live · Ns ago" label moves (#774).
+  const toCard = cardAt;
   if (quiet && !news && !err) { const l = document.getElementById("live-txt"); if (l) l.textContent = liveText(); }
   else render();
-  if (!firstRender && data) { firstRender = true; performance.mark("af-first-render"); }
+  if (!firstRender && data) {
+    firstRender = true;
+    performance.mark("af-first-render");
+    // A reload comes back to where this tab was (#1252 point 5).
+    if (!toCard && scrollOf[tab]) window.scrollTo(0, scrollOf[tab]);
+  }
 }
 
 /* ---------- shared indexes ---------- */
@@ -676,6 +720,16 @@ let advanceFrom = null;
 // pictures above it load, until the person scrolls, clicks or types.
 let pin = null;
 for (const ev of ["wheel", "touchstart", "mousedown", "keydown"]) window.addEventListener(ev, () => { pin = null; }, { passive: true, capture: true });
+// A scroll that is not the board's own and moved the pinned card off its place (a tap on an
+// iPhone's status bar, a scrollbar drag) drops the pin too (#1255). A picture loading above
+// with the browser's scroll anchoring moves the page, not the card: that keeps it.
+let ownScrollAt = 0;
+const boardScroll = (y) => { ownScrollAt = performance.now(); window.scrollBy(0, y); };
+window.addEventListener("scroll", () => {
+  if (!pin || performance.now() - ownScrollAt < 150) return;
+  const el = [...document.querySelectorAll("article[data-card]")].find(c => c.dataset.card === pin.id);
+  if (!el || Math.abs(el.getBoundingClientRect().top - pin.top) > 40) pin = null;
+}, { passive: true });
 // When the focus last moved on to the next card: for SETTLE_MS after it no answer is taken, so a
 // held Enter or a double click never answers a card that was not read (#1254).
 let movedAt = 0;
@@ -753,7 +807,7 @@ function inboxItems() {
 function inboxCard(i) {
   const a = i.ask, id = esc(i.id);
   const head = `<div class="ic-q">${linkify(a.question)}</div>
-    <div class="ic-who" title="${esc(a.by)} · ${esc(i.level)}${a.task ? " · " + esc(a.task.replace(/^task:/, "")) : ""}">${esc(short(a.by))} · ${ago(a.since)} ago${i.blocks && !i.answer ? ` · <span class="ic-blocks">blocks work</span>` : ""}</div>
+    <div class="ic-who" title="${esc(a.by)} · ${esc(i.level)}${a.task ? " · " + esc(a.task.replace(/^task:/, "")) : ""}">${esc(short(a.by))} · <a class="ic-at" href="#inbox/${encodeURIComponent(i.id)}" title="this card's address">${ago(a.since)} ago</a>${i.blocks && !i.answer ? ` · <span class="ic-blocks">blocks work</span>` : ""}</div>
     ${a.context ? `<div class="ic-ctx">${paras(a.context)}</div>` : ""}`;
   const st = sending[i.id];
   const err1 = sendErr[i.id] ? `<div class="ic-err">${esc(sendErr[i.id])}</div>` : "";
@@ -1200,7 +1254,7 @@ function render() {
     ["findings", `<b>${data.findings.length}</b> findings`, "quiet"],
     undelivered ? ["doorbells", `<b>${undelivered}</b> undelivered`, "quiet"] : null,
     deadLetters ? ["doorbells", `<b>${deadLetters}</b> dead letter${deadLetters === 1 ? "" : "s"}`, "quiet"] : null,
-  ].filter(Boolean).map(([t, html, cls]) => `<button class="stat ${cls}" data-tab="${t}">${html}</button>`).join("");
+  ].filter(Boolean).map(([t, html, cls]) => `<a class="stat ${cls}" href="#${t}">${html}</a>`).join("");
   const alerts = boardAlerts(s, tab, data.findings, new Set((data.inbox || []).map(i => i.id))).map(b => b.wait
     ? `<div class="banner warn">${ICON.alert}<div><b>waiting for ${esc(waitsFor(s, b.by))}</b> · <span class="mono">${esc(short(b.who))}</span>, ${ago(b.since)}<div class="sub">${esc(b.text)}</div></div></div>`
     : `<div class="banner">${ICON.alert}<div><b>${esc(b.kind)}</b> · <span class="mono">${esc(home(b.subject))}</span><div class="sub">${esc(b.detail)}</div><div class="sub">${plainHtml(findingPlain(b.kind).next)}</div></div></div>`);
@@ -1218,6 +1272,11 @@ function render() {
     if (t) { t.focus({ preventScroll: true }); t.setSelectionRange(t.value.length, t.value.length); }
   } else if (tab === "inbox" && advanceFrom) {
     nextCard(app, advanceFrom);
+  } else if (tab === "inbox" && cardAt && data) {
+    // #inbox/<ask id>: that card, once, under the bar (#1252).
+    const el = [...app.querySelectorAll("article[data-card]")].find(c => c.dataset.card === cardAt);
+    cardAt = null;
+    if (el) { el.classList.add("at"); boardScroll(el.getBoundingClientRect().top - barBottom() - 12); pin = { id: el.dataset.card, top: barBottom() + 12 }; el.focus({ preventScroll: true }); movedAt = Date.now(); }
   } else if (draftId) {
     const t = byAttr("textarea[data-draft]", "draft", draftId);
     if (t) { t.focus({ preventScroll: true }); t.setSelectionRange(draftAt, draftAt); }
@@ -1235,7 +1294,7 @@ function inboxAnchor(app) {
 }
 function keepAnchor(app, a) {
   const el = [...app.querySelectorAll("article[data-card]")].find(c => c.dataset.card === a.id);
-  if (el) window.scrollBy(0, el.getBoundingClientRect().top - a.top);
+  if (el) boardScroll(el.getBoundingClientRect().top - a.top);
 }
 const barBottom = () => document.querySelector(".bar")?.getBoundingClientRect().bottom || 0;
 // After an answer: the next open card below the answered one, else the first open one above, is
@@ -1254,7 +1313,7 @@ function nextCard(app, from) {
   const id = pickNext(cards.map(c => ({ id: c.dataset.card, open: c.hasAttribute("data-open") })), from);
   const next = cards.find(c => c.dataset.card === id);
   if (!next) return;
-  window.scrollBy(0, next.getBoundingClientRect().top - barBottom() - 12);
+  boardScroll(next.getBoundingClientRect().top - barBottom() - 12);
   pin = { id: next.dataset.card, top: barBottom() + 12 };
   // The card, not its first option: Enter on it answers nothing (#1254).
   next.focus({ preventScroll: true });
@@ -1268,7 +1327,7 @@ function shell(n, statsBar, body, alerts) {
     <div class="bar-top"><div class="brand"><i></i>agent-fleet</div><div class="stats">${statsBar}</div>
       <div class="live ${stale ? "stale" : ""}"><i></i><span id="live-txt">${liveText()}</span>
         <button class="linkbtn" id="out" title="Forget the token in this browser">Sign out</button></div></div>
-    <div class="bar-tabs"><nav aria-label="views">${TABS.map(t => `<button data-tab="${t}" class="${t === tab ? "on" : ""}" aria-current="${t === tab ? "page" : "false"}">${LABEL[t]}${n[t] != null ? `<span class="n">${n[t]}</span>` : ""}</button>`).join("")}</nav>
+    <div class="bar-tabs"><nav aria-label="views">${TABS.map(t => `<a href="#${t}" class="${t === tab ? "on" : ""}" aria-current="${t === tab ? "page" : "false"}">${LABEL[t]}${n[t] != null ? `<span class="n">${n[t]}</span>` : ""}</a>`).join("")}</nav>
       <label class="search">${ICON.search}<input id="q" type="search" placeholder="Filter" aria-label="Filter" value="${esc(filter)}"></label></div>
   </header>
   ${alerts.length ? `<div class="banners">${alerts.join("")}</div>` : ""}
@@ -1277,7 +1336,6 @@ function shell(n, statsBar, body, alerts) {
 
 function bind(focused, caret) {
   const app = document.getElementById("app");
-  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; try { localStorage.setItem(KEY + "-tab", tab); } catch (_) {} render(); });
   app.querySelectorAll("details[data-k]").forEach(d => d.ontoggle = () => {
     openState[d.dataset.k] = d.open;
     // A lazy node's children are not in the DOM until it opens and leave it when it
