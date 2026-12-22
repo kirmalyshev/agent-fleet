@@ -265,7 +265,14 @@ function TimeLeft({until, skew}: {until: string; skew: number}) {
 }
 
 /** What a folded card says about the answer on its way, and what can still be done about it. */
-export function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer; skew: number; answer: NonNullable<ReturnType<typeof folded>>}) {
+export function OnTheWay({item, mine, skew, answer, isUnderQuestion}: {
+  item: Item;
+  mine?: Answer;
+  skew: number;
+  answer: NonNullable<ReturnType<typeof folded>>;
+  /** The question already stands above the line, so it is not said again. */
+  isUnderQuestion?: boolean;
+}) {
   const {held, until} = answer;
   const isWithdrawing = mine?.phase === 'withdrawing';
   const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
@@ -279,6 +286,7 @@ export function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer;
       item={item}
       dot="accent"
       status={status}
+      isUnderQuestion={isUnderQuestion}
       action={held && !isWithdrawing && <Button label="Undo" size="sm" onClick={() => answers.undo(item.id, answer)} />}
     />
   );
@@ -288,7 +296,7 @@ export function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer;
 export const lateLine = (mine?: Answer) => (mine?.phase === 'late' ? `Undo came too late: “${mine.answer}” was already sent.` : null);
 
 /** A card folded to one line: the question, then what became of the answer. */
-function Folded({item, status, dot, action}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode}) {
+function Folded({item, status, dot, action, isUnderQuestion}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode; isUnderQuestion?: boolean}) {
   // While something can still be done, a line below the view stays at its foot: the focus may have gone up.
   const stays = dot === 'accent' && action ? ({position: 'sticky', bottom: 'var(--spacing-3)', zIndex: 1} as const) : undefined;
   return (
@@ -297,7 +305,7 @@ function Folded({item, status, dot, action}: {item: Item; status: ReactNode; dot
         <StatusDot variant={dot} label={dot === 'accent' ? 'Sending' : 'Answered'} isPulsing={dot === 'accent'} />
         <StackItem size="fill" style={{minWidth: 0}}>
           <VStack gap={0.5}>
-            <Text display="block" wordBreak="break-word">{item.ask.question}</Text>
+            {!isUnderQuestion && <Text display="block" wordBreak="break-word">{item.ask.question}</Text>}
             <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">
               {status}
             </Text>

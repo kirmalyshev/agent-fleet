@@ -708,8 +708,9 @@ fleet.toml it opens the page in that machine's browser. Add `[hub]` only after e
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
 
-The board is moving to a new design, one tab at a time. Add `?next` to the hub's address
-(`http://127.0.0.1:7710/?next`) to see it; a tab that has not moved yet links to the current board.
+The board is moving to a new design, one tab at a time. The hub's address opens the new page; a
+tab that has not moved yet opens on the old one, which keeps its own address
+(`http://127.0.0.1:7710/?old`). Signing in or out on one does the same on the other.
 
 ## Configuration
 
@@ -1007,7 +1008,8 @@ back; that agent's lead gets the command to recover it.
 
 An agent starts with only its browser MCP servers. To give a running one another, put
 `mcp = ["name"]` on its claude profile in fleet.toml (once every host runs a build that reads the
-key) and restart the agent; new agents of the profile start with it.
+key) and restart the agent; new agents of the profile start with it. For one agent only, name it on
+the command: `agent-fleet restart <agent> --mcp <name>`, or `agent-fleet spawn ... --mcp <name>`.
 
 What a resume does not carry over: a mode or model changed inside the session (the restart uses
 the start arguments), and scheduled tasks or monitors (claude asks before it stops them, and the
@@ -1024,6 +1026,25 @@ reports the agent as not come back.
 
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
+
+### Standing leads
+
+A repository's lead is declared, not remembered by a coordinator session (#1265). In the
+fleet.toml of the machine the lead runs on:
+
+```toml
+[leads."<owner/repo>"]
+name = "<agent name>"
+profile = "<profile>"
+host = "<this machine's host name>"
+brief = "~/<path of the lead's brief>"
+```
+
+`[leads]` is named by `doctor`; started by the host in a later release. `agent-fleet doctor` on
+that machine shows a `lead` finding while the declared lead is not up. A lead that a rename or a
+handoff gave another name counts as up when its spawn, its domain or its directory names the
+repository. Add the table only once every program on the machine that reads its fleet.toml runs a
+build that knows it: an older one refuses the whole file.
 
 ## Glossary
 
@@ -1085,7 +1106,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
 | `merge` | Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub |
-| `tell` | Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text; else it is refused |
+| `tell` | Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the full head sha in the text; else it is refused |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |

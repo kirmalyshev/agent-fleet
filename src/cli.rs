@@ -429,6 +429,10 @@ pub(crate) enum Cmd {
         /// Write `spawn.requested` and return without waiting for the result.
         #[arg(long)]
         no_wait: bool,
+        /// An MCP server the agent keeps besides its profile's `mcp`, by exact name; its host
+        /// looks it up and fails the spawn on an unknown one. Claude only. Repeatable.
+        #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        mcp: Vec<String>,
         /// Fail (exit 75) instead of queueing a spawn refused because the host is over its load,
         /// disk, memory or swap limit. Without it the refusal is queued: this host retries it
         /// until the limits allow, for up to 2 h, then tells you.
@@ -522,6 +526,10 @@ pub(crate) enum Cmd {
         /// listed at the end; the first that does not come back stops the run.
         #[arg(long)]
         all: bool,
+        /// An MCP server the agent gets besides the ones it runs with, by exact name; an unknown
+        /// one is refused and the agent left as it was. Claude only. Repeatable.
+        #[arg(long, value_name = "NAME", conflicts_with = "all", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        mcp: Vec<String>,
     },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
@@ -611,7 +619,8 @@ pub(crate) enum Cmd {
     /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
     /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
-    /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text.
+    /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text,
+    /// and the full head sha in the text.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
@@ -1257,6 +1266,24 @@ mod tests {
             Some(30 * 60)
         );
         assert!(Cli::try_parse_from(["agent-fleet", "spawn", "o/r#1", "--expect", "0m"]).is_err());
+    }
+
+    #[test]
+    fn mcp_is_a_repeatable_name_and_never_for_all_agents() {
+        let mcp = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Spawn { mcp, .. } | Cmd::Restart { mcp, .. }) => Some(mcp),
+            _ => None,
+        };
+        for cmd in [["spawn", "o/r#1"], ["restart", "a"]] {
+            let with = |more: &[&str]| mcp(&[&["agent-fleet"][..], &cmd[..], more].concat());
+            assert_eq!(with(&[]).unwrap(), Vec::<String>::new());
+            assert_eq!(with(&["--mcp", "a", "--mcp", "b"]).unwrap(), ["a", "b"]);
+            assert_eq!(with(&["--mcp", ""]), None);
+        }
+        assert_eq!(
+            mcp(&["agent-fleet", "restart", "--all", "--mcp", "a"]),
+            None
+        );
     }
 
     #[test]

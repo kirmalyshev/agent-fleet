@@ -21,11 +21,13 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+pub use leads::LeadSlot;
 pub use restarts::Restart;
 
 mod asks;
 mod episodes;
 mod gates;
+mod leads;
 mod mail;
 mod org;
 pub(crate) mod pr;
@@ -131,6 +133,10 @@ pub struct State {
     /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
+    /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:
+    /// each one's holder, its last starts and its phase (`leads::LeadPhase`).
+    #[serde(default)]
+    pub standing_leads: BTreeMap<String, LeadSlot>,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -1548,6 +1554,15 @@ impl State {
                 if self.agents.contains_key(&d.agent)
                     && self.same_session(&d.agent, d.session.as_deref())
         );
+        // Likewise the outcome of the retire a result answers, for the leads' fold.
+        let retire_was = match (k, &e.re) {
+            (Known::RetireResult(_), Some(re)) => self
+                .retires
+                .get(re)
+                .and_then(|r| r.closed())
+                .map(|(outcome, _)| outcome),
+            _ => None,
+        };
         let ts = e.ts;
         // A new holder of an id a rename replaced ends its alias (#711).
         let holder = match k {
@@ -1865,6 +1880,7 @@ impl State {
                 );
             }
             Known::WatchReported(_) => {}
+            Known::LeadDeclared(_) | Known::LeadStopped(_) => self.fold_leads(e, k),
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 self.worktrees.remove(&key);
@@ -2774,6 +2790,7 @@ impl State {
             }
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
+        self.apply_leads(e, k, agent_down_counted, retire_was);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -7395,6 +7412,7 @@ mod tests {
             include_str!("state/asks.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
+            include_str!("state/leads.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
             include_str!("state/restarts.rs"),
