@@ -481,8 +481,8 @@ impl State {
     }
 
     /// Who runs the work `ask` is about, now (#1252): its `lead`, else the lead (or, with none,
-    /// the owner) of the task its `reference` names; either followed through renames and
-    /// handoffs. The work's title and link come from that task; a reference with no task (a PR)
+    /// the owner, unless that is the root) of the task its `reference` names; either followed
+    /// through renames and handoffs. The work's title and link come from that task; a reference with no task (a PR)
     /// still links, GitHub sends an issue's address on to the PR of that number.
     pub fn ask_lead(&self, ask: &Ask) -> Option<InboxLead> {
         let work = ask.reference.as_deref().and_then(|r| {
@@ -493,7 +493,7 @@ impl State {
         let named = ask
             .lead
             .clone()
-            .or_else(|| task.and_then(|t| t.lead.clone().or(t.owner().map(str::to_string))))?;
+            .or_else(|| self.reference_lead(ask.reference.as_deref()))?;
         Some(InboxLead {
             agent: self.running_now(&named),
             title: task.map(|t| t.title.clone()),
@@ -501,6 +501,84 @@ impl State {
                 .and_then(|t| t.url.clone())
                 .or_else(|| work.map(|(repo, n)| format!("https://github.com/{repo}/issues/{n}"))),
             reference: ask.reference.clone(),
+        })
+    }
+
+    /// The `lead` and `reference` an ask of `me` on `task` carries (#1252). `reference` is as
+    /// given, else the task's issue. `lead` is as given; else, when only a reference was given,
+    /// left out if its task names one (the reader follows that task); else `me` when it leads
+    /// itself, its own lead when it does not, or the task's lead when `me` is the root. An ask
+    /// is never held back for a lead: when none of these names one, it is the agent `me`, and
+    /// the last value is true.
+    pub fn ask_names(
+        &self,
+        me: &str,
+        task: &str,
+        lead: Option<String>,
+        reference: Option<String>,
+    ) -> (Option<String>, Option<String>, bool) {
+        let task = self.renamed_to(task).map_or(task, String::as_str);
+        let given = reference.is_some();
+        let reference = reference.or_else(|| self.issue_ref(task));
+        if lead.is_some() {
+            return (lead, reference, false);
+        }
+        if given && self.reference_lead(reference.as_deref()).is_some() {
+            return (None, reference, false);
+        }
+        let of_task = || self.task_lead(self.tasks.get(task)?);
+        let lead = match self.roles.get(me).map(|r| r.level) {
+            _ if self.is_root(me) => of_task(),
+            Some(Level::DomainLead | Level::ImplementationLead) => Some(me.to_string()),
+            _ => (self.roles.get(me).and_then(|r| r.lead.clone()))
+                .or_else(|| {
+                    let l = crate::state::lead_of(self.spawn_of(me)?);
+                    // An alias (`coordinator`) nobody holds names no one.
+                    self.recipient(&l).map(str::to_string)
+                })
+                .or_else(of_task),
+        };
+        let fallback = lead.is_none() && crate::event::is_agent_id(me);
+        (
+            lead.or_else(|| fallback.then(|| me.to_string())),
+            reference,
+            fallback,
+        )
+    }
+
+    /// The `owner/repo#n` of an issue's task: the repository from its link, else from its
+    /// owner's spawn.
+    fn issue_ref(&self, task: &str) -> Option<String> {
+        let (project, n) = crate::state::issue_of(task)?;
+        let t = self.tasks.get(task)?;
+        let linked = t.url.as_deref().and_then(|u| {
+            let mut p = u.strip_prefix("https://github.com/")?.split('/');
+            Some(format!("{}/{}", p.next()?, p.next()?))
+        });
+        let spawned = || {
+            let sp = self.spawn_of(t.owner_or_last_owner()?)?;
+            Some(sp.request.repo.clone())
+        };
+        let repo = linked
+            .or_else(spawned)
+            .filter(|r| crate::state::task_project(r) == project)?;
+        Some(format!("{repo}#{n}"))
+    }
+
+    /// The [`State::task_lead`] of the task `reference` names.
+    fn reference_lead(&self, reference: Option<&str>) -> Option<String> {
+        let (repo, n) = reference?.split_once('#')?;
+        let id = crate::spawn::task_id(repo, n.parse().ok()?);
+        self.task_lead(self.tasks.get(&id)?)
+    }
+
+    /// Who leads `t`: its lead, else its owner, unless that is the root coordinator. The root
+    /// owns the tasks it raises other agents' questions on (`task:decisions/*`), so its name
+    /// there says nothing about who runs the work.
+    fn task_lead(&self, t: &Task) -> Option<String> {
+        t.lead.clone().or_else(|| {
+            let owner = t.owner()?;
+            (!self.is_root(&self.running_now(owner))).then(|| owner.to_string())
         })
     }
 
@@ -763,6 +841,93 @@ mod tests {
         // The first id is spawned again: it is its own agent, not a replaced one.
         s.apply(&spawn_req_ev(l1, None));
         assert_eq!(s.running_now(l1), l1);
+    }
+
+    /// #1252: what `ask` fills in, by who asks.
+    #[test]
+    fn an_ask_defaults_to_the_callers_lead_and_its_tasks_issue() {
+        let (root, lead, worker) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/s/w");
+        let mut s = State::default();
+        s.apply(&role(root, Level::RootCoordinator));
+        s.apply(&role_led(lead, Level::DomainLead, Some(root)));
+        s.apply(&role_led(worker, Level::Implementer, Some(lead)));
+        let t0 = chrono::Utc::now();
+        let mut work = crate::state::task_for_test("r", "t", TaskState::Working, None, t0);
+        work.url = Some("https://github.com/o/r/issues/7".into());
+        s.tasks.insert("task:r/7".into(), work.clone());
+        work.lead = Some("agent:h/s/other".into());
+        s.tasks.insert("task:r/8".into(), work);
+        let names = |me: &str, task: &str, l: Option<&str>, r: Option<&str>| {
+            let (lead, reference, fallback) =
+                s.ask_names(me, task, l.map(str::to_string), r.map(str::to_string));
+            assert_eq!(fallback, me == root && task == "task:r/7", "{me} {task}");
+            (lead, reference)
+        };
+        let own = |l: Option<&str>, r: &str| (l.map(str::to_string), Some(r.to_string()));
+        assert_eq!(
+            names(worker, "task:r/7", None, None),
+            own(Some(lead), "o/r#7")
+        );
+        // A lead runs its own work; its lead, the root, only asks for it.
+        assert_eq!(
+            names(lead, "task:r/7", None, None),
+            own(Some(lead), "o/r#7")
+        );
+        // The root asks for somebody else: the task's lead, or with none itself.
+        assert_eq!(
+            names(root, "task:r/8", None, None),
+            own(Some("agent:h/s/other"), "o/r#8")
+        );
+        assert_eq!(
+            names(root, "task:r/7", None, None),
+            own(Some(root), "o/r#7")
+        );
+        // Only a reference: the reader takes its task's lead from the log.
+        assert_eq!(
+            names(worker, "task:r/7", None, Some("o/r#8")),
+            own(None, "o/r#8")
+        );
+        // As given.
+        assert_eq!(
+            names(worker, "task:r/7", Some("agent:h/s/x"), Some("o/q#1")),
+            own(Some("agent:h/s/x"), "o/q#1")
+        );
+        // A task with no issue has no reference.
+        assert_eq!(
+            names(worker, "task:r/slug", None, None),
+            (Some(lead.into()), None)
+        );
+    }
+
+    /// #1252: the root owns the tasks it asks other agents' questions on. As their owner it is
+    /// no lead, there or through `--ref`: it is named only as the fallback, which is reported.
+    #[test]
+    fn the_root_asking_on_a_task_it_owns_is_the_reported_fallback() {
+        let (root, worker) = ("agent:h/s/root", "agent:h/s/w");
+        let mut s = State::default();
+        s.apply(&role(root, Level::RootCoordinator));
+        let t0 = chrono::Utc::now();
+        let mut task = |id: &str, owner: &str| {
+            let owner = Some(owner.to_string());
+            let t = crate::state::task_for_test("p", "t", TaskState::Working, owner, t0);
+            s.tasks.insert(id.into(), t);
+        };
+        task("task:decisions/x", root);
+        task("task:r/7", root);
+        task("task:r/8", worker);
+        let on = "task:decisions/x";
+        assert_eq!(
+            s.ask_names(root, on, None, None),
+            (Some(root.into()), None, true)
+        );
+        let by_ref = |r: &str| s.ask_names(root, on, None, Some(r.into()));
+        assert_eq!(
+            by_ref("o/r#7"),
+            (Some(root.into()), Some("o/r#7".into()), true)
+        );
+        // Another agent that owns the work is its lead: the reader takes it from the task.
+        assert_eq!(by_ref("o/r#8"), (None, Some("o/r#8".into()), false));
+        assert_eq!(s.reference_lead(Some("o/r#8")).as_deref(), Some(worker));
     }
 
     /// #1239 item 4: an ask on a task another open task waits on, or a host's escalation,

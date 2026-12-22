@@ -18,8 +18,8 @@ const Count = ({value}: {value?: number}) =>
 const COLUMNS: Column<Row>[] = [
   {key: 'branch', header: 'Branch', width: 160, cell: row => (row.worktree ? <Words>{row.branch}</Words> : <Hint color="orange" label={row.branch} />)},
   {key: 'agents', header: 'Agent', width: 130, cell: row => <Words>{row.agents.join(', ')}</Words>},
-  {key: 'unpushed', header: 'Unpushed', width: 90, end: true, cell: row => row.worktree && <Count value={row.worktree.unpushed} />},
-  {key: 'dirty', header: 'Dirty', width: 70, end: true, cell: row => row.worktree && <Count value={row.worktree.dirty} />},
+  {key: 'unpushed', header: 'Unpushed', width: 90, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.unpushed} />},
+  {key: 'dirty', header: 'Dirty', width: 70, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.dirty} />},
   {key: 'runs', header: 'Runs', width: 90, end: true, cell: row => {
     if (!row.procs) return <Dim>–</Dim>;
     return (

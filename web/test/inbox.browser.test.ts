@@ -275,8 +275,7 @@ test('line 7: a press that cannot reach the hub says so, keeps the choice over a
     await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
     assert.equal(hub.posts.length, 1);
     assert.match(String(hub.posts[0].press), /^[0-9a-f]{32}$/);
-    // Until the hub and every host read `answer.held` (#1276), a press asks for no hold.
-    assert.equal(hub.posts[0].hold, undefined);
+    assert.equal(hub.posts[0].hold, true);
   }));
 
 test('line 7: a changed answer names the one it replaces; Keep it changes nothing', () =>
