@@ -2964,6 +2964,7 @@ profile = "work"
                     replaces: None,
                     handoff: None,
                     expect: None,
+                    mcp: Vec::new(),
                     why: String::new(),
                 },
                 "agent:h/s/lead".into(),
@@ -3059,6 +3060,7 @@ profile = "work"
                     replaces: None,
                     handoff: None,
                     in_place: false,
+                    mcp: Vec::new(),
                     why: "t".into(),
                 })),
             )

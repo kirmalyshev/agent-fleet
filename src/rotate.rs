@@ -1610,6 +1610,29 @@ pub fn fresh_context(data_dir: &Path, agent: &str, now: DateTime<Utc>) -> Option
     read_context(data_dir, agent).filter(|c| now - c.read_at <= SNAPSHOT_FRESH)
 }
 
+/// How old a snapshot may be to name the running session: the fleet's status line runs at least
+/// once a minute, and an older snapshot may be of a session `/clear` ended.
+const RUNNING_MAX: chrono::Duration = chrono::Duration::minutes(3);
+
+/// The session `agent`'s own statusline names, for a claude herdr knows no session of (#1271):
+/// one started without herdr's hook. Never one of an earlier life or a cleared one.
+pub fn running_session(
+    state: &State,
+    data_dir: &Path,
+    agent: &str,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let up = state.session_of(agent)?;
+    let dropped = state.context_dropped.get(agent);
+    read_context(data_dir, agent)
+        .filter(|c| {
+            now - c.read_at <= RUNNING_MAX
+                && c.read_at >= State::ulid_ts(&up)
+                && dropped.and_then(|d| d.session.as_ref()) != Some(&c.session)
+        })
+        .map(|c| c.session)
+}
+
 /// #458: every known context size: the wire's (`State.context`, from the hosts' `agent.usage`),
 /// and the fresh local statusline snapshot of an agent of this host the wire has none for yet
 /// (before its host's next usage scan).
@@ -3750,6 +3773,28 @@ mod tests {
             5,
             "the wire's size is kept"
         );
+    }
+
+    #[test]
+    fn the_statusline_names_the_running_session_of_this_life_only() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        let mut s = coordinator_state("h", Some("claude"));
+        let now = Utc::now();
+        assert_eq!(running_session(&s, d.path(), c, now), None, "no snapshot");
+        snapshot(d.path(), c, "cs1", 80.0);
+        let now = Utc::now();
+        let got = |s: &State, now| running_session(s, d.path(), c, now);
+        assert_eq!(got(&s, now).as_deref(), Some("cs1"));
+        assert_eq!(got(&s, now + chrono::Duration::minutes(4)), None, "old");
+        let mut cleared = s.clone();
+        let size = context_sizes(&s, "h", d.path(), now)[c].clone();
+        cleared.context_dropped.insert(c.into(), size);
+        assert_eq!(got(&cleared, now), None, "a cleared session");
+        // An agent that came up after the snapshot was written runs another one.
+        let up = ulid::Ulid::from_parts(now.timestamp_millis() as u64 + 60_000, 0);
+        s.agents.get_mut(c).unwrap().session = up.to_string();
+        assert_eq!(got(&s, now), None, "an earlier life's");
     }
 
     /// #458: Claude Code 2.1.346's statusline input for an Opus session with a 1M window, one
