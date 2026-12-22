@@ -124,6 +124,16 @@ fn dedupe_worthy(e: &Event) -> bool {
     }
 }
 
+/// What the instances on this machine say, for the idle-tree proof: the others' states and
+/// every one's attributed trees and connected checkouts. A plain `fn` for the same reason `sweep::Prober` is one.
+pub(crate) type OthersReader =
+    fn(std::path::PathBuf) -> std::pin::Pin<Box<dyn std::future::Future<Output = Others> + Send>>;
+pub(crate) type Others = (
+    anyhow::Result<Vec<(String, anyhow::Result<crate::state::State>)>>,
+    anyhow::Result<crate::sweep::Attribution>,
+    anyhow::Result<Vec<std::path::PathBuf>>,
+);
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -155,6 +165,8 @@ pub(crate) struct Host {
     pub(crate) fs: crate::sweep::FsReader,
     /// Finds who has a tree open: `real_probe`; a test's ignores unreadable processes (#1121).
     pub(crate) probe: crate::sweep::Prober,
+    /// Reads the other instances on this machine, for the idle-tree proof; a test has none.
+    pub(crate) others: OthersReader,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
@@ -411,6 +423,19 @@ impl Host {
                 crate::sweep::holders_only_probe
             } else {
                 crate::sweep::real_probe
+            },
+            others: if cfg!(test) {
+                |_| Box::pin(async { (Ok(Vec::new()), Ok(Default::default()), Ok(Vec::new())) })
+            } else {
+                |dir| {
+                    Box::pin(async move {
+                        let own = crate::scan::real(&dir.to_string_lossy());
+                        let others = crate::cli::ctx::other_instances(Some(own)).await;
+                        // The host's own instance is among the listed ones.
+                        let connected = crate::cli::ctx::connected("default");
+                        (others, crate::cli::ctx::attributions(&dir), connected)
+                    })
+                }
             },
             wake: Notify::new(),
             restarts,

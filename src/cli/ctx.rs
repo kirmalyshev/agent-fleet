@@ -85,24 +85,18 @@ impl tui::Fleet for Ctx {
     }
 
     async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
-        let all = Paths::instance_dirs().context("the instances cannot be listed")?;
         // Under `--hub` or `--token-file` the dir's own hub is another one than the one read.
         let own = (self.cli.hub.is_none() && self.cli.token_file.is_none())
             .then(|| scan::real(&self.paths.dir.to_string_lossy()));
-        let mut out = Vec::new();
-        for (name, dir) in all {
-            if own.as_ref() == Some(&dir) || worktree::no_fleet_files(&[dir.clone().into()]) {
-                continue;
-            }
-            let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
-            (cli.instance, cli.hub, cli.token_file) = (name.clone(), None, None);
-            let ctx = Ctx {
-                cli,
-                paths: Paths { dir: dir.into() },
-            };
-            out.push((name, ctx.snapshot_state().await.map(|(s, _)| s)));
-        }
-        Ok(out)
+        other_instances(own).await
+    }
+
+    fn attribution(&self) -> Result<crate::sweep::Attribution> {
+        attributions(&self.paths.dir)
+    }
+
+    fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
+        connected(&self.cli.instance)
     }
 
     fn never_had_fleet(&self) -> bool {
@@ -169,9 +163,12 @@ impl Ctx {
             .token_file
             .clone()
             .unwrap_or_else(|| self.paths.token());
+        // A sealed host's token is its own hub's: a token file named for this dir is read
+        // instead (`other_instances`).
+        let named = self.cli.token_file.as_ref() == Some(&self.paths.token());
         Ok(Client::new(
             &self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url()),
-            match crate::hostseal::held() {
+            match crate::hostseal::held().filter(|_| !named) {
                 Some(t) => t.to_string(),
                 None => client::read_token(&token_file)?,
             },
@@ -438,6 +435,51 @@ impl Ctx {
             }
         }
     }
+}
+
+/// The extra trees every instance on this machine, and the one in `own`, attributes to its
+/// agents.
+pub(crate) fn attributions(own: &std::path::Path) -> Result<crate::sweep::Attribution> {
+    let mut all = crate::sweep::Attribution::new();
+    let dirs = Paths::instance_dirs().context("the instances cannot be listed")?;
+    let dirs = dirs.into_iter().map(|(_, d)| d.into());
+    for dir in dirs.chain([own.to_path_buf()]) {
+        for (agent, trees) in crate::sweep::read(&dir)? {
+            all.entry(agent).or_default().extend(trees);
+        }
+    }
+    Ok(all)
+}
+
+/// The checkout of every repository connected on this machine: the `[repos]` of `own`'s
+/// fleet.toml and of every other instance's.
+pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
+    let dirs = Paths::instance_dirs().context("the instances cannot be listed")?;
+    let mut all = Vec::new();
+    for name in dirs.iter().map(|(name, _)| name.as_str()).chain([own]) {
+        if let Some(dir) = crate::fleet_config::machine_dir(name) {
+            all.extend(crate::setup::registered(&dir)?.into_values());
+        }
+    }
+    Ok(all)
+}
+
+/// The state of each instance on this machine that has a fleet, by name, but the one whose data
+/// dir is `own` (a canonical path).
+pub(crate) async fn other_instances(own: Option<String>) -> Result<Vec<(String, Result<State>)>> {
+    let all = Paths::instance_dirs().context("the instances cannot be listed")?;
+    let mut out = Vec::new();
+    for (name, dir) in all {
+        if own.as_ref() == Some(&dir) || worktree::no_fleet_files(&[dir.clone().into()]) {
+            continue;
+        }
+        let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
+        let paths = Paths { dir: dir.into() };
+        (cli.instance, cli.hub, cli.token_file) = (name.clone(), None, Some(paths.token()));
+        let ctx = Ctx { cli, paths };
+        out.push((name, ctx.snapshot_state().await.map(|(s, _)| s)));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

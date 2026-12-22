@@ -198,8 +198,8 @@ the agent; an instance that cannot be read keeps it, and is named.
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
-is never deleted. Only a finished PR retires a worktree, and never the main checkout, the one you
-are in, a locked one, one an agent works in (by the fleet's log, the same rule as `doctor`'s
+is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
+Neither takes the main checkout, the one you are in, a locked one, one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
 first (TERM, then KILL after 5 s); `ls` lists them, pid and command. A process an
 agent program runs, a herdr pane and your own shell are never stopped: one of those in a worktree
@@ -210,6 +210,27 @@ services, and `clean` runs `dev down --release` for a worktree before it retires
 retired as the TUI's `x` does it:
 `.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
+
+A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
+its branch: the disk sweep and `dev clean` share this one rule. All of these must hold, and one
+that fails or cannot be read keeps the tree:
+
+- no instance on this machine knows an owner: no agent in it, no spawn or retire naming it, no
+  attributed or marked agent that is not proven gone (a dead owner still on record is one);
+- no process has its cwd, an open file or a mapped one in it, or names it on its command line;
+- it is not locked, and is not the main checkout, a connected repository's checkout or the clone
+  `agent-fleet` updates itself from, even when that is a linked worktree;
+- no other worktree of the repository lies below it (the inner one goes first, by this rule);
+- it is clean, every commit is on a remote (or heads a closed PR), and so is every commit of a
+  repository nested in it;
+- nobody worked in it for 3 days, by the latest of its creation, its root directory's mtime, its
+  `HEAD`'s and its last reflog entry. A `git status`, a fetch or `git gc` changes none of these.
+
+The whole directory goes, ignored files such as `.env` included; the branch stays (`dev clean`
+deletes it when it is finished). `dev ls` says `keep: goes in <time>` for a tree only the idle time
+keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
+with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
+`ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
 A connected repository can also hand the host its own cleanup: `[sweep] clean = ["./dev",
 "clean", "--yes"]` in the `.agent-fleet/fleet.toml` committed on its default branch (never the
