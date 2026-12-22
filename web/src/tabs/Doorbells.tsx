@@ -22,14 +22,14 @@ const NAMES: Column<Row>[] = [
   {key: 'from', header: 'From', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.from)}</Words>},
   {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.to)}</Words>},
 ];
-const KIND: Column<Row> = {key: 'kind', header: 'Kind', width: 70, cell: m => <Plain>{m.kind}</Plain>};
-const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 460, isWideOnly: true, cell: m => <Dim>{m.text}</Dim>};
+const KIND: Column<Row> = {key: 'kind', header: 'Kind', width: 100, cell: m => <Plain>{m.kind}</Plain>};
+const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Dim>{m.text}</Dim>};
 const UNDELIVERED: Column<Row>[] = [
   MESSAGE,
   {key: 'waiting', header: 'Waiting', width: 80, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
   ...NAMES,
   KIND,
-  {key: 'ref', header: 'Ref', width: 150, cell: m => <Words>{m.ref ?? ''}</Words>},
+  {key: 'ref', header: 'Ref', width: 170, cell: m => <Words whole={18}>{m.ref ?? ''}</Words>},
   TEXT,
 ];
 const UNREAD: Column<Row>[] = [

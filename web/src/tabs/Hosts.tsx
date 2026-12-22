@@ -23,7 +23,7 @@ const Largest = ({all}: {all: string}) => (
 );
 
 const COLUMNS: Column<Row>[] = [
-  {key: 'host', header: 'Host', width: 110, phoneWidth: 90, cell: h => <Words>{h.key}</Words>},
+  {key: 'host', header: 'Host', width: 110, phoneWidth: 105, cell: h => <Words>{h.key}</Words>},
   // Five columns do not fit a phone: what the tab is for stands in one, beside the name.
   {key: 'health', header: 'Load, disk, report', width: 240, isPhoneOnly: true, isFirstOnPhone: true, cell: h => (
     <VStack gap={0.5} hAlign="start">

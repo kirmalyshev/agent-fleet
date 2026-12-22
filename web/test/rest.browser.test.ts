@@ -79,3 +79,46 @@ test('on a phone the first message is in view, and the load is whole', async () 
     });
   }
 });
+
+/** Where `name`, as drawn in a table, goes on to a new line: the text before each such place. */
+const breaks = (name: string) => {
+  const cell = [...document.querySelectorAll('td .astryx-text')].find(e => e.textContent!.includes(name) && (e as HTMLElement).offsetParent);
+  if (!cell) return ['not drawn'];
+  const chars: [Text, number][] = [];
+  const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    for (let i = 0; i < node.length; i++) chars.push([node, i]);
+  }
+  const top = ([node, i]: [Text, number]) => {
+    const range = document.createRange();
+    range.setStart(node, i);
+    range.setEnd(node, i + 1);
+    return range.getBoundingClientRect().top;
+  };
+  const from = cell.textContent!.indexOf(name);
+  const own = chars.slice(from, from + name.length);
+  return own.flatMap((char, i) => (i && top(char) > top(own[i - 1]) + 4 ? [name.slice(0, i)] : []));
+};
+
+const NAMES = [
+  ['doorbells', 1440, ['northwind/shop-web#1242', 'DEADLETTER']],
+  ['doorbells', 390, ['northwind/shop-web#1242', 'DEADLETTER']],
+  ['resources', 390, ['lock:mini/browser', 'tower.local:agy', 's-4997', 's-5003']],
+  ['hosts', 390, ['tower.local']],
+] as const;
+for (const [hash, width, names] of NAMES) {
+  test(`#${hash} at ${width} px: a name breaks only after '/' or ':'`, () => {
+    const {state} = data;
+    Object.assign(state.mail.m1, {ref: 'northwind/shop-web#1242', kind: 'DEADLETTER'});
+    Object.assign(state.resources, {'lock:mini/browser': {holder: {scope: 's-4997', pid: 7, since: new Date().toISOString()}, waiting: [{scope: 's-5003', pid: 8, since: new Date().toISOString()}]}});
+    Object.assign((state.quotas ??= {}), {'tower.local:agy': {windows: [], read_at: new Date().toISOString()}});
+    Object.assign(state.hosts, {'tower.local': {agents: 1, ts: new Date().toISOString(), disk_total: 5e11, disk_free: 2e11}});
+    return open(`#tab=${hash}&token=good`, {viewport: {width, height: 900}}, async tab => {
+      await tab.getByRole('table').first().waitFor();
+      for (const name of names) {
+        const cut = (await tab.evaluate(breaks, name)).filter(before => !/[/:]$/.test(before));
+        assert.deepEqual(cut, [], `${name} is split`);
+      }
+    });
+  });
+}
