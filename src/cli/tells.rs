@@ -351,11 +351,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     short(&to)
                 ));
                 let event = if ask {
+                    let (lead, reference, _) = state.ask_names(&me.id, &task, None, None);
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
-                        lead: None,
-                        reference: None,
+                        lead,
+                        reference,
                         question: said.clone(),
                         options: Vec::new(),
                         recommendation: None,
