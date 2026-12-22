@@ -596,10 +596,13 @@ const noteFor = {}, pending = {};
 const UNDO_MS = 10000;
 let focusNote = null;
 // An option that asks the operator to write something (changes, their own text, "none of
-// these") needs a note: it is never sent bare. Askers mark one by ending its label with "…";
-// until they all do, its wording marks it.
-const NOTE_WORDS = /заметк|правк|напиш|впиш|допиш|свой вариант|свою версию|комментар|\bnotes?\b|changes needed|needs? changes|write (?:it|them|your)|your own|in the note/i;
-const needsNote = o => { const l = optParts(String(o)).label.trim(); return /(…|\.\.\.)$/.test(l) || NOTE_WORDS.test(String(o)); };
+// these", "other") needs a note: it is never sent bare. Askers mark one by ending its label
+// with "…" (or, once every host reads it, `note_options`); until they all do, its wording marks
+// it. Each stem starts a word, so "отправка" and "справка" are not "правки".
+const NOTE_WORDS = /(?<!\p{L})(?:заметк|правк|переделат|доработ|изменени[яй]|напиш|впиш|допиш|другое(?!\p{L})|иначе(?!\p{L})|свой вариант|свою версию|свои слова)|^\s*other(?!\p{L})|(?<!\p{L})(?:changes? (?:requested|needed)|request(?:ing)? changes|needs? changes|something else|write (?:it|them|your)|your own|in the note|with a note|add a note)/iu;
+// "Оставить без изменений" keeps what is there: no note.
+const NO_NOTE = /(?<!\p{L})без изменени/iu;
+const needsNote = o => { const l = optParts(String(o)).label.trim(); return /(…|\.\.\.)$/.test(l) || (NOTE_WORDS.test(String(o)) && !NO_NOTE.test(String(o))); };
 // An ask's pictures, fetched with the token (an <img src> cannot send one): `ask/name` → blob URL.
 const pics = {};
 const OPEN_ACKED_MS = 10 * 60 * 1000;
@@ -667,14 +670,14 @@ function inboxCard(i) {
     ${a.context ? `<div class="ic-ctx">${paras(a.context)}</div>` : ""}`;
   const st = sending[i.id];
   const err1 = sendErr[i.id] ? `<div class="ic-err">${esc(sendErr[i.id])}</div>` : "";
+  const pend = pending[i.id];
+  // A held answer keeps its Undo even when another answer lands meanwhile: it is still going out.
+  if (pend) {
+    return `<article class="icard">${head}<div class="ic-pending"><span>${pend.approve ? "Approving" : "Sending"} <b>${esc(pend.answer)}</b> in <span data-left="${id}">${undoLeft(pend)}</span> s</span><button class="undo" data-undo="${id}">Undo</button></div>${err1}</article>`;
+  }
   if (i.answer && !changing[i.id]) {
     const r = i.answer;
     return `<article class="icard sent">${head}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")} <button class="linkbtn" data-change="${id}"${st ? " disabled" : ""}>Change</button></div>${err1}</article>`;
-  }
-  const pend = pending[i.id];
-  if (pend) {
-    const left = Math.max(0, Math.ceil((pend.at + UNDO_MS - Date.now()) / 1000));
-    return `<article class="icard">${head}<div class="ic-pending"><span>${pend.approve ? "Approving" : "Sending"} <b>${esc(pend.answer)}</b> in ${left} s</span><button class="undo" data-undo="${id}">Undo</button></div>${err1}</article>`;
   }
   const busy = st ? " disabled" : "";
   const cur = i.answer?.answer;
@@ -738,22 +741,33 @@ function inboxTab() {
 }
 // Every answer waits UNDO_MS on its card with an Undo button before it is sent (#1239). A page
 // closed inside the window sends nothing; the card is still open on the next visit.
+// The answer a change replaces is the one the card held at the click, not at the send: an
+// answer given elsewhere in the window then gets the hub's 409 instead of being overwritten.
 function hold(ask, answer, approve, opt) {
   if (sending[ask] || pending[ask]) return;
   delete confirming[ask];
-  const p = pending[ask] = { answer, approve, opt, at: Date.now() };
-  p.timer = setTimeout(() => { if (pending[ask] === p) { delete pending[ask]; sendAnswer(ask, answer, approve, opt); } }, UNDO_MS);
+  const replaces = changing[ask] ? (data.inbox || []).find(i => i.id === ask)?.answer?.answer : undefined;
+  const p = pending[ask] = { answer, approve, opt, replaces, at: Date.now() };
+  p.timer = setTimeout(() => { if (pending[ask] === p) { delete pending[ask]; sendAnswer(ask, answer, approve, opt, replaces); } }, UNDO_MS);
   render();
 }
-setInterval(() => { if (Object.keys(pending).length) render(); }, 1000);
+function unhold(ask) {
+  const p = pending[ask];
+  if (p) { clearTimeout(p.timer); delete pending[ask]; }
+}
+const undoLeft = p => Math.max(0, Math.ceil((p.at + UNDO_MS - Date.now()) / 1000));
+// The countdown changes only its own text: a redraw between a button's press and release
+// would drop the click (#1242).
+setInterval(() => {
+  for (const el of document.querySelectorAll("[data-left]")) { const p = pending[el.dataset.left]; if (p) el.textContent = undoLeft(p); }
+}, 1000);
 // `opt` is the option's own text when a button sends, null for a typed reply or an approval:
 // the clicked thing gets the sending/sent badge, everything else a status line.
-async function sendAnswer(ask, answer, approve, opt) {
+async function sendAnswer(ask, answer, approve, opt, held) {
   if (sending[ask]) return;
   delete sendErr[ask];
-  // A re-answer names the answer this card held; the hub refuses a stale tab's guess (409),
-  // and a post that repeats the held answer comes back a duplicate without a new tell.
-  const held = changing[ask] ? (data.inbox || []).find(i => i.id === ask)?.answer?.answer : undefined;
+  // A re-answer names the answer this card held at the click (`hold`); the hub refuses a stale
+  // tab's guess (409), and a post that repeats the held answer comes back a duplicate.
   sending[ask] = { opt: opt ?? null, sent: false };
   render();
   try {
@@ -785,10 +799,8 @@ function bindInbox(app) {
     hold(ask, `${pick} — ${note}`, false, pick);
   });
   on("[data-note-no]", b => { delete noteFor[b.dataset.noteNo]; render(); });
-  on("[data-undo]", b => { const p = pending[b.dataset.undo]; if (p) { clearTimeout(p.timer); delete pending[b.dataset.undo]; } render(); });
-  app.querySelectorAll("textarea[data-note]").forEach(t => t.onkeydown = e => {
-    if (e.key === "Escape") { delete noteFor[t.dataset.note]; render(); }
-  });
+  // Undo acts on the press itself, so no redraw can come between it and a click (#1242).
+  app.querySelectorAll("[data-undo]").forEach(b => b.onpointerdown = b.onclick = e => { e.preventDefault(); unhold(b.dataset.undo); pointerHeld = false; render(); });
   on("[data-approve]", b => { confirming[b.dataset.approve] = true; render(); });
   on("[data-approve-no]", b => { delete confirming[b.dataset.approveNo]; render(); });
   on("[data-approve-go]", b => hold(b.dataset.approveGo, (drafts[b.dataset.approveGo] || "").trim() || "approved", true, null));
@@ -1030,7 +1042,24 @@ function gate() {
     <form id="tf"><input id="ti" type="password" autocomplete="off" placeholder="hub token" aria-label="hub token" autofocus><button class="primary">Open the board</button></form></div>`;
 }
 
+// A redraw replaces the page: one between a button's press and its release would lose the
+// click. While a pointer is down the redraw waits, and runs right after the click (#1242).
+let pointerHeld = false, renderLater = false, heldSince = 0;
+document.addEventListener("pointerdown", () => { pointerHeld = true; heldSince = Date.now(); }, true);
+const letGo = () => { pointerHeld = false; if (renderLater) { renderLater = false; setTimeout(render, 0); } };
+document.addEventListener("pointerup", letGo, true);
+document.addEventListener("pointercancel", letGo, true);
+window.addEventListener("blur", letGo);
+// Esc closes an open note field wherever the focus is.
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape") return;
+  const open = Object.keys(noteFor);
+  const at = document.activeElement?.dataset?.note || (open.length === 1 ? open[0] : null);
+  if (at != null && at in noteFor) { delete noteFor[at]; render(); }
+});
 function render() {
+  // A press held past 5 s is a drag or a lost release: redraw anyway.
+  if (pointerHeld && Date.now() - heldSince < 5000) { renderLater = true; return; }
   const app = document.getElementById("app");
   if (!token) { app.innerHTML = gate(); bindGate(); return; }
   const draftId = document.activeElement?.dataset?.draft, draftAt = draftId ? document.activeElement.selectionStart : 0;
@@ -1109,7 +1138,7 @@ function bind(focused, caret) {
   bindInbox(app);
   q.oninput = () => { filter = q.value.trim().toLowerCase(); render(); };
   if (focused) { q.focus(); q.setSelectionRange(caret ?? q.value.length, caret ?? q.value.length); }
-  document.getElementById("out").onclick = () => { token = null; data = null; dataPath = null; try { localStorage.removeItem(KEY); } catch (_) {} render(); };
+  document.getElementById("out").onclick = () => { for (const a of Object.keys(pending)) unhold(a); token = null; data = null; dataPath = null; try { localStorage.removeItem(KEY); } catch (_) {} render(); };
 }
 
 function bindGate() {
