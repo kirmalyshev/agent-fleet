@@ -4424,7 +4424,7 @@ const s = {
 const findings = [
   { kind: "duplicate", subject: "x", detail: "two agents edit one file" },
   { kind: "orphan", subject: "pid 1", detail: "" },
-  { kind: "unpushed", subject: "y", detail: "" },
+  { kind: "host", subject: "h", detail: "no report for 10m" },
 ];
 const inbox = new Set(["carded"]);
 assert(boardAlerts(s, "inbox", findings, inbox).length === 0, "the Inbox has no bars");
@@ -4432,10 +4432,15 @@ const other = boardAlerts(s, "agents", findings, inbox);
 assert(!other.some(b => b.text === "on a card"), "an ask with a card is no bar");
 assert(other.some(b => b.text === "no card"), "an ask with no card still waits");
 assert(other.some(b => b.text === "y/n?"), "a question stop still waits");
-assert(other.filter(b => !b.wait).map(b => b.kind).join() === "duplicate,orphan", "work-breaking findings only");
+assert(other.filter(b => !b.wait).map(b => b.kind).join() === "host", "only what a person must act on: " + other.filter(b => !b.wait).map(b => b.kind).join());
 console.log("ok");
 "#;
-        let script = format!("{}\n{}", board_fn("boardAlerts"), harness);
+        let script = format!(
+            "{}\n{}\n{}",
+            board_const("FINDING_PLAIN"),
+            board_const("findingPlain"),
+            board_fn("boardAlerts")
+        ) + "\n" + harness;
         if let Some(stdout) = run_board_js(&script) {
             assert_eq!(stdout.trim(), "ok");
         }
@@ -4459,7 +4464,13 @@ for (const o of [
   "Не так, переделать",
   "Другое",
   "Other",
+  "Другой вариант",
+  "Edit first",
+  "Changes",
+  "Да, но с поправками",
 ]) assert(needsNote(o), "needs a note: " + o);
+assert(needsNote("Yes", { note_options: ["Yes"] }), "the asker's note_options name one exactly");
+assert(!needsNote("Yes", { note_options: ["No"] }), "and only those");
 for (const o of [
   "Да, делаем так — начинаем сборку",
   "Оставить — ничего не менять",
@@ -4513,6 +4524,55 @@ console.log("ok");
         if let Some(stdout) = run_board_js(&script) {
             assert_eq!(stdout.trim(), "ok");
         }
+    }
+
+    /// #1239 item 4: open asks that block work come first, then oldest; not urgent ones sit
+    /// apart in the same order.
+    #[test]
+    fn the_inbox_puts_what_blocks_work_first_and_not_urgent_apart() {
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const it = (id, since, extra = {}) => ({ id, ask: { since, ...(extra.ask || {}) }, blocks: !!extra.blocks });
+const { now, later } = inboxOrder([
+  it("old", "2026-01-01T00:00:00Z"),
+  it("new-blocks", "2026-01-03T00:00:00Z", { blocks: true }),
+  it("mid", "2026-01-02T00:00:00Z"),
+  it("later", "2026-01-01T00:00:00Z", { ask: { not_urgent: true } }),
+]);
+assert(now.map(i => i.id).join() === "new-blocks,old,mid", now.map(i => i.id).join());
+assert(later.map(i => i.id).join() === "later", "not urgent apart");
+console.log("ok");
+"#;
+        let script = format!("{}\n{}", board_fn("inboxOrder"), harness);
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
+    /// #1239 item 2: every finding says who handles it and what happens next, and only what a
+    /// person must act on now is red; a shared file (`duplicate`) is not.
+    #[test]
+    fn a_finding_says_who_handles_it_and_only_a_persons_job_is_red() {
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+const d = findingPlain("duplicate");
+assert(!d.you && /second to merge/.test(d.next) && /Nothing for you/.test(d.next), JSON.stringify(d));
+assert(findingPlain("host").you, "a host that stopped reporting needs a person");
+const x = findingPlain("never-heard-of-it");
+assert(!x.you && x.who && x.next, "an unknown kind still says who and what next");
+console.log("ok");
+"#;
+        let script = format!(
+            "{}\n{}\n{}",
+            board_const("FINDING_PLAIN"),
+            board_const("findingPlain"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+        assert!(!super::BOARD.contains(".k-duplicate, .k-breach, .b-bad"));
+        assert!(super::BOARD.contains("[\"findings\", `<b>${data.findings.length}</b> findings`, \"quiet\"]"));
     }
 
     /// #1239 item 8, #1242: an answer waits `UNDO_MS` and Undo inside the window sends nothing;

@@ -1095,7 +1095,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             );
         }
         (Tab::Asks, 'a' | 'A') => {
-            let Some(item) = app.state.inbox().into_iter().nth(at) else {
+            let Some(item) = app.state.inbox_ordered().into_iter().nth(at) else {
                 return;
             };
             if item.answer.is_some() {
@@ -2239,12 +2239,15 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
+/// The board's Inbox in its order (#1239): what blocks work, then oldest; not urgent last.
 fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
-    let inbox = app.state.inbox();
+    let inbox = app.state.inbox_ordered();
     let rows = inbox
         .iter()
         .map(|i| {
             let (state, color) = match &i.answer {
+                None if i.blocks => ("blocks", Color::Red),
+                None if i.ask.not_urgent => ("later", DIM),
                 None => ("open", Color::Yellow),
                 Some(a) if a.acked.is_some() => ("seen", DIM),
                 Some(_) => ("answered", Color::Green),
@@ -2267,14 +2270,34 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
                 i.ask.task.as_deref().unwrap_or("no task")
             )),
         ])];
-        for (n, o) in i.ask.options.iter().enumerate() {
-            l.push(Line::raw(format!("  {}. {o}", n + 1)));
+        if i.blocks {
+            l.push(Line::styled("blocks work: answer this first", Style::new().fg(Color::Red)));
+        } else if i.ask.not_urgent {
+            l.push(Line::raw("not urgent").fg(DIM));
         }
-        if let Some(r) = &i.ask.recommendation {
-            l.push(Line::raw(format!("recommends: {r}")));
-        }
+        // The context keeps the asker's lines and paragraphs.
         if let Some(c) = &i.ask.context {
-            l.push(Line::raw(c.clone()).fg(DIM));
+            l.extend(c.lines().map(|x| Line::raw(x.to_string())));
+        }
+        for (n, o) in i.ask.options.iter().enumerate() {
+            let rec = i.ask.recommendation.as_deref().is_some_and(|r| {
+                r == o
+                    || o.split(" — ").next() == Some(r)
+                    || r.trim().parse::<usize>().ok() == Some(n + 1)
+            });
+            let note = if i.ask.note_options.contains(o) {
+                "  (answer with a note)"
+            } else {
+                ""
+            };
+            let line = format!("  {}. {o}{note}{}", n + 1, if rec { "  ← recommended" } else { "" });
+            l.push(if rec { Line::styled(line, Style::new().bold()) } else { Line::raw(line) });
+        }
+        if let Some(r) = &i.ask.recommendation
+            && !i.ask.options.iter().any(|o| o == r || o.split(" — ").next() == Some(r.as_str()))
+            && r.trim().parse::<usize>().is_err()
+        {
+            l.push(Line::raw(format!("recommends: {r}")));
         }
         if let Some(a) = &i.answer {
             let how = if a.approve { "approved" } else { "answered" };
