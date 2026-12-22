@@ -4690,7 +4690,7 @@ console.log("ok");
                 && refresh.contains("if (!toCard && scrollOf[tab])")
         );
         let shell = board_fn("shell");
-        assert!(shell.contains(r#"<a href="#${t}""#), "tabs are links");
+        assert!(shell.contains(r##"<a href="#${t}""##), "tabs are links");
         assert!(board_fn("inboxCard").contains(r##"href="#inbox/${encodeURIComponent(i.id)}""##));
         let harness = r##"
 const assert = (ok, name) => { if (!ok) throw new Error(name); };
