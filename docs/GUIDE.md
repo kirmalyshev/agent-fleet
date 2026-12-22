@@ -954,8 +954,12 @@ branch, so a PR cannot change the rules that route it).
    `review.verdict` the gate reads and posts the `VERDICT:` comment as the trail. The host
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
    (or another reviewer profile). Any other reviewer started by hand with `agent-fleet spawn`
-   is an ordinary implementer, and its review and verdict do not count. Without the event,
+   is an ordinary implementer, and its review and verdict do not count until it is named. Without the event,
    or if the head has moved, `merge` refuses; the PR's own implementer cannot give it.
+   A lead or the root can name the reviewer itself with `agent-fleet reviewer
+   <owner/repo>#<pr> <agent>`: logged, never the PR's author or the one naming, and it holds
+   for every later head of that PR. That agent's `review-posted` settles the review owed and
+   its verdict counts.
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
    step 3.
@@ -1003,7 +1007,8 @@ back; that agent's lead gets the command to recover it.
 
 An agent starts with only its browser MCP servers. To give a running one another, put
 `mcp = ["name"]` on its claude profile in fleet.toml (once every host runs a build that reads the
-key) and restart the agent; new agents of the profile start with it.
+key) and restart the agent; new agents of the profile start with it. For one agent only, name it on
+the command: `agent-fleet restart <agent> --mcp <name>`, or `agent-fleet spawn ... --mcp <name>`.
 
 What a resume does not carry over: a mode or model changed inside the session (the restart uses
 the start arguments), and scheduled tasks or monitors (claude asks before it stops them, and the
@@ -1107,10 +1112,11 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |
 | `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused |
-| `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the PR's own implementer's is refused, naming its writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
-| `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
+| `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root, the reviewer `agent-fleet reviewer` named, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the PR's own implementer's is refused, naming its writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
+| `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
+| `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
 | `merge` | Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub |
-| `tell` | Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)` |
+| `tell` | Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text; else it is refused |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |

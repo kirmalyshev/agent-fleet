@@ -2227,7 +2227,7 @@
               "type": "string"
             },
             "mcp": {
-              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No\nwriter sets it before every host reads it.",
+              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271).",
               "items": {
                 "type": "string"
               },
@@ -2691,7 +2691,7 @@
               "description": "The `agent.role` level declared once the agent is up."
             },
             "mcp": {
-              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up. No writer sets it before every host reads it.",
+              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up.",
               "items": {
                 "type": "string"
               },
@@ -8799,7 +8799,7 @@
               "type": "string"
             },
             "mcp": {
-              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271). No\nwriter sets it before every host reads it.",
+              "description": "MCP servers the agent gets besides the ones it runs with, by exact name (#1271).",
               "items": {
                 "type": "string"
               },
@@ -9698,7 +9698,7 @@
               "description": "The `agent.role` level declared once the agent is up."
             },
             "mcp": {
-              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up. No writer sets it before every host reads it.",
+              "description": "MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host\nlooks them up.",
               "items": {
                 "type": "string"
               },

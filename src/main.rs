@@ -1199,6 +1199,7 @@ async fn main() -> Result<()> {
         Cmd::Retire { .. } => return cli::teardown::retire(&ctx).await,
         Cmd::Restart { .. } => return cli::teardown::restart(&ctx).await,
         Cmd::Verdict { .. } => return cli::merges::verdict(&ctx).await,
+        Cmd::Reviewer { .. } => return cli::merges::name_reviewer(&ctx).await,
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
         Cmd::Read => return cli::tells::read(&ctx).await,

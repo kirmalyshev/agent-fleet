@@ -669,6 +669,17 @@ fn host_profile(
     Ok((cfg, p))
 }
 
+/// Refuses MCP servers named for an agent whose program cannot keep them by name (#1271): the
+/// CLI before it writes the request, the host before it makes anything.
+pub(crate) fn check_mcp_kind(profile: &str, kind: &str, mcp: &[String]) -> Result<()> {
+    if !mcp.is_empty() && kind != "claude" {
+        bail!(
+            "mcp: profile {profile:?} runs {kind}; only a claude agent keeps MCP servers by name"
+        );
+    }
+    Ok(())
+}
+
 /// The config file `prof`'s program reads in its pane; a test never sees the operator's env.
 fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
     agent_config(&prof.kind, &prof.unset_env, &prof.env, home, |v| {
@@ -857,13 +868,7 @@ async fn run_spawn(
         agy_log_arg(host, &r.name, &mut prof)?;
     }
     check_wire_fields(&checkout, r).await?;
-    if !r.mcp.is_empty() && prof.kind != "claude" {
-        bail!(
-            "mcp: profile {:?} runs {}; only a claude agent keeps MCP servers by name",
-            r.profile,
-            prof.kind
-        );
-    }
+    check_mcp_kind(&r.profile, &prof.kind, &r.mcp)?;
     if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
     }
@@ -6804,6 +6809,26 @@ profile = "devin"
         let res = result(&host).unwrap();
         assert!(!res.ok && res.error.unwrap().contains("mutually exclusive"));
         assert!(stub.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_for_a_program_that_is_not_claude_is_refused_before_anything_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, stub) = run(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.profile = "devin".into();
+        r.mcp = vec!["db".into()];
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let res = result(&host).unwrap();
+        let why = res.error.unwrap();
+        let want =
+            "mcp: profile \"devin\" runs devin; only a claude agent keeps MCP servers by name";
+        assert!(!res.ok && why.contains(want), "{why}");
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        // The CLI asks the same before it writes the request.
+        assert!(check_mcp_kind("sonnet", "claude", &["db".into()]).is_ok());
+        assert!(check_mcp_kind("devin", "devin", &[]).is_ok());
     }
 
     #[tokio::test]
