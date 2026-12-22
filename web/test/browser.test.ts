@@ -140,7 +140,7 @@ for (const width of [390, 1440, 2529]) {
     });
     await open('#token=good', {viewport}, async tab => {
       await saw(tab, 'Tree');
-      await tab.getByRole('link', {name: /current board/}).waitFor();
+      await tab.getByRole('heading', {level: 1}).waitFor();
       assert.deepEqual(await tab.evaluate(over), []);
     });
   });

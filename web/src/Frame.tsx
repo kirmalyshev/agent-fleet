@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useState, type ComponentType} from 'react';
 import {AppShell} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -32,6 +32,9 @@ import {
 } from 'lucide-react';
 import {TABS, type Tab} from './address.ts';
 import {age, tabCounts} from './board.ts';
+import type {Fleet} from './fleet.ts';
+import {TreeTab} from './tabs/Tree.tsx';
+import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
@@ -47,6 +50,9 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   doorbells: {label: 'Doorbells', icon: Bell},
   hosts: {label: 'Hosts', icon: Server},
 };
+
+/** The tabs that have moved here. Each draws its own head. */
+const MOVED: Partial<Record<Tab, ComponentType<{fleet: Fleet}>>> = {tree: TreeTab, worktrees: WorktreesTab};
 
 /** Milliseconds since `then`, counted on every second. */
 function useSince(then: number) {
@@ -96,6 +102,8 @@ function View({tab, live: {data, error}}: {tab: Tab; live: Live}) {
       </VStack>
     );
   }
+  const Moved = MOVED[tab];
+  if (Moved) return <Moved fleet={data as Fleet} />;
   const {label, icon} = VIEWS[tab];
   return (
     <EmptyState
@@ -166,7 +174,7 @@ export function Frame({
         content={
           <LayoutContent padding={4}>
             <VStack gap={6}>
-              <Heading level={1}>{label}</Heading>
+              {!(live.data && MOVED[tab]) && <Heading level={1}>{label}</Heading>}
               {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
               <View tab={tab} live={live} />
             </VStack>
