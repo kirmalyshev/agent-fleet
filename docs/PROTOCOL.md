@@ -813,9 +813,18 @@ note) when the hub is unreachable. `--force` goes before the text.
 
 `tell` refuses a `READY` that names no `<owner/repo>#<pr>` in its ref or text (`repo#12` lacks the
 owner): it would start no review and nobody would be told (#1268). The refusal gives the right form.
-It also refuses one that names an issue (#1215), and one whose text holds no full commit sha (40 hex
-digits; the review starts at that sha and takes no short one), giving the form with the PR's head on
-GitHub when `gh` can read it. `--force` lifts none of these.
+It also refuses one that names an issue (#1215), and one whose text does not name the PR's head on
+GitHub, in full or by its first 7 or more digits; the refusal gives the head. The review starts at the
+text's last full sha, so `tell` adds the head at the end when the text names it short or names another
+commit after it (#1316). When `gh` cannot read the head, a text with a full sha goes out and one without
+is refused. `--force` lifts none of these.
+
+The host starts a review only at a commit the PR holds, read from GitHub just before the spawn or the
+handoff. At any other sha it starts none and tells the worker (its lead when the worker is not up)
+`BLOCKED` once with the PR's head, and asks GitHub again after a minute: the review starts once the PR
+holds the sha. With no answer from GitHub it asks again next tick. A refusal that
+passes by itself (host over its limits, profile at its cap, quota) is told to the lead once per PR and sha,
+whatever the load in it, and the host tells `INFO` when it then starts the reviewer (#1316).
 
 Tells to the root coordinator are coalesced into at most one wake per five-minute window.
 Only `BLOCKED`, `ASK` and a human's tell (`human:` sender) go direct at once. Every other kind,
