@@ -507,22 +507,24 @@ impl State {
     /// The `lead` and `reference` an ask of `me` on `task` carries (#1252). `reference` is as
     /// given, else the task's issue. `lead` is as given; else, when only a reference was given,
     /// left out if its task names one (the reader follows that task); else `me` when it leads
-    /// itself, its own lead when it does not, or the task's lead when `me` is the root.
+    /// itself, its own lead when it does not, or the task's lead when `me` is the root. An ask
+    /// is never held back for a lead: when none of these names one, it is the agent `me`, and
+    /// the last value is true.
     pub fn ask_names(
         &self,
         me: &str,
         task: &str,
         lead: Option<String>,
         reference: Option<String>,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<String>, Option<String>, bool) {
         let task = self.renamed_to(task).map_or(task, String::as_str);
         let given = reference.is_some();
         let reference = reference.or_else(|| self.issue_ref(task));
         if lead.is_some() {
-            return (lead, reference);
+            return (lead, reference, false);
         }
         if given && self.reference_lead(reference.as_deref()).is_some() {
-            return (None, reference);
+            return (None, reference, false);
         }
         let of_task = || {
             let t = self.tasks.get(task)?;
@@ -539,7 +541,12 @@ impl State {
                 })
                 .or_else(of_task),
         };
-        (lead, reference)
+        let fallback = lead.is_none() && is_agent_id(me);
+        (
+            lead.or_else(|| fallback.then(|| me.to_string())),
+            reference,
+            fallback,
+        )
     }
 
     /// The `owner/repo#n` of an issue's task: the repository from its link, else from its
@@ -562,7 +569,7 @@ impl State {
     }
 
     /// The lead (or, with none, the owner) of the task `reference` names.
-    pub fn reference_lead(&self, reference: Option<&str>) -> Option<String> {
+    fn reference_lead(&self, reference: Option<&str>) -> Option<String> {
         let (repo, n) = reference?.split_once('#')?;
         let id = crate::spawn::task_id(repo, n.parse().ok()?);
         let t = self.tasks.get(&id)?;
@@ -845,7 +852,10 @@ mod tests {
         work.lead = Some("agent:h/s/other".into());
         s.tasks.insert("task:r/8".into(), work);
         let names = |me: &str, task: &str, l: Option<&str>, r: Option<&str>| {
-            s.ask_names(me, task, l.map(str::to_string), r.map(str::to_string))
+            let (lead, reference, fallback) =
+                s.ask_names(me, task, l.map(str::to_string), r.map(str::to_string));
+            assert_eq!(fallback, me == root && task == "task:r/7", "{me} {task}");
+            (lead, reference)
         };
         let own = |l: Option<&str>, r: &str| (l.map(str::to_string), Some(r.to_string()));
         assert_eq!(
@@ -857,12 +867,15 @@ mod tests {
             names(lead, "task:r/7", None, None),
             own(Some(lead), "o/r#7")
         );
-        // The root asks for somebody else: the task's lead, or nobody.
+        // The root asks for somebody else: the task's lead, or with none itself.
         assert_eq!(
             names(root, "task:r/8", None, None),
             own(Some("agent:h/s/other"), "o/r#8")
         );
-        assert_eq!(names(root, "task:r/7", None, None), own(None, "o/r#7"));
+        assert_eq!(
+            names(root, "task:r/7", None, None),
+            own(Some(root), "o/r#7")
+        );
         // Only a reference: the reader takes its task's lead from the log.
         assert_eq!(
             names(worker, "task:r/7", None, Some("o/r#8")),

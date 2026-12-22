@@ -884,11 +884,11 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let (lead, reference) = match ctx.state().await {
                 Ok(s) => {
                     let me = ctx.me().await?.id;
-                    let (lead, reference) =
+                    let (lead, reference, fallback) =
                         s.ask_names(&me, &ctx.task_id(task), lead, reference.clone());
-                    if lead.is_none() && s.reference_lead(reference.as_deref()).is_none() {
-                        bail!(
-                            "the card would name no lead: add --lead <agent>, the lead who runs the work the question is about (--ref <owner/repo#n> alone does when that issue's task has a lead)"
+                    if fallback {
+                        eprintln!(
+                            "agent-fleet: no lead is known for this work, so the card names you; name another with --lead <agent>"
                         );
                     }
                     (lead, reference)
@@ -947,9 +947,9 @@ mod tests {
     use super::*;
 
     /// #1252: `ask` writes the caller's lead and its task's issue; the root, whose task names
-    /// no lead, is told what to add and nothing is raised.
+    /// no lead, is named itself: an ask is never refused for a missing lead.
     #[tokio::test]
-    async fn ask_writes_the_lead_and_the_reference_or_says_what_to_add() {
+    async fn ask_writes_the_lead_and_the_reference_and_falls_back_to_the_caller() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -1004,8 +1004,7 @@ mod tests {
         };
         let now = Utc::now();
         ask(&run(worker, &[]), now).await.unwrap();
-        let refused = ask(&run(root, &[]), now).await.unwrap_err().to_string();
-        assert!(refused.contains("--lead <agent>"), "{refused}");
+        ask(&run(root, &[]), now).await.unwrap();
         let named = run(root, &["--lead", "agent:h/s/x", "--ref", "o/r#9"]);
         ask(&named, now).await.unwrap();
         let events = seed.all_events().await.unwrap();
@@ -1022,6 +1021,7 @@ mod tests {
             raised,
             [
                 (Some(lead), Some("o/r#7")),
+                (Some(root), Some("o/r#7")),
                 (Some("agent:h/s/x"), Some("o/r#9"))
             ]
         );

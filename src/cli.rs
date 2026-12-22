@@ -354,7 +354,7 @@ pub(crate) enum Cmd {
         images: Vec<PathBuf>,
         /// The lead who runs the work the question is about, named on the card: a full `agent:`
         /// id or the short name of an agent that is up [default: your own lead; you, when you
-        /// are a lead; the task's lead, when you are the root coordinator].
+        /// are a lead; the task's lead, when you are the root coordinator; you, when there is none].
         #[arg(long)]
         lead: Option<String>,
         /// The issue or PR the question is about; without `--lead`, its task's lead is named

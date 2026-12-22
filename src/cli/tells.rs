@@ -351,7 +351,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     short(&to)
                 ));
                 let event = if ask {
-                    let (lead, reference) = state.ask_names(&me.id, &task, None, None);
+                    let (lead, reference, _) = state.ask_names(&me.id, &task, None, None);
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
