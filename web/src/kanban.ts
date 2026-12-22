@@ -109,3 +109,13 @@ export function matching(cards: KCard[], s: Fleet, filter: string): KCard[] {
       .includes(wanted),
   );
 }
+
+/**
+ * "Waiting on you" as drawn: a question the Inbox does not hold is its lead's to answer, so it
+ * comes after what is the person's and is not in the count of what waits for them.
+ */
+export function yoursFirst(cards: KCard[], inbox: ReadonlySet<string>): {cards: KCard[]; yours: number} {
+  const leads = cards.filter(c => c.askId !== undefined && !inbox.has(c.askId));
+  const yours = cards.filter(c => !leads.includes(c));
+  return {cards: [...yours, ...leads], yours: yours.length};
+}

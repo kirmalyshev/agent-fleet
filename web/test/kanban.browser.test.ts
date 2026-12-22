@@ -74,10 +74,16 @@ test('an answer given on Kanban shows as sent once the board says so', () =>
     await page.getByText('Answered: Yearly first').waitFor();
   }));
 
-test('an implementer’s question has no buttons', () =>
+test('an implementer’s question says so on its closed card, comes last, is not counted, and has no buttons', () =>
   open(async page => {
-    await question(page, 'Rename the column').click();
-    await page.getByText('Its lead answers this one.').waitFor();
+    // Three questions for the person and the implementer's one.
+    const column = page.getByRole('button', {name: /^Waiting on you/});
+    assert.match((await column.innerText()).replace(/\s+/g, ' '), /Waiting on you 3$/);
+    const low = question(page, 'Rename the column');
+    await low.getByText('Its lead answers this one.').waitFor();
+    const tops = await Promise.all(['Which plan', 'Delete the', 'Publish the', 'Rename the'].map(async q => (await question(page, q).boundingBox())!.y));
+    assert.deepEqual(tops, [...tops].sort((a, b) => a - b));
+    await low.click();
     assert.equal(await page.getByRole('button', {name: /Keep the name/}).count(), 0);
   }));
 
@@ -90,4 +96,29 @@ test('done and needs-an-owner start closed; a long column shows 50, then all', (
     assert.equal(await page.getByText(/^queued-/).count(), 50);
     await page.getByRole('button', {name: 'show all 60'}).click();
     assert.equal(await page.getByText(/^queued-/).count(), 60);
+  }));
+
+test('a question with pictures says how many, above the options, with the way to them', () =>
+  open(async page => {
+    await question(page, 'Which plan should').click();
+    const link = page.getByRole('link', {name: 'open it in the Inbox'});
+    assert.equal(await link.getAttribute('href'), '#inbox/first');
+    const line = (await page.getByText(/^1 picture,/).boundingBox())!;
+    assert.ok(line.y < (await page.getByRole('button', {name: /Yearly first/}).boundingBox())!.y);
+  }));
+
+test('an Undo that came too late says so on the card', () =>
+  open(async page => {
+    await question(page, 'Which plan should').click();
+    await page.getByRole('button', {name: /Yearly first/}).click();
+    await page.route('**/board/undo', route => route.fulfill({status: 409, json: {error: 'Already sent.', answer: 'Yearly first'}}));
+    await page.getByRole('button', {name: 'Undo'}).click();
+    await page.getByText(/^Undo came too late/).waitFor();
+  }));
+
+test('canceled is a neutral word, failed a red one', () =>
+  open(async page => {
+    await page.getByRole('button', {name: /Done, 24 h/}).click();
+    const color = (word: string) => page.getByText(word, {exact: true}).evaluate(n => getComputedStyle(n.closest('.astryx-token')!).backgroundColor);
+    assert.notEqual(await color('canceled'), await color('failed'));
   }));

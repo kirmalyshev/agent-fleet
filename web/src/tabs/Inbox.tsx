@@ -284,6 +284,9 @@ export function OnTheWay({item, mine, skew, answer}: {item: Item; mine?: Answer;
   );
 }
 
+/** What an Undo that lost the race says, in the Inbox and on a Kanban card. */
+export const lateLine = (mine?: Answer) => (mine?.phase === 'late' ? `Undo came too late: “${mine.answer}” was already sent.` : null);
+
 /** A card folded to one line: the question, then what became of the answer. */
 function Folded({item, status, dot, action}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode}) {
   // While something can still be done, a line below the view stays at its foot: the focus may have gone up.
@@ -319,7 +322,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   const {id, ask, answer} = item;
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} />;
-  const late = mine?.phase === 'late' ? `Undo came too late: “${mine.answer}” was already sent.` : null;
+  const late = lateLine(mine);
   // A change that was not saved opens the card again, to say so.
   if (answer && !kept.isChanging && mine?.phase !== 'failed') {
     return (

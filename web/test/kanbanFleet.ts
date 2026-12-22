@@ -23,6 +23,8 @@ export function fleet() {
       'task:acme/storefront#99': {phase: owned('agent:studio/acme/dark-theme-contrast-implementer'), since: ago(100), title: 'Dark theme: fix the contrast of prices', url: 'https://github.com/acme/storefront/pull/112'},
       'task:acme/storefront#70': {phase: {kind: 'orphaned', last_owner: 'agent:studio/acme/gone', released_at: ago(3000)}, since: ago(5000), title: 'nobody-holds-this'},
       'task:acme/storefront#88': {phase: {kind: 'finished', outcome: 'completed', last_owner: AGENT}, since: ago(900), title: 'shipped-yesterday'},
+      'task:acme/storefront#80': {phase: {kind: 'finished', outcome: 'canceled'}, since: ago(950), title: 'An old banner'},
+      'task:acme/storefront#81': {phase: {kind: 'finished', outcome: 'failed'}, since: ago(960), title: 'Import of the old catalogue'},
     },
     asks: {
       ...asks,

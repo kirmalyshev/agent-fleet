@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {column, kanbanCards, matching, type Fleet} from '../src/kanban.ts';
+import {column, kanbanCards, matching, yoursFirst, type Fleet} from '../src/kanban.ts';
 
 const AT = '2026-01-01T00:00:00Z';
 const NOW = Date.parse('2026-01-01T12:00:00Z');
@@ -64,4 +64,11 @@ test('a column is oldest first, done is newest first, and the filter reads what 
   assert.deepEqual(column(cards, 'done').map(c => c.id), ['two', 'one']);
   assert.deepEqual(matching(cards, s, ' csv ').map(c => c.id), ['two']);
   assert.equal(matching(cards, s, '').length, cards.length);
+});
+
+test('a lead’s question comes after the person’s and is not in their count', () => {
+  const ask = (since: string) => ({by: 'a', question: '?', since});
+  const cards = column(kanbanCards(fleet({asks: {low: ask(AT), mine: ask('2026-01-01T01:00:00Z')}}), NOW), 'you');
+  const drawn = yoursFirst(cards, new Set(['mine']));
+  assert.deepEqual([drawn.cards.map(c => c.askId), drawn.yours], [['mine', 'low'], 1]);
 });
