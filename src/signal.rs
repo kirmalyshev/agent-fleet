@@ -894,7 +894,7 @@ mod tests {
         // Printed is not read (#1270).
         assert!(h.acks.is_empty());
         let id = es[0].id.clone();
-        assert_eq!(h.printed, [id.clone()]);
+        assert_eq!(h.printed, std::slice::from_ref(&id));
         // In the session's transcript it is: acked, not printed again.
         let h = unread_output(
             &s,
