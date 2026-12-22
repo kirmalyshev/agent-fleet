@@ -43,8 +43,8 @@ test('condition 1: an answer given just before leaving for the old page is in th
   open(async (page, root, hub) => {
     await signIn(page, root);
     await page.getByRole('button', {name: /Yearly first/}).click();
-    await page.getByRole('link', {name: /^Tree/}).click();
-    await oldTab(page, 'Tree');
+    await page.getByRole('link', {name: /^Resources/}).click();
+    await oldTab(page, 'Resources');
     assert.equal(hub.posts.length, 1);
     assert.ok(hub.item('first').pending);
   }));
@@ -57,16 +57,16 @@ test('condition 2: old addresses keep working, and a token never stays in one', 
     await page.goto(`${root}/#tab=hosts&token=good`);
     await oldTab(page, 'Hosts');
     assert.equal(at(page), '?old');
-    for (const address of ['/#tree', '/#tab=tree', '/?next#tree']) {
+    for (const address of ['/#resources', '/#tab=resources', '/?next#resources']) {
       await page.goto(root + address);
-      await oldTab(page, 'Tree');
+      await oldTab(page, 'Resources');
       assert.equal(at(page), '?old', address);
     }
     // A bare address opens the tab shown last, also when that one has not moved.
     await page.goto(`${root}/`);
-    await oldTab(page, 'Tree');
+    await oldTab(page, 'Resources');
     await page.goto(`${root}/#token=good`);
-    await oldTab(page, 'Tree');
+    await oldTab(page, 'Resources');
     assert.equal(at(page), '?old');
   }));
 
@@ -96,7 +96,7 @@ test('condition 3: the old page has no Inbox, Kanban, Agents, Tasks or Findings 
     await page.goto(`${root}/#kanban`);
     await heading(page, 'Kanban');
     await page.goto(`${root}/?old`);
-    await oldTab(page, 'Tree');
+    await oldTab(page, 'Resources');
   }));
 
 test('condition 4: signing out of one page signs the other out, already open; one sign-in opens both', () =>

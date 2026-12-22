@@ -275,7 +275,7 @@ let dataPath = null;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
 // The tabs that have moved live on the new page (#1253), as `MOVED` in web/src/address.ts: an
 // address that names one, or one of its cards, leaves for it.
-const MOVED = ["inbox", "kanban", "agents", "tasks", "findings"];
+const MOVED = ["inbox", "kanban", "tree", "agents", "worktrees", "tasks", "findings"];
 function leaveForMoved() {
   const named = new URLSearchParams(location.hash.slice(1)).get("tab") || location.hash.slice(1).split("/")[0];
   if (!MOVED.includes(named)) return false;
@@ -293,7 +293,7 @@ function leaveForMoved() {
   if (h.get("tab")) tab = h.get("tab");
   if (!leaveForMoved() && location.hash) history.replaceState(null, "", location.pathname + location.search);
 }
-if (!TABS.includes(tab) || MOVED.includes(tab)) tab = "tree";
+if (!TABS.includes(tab) || MOVED.includes(tab)) tab = TABS.find(t => !MOVED.includes(t));
 window.addEventListener("hashchange", leaveForMoved);
 // One sign-in for both pages (#1253): what another browser tab does to the token happens here too.
 window.addEventListener("storage", e => {

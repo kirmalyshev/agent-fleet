@@ -711,6 +711,375 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     assert!(err.contains("review = \"opus\""), "{err}");
 }
 
+/// A hub over a log where `agent:h/s/lead` is a domain lead, and a checkout with the profile `opus`.
+struct ReviewHub {
+    home: tempfile::TempDir,
+    addr: String,
+    hub: std::process::Child,
+}
+
+impl Drop for ReviewHub {
+    fn drop(&mut self) {
+        let _ = self.hub.kill();
+        let _ = self.hub.wait();
+    }
+}
+
+impl ReviewHub {
+    /// `more`: a (type, `data`) the host `h` wrote after the lead's role.
+    fn start(more: &[(&str, &str)]) -> Self {
+        use std::time::{Duration, Instant};
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let repo = h.join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        std::fs::write(
+            repo.join(".agent-fleet/fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.opus]\nkind = \"devin\"\nprefix = \"o-\"\n[[rules]]\nprofile = \"opus\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".agent-fleet/b.md"), "do @@TITLE@@").unwrap();
+        let ok = Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git init");
+        let role = r#"{"agent":"agent:h/s/lead","level":"domain-lead"}"#;
+        let now = chrono::Utc::now().to_rfc3339();
+        let rows: Vec<(String, &str, String)> = [("agent.role", role)]
+            .iter()
+            .chain(more)
+            .enumerate()
+            .map(|(i, (ty, data))| {
+                let id = format!("01J000000000000000000000{i:02}");
+                let json = format!(
+                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{data}}}"#
+                );
+                (id, *ty, json)
+            })
+            .collect();
+        let rows: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|(id, ty, json)| (id.as_str(), *ty, json.as_str()))
+            .collect();
+        let db = h.join("hub.db");
+        log(&db, &rows);
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let hub = Self::bin(h, &addr)
+            .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let fleet = Self { home, addr, hub };
+        let until = Instant::now() + Duration::from_secs(30);
+        while std::net::TcpStream::connect(&fleet.addr).is_err() || !fleet.token().exists() {
+            assert!(Instant::now() < until, "the hub did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        fleet
+    }
+
+    /// The hub is named by the environment, so a queued spawn keeps only its own arguments.
+    fn bin(h: &Path, addr: &str) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_CONFIG_DIR", h.join("cfg"))
+            .env("AGENT_FLEET_TOKEN_FILE", h.join("token"))
+            .env("AGENT_FLEET_HUB", format!("http://{addr}"))
+            .env("AGENT_FLEET_HOST", "h")
+            .env_remove("AGENT_FLEET_AGENT")
+            .env_remove("AGENT_FLEET_PROJECT")
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV")
+            .current_dir(h.join("repo"));
+        c
+    }
+
+    fn token(&self) -> std::path::PathBuf {
+        self.home.path().join("token")
+    }
+
+    fn cli(&self) -> Command {
+        Self::bin(self.home.path(), &self.addr)
+    }
+
+    fn spawn(&self, me: &str, args: &[&str]) -> std::process::Output {
+        self.cli()
+            .args(["--as", me, "spawn", "o/r", "--expect", "1h", "--no-wait"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn state(&self) -> serde_json::Value {
+        let token = std::fs::read_to_string(self.token()).unwrap();
+        serde_json::from_str(&http(&self.addr, "GET", token.trim(), "").1).unwrap()
+    }
+
+    /// Posts one event as `actor` (`host:..` or `agent:..`); `n` makes its id.
+    fn post(&self, n: u32, actor: &str, ty: &str, data: serde_json::Value, re: Option<&str>) {
+        let mut e = serde_json::json!({
+            "id": format!("01J000000000000000000001{n:02}"), "v": 1, "type": ty,
+            "ts": chrono::Utc::now().to_rfc3339(), "project": "p", "data": data,
+            "actor": { "kind": actor.split(':').next().unwrap(), "id": actor },
+        });
+        if let Some(re) = re {
+            e["re"] = re.into();
+        }
+        let token = std::fs::read_to_string(self.token()).unwrap();
+        let posted = http(&self.addr, "POST", token.trim(), &e.to_string());
+        assert!(posted.0.contains("200"), "{posted:?}");
+    }
+
+    /// The reviewer named for `o/r#7`, or "".
+    fn named(&self) -> String {
+        fn find(v: &serde_json::Value) -> Option<&str> {
+            let o = v.as_object()?;
+            o.get("named_reviewer")
+                .and_then(|n| n["reviewer"].as_str())
+                .or_else(|| o.values().find_map(find))
+        }
+        find(&self.state()["prs"]["o/r#7"])
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+/// The spawns a review never counts for, each with what its refusal says.
+const UNCOUNTED: [(&str, &[&str], &str); 3] = [
+    (
+        "agent:h/s/me",
+        &["--reviews", "o/r#7", "--profile", "opus"],
+        "is no lead or root",
+    ),
+    (
+        "agent:h/s/lead",
+        &["--reviews", "o/r#7"],
+        "name one with --profile",
+    ),
+    (
+        "agent:h/s/lead",
+        &["--title", "review #7", "--profile", "opus"],
+        "spawn o/r --reviews o/r#7 --profile opus",
+    ),
+];
+
+/// #1268: `spawn --reviews` starts the PR's reviewer and names it, for a lead only; a refused one, and
+/// a `review #7` title that would not count, exit non-zero with the fix and write no spawn.
+#[test]
+fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
+    let fleet = ReviewHub::start(&[]);
+    for (me, args, fix) in UNCOUNTED {
+        let out = fleet.spawn(me, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains(fix), "{args:?}: {err}");
+        let state = fleet.state().to_string();
+        assert!(!state.contains("agent:h/s/o-"), "{args:?} wrote: {state}");
+    }
+    let out = fleet.spawn(
+        "agent:h/s/lead",
+        &["--reviews", "o/r#7", "--profile", "opus"],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("warning:"), "{err}");
+    let state = fleet.state();
+    assert!(
+        state["spawns"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|s| s["request"]["agent"] == "agent:h/s/o-rv7"),
+        "{state}"
+    );
+    let pr = state["prs"]["o/r#7"].to_string();
+    assert!(
+        pr.contains("named_reviewer") && pr.contains("agent:h/s/o-rv7"),
+        "{pr}"
+    );
+}
+
+/// #1268: without `--no-wait` the reviewer is named once the host answers that it is up; a spawn
+/// that failed exits non-zero and leaves the earlier naming.
+#[test]
+fn a_waited_reviews_spawn_names_the_reviewer_only_once_it_is_up() {
+    use std::time::{Duration, Instant};
+    let fleet = ReviewHub::start(&[]);
+    // Runs the spawn of `agent`, answers it as the host, and returns how it ended.
+    let spawn = |n: u32, name: &str, ok: bool| {
+        let agent = format!("agent:h/s/{name}");
+        let mut cli = fleet
+            .cli()
+            .args(["--as", "agent:h/s/lead", "spawn", "o/r", "--expect", "1h"])
+            .args(["--reviews", "o/r#7", "--profile", "opus", "--name", name])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        let id = loop {
+            let state = fleet.state();
+            let found = state["spawns"].as_object().and_then(|spawns| {
+                let (id, _) = spawns
+                    .iter()
+                    .find(|(_, s)| s["request"]["agent"] == agent.as_str())?;
+                Some(id.clone())
+            });
+            if let Some(id) = found {
+                break id;
+            }
+            if Instant::now() >= until || cli.try_wait().unwrap().is_some() {
+                let _ = cli.kill();
+                panic!("no spawn.requested: {:?}", cli.wait_with_output().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let before = fleet.named();
+        let answer = if ok {
+            serde_json::json!({ "agent": agent, "ok": true, "pane": "w:1", "worktree": "/w" })
+        } else {
+            serde_json::json!({ "agent": agent, "ok": false, "error": "no pane" })
+        };
+        fleet.post(n, "host:h", "spawn.result", answer, Some(&id));
+        (before, cli.wait_with_output().unwrap())
+    };
+    let (before, out) = spawn(1, "o-one", true);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(before, "", "named before it was up");
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("is not named"), "{err}");
+    assert_eq!(fleet.named(), "agent:h/s/o-one");
+
+    let (_, out) = spawn(2, "o-two", false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("spawn failed: no pane"), "{err}");
+    assert_eq!(fleet.named(), "agent:h/s/o-one", "the earlier naming stays");
+}
+
+/// #1268, #565: with `[review] max_waiting` PRs waiting for a review an ordinary spawn is queued,
+/// and the `--reviews` spawn that drains them is not.
+#[test]
+fn the_review_backlog_queues_an_ordinary_spawn_and_not_a_reviews_one() {
+    let healthy = r#"{"host":"h","disk_free":900000000000,"disk_total":1000000000000,"agents":0}"#;
+    let fleet = ReviewHub::start(&[("host.health", healthy)]);
+    let toml = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+    let src = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, format!("{src}[review]\nmax_waiting = 1\n")).unwrap();
+    let ready = serde_json::json!({
+        "to": "agent:h/s/lead", "kind": "READY", "ref": "o/r#7",
+        "text": "0123456789abcdef0123456789abcdef01234567",
+    });
+    fleet.post(1, "agent:h/s/dv-1", "msg.sent", ready, None);
+    let lead = "agent:h/s/lead";
+    let out = fleet.spawn(lead, &["--title", "fix it", "--profile", "opus"]);
+    let says = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && says.contains("review backlog 1/1"),
+        "{says}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = fleet.state();
+    assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
+    assert!(state["spawns"].as_object().is_none_or(|s| s.is_empty()));
+
+    let out = fleet.spawn(lead, &["--reviews", "o/r#7", "--profile", "opus"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
+    assert_eq!(state["spawns"].as_object().unwrap().len(), 1, "{state}");
+    assert_eq!(fleet.named(), "agent:h/s/o-rv7");
+}
+
+/// #1268: on a host over its limits the same spawns are refused, not queued. In a herdr pane
+/// `--reviews` is written as the pane's own agent: another `--as` is refused, and only the exact
+/// retry of a queued one runs as its requester.
+#[test]
+fn a_reviews_spawn_over_the_limits_is_checked_before_it_is_queued() {
+    use std::io::{BufRead, Write};
+    let full = r#"{"host":"h","disk_free":1,"disk_total":1000000000000,"agents":0}"#;
+    let fleet = ReviewHub::start(&[("host.health", full)]);
+    let none_queued = |what: &str| {
+        let state = fleet.state();
+        let queued = state["queued"].as_object();
+        assert!(queued.is_none_or(|q| q.is_empty()), "{what}: {state}");
+    };
+    for (me, args, fix) in UNCOUNTED {
+        let out = fleet.spawn(me, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains(fix), "{args:?}: {err}");
+        none_queued(&format!("{args:?}"));
+    }
+    // A herdr whose every pane holds `me`, an implementer.
+    let sock = fleet.home.path().join("herdr.sock");
+    let herdr = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for s in herdr.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let _ = s.write_all(b"{\"id\":\"fleet\",\"result\":{\"agent\":{\"name\":\"me\"}}}\n");
+        }
+    });
+    let in_pane = |args: &[&str]| {
+        fleet
+            .cli()
+            .args(args)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SESSION", "s")
+            .env("HERDR_SOCKET_PATH", &sock)
+            .output()
+            .unwrap()
+    };
+    let lead = "agent:h/s/lead";
+    let work = ["spawn", "o/r", "--reviews", "o/r#7", "--profile", "opus"];
+    let as_lead = [&["--as", lead][..], &work].concat();
+    let out = in_pane(&as_lead);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("disagrees with this pane's agent"), "{err}");
+    none_queued("another agent's --as");
+
+    // The lead's own is queued.
+    let out = fleet.cli().args(&as_lead).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+    assert_eq!(entry["by"], lead, "{state}");
+    let kept: Vec<&str> = entry["request"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+    // The host's retry, from a pane of another agent: still over the limits, not refused.
+    let out = in_pane(&[&["--as", lead][..], &kept, &end].concat());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{err}");
+    // The same entry named by any other command is no retry.
+    let out = in_pane(&[&["--as", lead][..], &kept, &["--name", "mine"], &end].concat());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("is not the retry of a queued"), "{err}");
+}
+
 /// Writes an executable script from a child process: a write descriptor held here would be
 /// inherited by a child another test thread forks, and running the script then fails with
 /// "Text file busy".
@@ -1207,8 +1576,9 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
     assert!(state.contains(r#""kind":"GO""#), "broadcast as GO: {state}");
 }
 
-/// #1268, #1313: a READY that would start no review exits non-zero with the right form and writes no
-/// `msg.sent`, `--force` or not; one with the PR in full and a full sha is sent.
+/// #1268, #1313, #1316: a READY that would start no review, or one at a commit that is not the PR's
+/// head, exits non-zero with the right form and writes no `msg.sent`, `--force` or not. One that
+/// names the head is sent, and ends with it when it names another commit after it.
 #[test]
 fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     use std::time::{Duration, Instant};
@@ -1277,11 +1647,12 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
         http(&addr, "GET", token.trim(), "").1
     };
     let with_head = format!("READY o/r#7 <what is done> {head}");
-    let short = format!("done at {}", &head[..8]);
+    let foreign = "fedcba9876543210fedcba9876543210fedcba98";
+    let other = format!("done at {foreign}");
     let full = format!("done at {head}");
     for (reference, text, form) in [
         ("o/r#7", "done", with_head.as_str()),
-        ("o/r#7", &short, &with_head),
+        ("o/r#7", &other, &with_head),
         ("r#7", &full, "<owner/repo>#7"),
     ] {
         for force in [&[][..], &["--force"]] {
@@ -1299,7 +1670,8 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
             assert!(!state.contains("READY"), "{args:?} wrote: {state}");
         }
     }
-    let out = cli(&["tell", "t-1", "READY", "o/r#7", &full]);
+    let both = format!("{full}, after {foreign} of x/y");
+    let out = cli(&["tell", "t-1", "READY", "o/r#7", &both]);
     assert!(
         out.status.success(),
         "{}",
@@ -1308,6 +1680,7 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     let state = state();
     assert!(state.contains(r#""kind":"READY""#), "{state}");
     assert!(state.contains(r#""o/r#7""#), "its PR is open: {state}");
+    assert!(state.contains(&format!("{both} (head: {head})")), "{state}");
 }
 
 /// #608: offline, `dep add` on a task the replica and the spool both lack is refused up front
