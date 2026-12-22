@@ -1,4 +1,4 @@
-// The Inbox's logic, ported from the board at `/` (src/board.html). No DOM here.
+// The Inbox's logic. No DOM here.
 
 export type Ask = {
   by: string;

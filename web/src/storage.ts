@@ -1,4 +1,4 @@
-/** The keys the page shares with the board at `/`, so signing in to one signs in to both. */
+/** The keys kept in this browser, under the names the board has always used. */
 export const TOKEN = 'agent-fleet-token';
 export const LAST_TAB = 'agent-fleet-token-tab';
 export const APPEARANCE = 'agent-fleet-appearance';

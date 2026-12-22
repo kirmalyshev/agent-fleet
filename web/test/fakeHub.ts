@@ -84,10 +84,10 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   let holds = 0;
 
   const server = createServer(async (request, reply) => {
-    const {pathname: path, searchParams} = new URL(request.url!, 'http://hub');
+    const path = new URL(request.url!, 'http://hub').pathname;
     const json = (status: number, body: object, headers: Record<string, string> = {}) =>
       reply.writeHead(status, {'content-type': 'application/json', ...headers}).end(JSON.stringify(body));
-    if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(read(searchParams.has('old') ? '../../src/board.html' : '../../src/board-next.html'));
+    if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(read('../../src/board-next.html'));
     if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
     if (path.startsWith('/asks/')) return reply.writeHead(200, {'content-type': 'image/svg+xml'}).end(PICTURE);
     if (path === '/board') {

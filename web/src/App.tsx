@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useState} from 'react';
-import {MOVED, oldPage, readAddress, type Address} from './address.ts';
+import {readAddress, type Address} from './address.ts';
 import {Frame} from './Frame.tsx';
 import {forget} from './inboxStore.ts';
 import {SignIn} from './SignIn.tsx';
@@ -11,7 +11,6 @@ function takeAddress(): Address {
   if (address.token) save(TOKEN, address.token);
   if (address.replace) history.replaceState(null, '', location.pathname + location.search + address.replace);
   save(LAST_TAB, address.tab);
-  if (!MOVED.includes(address.tab)) location.replace(oldPage(address.tab, address.token && load(TOKEN) !== address.token ? address.token : null));
   return address;
 }
 
@@ -36,7 +35,7 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // One sign-in for both pages (#1253): what another browser tab does to the token happens here too.
+  // What another browser tab does to the token happens here too: signing out signs every one out.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== TOKEN) return;
