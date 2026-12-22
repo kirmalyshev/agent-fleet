@@ -672,6 +672,10 @@ const UNDO_MS = 10000;
 let focusNote = null;
 // #1252: the card just answered; the next render moves the focus to the next open card, once.
 let advanceFrom = null;
+// The card the board moved to (#1252): later redraws keep it where it was put, even while
+// pictures above it load, until the person scrolls, clicks or types.
+let pin = null;
+for (const ev of ["wheel", "touchstart", "mousedown", "keydown"]) window.addEventListener(ev, () => { pin = null; }, { passive: true, capture: true });
 // When the focus last moved on to the next card: for SETTLE_MS after it no answer is taken, so a
 // held Enter or a double click never answers a card that was not read (#1254).
 let movedAt = 0;
@@ -1168,7 +1172,7 @@ function render() {
   if (!token) { app.innerHTML = gate(); bindGate(); return; }
   const draftId = document.activeElement?.dataset?.draft, draftAt = draftId ? document.activeElement.selectionStart : 0;
   const fk = document.activeElement?.dataset?.fk;
-  const anchor = tab === "inbox" ? inboxAnchor(app) : null;
+  const anchor = tab === "inbox" ? (pin || inboxAnchor(app)) : null;
   const focused = document.activeElement?.id === "q";
   const caret = focused ? document.activeElement.selectionStart : null;
   if (!data) {
@@ -1251,6 +1255,7 @@ function nextCard(app, from) {
   const next = cards.find(c => c.dataset.card === id);
   if (!next) return;
   window.scrollBy(0, next.getBoundingClientRect().top - barBottom() - 12);
+  pin = { id: next.dataset.card, top: barBottom() + 12 };
   // The card, not its first option: Enter on it answers nothing (#1254).
   next.focus({ preventScroll: true });
   movedAt = Date.now();
