@@ -376,6 +376,7 @@ fn request(
         replaces: None,
         handoff: None,
         expect: None,
+        mcp: Vec::new(),
         why: format!(
             "standing lead of {} is missing ({why}); declared in {}'s fleet.toml [leads]",
             slot.repo, me.host
