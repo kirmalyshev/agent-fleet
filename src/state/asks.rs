@@ -481,8 +481,8 @@ impl State {
     }
 
     /// Who runs the work `ask` is about, now (#1252): its `lead`, else the lead (or, with none,
-    /// the owner) of the task its `reference` names; either followed through renames and
-    /// handoffs. The work's title and link come from that task; a reference with no task (a PR)
+    /// the owner, unless that is the root) of the task its `reference` names; either followed
+    /// through renames and handoffs. The work's title and link come from that task; a reference with no task (a PR)
     /// still links, GitHub sends an issue's address on to the PR of that number.
     pub fn ask_lead(&self, ask: &Ask) -> Option<InboxLead> {
         let work = ask.reference.as_deref().and_then(|r| {
@@ -526,10 +526,7 @@ impl State {
         if given && self.reference_lead(reference.as_deref()).is_some() {
             return (None, reference, false);
         }
-        let of_task = || {
-            let t = self.tasks.get(task)?;
-            t.lead.clone().or(t.owner().map(str::to_string))
-        };
+        let of_task = || self.task_lead(self.tasks.get(task)?);
         let lead = match self.roles.get(me).map(|r| r.level) {
             _ if self.is_root(me) => of_task(),
             Some(Level::DomainLead | Level::ImplementationLead) => Some(me.to_string()),
@@ -568,12 +565,21 @@ impl State {
         Some(format!("{repo}#{n}"))
     }
 
-    /// The lead (or, with none, the owner) of the task `reference` names.
+    /// The [`State::task_lead`] of the task `reference` names.
     fn reference_lead(&self, reference: Option<&str>) -> Option<String> {
         let (repo, n) = reference?.split_once('#')?;
         let id = crate::spawn::task_id(repo, n.parse().ok()?);
-        let t = self.tasks.get(&id)?;
-        t.lead.clone().or(t.owner().map(str::to_string))
+        self.task_lead(self.tasks.get(&id)?)
+    }
+
+    /// Who leads `t`: its lead, else its owner, unless that is the root coordinator. The root
+    /// owns the tasks it raises other agents' questions on (`task:decisions/*`), so its name
+    /// there says nothing about who runs the work.
+    fn task_lead(&self, t: &Task) -> Option<String> {
+        t.lead.clone().or_else(|| {
+            let owner = t.owner()?;
+            (!self.is_root(&self.running_now(owner))).then(|| owner.to_string())
+        })
     }
 
     /// The agent that runs `agent`'s work now: through renames, and through handoffs.
@@ -891,6 +897,37 @@ mod tests {
             names(worker, "task:r/slug", None, None),
             (Some(lead.into()), None)
         );
+    }
+
+    /// #1252: the root owns the tasks it asks other agents' questions on. As their owner it is
+    /// no lead, there or through `--ref`: it is named only as the fallback, which is reported.
+    #[test]
+    fn the_root_asking_on_a_task_it_owns_is_the_reported_fallback() {
+        let (root, worker) = ("agent:h/s/root", "agent:h/s/w");
+        let mut s = State::default();
+        s.apply(&role(root, Level::RootCoordinator));
+        let t0 = chrono::Utc::now();
+        let mut task = |id: &str, owner: &str| {
+            let owner = Some(owner.to_string());
+            let t = crate::state::task_for_test("p", "t", TaskState::Working, owner, t0);
+            s.tasks.insert(id.into(), t);
+        };
+        task("task:decisions/x", root);
+        task("task:r/7", root);
+        task("task:r/8", worker);
+        let on = "task:decisions/x";
+        assert_eq!(
+            s.ask_names(root, on, None, None),
+            (Some(root.into()), None, true)
+        );
+        let by_ref = |r: &str| s.ask_names(root, on, None, Some(r.into()));
+        assert_eq!(
+            by_ref("o/r#7"),
+            (Some(root.into()), Some("o/r#7".into()), true)
+        );
+        // Another agent that owns the work is its lead: the reader takes it from the task.
+        assert_eq!(by_ref("o/r#8"), (None, Some("o/r#8".into()), false));
+        assert_eq!(s.reference_lead(Some("o/r#8")).as_deref(), Some(worker));
     }
 
     /// #1239 item 4: an ask on a task another open task waits on, or a host's escalation,
