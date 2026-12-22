@@ -639,6 +639,31 @@
           ],
           "type": "object"
         },
+        "DeclaredLead": {
+          "additionalProperties": false,
+          "description": "One standing lead: the repository it leads, its agent id on the declaring host, the profile\nit starts with and the brief file it is given there.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "brief": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "agent",
+            "profile",
+            "brief"
+          ],
+          "type": "object"
+        },
         "Dep": {
           "additionalProperties": false,
           "description": "`task` is blocked by `on`.",
@@ -1137,6 +1162,26 @@
               "type": "string"
             }
           ]
+        },
+        "LeadDeclared": {
+          "additionalProperties": false,
+          "description": "A host's whole set of standing leads, as its machine fleet.toml `[leads]` declares them\n(#1265). It replaces that host's earlier set, so a removed declaration goes with it.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "leads": {
+              "items": {
+                "$ref": "#/$defs/DeclaredLead"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "host",
+            "leads"
+          ],
+          "type": "object"
         },
         "Level": {
           "description": "An agent's declared level of responsibility, low to high.",
@@ -3756,6 +3801,22 @@
             },
             "type": {
               "const": "watch.reported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/LeadDeclared"
+            },
+            "type": {
+              "const": "lead.declared",
               "type": "string"
             }
           },
@@ -9172,6 +9233,40 @@
           ],
           "type": "object"
         },
+        "StandingLead": {
+          "description": "A standing lead one host declared (#1265): that host starts it when it is missing.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "brief": {
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "since": {
+              "description": "The declaring event's `ts`.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "repo",
+            "agent",
+            "profile",
+            "brief",
+            "since"
+          ],
+          "type": "object"
+        },
         "Stop": {
           "description": "An agent's stopped episode — the one record `agent.stuck` and `agent.signal` write.\n`until` lives on the cause; `session` is the `agent.up` the stop belongs to.",
           "oneOf": [
@@ -10872,6 +10967,14 @@
           },
           "default": {},
           "description": "Each up agent's stall push/escalation ladder (`Classified -> Pushed -> Escalated`),\nkeyed by full agent id and guarded by its `agent.up` session; absent is `Ladder::None`.\n`crate::stall::next_ladder` is its only transition table (#659).",
+          "type": "object"
+        },
+        "standing_leads": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StandingLead"
+          },
+          "default": {},
+          "description": "The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case.\nWhat each is now (up, starting, missing) is derived: `standing::status`.",
           "type": "object"
         },
         "stuck": {
