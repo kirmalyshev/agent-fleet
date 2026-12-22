@@ -521,6 +521,41 @@ pub(crate) fn naming_refused(open: &OpenPr, reviewer: &str, by: &str) -> Option<
     None
 }
 
+/// What makes `agent`'s refused review or verdict at `sha` count, to end the refusal with
+/// (#1268): the command that names it the PR's reviewer or, when it is already named, the READY
+/// that is missing. Empty when it can never be the reviewer: it is the PR's author.
+pub(crate) fn naming_hint(
+    open: Option<&OpenPr>,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    agent: &str,
+) -> String {
+    if open.is_some_and(|o| naming_refused(o, agent, "").is_some()) {
+        return String::new();
+    }
+    let named = open
+        .and_then(|o| o.named_reviewer.as_ref())
+        .is_some_and(|n| n.reviewer == agent);
+    if !named {
+        return format!(
+            "; to make {agent} the reviewer, a lead or the root runs `agent-fleet reviewer {repo}#{pr} {agent}`, then it writes this again"
+        );
+    }
+    match open.and_then(|o| o.ready.as_ref()) {
+        Some(ready) if same_sha(&ready.sha, sha) => String::new(),
+        Some(ready) => format!(
+            "; {agent} is the named reviewer, but the newest READY is at {}: the implementer tells READY at {} first",
+            short_sha(&ready.sha),
+            short_sha(sha)
+        ),
+        None => format!(
+            "; {agent} is the named reviewer, but no READY is logged: the implementer tells READY at {} first",
+            short_sha(sha)
+        ),
+    }
+}
+
 /// A post of the named reviewer at the due sha, written after the READY that made it due,
 /// settles the review whatever the host spawned (#1265). The naming is checked again here: the
 /// implementer may have been bound after it.
@@ -1741,6 +1776,79 @@ mod tests {
                 "{worker}"
             );
         }
+    }
+
+    /// #1292: a post written before the naming, but after the READY, settles the review when the
+    /// naming folds: the reviewer need not post again. One written before the READY does not.
+    #[test]
+    fn a_post_before_the_naming_settles_the_review_at_the_naming() {
+        const NM: &str = "agent:h/s/nm";
+        let due = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &ready("agent:h/s/dv", SHA, 2, true),
+        );
+        for (posted, settles) in [(3, true), (1, false)] {
+            let s = next(
+                "o/r#7",
+                &due,
+                &PrEvent::ReviewPosted {
+                    sha: SHA.into(),
+                    findings: 0,
+                    by: NM.into(),
+                    at: at(posted),
+                },
+            );
+            let s = next(
+                "o/r#7",
+                &s,
+                &PrEvent::ReviewerNamed {
+                    reviewer: NM.into(),
+                    by: "agent:h/s/lead".into(),
+                    at: at(4),
+                },
+            );
+            let PrLifecycle::Open(o) = &s else {
+                panic!("the PR is open");
+            };
+            assert_eq!(
+                matches!(o.review, ReviewState::Reviewed { .. }),
+                settles,
+                "posted at {posted}"
+            );
+        }
+    }
+
+    /// #1268: a refusal names the command that makes the reviewer count, never for the author,
+    /// and the missing READY once it is named.
+    #[test]
+    fn a_refusal_names_the_command_that_names_the_reviewer() {
+        const DV: &str = "agent:h/s/dv";
+        const NM: &str = "agent:h/s/nm";
+        let cmd = "`agent-fleet reviewer o/r#7 agent:h/s/nm`";
+        assert!(naming_hint(None, "o/r", 7, SHA, NM).contains(cmd));
+        let s = next("o/r#7", &PrLifecycle::default(), &ready(DV, SHA, 1, true));
+        let PrLifecycle::Open(o) = &s else {
+            panic!("the PR is open");
+        };
+        assert!(naming_hint(Some(o), "o/r", 7, SHA, NM).contains(cmd));
+        assert_eq!(naming_hint(Some(o), "o/r", 7, SHA, DV), "");
+        let s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerNamed {
+                reviewer: NM.into(),
+                by: "agent:h/s/lead".into(),
+                at: at(2),
+            },
+        );
+        let PrLifecycle::Open(o) = &s else {
+            panic!("the PR is open");
+        };
+        assert_eq!(naming_hint(Some(o), "o/r", 7, SHA, NM), "");
+        let moved = naming_hint(Some(o), "o/r", 7, OTHER, NM);
+        assert!(moved.contains("the newest READY is at 01234567"), "{moved}");
+        assert!(!moved.contains("agent-fleet reviewer"), "{moved}");
     }
 
     /// #883: the reviewer is who the host's answer names, so a post from the host that ran it
