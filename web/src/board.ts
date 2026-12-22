@@ -9,7 +9,7 @@ export type Board = {
   state: {
     episodes?: Record<string, {program?: {cause: string; since?: string; detail?: string}}>;
     asks?: Record<string, {by?: string; since?: string; question: string}>;
-    roles?: Record<string, {level: string; lead?: string | null}>;
+    roles?: Record<string, {level?: string; lead?: string | null}>;
     agents: Record<string, unknown>;
     tasks: Record<string, Task>;
     worktrees: Record<string, {state: {host: string; repo: string}}>;
