@@ -6,7 +6,9 @@ import {BOARD} from './fixture.ts';
 import {fakeHub} from './harness.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
-const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes: [seat]} : undefined));
+let board = BOARD;
+let panes = [seat];
+const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : undefined));
 
 const HISTORY = Array.from({length: 200}, (_, line) => `history line ${line + 1}`).join('\n');
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -182,3 +184,88 @@ test('a phone opens Talk on the list, and a row opens that agent without the bar
     await page.getByRole('button', {name: 'Back'}).click();
     await page.getByRole('link', {name: /^Agents/}).waitFor();
   }));
+
+const LONG_QUESTION = `The export has two formats and the invoices need one of them. ${'The finance team reads both today, and each has a cost. '.repeat(8)}`;
+/** The coordinator's own question, on the board only while a test runs. */
+async function asking(item: object, run: () => Promise<void>) {
+  board = {...BOARD, inbox: [{id: 'q9', ...item}]} as typeof BOARD;
+  try {
+    await run();
+  } finally {
+    board = BOARD;
+  }
+}
+const ask = {by: seat.agent, question: 'Keep the export?', options: ['Yes', 'No'], since: '2026-01-01T00:00:00Z'};
+
+for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) {
+  const onAgent = (run: (page: Page) => Promise<void>) =>
+    hub.open('#tab=kanban&token=good', view, async page => {
+      await live(page);
+      await run(page);
+    });
+  const card = (page: Page) => page.locator('[data-talk] [data-card="q9"]');
+
+  test(`on ${where} a long question shows its text and context under the terminal`, () =>
+    asking({ask: {...ask, question: LONG_QUESTION, context: 'Context: the month closes on Friday.'}, gone: {why: 'down', at: '2026-01-01T00:00:00Z'}}, () =>
+      onAgent(async page => {
+        await card(page).getByText('the invoices need one of them').waitFor();
+        await card(page).getByText('the month closes on Friday').waitFor();
+        const option = (await card(page).getByRole('button', {name: /Yes/}).boundingBox())!;
+        if (where === 'a phone') assert.ok(option.height >= 44, `an option is ${option.height} px high`);
+      }),
+    ));
+
+  test(`on ${where} an answered question stays answered, and a change says what it replaces`, () =>
+    asking({ask, answer: {answer: 'Yes', approve: false, at: new Date().toISOString()}}, () =>
+      onAgent(async page => {
+        const posts: {replaces?: string; answer: string}[] = [];
+        await page.route('**/board/answer', route => {
+          posts.push(route.request().postDataJSON());
+          return route.fulfill({json: {}});
+        });
+        await card(page).getByText('Answered: Yes.').waitFor();
+        assert.equal(await card(page).getByRole('button', {name: /No/}).count(), 0);
+        await card(page).getByRole('button', {name: 'Change'}).click();
+        // No answer is taken for half a second after the card moved.
+        await page.waitForTimeout(600);
+        await card(page).getByRole('button', {name: /No/}).click();
+        await page.waitForTimeout(500);
+        assert.deepEqual(posts.map(p => [p.answer, p.replaces]), [['No', 'Yes']]);
+      }),
+    ));
+}
+
+test('a board chord pressed in the terminal stays on the board, and another one reaches the pane', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    await page.locator('[data-pane]').click();
+    pane.said.length = 0;
+    await page.keyboard.press('Alt+/');
+    await page.getByText('Alt+J: Next agent that waits for you').waitFor();
+    assert.deepEqual(pane.said, []);
+    await page.keyboard.press('Alt+x');
+    await page.waitForTimeout(200);
+    assert.equal(pane.said.length, 1);
+  }));
+
+test('after a jump by name the list again puts who needs you first', async () => {
+  const lead = (name: string) => ({...seat, agent: `agent:studio/acme/${name}`, role: 'domain-lead'});
+  const names = (page: Page) => page.locator('[data-talk] [role="navigation"] li').allInnerTexts().then(texts => texts.map(t => t.split('\n').find(line => /-lead|Coordinator/.test(line))));
+  panes = [seat, lead('a-lead'), lead('b-lead')];
+  try {
+    await hub.open('#tab=kanban&token=good', DESK, async page => {
+      await live(page);
+      await page.getByRole('button', {name: /b-lead/}).waitFor();
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+k' : 'Control+k');
+      await page.getByPlaceholder('Agent name').fill('a-lead');
+      await page.keyboard.press('Enter');
+      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+      panes = [seat, lead('a-lead'), {...lead('b-lead'), state: 'blocked'}];
+      await page.waitForFunction(() => document.querySelectorAll('[data-talk] [role="navigation"] li')[1]?.textContent?.includes('b-lead'), null, {timeout: 8000});
+      assert.deepEqual(await names(page), ['Coordinator', 'b-lead', 'a-lead']);
+    });
+  } finally {
+    panes = [seat];
+  }
+});

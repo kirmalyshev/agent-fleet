@@ -14,17 +14,16 @@ import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {ChevronLeft, Circle, CircleCheck, MessageCircleQuestion, Minus} from 'lucide-react';
-import {folded, type Answer} from '../answers.ts';
-import {AnswerCard} from '../AnswerCard.tsx';
+import {folded} from '../answers.ts';
 import {age, type Board} from '../board.ts';
-import {headingOf, inboxItems, inboxOrder, type Item} from '../inbox.ts';
+import {inboxItems, inboxOrder, type Item} from '../inbox.ts';
 import {useAnswers, useKept} from '../inboxStore.ts';
 import {PaneTerm} from '../PaneTerm.tsx';
 import {fill, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
 import {load, save, TALK_SEEN} from '../storage.ts';
 import {TALK_KEYS, nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen, type TalkState} from '../talk.ts';
 import {useAsked} from '../useAsked.ts';
-import {AskCard, FailedPress, OnTheWay, markMoved, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
+import {AskCard, markMoved, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
 
 /** Kept while the page lives: a phone draws its list and an agent's screen apart. */
 let keptSlots: Slot[] = [];
@@ -145,6 +144,11 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
 
   const [jump, setJump] = useState<string | null>(null);
   const [isHelp, setHelp] = useState(false);
+  const agents = useRef<HTMLDivElement>(null);
+  // The jump field leaves with the focus in it, and no blur says so.
+  useEffect(() => {
+    if (jump === null && !agents.current?.matches(':hover, :focus-within')) setHeld(null);
+  }, [jump]);
   /** Set by a key, so the focus follows to what the person came for. */
   const wantsFocus = useRef(false);
   const go = (key: string, byKey = false) => {
@@ -204,22 +208,9 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       ))}
     </List>
   );
-  const answerFor = (item: Item) => {
-    const answering: Answer | undefined = mine[item.id];
-    const going = folded(item, answering);
-    if (going) return <OnTheWay item={item} mine={answering} skew={skew} answer={going} heading={headingOf(item.id, item.ask, board.state.tasks)} />;
-    return (
-      <Card data-card={item.id} data-open="" padding={3}>
-        <VStack gap={2}>
-          <Heading level={4} accessibilityLevel={2}>
-            {headingOf(item.id, item.ask, board.state.tasks)}
-          </Heading>
-          {answering?.phase === 'failed' && <FailedPress item={item} mine={answering} actions={actions} />}
-          <AnswerCard item={item} kept={kept.cards[item.id] ?? {}} actions={actions} />
-        </VStack>
-      </Card>
-    );
-  };
+  const answerFor = (item: Item) => (
+    <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={false} actions={actions} isPhone={isPhone} />
+  );
 
   if (isPhone && !shown) {
     const needs = rows.filter(r => r.state === 'asking');
@@ -261,11 +252,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       </StackItem>
       {card && (
         <div style={{maxHeight: '45%', overflowY: 'auto', padding: 'var(--spacing-2)'}}>
-          {isPhone ? (
-            answerFor(card)
-          ) : (
-            <AskCard key={card.id} item={card} board={board} token={token} skew={skew} kept={kept.cards[card.id] ?? {}} mine={mine[card.id]} isMarked={false} actions={actions} />
-          )}
+          {answerFor(card)}
         </div>
       )}
     </VStack>
@@ -281,6 +268,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   return (
     <div data-talk="" style={{display: 'flex', height: '100%'}}>
       <div
+        ref={agents}
         role="navigation"
         aria-label="Agents"
         style={{width: 264, flexShrink: 0, overflowY: 'auto', borderInlineEnd: '1px solid var(--color-border)', padding: 'var(--spacing-2)'}}
