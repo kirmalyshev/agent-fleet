@@ -1324,6 +1324,7 @@ async fn gate_output(
     merge_pr: &str,
     allow_pin_rewind: Option<&str>,
     pr: u64,
+    say: &(dyn Fn(String) + Sync),
 ) -> Result<std::process::Output> {
     let mut cmd = tokio::process::Command::new(script);
     cmd.arg(head)
@@ -1334,16 +1335,21 @@ async fn gate_output(
         cmd.env("AGENT_FLEET_ALLOW_PIN_REWIND", r);
     }
     scrub_git_env(&mut cmd);
-    grouped(cmd, &format!("the merge gate {gate}"), pr).await
+    grouped(cmd, &format!("the merge gate {gate}"), pr, say).await
 }
 
-/// `cmd` to its end in a process group of its own, which is killed after `GATE_MAX`.
+/// `cmd` in a process group of its own, which is killed after `GATE_MAX`. Its end is the answer:
+/// a process it left with its output is waited on for `DRAIN`, not for as long as it lives
+/// (#1487), then named to `say`. The group is killed only when one of them is still in it: the
+/// reaped leader's pid is free, so the number alone proves no group of ours (#902).
 async fn grouped(
     mut cmd: tokio::process::Command,
     what: &str,
     pr: u64,
+    say: &(dyn Fn(String) + Sync),
 ) -> Result<std::process::Output> {
-    let child = cmd
+    use tokio::io::AsyncReadExt;
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1353,20 +1359,110 @@ async fn grouped(
         .spawn()
         .with_context(|| format!("{what} did not start"))?;
     let pgid = child.id();
-    match tokio::time::timeout(GATE_MAX, child.wait_with_output()).await {
-        Ok(out) => out.with_context(|| what.to_string()),
-        Err(_) => {
-            // kill(-g, 0) probes first: a leader that died cleanly — with its whole group —
-            // does not lend its pgid a SIGKILL a reuser could catch.
-            if let Some(g) = pgid
-                && unsafe { libc::kill(-(g as i32), 0) } == 0
-            {
-                // SAFETY: killpg only sends a signal.
-                unsafe { libc::killpg(g as libc::pid_t, libc::SIGKILL) };
+    let (mut out, mut err) = (
+        child.stdout.take().context("stdout")?,
+        child.stderr.take().context("stderr")?,
+    );
+    let pipes = [pipe_name(&out), pipe_name(&err)];
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let ran = {
+        let mut read = std::pin::pin!(async {
+            tokio::join!(out.read_to_end(&mut o), err.read_to_end(&mut e))
+        });
+        tokio::time::timeout(GATE_MAX, async {
+            tokio::select! {
+                _ = &mut read => Ok::<_, std::io::Error>((child.wait().await?, true)),
+                status = child.wait() => {
+                    let status = status?;
+                    Ok((status, tokio::time::timeout(DRAIN, &mut read).await.is_ok()))
+                }
             }
-            bail!("#{pr}: {what} timed out (60 min); its process group was killed");
+        })
+        .await
+    };
+    // kill(-g, 0) probes first: a leader that died cleanly — with its whole group — does not
+    // lend its pgid a SIGKILL a reuser could catch.
+    let kill_group = || {
+        if let Some(g) = pgid
+            // lint-allow(proof): signal 0, to the group of the child started here
+            && unsafe { libc::kill(-(g as i32), 0) } == 0
+        {
+            // SAFETY: killpg only sends a signal.
+            // lint-allow(proof): the group of the child started here, still with a member
+            unsafe { libc::killpg(g as libc::pid_t, libc::SIGKILL) };
         }
+    };
+    let Ok(ran) = ran else {
+        kill_group();
+        bail!("#{pr}: {what} timed out (60 min); its process group was killed");
+    };
+    let (status, drained) = ran.with_context(|| what.to_string())?;
+    if !drained {
+        // Named before the kill, while they are still there.
+        let holders = pipe_holders(&pipes);
+        let ours = holders.iter().any(|&(pid, _)| {
+            // SAFETY: getpgid only reads.
+            pgid.is_some_and(|g| unsafe { libc::getpgid(pid as libc::pid_t) } == g as i32)
+        });
+        if ours {
+            kill_group();
+        }
+        let who = if holders.is_empty() {
+            "a process".to_string()
+        } else {
+            let named: Vec<String> = holders
+                .iter()
+                .map(|(pid, args)| format!("{pid} ({args})"))
+                .collect();
+            named.join(", ")
+        };
+        say(format!(
+            "#{pr}: {what} ended, but {who} still held its output after {} s; {}",
+            DRAIN.as_secs(),
+            if ours {
+                "its process group was killed"
+            } else {
+                "nothing was killed"
+            }
+        ));
     }
+    Ok(std::process::Output {
+        status,
+        stdout: o,
+        stderr: e,
+    })
+}
+
+/// How long a command's output is read once the command itself has ended.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// The `pipe:[inode]` `/proc` calls the pipe behind `end`; `None` where there is no `/proc`.
+fn pipe_name(end: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", end.as_raw_fd())).ok()
+}
+
+/// Every other process that holds one of `pipes`, with its command line.
+fn pipe_holders(pipes: &[Option<PathBuf>]) -> Vec<(u32, String)> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|p| p.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != std::process::id())
+        .filter(|pid| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .any(|to| pipes.iter().any(|p| p.as_ref() == Some(&to)))
+        })
+        .map(|pid| {
+            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let args = String::from_utf8_lossy(&args).replace('\0', " ");
+            (pid, args.trim().to_string())
+        })
+        .collect()
 }
 
 /// The repository's gate, `<base tree>/<gate> <head>`. A checkout already on the base branch is
@@ -1439,6 +1535,7 @@ async fn run_gate(
                 &merge_pr,
                 a.allow_pin_rewind,
                 a.pr,
+                say,
             )
             .await
         }
@@ -2569,6 +2666,106 @@ esac
         state.apply(&read.into_event());
         let (r, _) = f.run_review(&H[..9], None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Stops the process a test's gate left, however the test ends.
+    struct Left(i32);
+
+    impl Left {
+        fn runs(&self) -> bool {
+            // SAFETY: signal 0 only probes.
+            let probe = unsafe { libc::kill(self.0, 0) };
+            // A zombie has ended and only waits for init to reap it.
+            probe == 0
+                && !std::fs::read_to_string(format!("/proc/{}/stat", self.0))
+                    .is_ok_and(|s| s.contains(") Z "))
+        }
+    }
+
+    impl Drop for Left {
+        fn drop(&mut self) {
+            if self.runs() {
+                // SAFETY: kill only sends a signal; the pid is the sleep this test's gate left.
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// Merges with a gate that leaves `start` running with its output and exits `exit`; returns
+    /// that process, the merge's result and the line that names it.
+    async fn merge_past_a_leftover(start: &str, exit: u8) -> (Left, Result<Merged>, String) {
+        let mut f = Fake::new();
+        f.machine = config_of("[merge]\ngate = \"gate.sh\"\n").unwrap();
+        let co = f.dir.path().join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        let left = f.dir.path().join("left");
+        crate::write_script(
+            &co.join("gate.sh"),
+            &format!(
+                "#!/bin/sh\necho said\n{start} &\necho $! > {}\nexit {exit}\n",
+                left.display()
+            ),
+        );
+        // No repository file: the machine's gate runs.
+        std::fs::remove_file(f.dir.path().join("fleet.toml")).unwrap();
+        git_checkout(&co);
+        let t = std::time::Instant::now();
+        let (r, said) = f.run(H, None).await;
+        assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
+        let pid = std::fs::read_to_string(&left).unwrap();
+        let left = Left(pid.trim().parse().unwrap());
+        assert!(said.iter().any(|l| l == "said"), "{said:?}");
+        let named = said.iter().find(|l| l.contains("still held its output"));
+        let named = named.unwrap_or_else(|| panic!("{said:?}")).clone();
+        (left, r, named)
+    }
+
+    #[tokio::test]
+    async fn a_process_a_gate_leaves_with_its_output_holds_no_merge_and_no_verdict() {
+        for exit in [0, 1] {
+            let (left, r, named) = merge_past_a_leftover("sleep 600", exit).await;
+            assert_eq!(r.is_ok(), exit == 0, "{r:?}");
+            // Only where holders are found is the group proven, and killed.
+            if cfg!(target_os = "linux") {
+                assert!(
+                    named.contains(&format!("{} (sleep 600)", left.0)),
+                    "{named}"
+                );
+                assert!(named.ends_with("its process group was killed"), "{named}");
+                for _ in 0..100 {
+                    if !left.runs() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(!left.runs(), "{} still runs", left.0);
+            } else {
+                assert!(named.ends_with("nothing was killed"), "{named}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_holder_that_left_the_gates_group_is_named_and_not_killed() {
+        let away = "perl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\", \"600\"'";
+        let (left, r, named) = merge_past_a_leftover(away, 0).await;
+        r.unwrap();
+        assert!(named.ends_with("nothing was killed"), "{named}");
+        if cfg!(target_os = "linux") {
+            assert!(
+                named.contains(&format!("{} (sleep 600)", left.0)),
+                "{named}"
+            );
+        }
+        assert!(left.runs(), "{} was stopped", left.0);
+    }
+
+    /// `co` as a checkout on `main` whose origin is itself, its `gate.sh` committed.
+    fn git_checkout(co: &Path) {
+        sh(co, &["init", "-q", "-b", "main"]);
+        sh(co, &["add", "gate.sh"]);
+        sh(co, &["commit", "-qm", "gate"]);
+        sh(co, &["remote", "add", "origin", co.to_str().unwrap()]);
     }
 
     #[tokio::test]

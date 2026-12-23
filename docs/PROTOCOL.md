@@ -3423,7 +3423,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    checkout is read); a
    gate must leave the checkout where it found it. `<base tree>/<gate> <head sha>` runs there with
    `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>`, `AGENT_FLEET_MERGE_BASE=<sha of the fetched origin/<base>>` (#1084) and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
-   own process group; exit 0 passes, 60 min kills the group. Without a gate: `gh pr checks
+   own process group; exit 0 passes, 60 min kills the group. Its exit status is the verdict: output a process it left still holds is read for 5 s more, then that process is named, and the group is killed only when one of them is still in it (#1487; the rebuild script the same). Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
    one must pass; anything else refuses. One exception (#320): a required check in the `cancel`
    bucket whose job record shows no step ever ran (cancelled in the runner queue or while the
