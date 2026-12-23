@@ -148,8 +148,13 @@ pub(crate) enum Cmd {
     Top,
     /// Every host that is up pulls `main` in the clone its binary was built from, rebuilds and
     /// restarts when the pulled commits change the binary, and prints the commit each one then
-    /// runs. A dirty clone or one not on `main` refuses.
-    SelfUpdate,
+    /// runs. A dirty clone or one not on `main` refuses. A host with a merge under way is
+    /// skipped, and named.
+    SelfUpdate {
+        /// Only this host.
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
     /// its own, past its timers and pressure triggers (stale target caches go even with room;
     /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
@@ -493,11 +498,16 @@ pub(crate) enum Cmd {
     /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
     /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
     /// `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover
-    /// the handoff could not close; the worktree is the replacement's.
+    /// the handoff could not close; the worktree is the replacement's. For an agent on another
+    /// host the retire is queued and the command returns at once: read the answer with
+    /// `--result <event id>` (an agent that asked is also sent it).
     Retire {
         /// The agent: a name or full id.
-        #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
+        #[arg(required_unless_present_any = ["worktree", "result"], conflicts_with = "worktree")]
         agent: Option<String>,
+        /// Print the answer to an earlier retire, named by the `retire.requested` id it printed.
+        #[arg(long, value_name = "EVENT_ID", conflicts_with_all = ["agent", "worktree", "decide", "replace_lead", "pane_only"])]
+        result: Option<String>,
         /// A worktree to retire by path instead, locally and with no agent lifecycle record.
         /// The tree still has to prove the fleet made it: a spawn's record, the marker a
         /// spawn left in its git admin dir, or a `worktree.state` record headed at a sha a
