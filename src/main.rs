@@ -700,12 +700,18 @@ async fn main() -> Result<()> {
             };
             let base = from.rsplit_once('/').map_or("", |(b, _)| b);
             let to = format!("{base}/{new_name}");
+            // A name an earlier session of the same job left is taken over, records and all.
+            let prev = state.takes_name_over(&from, &to);
+            let rule = match prev {
+                Some(_) => state::SUCCEED,
+                None => state::RENAME,
+            };
             let body = Known::AgentRenamed(event::AgentRenamed {
                 agent: to.clone(),
                 pane: pane.clone(),
                 from: Some(from.clone()),
-                rule: state::RENAME.into(),
-                prev: None,
+                rule: rule.into(),
+                prev,
             });
             client
                 .write_unspooled(&Envelope::new(ctx.me().await?, &ctx.cli.project, body))

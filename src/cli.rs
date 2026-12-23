@@ -557,7 +557,8 @@ pub(crate) enum Cmd {
     /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
     /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
     /// domain's lead or the root coordinator may; a name already up or still named by a record,
-    /// one herdr refuses, or an agent on a host too old to follow renames is refused.
+    /// one herdr refuses, or an agent on a host too old to follow renames is refused. A name only
+    /// earlier sessions of the same job left is taken over with its records.
     Rename {
         /// The agent: its short name or full id, old or new.
         agent: String,

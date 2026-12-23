@@ -784,7 +784,7 @@ pub struct AgentRenamed {
     /// The rule that did it, e.g. `pane-name-memory`.
     pub rule: String,
     /// Rule `succeed` (#1356): the id an earlier incarnation of `agent` keeps its own session and
-    /// spawn records under. No other rule has it; no writer sends it yet (wire phase 1).
+    /// spawn records under. No other rule has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev: Option<String>,
 }
@@ -851,7 +851,7 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renames: Option<bool>,
     /// The host follows `agent.renamed` of rule `succeed` (#1356). Absent from an older host,
-    /// whose replica would keep two ids; no writer sends it yet (wire phase 1).
+    /// whose replica would keep two ids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub succeeds: Option<bool>,
     /// When the host's last worktree scan began, sent after that scan's `worktree.state` and
@@ -1793,7 +1793,7 @@ pub struct SpawnRequested {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<crate::handoff::Why>,
     /// `Some(true)`: once it runs, the new agent takes the name of the one it `replaces`
-    /// (#1356); until then it works under `agent`. No writer sends it yet (wire phase 1).
+    /// (#1356); until then it works under `agent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takes_name: Option<bool>,
     /// How long the task is expected to stay open; fixed here so a later config or profile
