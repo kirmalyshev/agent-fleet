@@ -642,8 +642,9 @@ pub(crate) fn carried_review<'a>(
 }
 
 /// A post of the named reviewer at the due sha, written after the READY that made it due,
-/// settles the review whatever the host spawned (#1265). The naming is checked again here: the
-/// implementer may have been bound after it.
+/// settles the review whatever the host spawned (#1265). Named after another's review settled
+/// that sha, its post written after the naming replaces that review (#1493). The naming is
+/// checked again here: the implementer may have been bound after it.
 fn settle_named(open: &mut OpenPr) {
     let Some(named) = open.named_reviewer.clone() else {
         return;
@@ -663,9 +664,18 @@ fn settle_named(open: &mut OpenPr) {
             (sha.to_string(), since)
         }
         (ReviewState::NotRequired, Some((sha, since))) => (sha.to_string(), since),
+        (ReviewState::Reviewed { sha, by, at, .. }, None)
+            if *by != named.reviewer && named.at > *at =>
+        {
+            (sha.clone(), named.at)
+        }
         _ => return,
     };
-    let ready_at = open.ready.as_ref().map_or(since, |r| r.at);
+    let mut ready_at = open.ready.as_ref().map_or(since, |r| r.at);
+    // Over a settled review, only a post the naming asked for counts.
+    if matches!(open.review, ReviewState::Reviewed { .. }) {
+        ready_at = ready_at.max(since);
+    }
     if naming_refused(open, &named.reviewer, &named.by).is_some() {
         return;
     }
