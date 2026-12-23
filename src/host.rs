@@ -3293,6 +3293,9 @@ pub(crate) mod tests {
         subs: tokio::sync::Mutex<Vec<OwnedWriteHalf>>,
         /// The `(target, name)` of each `agent.rename`.
         pub(super) renames: Mutex<Vec<(String, String)>>,
+        /// pane -> the name `agent.get` gives it, which `agent.rename` changes; a pane not here
+        /// is always `a`.
+        pub(super) names: Mutex<HashMap<String, String>>,
         /// The `(target, keys)` of each `agent.send_keys`.
         pub(super) keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
@@ -3374,7 +3377,10 @@ pub(crate) mod tests {
                         }
                         "agent.get" => {
                             let status = fake.status.lock().unwrap().clone();
-                            let agent = json!({ "name": "a", "agent": "claude", "agent_status": status, "pane_id": "w:1" });
+                            let target = req["params"]["target"].as_str().unwrap_or_default();
+                            let name = fake.names.lock().unwrap().get(target).cloned();
+                            let name = name.unwrap_or_else(|| "a".into());
+                            let agent = json!({ "name": name, "agent": "claude", "agent_status": status, "pane_id": "w:1" });
                             wr.write_all(reply(json!({ "agent": agent })).as_bytes())
                                 .await
                                 .unwrap();
@@ -3436,6 +3442,10 @@ pub(crate) mod tests {
                                     json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
                                 )
                             } else {
+                                let mut names = fake.names.lock().unwrap();
+                                if let Some(n) = names.get_mut(p["target"].as_str().unwrap()) {
+                                    *n = p["name"].as_str().unwrap().into();
+                                }
                                 reply(json!({ "type": "ok" }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();

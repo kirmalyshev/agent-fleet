@@ -606,6 +606,10 @@ struct Machine {
     /// shape `FleetConfig` would reject does not break the machine-only readers.
     #[serde(default)]
     retire: Option<toml::Value>,
+    /// Raw for the same reason: a bad value fails the readers of the setting (`watch_prs`),
+    /// not the host's `[repos]`.
+    #[serde(default)]
+    watch_prs: Option<toml::Value>,
 }
 
 impl Machine {
@@ -775,6 +779,22 @@ pub fn tick_config(dir: &Path) -> Result<TickConfig> {
     let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
     m.coordinator_tick.check()?;
     Ok(m.coordinator_tick)
+}
+
+/// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or
+/// no table, only ours.
+pub fn watch_prs(dir: &Path) -> Result<crate::fleet_config::WatchPrs> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.watch_prs.map_or_else(
+        || Ok(Default::default()),
+        |v| v.try_into().with_context(|| format!("{}", p.display())),
+    )
 }
 
 /// The machine's coordinator tell digest window, or its default when there is no fleet.toml.
@@ -2538,6 +2558,42 @@ digest_sec = 0
             .unwrap();
             let e = tick_config(d.path()).unwrap_err().to_string();
             assert!(e.contains(error), "{e}");
+        }
+    }
+
+    /// #1360: both parsers of the machine file take `[watch_prs]`, and a bad value names its key.
+    #[test]
+    fn watch_prs_is_ours_unless_the_machine_file_says_all() {
+        use crate::fleet_config::{FleetConfig, Watch};
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(watch_prs(dir.path()).unwrap().of("o/r"), Watch::Ours);
+        let base =
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n";
+        let write = |tail: &str| {
+            let src = format!("{base}{tail}");
+            std::fs::write(dir.path().join("fleet.toml"), &src).unwrap();
+            src
+        };
+        let src = write("[watch_prs]\n\"O/All\" = \"all\"\n\"o/mine\" = \"ours\"\n");
+        FleetConfig::parse(&src).unwrap();
+        let w = watch_prs(dir.path()).unwrap();
+        assert_eq!(w.of("o/all"), Watch::All);
+        assert_eq!(w.of("o/mine"), Watch::Ours);
+        assert_eq!(w.of("o/unset"), Watch::Ours);
+        for bad in [
+            "[watch_prs]\n\"o/r\" = \"mine\"\n",
+            "[watch_prs]\n\"o/r\" = true\n",
+            "[watch_prs]\n\"o/r\" = \"all\"\n\"O/R\" = \"ours\"\n",
+        ] {
+            let src = write(bad);
+            for e in [
+                format!("{:#}", watch_prs(dir.path()).unwrap_err()),
+                format!("{:#}", FleetConfig::parse(&src).unwrap_err()),
+            ] {
+                assert!(e.to_lowercase().contains("watch_prs.\"o/r\""), "{e}");
+            }
+            // The host's `[repos]` does not depend on this setting.
+            registered(dir.path()).unwrap();
         }
     }
 }

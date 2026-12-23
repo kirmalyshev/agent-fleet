@@ -16,6 +16,8 @@ use crate::state::{NameDue, SUCCEED, is_prev_of};
 const FINISH_HOLDS: chrono::Duration = chrono::Duration::minutes(2);
 /// A succession the hub refused is asked again after this long.
 const AGAIN: Duration = Duration::from_secs(300);
+/// How many half seconds a finish waits for its replica to show the name taken.
+const FOLLOWED: u32 = if cfg!(test) { 4 } else { 20 };
 
 impl Host {
     /// Every succession of this host that its spawn left undone: finished, or, when the
@@ -140,36 +142,37 @@ impl Host {
     }
 
     /// The spawn `r`'s own finish: its agent takes the name `r` asked for, and this host's
-    /// replica shows it. The spawn under its new id; `None` when there is no name to take, or
-    /// it is not taken yet (`successions` goes on with it).
-    pub(crate) async fn take_name(
-        &self,
-        r: &crate::event::SpawnRequested,
-    ) -> Option<crate::state::Spawn> {
+    /// replica shows it. A name not taken here is `successions`' to go on with.
+    pub(crate) async fn take_name(&self, r: &SpawnRequested) {
         if r.takes_name != Some(true) {
-            return None;
+            return;
         }
         let state = match self.client.state().await {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("agent-fleet host: {} takes its name later: {e:#}", r.agent);
-                return None;
+                return;
             }
         };
-        let (_, old) = state.current_handoff_target_of_request(r)?;
-        let due = state.name_due(&old.request.agent)?;
+        let Some(due) = state
+            .current_handoff_target_of_request(r)
+            .and_then(|(_, old)| state.name_due(&old.request.agent))
+        else {
+            return;
+        };
         if let Err(e) = self.succeed(&state, &due).await {
             eprintln!(
                 "agent-fleet host: {} does not take the name {} yet (retried): {e:#}",
                 due.successor, due.name
             );
-            return None;
+            return;
         }
-        for _ in 0..20 {
-            if let Ok(v) = self.view()
-                && v.state.current(&due.successor) == due.name
+        for _ in 0..FOLLOWED {
+            if self
+                .view()
+                .is_ok_and(|v| v.state.current(&due.successor) == due.name)
             {
-                return v.state.spawn_of(&due.name).cloned();
+                return;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -177,13 +180,14 @@ impl Host {
             "agent-fleet host: {} took the name {}, but this host's replica does not show it yet",
             due.successor, due.name
         );
-        None
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{FakeHerdr, fake_host};
+    use std::sync::atomic::AtomicBool;
+
+    use super::super::tests::{FakeHerdr, fake_host, until};
     use super::*;
     use crate::state::RENAME;
 
@@ -193,11 +197,33 @@ mod tests {
     /// The host and a hub that both hold: `a` up in `w:1` replaced by `a-next`, up in `w:2`,
     /// which asked for the name; `succeeds` is what the hub has of host `h`.
     async fn due(dir: &Path, succeeds: bool, next_up: bool) -> (Arc<Host>, Arc<FakeHerdr>, State) {
+        due_at(dir, succeeds, next_up, Arc::default()).await
+    }
+
+    /// `due` at a hub that takes no event while `deaf` is set, and still answers reads.
+    async fn due_at(
+        dir: &Path,
+        succeeds: bool,
+        next_up: bool,
+        deaf: Arc<AtomicBool>,
+    ) -> (Arc<Host>, Arc<FakeHerdr>, State) {
+        use axum::response::IntoResponse;
         let (_offline, fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();
         let app = crate::hub::scoped_router(hub, crate::hub::Tokens::new("t".into()));
+        let app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let refuse = deaf.load(Ordering::Relaxed) && req.method() == "POST";
+                async move {
+                    match refuse {
+                        true => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        false => next.run(req).await,
+                    }
+                }
+            },
+        ));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let host = Arc::new(Host::new(
             Config {
@@ -270,6 +296,85 @@ mod tests {
         }
         fake.renames.lock().unwrap().clear();
         (host, fake, state)
+    }
+
+    /// The replica of `host` holds what the hub holds.
+    async fn replicate(host: &Host) {
+        for e in &host.client.events_after(None).await.unwrap() {
+            host.replica.lock().unwrap().append(e).unwrap();
+        }
+    }
+
+    /// The end of the successor's spawn, and the presence pass that reports the old session
+    /// down, as `agent`, once its pane is closed.
+    async fn finish(host: &Arc<Host>, fake: &Arc<FakeHerdr>, state: &State, agent: &str) {
+        fake.names.lock().unwrap().insert("w:1".into(), "a".into());
+        let down = async {
+            assert!(until(|| !fake.closed.lock().unwrap().is_empty()).await);
+            let down = Known::AgentDown(AgentDown {
+                agent: agent.into(),
+                reason: None,
+                session: None,
+            });
+            let down = host.presence(down);
+            while host.client.write_unspooled(&down).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let sp = state.spawn_of(NEXT).unwrap();
+        tokio::join!(crate::spawn::finish_up(host, sp, true), down);
+        assert_eq!(*fake.closed.lock().unwrap(), ["w:1"], "the old pane closes");
+    }
+
+    /// A handoff's normal end: the name is taken, and the old session closes as `-prev`.
+    #[tokio::test]
+    async fn the_finish_of_a_spawn_takes_the_name_and_closes_the_old_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, state) = due(dir.path(), true, true).await;
+        replicate(&host).await;
+        tokio::spawn(host.clone().sync_loop());
+        finish(&host, &fake, &state, "agent:h/s/a-prev").await;
+        assert_eq!(renames(&fake)[0], pair("w:1", "a-prev"));
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.agents[NAME].pane.as_deref(), Some("w:2"));
+        assert!(!hub.agents.contains_key("agent:h/s/a-prev"));
+        assert_eq!(hub.current(NEXT), NAME);
+    }
+
+    /// The hub takes no event after the pane rename: the old session, in a pane named `-prev`
+    /// with its records still under the name, closes all the same, and the tick finishes.
+    #[tokio::test]
+    async fn an_event_write_that_fails_after_the_pane_rename_still_closes_the_old_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let deaf = Arc::new(AtomicBool::new(false));
+        let (host, fake, state) = due_at(dir.path(), true, true, deaf.clone()).await;
+        replicate(&host).await;
+        deaf.store(true, Ordering::Relaxed);
+        let hears = async {
+            until(|| !fake.closed.lock().unwrap().is_empty()).await;
+            deaf.store(false, Ordering::Relaxed);
+        };
+        tokio::join!(hears, finish(&host, &fake, &state, NAME));
+        assert_eq!(renames(&fake), [pair("w:1", "a-prev")]);
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.current(NEXT), NEXT, "not taken yet");
+        assert!(!hub.agents.contains_key(NAME), "the old session is down");
+        host.successions(&hub, &mut HashMap::new()).await;
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.agents[NAME].pane.as_deref(), Some("w:2"));
+    }
+
+    /// The hub took the event and this host's replica does not show it in time.
+    #[tokio::test]
+    async fn a_replica_that_lags_behind_the_succession_still_closes_the_old_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, state) = due(dir.path(), true, true).await;
+        replicate(&host).await;
+        finish(&host, &fake, &state, "agent:h/s/a-prev").await;
+        assert_eq!(host.view().unwrap().state.current(NEXT), NEXT, "it lags");
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.agents[NAME].pane.as_deref(), Some("w:2"));
+        assert!(!hub.agents.contains_key("agent:h/s/a-prev"));
     }
 
     fn renames(fake: &FakeHerdr) -> Vec<(String, String)> {

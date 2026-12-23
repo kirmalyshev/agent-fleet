@@ -698,7 +698,7 @@ async fn main() -> Result<()> {
             let base = from.rsplit_once('/').map_or("", |(b, _)| b);
             let to = format!("{base}/{new_name}");
             // A name an earlier session of the same job left is taken over, records and all.
-            let prev = state.takes_over(&from, &to);
+            let prev = state.takes_name_over(&from, &to);
             let rule = match prev {
                 Some(_) => state::SUCCEED,
                 None => state::RENAME,

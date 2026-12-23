@@ -1214,6 +1214,22 @@ mod tests {
         );
     }
 
+    /// #1356: a successor that has the name is addressed as the agent before it was.
+    #[test]
+    fn a_lead_that_kept_its_name_is_announced_as_the_same_agent() {
+        let mut r = req(None);
+        r.name = "ui-lead".into();
+        r.agent = "agent:h/s/ui-lead".into();
+        r.replaces = Some("agent:h/s/ui-lead-prev".into());
+        r.why = "handoff: ui-lead → claude".into();
+        let old = "agent:h/s/ui-lead-prev";
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], &[], true, true, old).unwrap();
+        assert_eq!(
+            m.text,
+            "ui-lead runs in a fresh session (ui-lead → claude). Its name, tasks, tells and agents are the same; address it as before."
+        );
+    }
+
     #[test]
     fn a_spawn_request_written_on_its_host_canonicalizes_its_tree() {
         let dir = tempfile::tempdir().unwrap();
