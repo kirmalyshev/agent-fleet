@@ -51,6 +51,23 @@ struct Owner {
 struct Done {
     #[serde(default)]
     error: Option<String>,
+    /// The `merge::UpdateFirst` lock: no gate ran, a due self-update goes first (#1468).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_first: Option<PathBuf>,
+}
+
+impl Done {
+    fn of(ran: Result<()>) -> Self {
+        let Err(e) = ran else {
+            return Self::default();
+        };
+        Self {
+            update_first: e
+                .downcast_ref::<crate::merge::UpdateFirst>()
+                .map(|u| u.0.clone()),
+            error: Some(format!("{e:#}")),
+        }
+    }
 }
 
 /// Where a job's directory stands.
@@ -184,6 +201,12 @@ pub(crate) async fn run(
                 if !log.is_empty() {
                     say(log);
                 }
+                if let Some(lock) = done.update_first {
+                    // Not an answer: the merge asked again starts a job of its own.
+                    // lint-allow(proof): this gate's own directory, and its job has ended.
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(crate::merge::UpdateFirst(lock).into());
+                }
                 return done.error.map_or(Ok(()), |e| Err(anyhow!(e)));
             }
             Seen::Lost => bail!(
@@ -270,11 +293,8 @@ pub(crate) async fn main(dir: &Path) -> Result<()> {
     let pid = std::process::id();
     let started = crate::scan::started_of(pid).context("this process's start time")?;
     write(&dir.join(OWNER), &Owner { pid, started })?;
-    let error = crate::merge::gate_job(&spec)
-        .await
-        .err()
-        .map(|e| format!("{e:#}"));
-    write(&dir.join(RESULT), &Done { error })
+    let ran = crate::merge::gate_job(&spec).await;
+    write(&dir.join(RESULT), &Done::of(ran))
 }
 
 #[cfg(test)]
@@ -352,6 +372,22 @@ mod tests {
         let ok = |d: &Path| sh(d, r#"echo '{}' > "$0/result.json""#);
         follow(data.path(), "r2", &ok).await.unwrap();
         follow(data.path(), "r2", &never).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_that_yields_to_an_update_is_no_answer_and_is_started_again() {
+        let data = tempfile::tempdir().unwrap();
+        let yields = |d: &Path| {
+            let ran = Err(crate::merge::UpdateFirst("/lock".into()).into());
+            write(&d.join(RESULT), &Done::of(ran))?;
+            sh(d, "true")
+        };
+        let err = follow(data.path(), "r1", &yields).await.unwrap_err();
+        let first = err.downcast_ref::<crate::merge::UpdateFirst>();
+        assert_eq!(first.expect("the type comes through").0, Path::new("/lock"));
+        assert!(!has(data.path(), "r1"));
+        let ok = |d: &Path| sh(d, r#"echo '{}' > "$0/result.json""#);
+        follow(data.path(), "r1", &ok).await.unwrap();
     }
 
     /// The job side of the test below: this test binary, started as `job-run <dir>`.

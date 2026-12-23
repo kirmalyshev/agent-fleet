@@ -545,6 +545,7 @@ pub(crate) async fn run_retire<'a>(
     unproven: &[String],
     reviewer: bool,
     transcripts: &[PathBuf],
+    devin: &[String],
     protect: Option<Box<crate::scan::Protect<'a>>>,
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
@@ -561,6 +562,7 @@ pub(crate) async fn run_retire<'a>(
         merged: &crate::retire::none_merged,
         reviewer,
         transcripts,
+        devin,
         protect,
         agent: Some(agent),
     };
@@ -610,6 +612,9 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                     worktree,
                 )
             });
+            let devin = view.as_ref().map_or_else(Vec::new, |v| {
+                crate::devin::sessions_of(&cfg, find_spawn(&v.state, agent), worktree)
+            });
             let protect = view
                 .as_ref()
                 .map(|v| crate::retire::protect_for(&v.state, &host.cfg.host, None));
@@ -624,6 +629,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                 &extra.kept,
                 reviewer,
                 &transcripts,
+                &devin,
                 protect,
             )
             .await
@@ -687,6 +693,23 @@ fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
     agent_config(&prof.kind, &prof.unset_env, &prof.env, home, |v| {
         std::env::var_os(v).filter(|_| !cfg!(test))
     })
+}
+
+/// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
+pub(crate) fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
+    let own = [
+        crate::tmpdir::dir(agent),
+        host.cfg.config_dir.as_ref().map(|d| d.join("lean")),
+    ];
+    let own: Vec<PathBuf> = own
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("fleet-settings.json"))
+        .collect();
+    args.windows(2)
+        .filter(|w| w[0] == "--settings")
+        .map(|w| PathBuf::from(&w[1]))
+        .find(|f| own.contains(f))
 }
 
 /// What a restart gives an agent that runs with `args` so that it has the MCP servers its
@@ -1246,6 +1269,7 @@ async fn run_spawn(
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
+    crate::tmpdir::release(&r.agent);
     match crate::tmpdir::dir(&r.agent) {
         _ if !shell => {}
         Some(d) => {
@@ -2220,7 +2244,9 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
     };
     for sp in state.spawns.values() {
         let r = &sp.request;
-        let lost = sp.result().is_some_and(|res| res.ok)
+        // An adoption has no start to finish.
+        let lost = !sp.adopted
+            && sp.result().is_some_and(|res| res.ok)
             && r.host == host.cfg.host
             && r.session == host.cfg.session
             && sp
@@ -4139,6 +4165,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            &[],
             None,
         )
         .await
@@ -4165,6 +4192,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            &[],
             None,
         )
         .await
@@ -4181,6 +4209,7 @@ profile = "devin"
             &[],
             &[],
             false,
+            &[],
             &[],
             None,
         )
@@ -7373,6 +7402,47 @@ profile = "devin"
         let fresh = host.client.state().await.unwrap();
         assert_eq!(fresh.roles[&r.agent].level, Level::Implementer);
         assert_eq!(fresh.owner_of(&task), Some(r.agent.as_str()));
+    }
+
+    /// #1430: an adoption has no start to finish: no task is made up for the agent.
+    #[tokio::test]
+    async fn a_new_host_process_gives_an_adopted_agent_no_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_hubbed(dir.path(), &[]).await;
+        let (lead, hand) = ("agent:h/s/lead", "agent:h/s/dv-7");
+        let up = |agent: &str| {
+            Known::AgentUp(crate::event::AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            })
+        };
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: hand.into(),
+            repo: "o/r".into(),
+            profile: "devin".into(),
+            worktree: Some("/w/dv-7".into()),
+            branch: None,
+            lead: Some(lead.into()),
+        });
+        for body in [up(lead), up(hand), role, adopted] {
+            let e = Envelope::new(host_actor(), "p", body).into_event();
+            write_replayed(&host, &e).await;
+        }
+        let before = host.client.state().await.unwrap();
+        assert!(before.adopted(hand));
+        let task = spawn_task(&before.spawn_of(hand).unwrap().request).unwrap();
+        assert!(finish_lost(&host, Utc::now()).await);
+        let after = host.client.state().await.unwrap();
+        assert_eq!(after.owner_of(&task), None);
     }
 
     /// #743: once the handoff lands, the replaced agent's sub-agents report to the new agent.
@@ -11105,11 +11175,13 @@ profile = "devin"
         (host, got)
     }
 
-    /// What `agent_at` sets beside the screen: no `on_quota` fallback, a `quota` signal detail.
+    /// What `agent_at` sets beside the screen: no `on_quota` fallback, a `quota` signal detail,
+    /// an adopted agent.
     #[derive(Default)]
     struct At {
         no_fallback: bool,
         quota_signal: Option<&'static str>,
+        adopted: bool,
     }
 
     /// As `done_agent`, in herdr state `state`, checked twice with the same episodes; also the
@@ -11154,6 +11226,9 @@ profile = "devin"
         r.issue = None;
         r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        for sp in s.spawns.values_mut() {
+            sp.adopted = at.adopted;
+        }
         if let Some(d) = at.quota_signal {
             s.apply(
                 &Envelope::new(
@@ -11284,6 +11359,27 @@ profile = "devin"
                 assert_eq!(calls, ["agent.read", "agent.read"], "{why}");
             }
         }
+    }
+
+    /// #1382: a handoff would close the pane a person opened; its lead is told instead.
+    #[tokio::test]
+    async fn an_adopted_codex_out_of_quota_is_not_handed_off() {
+        let (host, got, _) = agent_at(
+            "codex",
+            AgentState::Done,
+            true,
+            SWITCH_PICKER,
+            Utc::now() - chrono::Duration::minutes(1),
+            &At {
+                adopted: true,
+                ..At::default()
+            },
+        )
+        .await;
+        let (cause, _) = got.expect("a stuck record");
+        assert_eq!(cause.kind, StuckCause::Quota);
+        assert_eq!(handoffs_to_cl(&host), 0);
+        assert_eq!(quota_tells(&host).len(), 1);
     }
 
     #[tokio::test]

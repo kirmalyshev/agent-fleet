@@ -96,7 +96,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
 | `src/state/retire.rs` | The reducer's worktrees: who works in a tree (`workers`), who holds it (`held_by_another`, `TreeHolder`), and which tree a closed pane retires (`retire_target`, `retire_block`). |
 | `src/state/restarts.rs` | The reducer's restarts: each `restart.requested`, who may ask it, and its one result. |
-| `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns. |
+| `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns, an agent started by hand and adopted. |
 | `src/state/succession.rs` | A successor takes its predecessor's name (`agent.renamed` rule `succeed`): the hub's check, the fold, and the one place that says which agent an id or a short name means now (`State::current`, `State::agents_named`). |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
@@ -148,6 +148,9 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/top.rs` | `top`: this host's process table by owner and kind (agent CLI, MCP server by name, browser, dev server, tests, build, other), resident memory summed; unowned processes last. Read locally, nothing on the wire (#245). |
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
+| `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
+| `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
+| `src/devin.rs` | Devin's leftovers: the sessions a retire deletes and the old installed versions the sweep removes. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). |
@@ -173,10 +176,11 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
 | `src/review/release.rs` | `[review] release = "ready"`: which implementers the host releases (pane closed, tree kept) and the live clean/pushed check. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
-| `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, and the work-in-flight list behind the same lock. |
+| `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
 | `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
+| `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
@@ -185,7 +189,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
 | `src/ui.rs` | Text views. |
-| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. The Panes: `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket. |
+| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` a state's dot), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the field for a new task (#1496), `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. The Panes: `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket. |
 | `src/tui.rs` | The operator's screen. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
@@ -193,7 +197,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `build.rs` | Embeds the commit the binary is built from. |
 | `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084); `merge-gate.known-failures` lists the #740 tests it skips. With `AGENT_FLEET_REPLAY_DB` set on the merging host, a PR touching the reducer or event types also gets `agent-fleet api replay` of that log against the base tip's build (#1052); a changed fold refuses unless the PR body has a `replay: expected` line. |
 | `tests/` | Tests that run the built binary, the README diagram check, and the [state machine example](docs/STATE-MACHINES.md). |
-| `docs/images/` | Screenshots, and the README's animated diagrams: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. |
+| `docs/images/` | Screenshots, and the animated diagrams of the README and the guide: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. |
 
 ## Conventions
 
@@ -220,9 +224,12 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 - **The board in `web/` is built and committed.** `cargo build` embeds `src/board-next.html` and
   needs no Node. After a change in `web/`, run `npm ci && npm run build && npm test` there (Node 22;
   the browser tests want `npx playwright install chromium` once) and commit the built file with it.
-  Never merge that file by hand: on a conflict take either side and build again. `npm run dev`
-  serves the page against the hub in `AGENT_FLEET_HUB`. Use Astryx components and theme tokens, no
-  CSS of our own; `npx astryx component <Name>` prints a component's props.
+  Never merge that file by hand: on a conflict take either side and build again (`agent-fleet
+  merge` does this itself for an approved PR whose only conflicts are the files
+  `.agent-fleet/rebuild.sh --list` names). `npm run dev`
+  serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
+  components and theme tokens, no CSS of our own; `npx astryx component <Name>` prints a
+  component's props.
 - **This repo is public.** No hostnames, user names, home paths, tokens, or private project names
   in code, docs, tests, commit messages or PR text. Use `owner/repo`, `/path/to/checkout`,
   `laptop`, `/Users/you`.
@@ -242,11 +249,14 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
-clippy and tests on the Intel macOS runner image, with each of those steps bounded at fifteen
-minutes and the whole job bounded at twenty-five. The macOS leg has no separate build step because
-`cargo test` already compiles the crate; leaving one in would consume scarce macOS runner-minutes
-without adding coverage. A newer run for
-the same PR cancels the superseded one so stale runs do not compete for macOS runners; runs of
-`main` are not cancelled, so a newer main push never erases the proof of an older one. The `web`
+clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
+forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
+build,
+not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
+the crate. A PR whose diff touches only paths that `scripts/ci-macos-needed.sh` lists (docs,
+`web/` and the built page) skips `build-macos`, which counts as success; a push to `main` always
+runs it. A newer run for the same PR cancels the superseded one so stale runs do not compete for
+macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
+newer push. The `web`
 job builds the page from `web/`, fails if the committed file differs, and runs its tests.
 CI must be green before a PR merges.

@@ -7,6 +7,7 @@
 //! proved by matching each level's real directory entries by their own encoding, never by
 //! guessing.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Claude's truncation length: at it the folder name picks up a hash we cannot decode.
@@ -128,6 +129,92 @@ pub fn live_owner_here(id: &str) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// Which of the scratch dirs `ids` a live session of `configs` owns (#1402). A session's
+/// transcript records its own `scratchpadDirectory`; one that records none owns whatever id it
+/// mentions. `Err` when a session or its transcript could not be read or found: nothing is
+/// proven ended.
+pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String>, String> {
+    const KEY: &str = "\"scratchpadDirectory\":\"";
+    if configs.is_empty() {
+        return Err("no Claude config dir to ask".into());
+    }
+    let ls = |d: &Path| -> Result<Vec<PathBuf>, String> {
+        let err = |e: std::io::Error| format!("{}: {e}", d.display());
+        match std::fs::read_dir(d) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(err(e)),
+            Ok(rd) => rd.map(|e| e.map(|e| e.path()).map_err(err)).collect(),
+        }
+    };
+    let mut owned = HashSet::new();
+    for config in configs {
+        let projects = ls(&config.join("projects"))?;
+        for file in ls(&config.join("sessions"))? {
+            if file.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let unread = |e: String| format!("{}: {e}", file.display());
+            let v: serde_json::Value = match std::fs::read(&file) {
+                // Gone since the listing: that session ended.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                r => serde_json::from_slice(&r.map_err(|e| unread(e.to_string()))?)
+                    .map_err(|e| unread(e.to_string()))?,
+            };
+            let (Some(pid), Some(sid)) = (
+                v.get("pid")
+                    .and_then(|p| p.as_u64())
+                    .and_then(|p| i32::try_from(p).ok()),
+                v.get("sessionId").and_then(|s| s.as_str()),
+            ) else {
+                return Err(unread("no pid or session id".into()));
+            };
+            // SAFETY: signal 0 only probes the pid.
+            // lint-allow(proof): a probe of pid 0 sends nothing, it only asks if the pid exists.
+            let up = unsafe { libc::kill(pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !up {
+                continue;
+            }
+            let mut found = false;
+            for t in projects.iter().map(|p| p.join(format!("{sid}.jsonl"))) {
+                let text = match std::fs::read(&t) {
+                    // `NotADirectory`: a file beside the project dirs, such as macOS's
+                    // `.DS_Store` (#1402).
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue;
+                    }
+                    r => r.map_err(|e| format!("{}: {e}", t.display()))?,
+                };
+                found = true;
+                let text = String::from_utf8_lossy(&text);
+                let mut recorded = false;
+                for rest in text.split(KEY).skip(1) {
+                    recorded = true;
+                    let path = Path::new(rest.split('"').next().unwrap_or_default());
+                    let id = path.parent().and_then(|p| p.file_name());
+                    owned.extend(
+                        ids.iter()
+                            .filter(|i| id.is_some_and(|d| d == i.as_str()))
+                            .cloned(),
+                    );
+                }
+                if !recorded {
+                    owned.extend(ids.iter().filter(|i| text.contains(i.as_str())).cloned());
+                }
+            }
+            if !found {
+                return Err(unread(format!("live session {sid} has no transcript")));
+            }
+        }
+    }
+    Ok(owned)
 }
 
 /// The encodings a directory entry named `name` could have produced: the per-char one claude
@@ -278,6 +365,72 @@ pub fn project_dirs<'a>(
         }
     }
     dirs.into_iter().map(|d| d.join("projects")).collect()
+}
+
+/// Every config dir a live Claude session may be registered in: the default, the host's
+/// `CLAUDE_CONFIG_DIR` and each claude profile's. Unlike `project_dirs`, which only finds
+/// folders to clean, this is the proof that nobody owns a scratchpad (#1402): a checkout list
+/// or a fleet.toml that does not load is `Err`, never skipped.
+pub fn config_dirs(
+    checkouts: Result<Vec<PathBuf>, String>,
+    machine: Option<&Path>,
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = std::collections::BTreeSet::from([home.join(".claude")]);
+    dirs.extend(
+        env("CLAUDE_CONFIG_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from),
+    );
+    // The machine's own directory stands in for a checkout, so its profiles count with none.
+    let mut checkouts = checkouts?;
+    checkouts.extend(machine.map(Path::to_path_buf));
+    for c in checkouts {
+        // The file `load_in` reads: the checkout's own, else the machine's.
+        let mut file = None;
+        for f in std::iter::once(c.join(".agent-fleet/fleet.toml"))
+            .chain(machine.map(|m| m.join("fleet.toml")))
+        {
+            if f.try_exists()
+                .map_err(|e| format!("{}: {e}", f.display()))?
+            {
+                file = Some(f);
+                break;
+            }
+        }
+        let Some(file) = file else {
+            continue;
+        };
+        let unread = |e: String| format!("{}: {e}", file.display());
+        let table: toml::Table = std::fs::read_to_string(&file)
+            .map_err(|e| unread(e.to_string()))?
+            .parse()
+            .map_err(|e: toml::de::Error| unread(e.to_string()))?;
+        // One with host settings only names no profile, and is no `FleetConfig` to load.
+        if !table.contains_key("profiles") {
+            continue;
+        }
+        let (cfg, _) = crate::spawn::load_in(&c, machine).map_err(|e| format!("{e:#}"))?;
+        for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
+            dirs.insert(config_dir(&p.unset_env, &p.env, home, &env));
+        }
+    }
+    Ok(dirs.into_iter().collect())
+}
+
+/// `config_dirs` with this process's home and environment (`live_dirs`, scrubbed in tests).
+pub fn config_dirs_here(
+    checkouts: Result<Vec<PathBuf>, String>,
+    machine: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    // No home: no dir to ask, so `live_owners` proves nothing ended.
+    let Some(home) = live_dirs().0 else {
+        return Ok(Vec::new());
+    };
+    config_dirs(checkouts, machine, &home, |v| {
+        std::env::var_os(v).filter(|_| !cfg!(test))
+    })
 }
 
 /// `project_dirs` with this process's home and environment (`live_dirs`, scrubbed in tests).
@@ -684,5 +837,33 @@ profile = "sonnet"
             Ok(false),
             "a dead session owns nothing"
         );
+    }
+
+    /// #1402: macOS leaves a `.DS_Store` among the project dirs; it is not one, and reading
+    /// through it proves nothing either way.
+    #[test]
+    fn a_file_among_the_project_dirs_leaves_ownership_proven() {
+        let d = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        std::fs::create_dir_all(d.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(d.path().join("projects/p")).unwrap();
+        for dir in ["sessions", "projects"] {
+            std::fs::write(d.path().join(dir).join(".DS_Store"), "x").unwrap();
+        }
+        std::fs::write(
+            d.path().join(format!("sessions/{me}.json")),
+            format!(r#"{{"pid":{me},"sessionId":"live"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("projects/p/live.jsonl"),
+            r#"{"scratchpadDirectory":"/tmp/claude-1/s/777/scratchpad"}"#,
+        )
+        .unwrap();
+        let ids = ["777".to_string(), "888".to_string()];
+        let configs = [d.path().to_path_buf()];
+        let owned = live_owners(&configs, &ids).unwrap();
+        assert_eq!(owned, HashSet::from(["777".to_string()]));
+        assert_eq!(live_owner(d.path(), "777"), Ok(true));
     }
 }

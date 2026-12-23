@@ -67,6 +67,57 @@ pub fn limited_sync(
     })
 }
 
+/// The most a status line's command may print.
+const FILED_CAP: u64 = 64 * 1024;
+
+/// `cmd` fed `input`, its stdout collected: what a status line runs. Files, not pipes, so a
+/// child it leaves behind cannot hold the caller, and input it never reads costs nothing. Past
+/// `limit`, or when this process is told to stop (Claude Code cancels a running status line),
+/// its whole process group is killed. `None` unless it exits 0 in time.
+pub async fn limited_filed(
+    mut cmd: tokio::process::Command,
+    input: &[u8],
+    limit: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, Write};
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut stdin = tempfile::tempfile().ok()?;
+    stdin.write_all(input).ok()?;
+    stdin.rewind().ok()?;
+    let mut stdout = tempfile::tempfile().ok()?;
+    let mut term = signal(SignalKind::terminate()).ok()?;
+    let mut int = signal(SignalKind::interrupt()).ok()?;
+    let mut hup = signal(SignalKind::hangup()).ok()?;
+    cmd.process_group(0)
+        .stdin(stdin)
+        .stdout(stdout.try_clone().ok()?)
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    let mut group = GroupKill::new(child.id());
+    let status = tokio::select! {
+        s = child.wait() => s.ok(),
+        _ = tokio::time::sleep(limit) => None,
+        _ = term.recv() => None,
+        _ = int.recv() => None,
+        _ = hup.recv() => None,
+    };
+    let Some(status) = status else {
+        group.fire();
+        let _ = child.wait().await;
+        return None;
+    };
+    // Reaped: what it left running is the operator's own, and the pid may be recycled.
+    group.0 = None;
+    if !status.success() {
+        return None;
+    }
+    stdout.rewind().ok()?;
+    let mut out = Vec::new();
+    stdout.take(FILED_CAP).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 /// Kills a process group on drop: `kill_on_drop` reaches the direct child only, so a dropped
 /// `limited` future (a cancelled caller) would orphan the child's own children (#234).
 /// Disarmed once the child is reaped, so a recycled pid is never signalled.

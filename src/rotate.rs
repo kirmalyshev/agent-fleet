@@ -1695,7 +1695,8 @@ pub fn lead_rotate_ref(session: &str) -> String {
 /// rotates at `threshold` tokens. Below twice that, and idle less than `LEAD_IDLE`, it is asked
 /// once per program session (`ROTATE`, again after `RENUDGE`); idle at twice the threshold, or
 /// idle `LEAD_IDLE` past it, the host hands it over itself. A lead whose handoff is open,
-/// replaced or failed within `RENUDGE`, or that is held by a rate limit, is left alone.
+/// replaced or failed within `RENUDGE`, or that is held by a rate limit, is left alone. An adopted
+/// lead (#1382) is only asked: a handoff closes its pane, which a person opened.
 pub fn lead_rotations(
     state: &State,
     events: &[crate::event::Event],
@@ -1736,7 +1737,7 @@ pub fn lead_rotations(
             crate::event::AgentState::Idle | crate::event::AgentState::Done
         ) && !crate::idle::job_holds(a, now);
         let idle_for = now - a.since;
-        if idle && (c.tokens >= 2 * threshold || idle_for >= LEAD_IDLE) {
+        if idle && !sp.adopted && (c.tokens >= 2 * threshold || idle_for >= LEAD_IDLE) {
             let why = if c.tokens >= 2 * threshold {
                 format!(
                     "its context is at {} tokens, twice rotate_at_tokens {threshold}",
@@ -3712,6 +3713,17 @@ mod tests {
             ),
             "a handoff waits for the job"
         );
+        let mut adopted = idle.clone();
+        adopted.spawns.get_mut("sp1").unwrap().adopted = true;
+        for (tokens, mins) in [(300_000, 2), (150_000, 5 * 60)] {
+            assert!(
+                matches!(
+                    &run(&adopted, &[], tokens, mins)[..],
+                    [LeadRotation::Nudge { .. }]
+                ),
+                "an adopted lead is only asked"
+            );
+        }
         let working = up(AgentState::Working, Level::DomainLead);
         assert!(
             matches!(

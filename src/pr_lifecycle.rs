@@ -538,6 +538,17 @@ pub(crate) fn lead_author(open: &OpenPr, agent: &str) -> bool {
     open.implementer.is_none() && open.lead_authors.iter().any(|a| a == agent)
 }
 
+/// The newest READY, with its sha, that an author told as a lead or the root: such a READY
+/// binds no implementer and opens no review attempt, so a named reviewer's post rests on it
+/// (#1451). `None` with an implementer bound.
+fn lead_ready(open: &OpenPr) -> Option<(&str, DateTime<Utc>)> {
+    open.ready_evidence
+        .iter()
+        .filter(|r| lead_author(open, &r.worker))
+        .filter_map(|r| r.sha.as_deref().map(|sha| (sha, r.at)))
+        .max_by_key(|(_, at)| *at)
+}
+
 /// Why a lead that is the author of `key` gives no verdict on it.
 pub(crate) fn lead_author_refusal(key: &str, agent: &str) -> String {
     format!(
@@ -585,11 +596,15 @@ pub(crate) fn naming_hint(
             "; to make {agent} the reviewer, a lead or the root runs `agent-fleet reviewer {repo}#{pr} {agent}`, then it writes this again"
         );
     }
-    match open.and_then(|o| o.ready.as_ref()) {
-        Some(ready) if same_sha(&ready.sha, sha) => String::new(),
+    let newest = open.and_then(|o| {
+        let ready = o.ready.as_ref().map(|r| r.sha.as_str());
+        ready.or_else(|| lead_ready(o).map(|(sha, _)| sha))
+    });
+    match newest {
+        Some(ready) if same_sha(ready, sha) => String::new(),
         Some(ready) => format!(
             "; {agent} is the named reviewer, but the newest READY is at {}: the implementer tells READY at {} first",
-            short_sha(&ready.sha),
+            short_sha(ready),
             short_sha(sha)
         ),
         None => format!(
@@ -627,20 +642,40 @@ pub(crate) fn carried_review<'a>(
 }
 
 /// A post of the named reviewer at the due sha, written after the READY that made it due,
-/// settles the review whatever the host spawned (#1265). The naming is checked again here: the
-/// implementer may have been bound after it.
+/// settles the review whatever the host spawned (#1265). Named after another's review settled
+/// that sha, its post written after the naming replaces that review (#1493). The naming is
+/// checked again here: the implementer may have been bound after it.
 fn settle_named(open: &mut OpenPr) {
     let Some(named) = open.named_reviewer.clone() else {
         return;
     };
-    let (sha, since) = match &open.review {
-        ReviewState::Due { sha, since, .. }
-        | ReviewState::Requested { sha, since, .. }
-        | ReviewState::Running { sha, since, .. }
-        | ReviewState::Gone { sha, at: since, .. } => (sha.clone(), *since),
+    let (sha, since) = match (&open.review, lead_ready(open)) {
+        (
+            ReviewState::Due { sha, since, .. }
+            | ReviewState::Requested { sha, since, .. }
+            | ReviewState::Running { sha, since, .. }
+            | ReviewState::Gone { sha, at: since, .. },
+            _,
+        ) => (sha.clone(), *since),
+        // A lead's PR has no attempt: its READY is what the named reviewer answers.
+        (ReviewState::Reviewed { sha: at, by, .. }, Some((sha, since)))
+            if !(same_sha(at, sha) && *by == named.reviewer) =>
+        {
+            (sha.to_string(), since)
+        }
+        (ReviewState::NotRequired, Some((sha, since))) => (sha.to_string(), since),
+        (ReviewState::Reviewed { sha, by, at, .. }, None)
+            if *by != named.reviewer && named.at > *at =>
+        {
+            (sha.clone(), named.at)
+        }
         _ => return,
     };
-    let ready_at = open.ready.as_ref().map_or(since, |r| r.at);
+    let mut ready_at = open.ready.as_ref().map_or(since, |r| r.at);
+    // Over a settled review, only a post the naming asked for counts.
+    if matches!(open.review, ReviewState::Reviewed { .. }) {
+        ready_at = ready_at.max(since);
+    }
     if naming_refused(open, &named.reviewer, &named.by).is_some() {
         return;
     }
@@ -2125,6 +2160,62 @@ mod tests {
         let moved = naming_hint(Some(o), "o/r", 7, OTHER, NM);
         assert!(moved.contains("the newest READY is at 01234567"), "{moved}");
         assert!(!moved.contains("agent-fleet reviewer"), "{moved}");
+    }
+
+    /// #1451: a lead's own PR has no implementer, so its READY opens no attempt; the named
+    /// reviewer's post at that sha counts, one at another sha does not.
+    #[test]
+    fn a_named_reviewers_post_counts_on_a_leads_own_ready() {
+        const LEAD: &str = "agent:h/s/lead";
+        const NM: &str = "agent:h/s/nm";
+        let post = |sha: &str, t: i64| PrEvent::ReviewPosted {
+            sha: sha.into(),
+            findings: 0,
+            by: NM.into(),
+            at: at(t),
+        };
+        let fold = |events: &[PrEvent]| {
+            let mut s = PrLifecycle::default();
+            for e in events {
+                s = next("o/r#7", &s, e);
+            }
+            let PrLifecycle::Open(o) = s else {
+                panic!("the PR is open");
+            };
+            o
+        };
+        let authored = [
+            PrEvent::LeadAuthor {
+                agent: LEAD.into(),
+                replaces: None,
+            },
+            ready(LEAD, SHA, 1, false),
+            PrEvent::ReviewerNamed {
+                reviewer: NM.into(),
+                by: "agent:h/s/root".into(),
+                at: at(2),
+            },
+        ];
+        let reviewed = |open: &OpenPr| match &open.review {
+            ReviewState::Reviewed { sha, by, .. } => Some((sha.clone(), by.clone())),
+            _ => None,
+        };
+        let other = fold(&[&authored[..], &[post(OTHER, 3)]].concat());
+        assert_eq!(reviewed(&other), None);
+        let hint = naming_hint(Some(&other), "o/r", 7, OTHER, NM);
+        assert!(hint.contains("the newest READY is at 01234567"), "{hint}");
+        let open = fold(&[&authored[..], &[post(SHA, 3)]].concat());
+        assert_eq!(reviewed(&open), Some((SHA.into(), NM.into())));
+        assert_eq!(open.recorded_reviews.len(), 1);
+        // Round 2: the lead tells READY at a new head. A post there dated before that READY
+        // answers nothing; one after it counts, and both reviews stay on record.
+        let again = [&authored[..], &[post(SHA, 3), ready(LEAD, OTHER, 5, false)]].concat();
+        let early = fold(&[&again[..], &[post(OTHER, 4)]].concat());
+        assert_eq!(reviewed(&early), Some((SHA.into(), NM.into())));
+        let second = fold(&[&again[..], &[post(OTHER, 6)]].concat());
+        assert_eq!(reviewed(&second), Some((OTHER.into(), NM.into())));
+        let on_record: Vec<&str> = second.recorded_reviews.iter().map(|p| &*p.sha).collect();
+        assert_eq!(on_record, [SHA, OTHER]);
     }
 
     /// #883: the reviewer is who the host's answer names, so a post from the host that ran it

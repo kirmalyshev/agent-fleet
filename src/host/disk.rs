@@ -390,6 +390,43 @@ pub(super) struct Sweeps {
     sent: HashSet<String>,
 }
 
+/// Whether the `/tmp` pass runs (#1477): under the floor, or with a temp dir in memory filling.
+/// `Some` is what it then passes over: the home, the checkouts, every spawn's tree, herdr's
+/// worktree dir and the fleet's own dirs.
+fn tmp_pass(
+    memory_full: bool,
+    floor_short: &[String],
+    repos: &[String],
+    spawn_trees: &HashSet<String>,
+    herdr_root: Option<&str>,
+    data_dir: &Path,
+    config_dir: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    if !memory_full && floor_short.is_empty() {
+        return None;
+    }
+    let held = repos
+        .iter()
+        .map(String::as_str)
+        .chain(spawn_trees.iter().map(String::as_str))
+        .chain(herdr_root)
+        .map(PathBuf::from);
+    let mut protected: Vec<PathBuf> = held
+        .chain(directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        .chain(crate::cache::root())
+        .chain(crate::tmpdir::base())
+        .chain(config_dir.map(Path::to_path_buf))
+        .chain([
+            data_dir.to_path_buf(),
+            crate::transcripts::scratch_root(),
+            std::env::temp_dir(),
+        ])
+        .collect();
+    protected.sort();
+    protected.dedup();
+    Some(protected)
+}
+
 /// What `run_sweep` is given: a snapshot, so the task never touches the scan's state.
 struct SweepJob {
     attr: crate::sweep::Attribution,
@@ -405,6 +442,8 @@ struct SweepJob {
     /// The claude `projects` dirs the transcript sweep scans (#443): the default's plus each
     /// claude profile's resolved config dir across the served checkouts.
     transcript_dirs: Vec<PathBuf>,
+    /// The config dirs whose sessions may own a scratchpad, or why they are unproven (#1402).
+    claude_configs: Result<Vec<PathBuf>, String>,
     /// Roots beyond the fleet roots where fleet worktrees grew (#443): herdr's
     /// worktree dir and the parents of every recorded spawn tree.
     transcript_roots: Vec<PathBuf>,
@@ -414,6 +453,8 @@ struct SweepJob {
     short: Vec<String>,
     /// The fleet's filesystems under `sweep::floor_line` (#577): the floor pass runs.
     floor_short: Vec<String>,
+    /// A temp dir in memory is over half full (#1477).
+    memory_full: bool,
     /// The scratch dirs of this host's retired agents: the floor pass takes them (#577).
     retired_tmp: Vec<PathBuf>,
     /// herdr's worktree dir: no tree under it is an orphan (#226).
@@ -710,7 +751,9 @@ impl Host {
         // plus one spawn's tree and build.
         let floor_short =
             crate::sweep::short_filesystems(&fleet_roots, crate::sweep::floor_line(), self.fs);
-        let disk = disk || !short.is_empty() || !floor_short.is_empty();
+        let memory_full =
+            crate::sweep::memory_full(&crate::sweep::tmp_roots(), self.fs, crate::sweep::in_memory);
+        let disk = disk || !short.is_empty() || !floor_short.is_empty() || memory_full;
         let now = Utc::now().timestamp();
         sw.schedule.prune_told(now, &self.cfg.data_dir);
         sw.told = sw.schedule.told().iter().cloned().collect();
@@ -744,9 +787,15 @@ impl Host {
         if gone.is_empty() && why.is_none() {
             return;
         }
-        let checkouts: Vec<(String, PathBuf)> = self
-            .cfg
-            .checkouts_now()
+        let registered = self.cfg.checkouts_now();
+        let claude_configs = crate::transcripts::config_dirs_here(
+            registered
+                .as_ref()
+                .map(|c| c.values().cloned().collect())
+                .map_err(|e| format!("connected repos: {e:#}")),
+            self.cfg.config_dir.as_deref(),
+        );
+        let checkouts: Vec<(String, PathBuf)> = registered
             .map(|c| c.into_iter().collect())
             .unwrap_or_else(|e| {
                 eprintln!("agent-fleet host: disk sweep: connected repos: {e:#}");
@@ -844,8 +893,10 @@ impl Host {
             ),
             transcript_roots,
             transcript_claimed,
+            claude_configs,
             short,
             floor_short,
+            memory_full,
             retired_tmp,
             asked,
             free_before: crate::sweep::free_by_fs(&fleet_roots, self.fs),
@@ -915,6 +966,49 @@ impl Host {
             }
         }
         if let Some(why) = job.why {
+            // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
+            // and what they free may spare the caches below.
+            let mut pads = crate::sweep::Report::default();
+            // Before them, under the floor or with `/tmp` filling memory: what ended agents
+            // left directly under it (#1477).
+            if let Some(protected) = tmp_pass(
+                job.memory_full,
+                &job.floor_short,
+                &job.repos,
+                &job.spawn_trees,
+                job.not_orphans.as_deref(),
+                &self.cfg.data_dir,
+                self.cfg.config_dir.as_deref(),
+            ) {
+                let repos: Vec<PathBuf> = job.repos.iter().map(PathBuf::from).collect();
+                // SAFETY: getuid only reads the process's real user id.
+                let uid = unsafe { libc::getuid() };
+                crate::sweep::sweep_tmp(
+                    &crate::sweep::tmp_roots(),
+                    uid,
+                    &protected,
+                    &repos,
+                    probe,
+                    crate::sweep::real_pr_head,
+                    &mut pads,
+                )
+                .await;
+            }
+            match &job.claude_configs {
+                Ok(configs) => {
+                    crate::sweep::sweep_scratchpads(
+                        &crate::transcripts::scratch_root(),
+                        configs,
+                        probe,
+                        crate::sweep::real_pr_head,
+                        &mut pads,
+                    )
+                    .await;
+                }
+                Err(e) => pads
+                    .kept
+                    .push(("scratchpads".into(), 0, format!("unproven: {e}"))),
+            }
             let mut trees = Vec::new();
             let mut made = Vec::new();
             for repo in &job.repos {
@@ -1004,6 +1098,9 @@ impl Host {
                 &mut trep,
             )
             .await;
+            if let Some(cli) = crate::devin::cli_dir() {
+                crate::devin::sweep_versions(&cli, std::time::SystemTime::now(), &mut trep).await;
+            }
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
             // grace waited for, until the disk is back above it.
             let floor = !job.floor_short.is_empty();
@@ -1049,8 +1146,13 @@ impl Host {
                 )
                 .await;
             }
-            rep.freed += trep.freed;
+            rep.freed += pads.freed + trep.freed;
+            rep.removed.extend(pads.removed);
             rep.removed.extend(trep.removed);
+            // The clone pass below may name a repository the scratchpad pass already kept.
+            let named: BTreeSet<String> = pads.kept.iter().map(|k| k.0.clone()).collect();
+            trep.kept.retain(|k| !named.contains(&k.0));
+            rep.kept.extend(pads.kept);
             rep.kept.extend(trep.kept);
             let mut dead_lead_full = crate::sweep::Report::default();
             // Dead agents' own worktrees the fleet made (#438): the same due sweep retires
@@ -1459,10 +1561,12 @@ mod tests {
             why: None,
             target_cfg: Err("unused".into()),
             transcript_dirs: Vec::new(),
+            claude_configs: Ok(Vec::new()),
             transcript_roots: Vec::new(),
             transcript_claimed: HashSet::new(),
             short: Vec::new(),
             floor_short: Vec::new(),
+            memory_full: false,
             retired_tmp: Vec::new(),
             not_orphans: None,
             spawn_trees: HashSet::new(),
@@ -2248,5 +2352,32 @@ mod tests {
                 .any(|(p, _, w)| p.contains("pre-up") && w.contains("not made while it was up")),
             "{rep:?}"
         );
+    }
+
+    #[test]
+    fn the_tmp_pass_runs_under_the_floor_or_a_full_tmpfs_and_passes_over_what_is_held() {
+        let repos = ["/tmp/repo".to_string()];
+        let trees = HashSet::from(["/tmp/tree".to_string()]);
+        let pass = |memory_full: bool, floor_short: &[String]| {
+            tmp_pass(
+                memory_full,
+                floor_short,
+                &repos,
+                &trees,
+                Some("/tmp/herdr"),
+                Path::new("/tmp/data"),
+                Some(Path::new("/tmp/config")),
+            )
+        };
+        let short = ["/: 1.0 GB free".to_string()];
+        assert_eq!(pass(false, &[]), None);
+        for protected in [pass(true, &[]), pass(false, &short)] {
+            let protected = protected.unwrap();
+            for p in ["repo", "tree", "herdr", "data", "config"] {
+                assert!(protected.contains(&Path::new("/tmp").join(p)), "{p}");
+            }
+            assert!(protected.contains(&crate::transcripts::scratch_root()));
+            assert!(protected.contains(&std::env::temp_dir()));
+        }
     }
 }

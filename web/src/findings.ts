@@ -1,4 +1,5 @@
 import type {Board, Finding} from './board.ts';
+import {headingOf} from './inbox.ts';
 
 // A finding in plain words (#1239): who handles it and what happens next, each sentence as the
 // code that acts on the kind does it (doctor.rs, the host's watch, GUIDE.md). `you` only where a
@@ -133,7 +134,7 @@ export function boardAlerts({state: s, findings, inbox}: Board, tab: string): Al
       .map(([id, stop]) => ({wait: true as const, who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
     ...Object.entries(s.asks ?? {})
       .filter(([id]) => !carded.has(id))
-      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: ask.question})),
+      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: headingOf(id, ask, s.tasks)})),
   ];
   const found =
     tab === 'findings'

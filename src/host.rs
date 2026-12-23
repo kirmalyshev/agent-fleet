@@ -138,6 +138,9 @@ pub(crate) type Others = (
     anyhow::Result<Vec<std::path::PathBuf>>,
 );
 
+pub(crate) type OpenHeads =
+    Arc<dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>> + Send + Sync>;
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -179,6 +182,11 @@ pub(crate) struct Host {
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
     pub(crate) quiet: Mutex<crate::idle::Quiet>,
+    /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
+    /// test's says none.
+    pub(crate) open_heads: Mutex<OpenHeads>,
+    /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
+    pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
@@ -188,6 +196,8 @@ pub(crate) struct Host {
     /// The run mode (serving, draining for a replaced binary, exiting) with the work in flight
     /// behind its one lock, so a mode change and a guard's registration cannot slip apart.
     run: Mutex<crate::run_mode::Run>,
+    /// The `merge::update_lock`s held now (`sync_gate_holds`).
+    gate_holds: tokio::sync::Mutex<BTreeMap<PathBuf, crate::client::Held>>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
     /// When a `host.health` last went out or a health pass last finished (its report written,
@@ -287,6 +297,52 @@ fn reap_targets(
             })
         })
         .collect()
+}
+
+/// The agents of this host and session in whose scratch under `base` one of the `deleted` paths
+/// lies, where that folder itself no longer exists and the agent is over at `now`: `Life` is
+/// `Retired` or `Gone` (an agent only away for a moment is `Down`), and none is live under the
+/// name or the one it was renamed to (#711). A folder that cannot be looked up proves nothing.
+fn gone_scratch_owners(
+    state: &State,
+    fleet: &scan::Fleet<'_>,
+    base: &str,
+    deleted: impl Iterator<Item = String>,
+    now: DateTime<Utc>,
+) -> std::collections::BTreeSet<String> {
+    let host = fleet
+        .prefix
+        .strip_prefix("agent:")
+        .and_then(|p| p.split('/').next());
+    deleted
+        .filter_map(|path| {
+            let mut parts = path.strip_prefix(base)?.strip_prefix('/')?.split('/');
+            let (session, name) = (parts.next()?, parts.next()?);
+            let folder = Path::new(base).join(session).join(name);
+            matches!(folder.try_exists(), Ok(false))
+                .then(|| Some(format!("agent:{}/{session}/{name}", host?)))?
+        })
+        .filter(|a| a.starts_with(&fleet.prefix))
+        .filter(|a| {
+            let named = state.renamed.get(a).unwrap_or(a);
+            !fleet.live.contains(a)
+                && !fleet.live.contains(named)
+                && matches!(
+                    state.life(named, now),
+                    crate::presence::Life::Retired | crate::presence::Life::Gone { .. }
+                )
+        })
+        .collect()
+}
+
+/// `retire::stop_scratch` under the keeps as they are at each signal, its line logged.
+async fn stop_scratch(view: Arc<View>, host: String, them: Vec<scan::Leftover>) {
+    let protect = |table: &scan::Procs, pid: u32| {
+        scan::keep_covers_for_automation(&view.state, table, &host, pid, Utc::now())
+    };
+    if let Some(line) = crate::retire::stop_scratch(&them, &protect).await {
+        eprintln!("agent-fleet host: stopped {line}");
+    }
 }
 
 /// A hold or queue seat on the wire, pinned to its process attempt.
@@ -465,10 +521,17 @@ impl Host {
             parked: Mutex::default(),
             typing: Default::default(),
             quiet: Default::default(),
+            open_heads: Mutex::new(Arc::new(if cfg!(test) {
+                |_: &str| Ok(Vec::new())
+            } else {
+                crate::worktree::open_heads
+            })),
+            pr_looked: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
             run: Mutex::default(),
+            gate_holds: Default::default(),
             rotation_wait_logged: Mutex::default(),
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
@@ -508,6 +571,41 @@ impl Host {
     /// Counts a failed herdr call, reported in `host.health`.
     pub(crate) fn herdr_error(&self) {
         bump(&self.n.herdr_errors);
+    }
+
+    /// Moves who goes first, a due update or a new merge gate (`run_mode::MergeOrder`), and the
+    /// gate locks with it.
+    pub(crate) async fn order(&self, event: crate::run_mode::OrderEvent) {
+        self.run.lock().unwrap().order(event);
+        self.sync_gate_holds().await;
+    }
+
+    /// Holds each connected checkout's `merge::update_lock` while a due update goes first, and
+    /// lets all go once it no longer does, its bound included.
+    pub(crate) async fn sync_gate_holds(&self) {
+        let mut held = self.gate_holds.lock().await;
+        if !self.holds_merges() {
+            held.clear();
+            return;
+        }
+        for checkout in self.cfg.checkouts_now().unwrap_or_default().into_values() {
+            let Ok(lock) = crate::merge::update_lock(&checkout).await else {
+                continue;
+            };
+            if held.contains_key(&lock) {
+                continue;
+            }
+            // A waiting gate's probe is momentary. One not taken now is tried again.
+            let wait = Duration::from_secs(1);
+            if let Ok(h) = crate::retire::lock_file(&lock, wait, "a self-update").await {
+                held.insert(lock, h);
+            }
+        }
+    }
+
+    pub(crate) fn holds_merges(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.run.lock().unwrap().holds_merges(now)
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -657,6 +755,7 @@ impl Host {
             herdr_errors: get(&self.n.herdr_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
+            recent: Vec::new(),
         }
     }
 
@@ -1274,6 +1373,7 @@ impl Host {
             }
         }
         self.reap_orphans(state, &procs, &proved, now).await;
+        self.stop_scratch_left(view.clone(), &procs).await;
         self.publish_services(serviced, &procs, state).await;
         self.clear_ended(state, &procs, read_at).await;
         // #262: a pane herdr could not list is missing from `hog_owned`, so its own build would
@@ -1908,6 +2008,68 @@ impl Host {
                 "agent-fleet host: orphans {} not reaped: {err}",
                 names.join(" ")
             ),
+        }
+    }
+
+    /// The processes `agent`, gone and its scratch about to be deleted, left in it (#1440):
+    /// chosen now, stopped in a task of its own. A keep spares its process.
+    async fn stop_scratch_leaks(self: &Arc<Self>, view: Arc<View>, agent: &str) {
+        let host = self.cfg.host.clone();
+        let Some(dir) = crate::tmpdir::base().and_then(|b| crate::kill::scratch_ground(&b, agent))
+        else {
+            return;
+        };
+        let Some(procs) = scan::table_wait().await else {
+            return;
+        };
+        let live = scan::Fleet::of(&view.state, &host, "", &[]).live;
+        let now = Utc::now();
+        let kept = |pid| scan::keep_covers_for_automation(&view.state, &procs, &host, pid, now);
+        let them = crate::retire::scratch_leaks(
+            &procs,
+            &dir,
+            agent,
+            &live,
+            crate::retire::Scratch::Deleting,
+            &kept,
+        );
+        if !them.is_empty() {
+            tokio::spawn(stop_scratch(view, host, them));
+        }
+    }
+
+    /// `scan_once`, in order: what an earlier retire left running in a scratch it deleted
+    /// (#1440). The kernel's deleted mark on the cwd or program file, the folder gone and its
+    /// agent retired or gone (`gone_scratch_owners`) are all needed; a keep spares its process.
+    async fn stop_scratch_left(self: &Arc<Self>, view: Arc<View>, procs: &scan::Procs) {
+        let (state, host) = (&view.state, &self.cfg.host);
+        let Some(base) = crate::tmpdir::base() else {
+            return;
+        };
+        let fleet = scan::Fleet::of(state, host, &self.cfg.session, &[]);
+        let paths = procs.0.iter().flat_map(|(&pid, p)| {
+            let cwd = p.cwd.clone().filter(|_| p.deleted);
+            let exe = scan::exe_of(pid).filter(|x| x.1).map(|x| x.0);
+            cwd.into_iter().chain(exe)
+        });
+        let base_real = scan::real(&base.to_string_lossy());
+        for agent in gone_scratch_owners(state, &fleet, &base_real, paths, Utc::now()) {
+            let Some(dir) = crate::kill::scratch_ground(&base, &agent) else {
+                continue;
+            };
+            let now = Utc::now();
+            let kept = |pid| scan::keep_covers_for_automation(state, procs, host, pid, now);
+            let them = crate::retire::scratch_leaks(
+                procs,
+                &dir,
+                &agent,
+                &fleet.live,
+                crate::retire::Scratch::Deleted,
+                &kept,
+            );
+            if !them.is_empty() {
+                stop_scratch(view.clone(), host.clone(), them).await;
+            }
         }
     }
 
@@ -3392,6 +3554,8 @@ pub(crate) mod tests {
         pub(super) blind: Mutex<bool>,
         /// `pane.process_info` fails, as when herdr cannot list the pane's processes.
         pub(super) info_fails: Mutex<bool>,
+        /// Panes with no agent: `pane.list` names them and `agent.list` does not, as herdr.
+        pub(super) bare: Mutex<Vec<Value>>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -3549,6 +3713,15 @@ pub(crate) mod tests {
                             wr.write_all(reply(json!({ "type": "workspace_info" })).as_bytes())
                                 .await
                                 .unwrap();
+                        }
+                        "pane.list" => {
+                            let mut panes = fake.list.lock().unwrap().clone();
+                            panes.extend(fake.bare.lock().unwrap().clone());
+                            wr.write_all(
+                                reply(json!({ "type": "pane_list", "panes": panes })).as_bytes(),
+                            )
+                            .await
+                            .unwrap();
                         }
                         "agent.list" => {
                             *fake.list_calls.lock().unwrap() += 1;
@@ -4992,6 +5165,55 @@ pub(crate) mod tests {
 
     /// `reap_targets`: only an orphan proven for the grace, the same process attempt, with no
     /// keep and not one `never_killable` names, is a target.
+    /// #1440: only a retired or gone agent of this host and session, whose scratch folder is
+    /// itself deleted, owns a deleted path to clean up.
+    #[test]
+    fn a_deleted_scratch_path_is_a_gone_agents_only() {
+        let mut s = State::default();
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = |name: &str| {
+            Known::AgentUp(crate::event::AgentUp {
+                agent: format!("agent:h/s/{name}"),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            })
+        };
+        let down = Known::AgentDown(AgentDown {
+            agent: "agent:h/s/gone".into(),
+            reason: None,
+            session: None,
+        });
+        for body in [up("gone"), down, up("live")] {
+            let e = crate::event::Envelope::new(actor.clone(), "p", body);
+            s.apply(&e.into_event());
+        }
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().to_str().unwrap();
+        let fleet = scan::Fleet::of(&s, "h", "s", &[]);
+        let owners = |at: DateTime<Utc>| -> Vec<String> {
+            let paths = [
+                format!("{base}/s/gone/x"),
+                format!("{base}/s/live/x"),
+                format!("{base}/s/never-seen/x"),
+                format!("{base}/t/gone/x"),
+                "/elsewhere/s/gone".into(),
+            ];
+            gone_scratch_owners(&s, &fleet, base, paths.into_iter(), at)
+                .into_iter()
+                .collect()
+        };
+        let past = Utc::now() + crate::tree::DEAD_AFTER + chrono::Duration::seconds(1);
+        assert!(owners(Utc::now()).is_empty(), "away for a moment");
+        assert_eq!(owners(past), ["agent:h/s/gone"]);
+        std::fs::create_dir_all(t.path().join("s/gone")).unwrap();
+        assert!(owners(past).is_empty(), "its folder is still there");
+    }
+
     #[test]
     fn reap_targets_names_only_an_old_enough_unprotected_orphan() {
         let now = chrono::Utc::now();

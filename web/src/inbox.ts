@@ -16,8 +16,10 @@ export type Pending = {answer: string; approve: boolean; held: string; until: st
 /** The agent running the work the question is about, and that work (#1252). */
 export type Lead = {agent: string; title?: string | null; url?: string | null; reference?: string | null};
 export type Answered = {answer: string; approve?: boolean; acked?: string | null; at?: string; hold?: {until: string} | null};
+/** The asker is down with nobody in its place (#1415): `to` gets the answer, `finished` its task. */
+export type Gone = {to?: string | null; finished?: boolean};
 /** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
-export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null};
+export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null};
 
 /** The hub's Undo time, for an answer it sent without holding it. */
 const UNDO_MS = 5000;
@@ -41,10 +43,15 @@ export function inboxItems(inbox: Item[], filter: string, now: number, busy: (id
   };
 }
 
-/** The order a person answers in (#1239): what blocks work, then oldest; "not urgent" apart. */
-export function inboxOrder(live: Item[]): {now: Item[]; later: Item[]} {
+/**
+ * The order a person answers in (#1239): what blocks work, then oldest; "not urgent" apart, and
+ * apart from both what nothing waits on and whose asker is gone (#1415).
+ */
+export function inboxOrder(live: Item[]): {now: Item[]; later: Item[]; gone: Item[]} {
   const by = (x: Item, y: Item) => Number(y.blocks === true) - Number(x.blocks === true) || Date.parse(x.ask.since) - Date.parse(y.ask.since);
-  return {now: live.filter(i => !i.ask.not_urgent).sort(by), later: live.filter(i => i.ask.not_urgent).sort(by)};
+  const isGone = (i: Item) => !!i.gone && !i.blocks;
+  const here = live.filter(i => !isGone(i)).sort(by);
+  return {now: here.filter(i => !i.ask.not_urgent), later: here.filter(i => i.ask.not_urgent), gone: live.filter(isGone).sort(by)};
 }
 
 /** After an answer: the next open card below the answered one, else the first open one above. */
@@ -99,6 +106,9 @@ export function currentIndex(options: string[], answer?: string): number {
 
 const TRAIL = /[.,;:!?\]}]+$/;
 const URLS = /https?:\/\/(?:[^\s<>"'()]|\([^\s<>"'()]*\))+/g;
+// `owner/repo#n` as written, when it is no part of a path or a longer word.
+const REF = /(?<![\w./:#@-])[A-Za-z0-9][A-Za-z0-9-]*\/[\w.-]+#\d+(?![\w-])/g;
+const LINKS = new RegExp(`${URLS.source}|${REF.source}`, 'g');
 const LABELLED = /^([^:\n]{1,60}?):\s*(https?:\/\/(?:[^\s<>"'()]|\([^\s<>"'()]*\))+)$/;
 
 /** Only http(s) becomes a link, so a `javascript:` or `data:` URL stays text. */
@@ -114,8 +124,64 @@ export function hostOf(url: string): string {
 export type Part = {text: string; url?: string};
 const openLabel = (l: string) => (/^[A-Z][a-z]/.test(l) ? l[0].toLowerCase() + l.slice(1) : l);
 
+/** The repository and number of a GitHub pull request's or issue's address. */
+function githubRef(url: URL): {repo: string; n: string} | null {
+  const found = url.host === 'github.com' ? /^\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)(?=\/|$)/.exec(url.pathname) : null;
+  return found && {repo: found[1], n: found[2]};
+}
+
+/** The longest address shown as host and whole path, and the longest last part of a cut one. */
+const SHORT_URL = 40;
+const SHORT_TAIL = 24;
+
+/**
+ * An address as read (#1498): a GitHub pull request or issue as `#n`, with its repository when
+ * `many` are named; any other as its host and a short path. What opens is the address itself.
+ */
+export function shortUrl(address: string, many = false): string {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return address;
+  }
+  const ref = githubRef(url);
+  if (ref) return `${many ? ref.repo : ''}#${ref.n}`;
+  const path = url.pathname.replace(/\/+$/, '');
+  if (url.host.length + path.length <= SHORT_URL) return url.host + path;
+  const parts = path.split('/').slice(1);
+  const last = parts.at(-1)!;
+  return `${url.host}/${parts.length > 1 ? '…/' : ''}${last.length > SHORT_TAIL ? `${last.slice(0, SHORT_TAIL - 1)}…` : last}`;
+}
+
+/** Whether the texts of one card name more than one repository, by address or `owner/repo#n`. */
+export function namesManyRepos(texts: (string | null | undefined)[]): boolean {
+  const repos = new Set<string>();
+  for (const found of texts.join('\n').matchAll(LINKS)) {
+    const link = found[0];
+    // The address as `linkify` cuts it: the cut can leave one that no longer parses.
+    const url = link.replace(TRAIL, '');
+    const repo = link.startsWith('http') ? (URL.canParse(url) ? githubRef(new URL(url))?.repo : undefined) : link.split('#')[0];
+    if (repo) repos.add(repo.toLowerCase());
+  }
+  return repos.size > 1;
+}
+
+/** Text that holds no link of its own, its addresses short. */
+export const shortText = (text: string, many = false) =>
+  text.replace(URLS, found => {
+    const url = found.replace(TRAIL, '');
+    return shortUrl(url, many) + found.slice(url.length);
+  });
+
+/** The links of a text, each address once. */
+export function linksIn(text: string, many = false): {text: string; url: string}[] {
+  const links = text.split('\n').flatMap(line => linkify(line, many)).filter((part): part is Required<Part> => part.url !== undefined);
+  return [...new Map(links.map(link => [link.url, link])).values()];
+}
+
 /** One line of an asker's text as text and links; a `Label: <url>` line is one "Open label" link. */
-export function linkify(line: string): Part[] {
+export function linkify(line: string, many = false): Part[] {
   const labelled = LABELLED.exec(line.trim());
   if (labelled) {
     const url = labelled[2].replace(TRAIL, '');
@@ -124,11 +190,13 @@ export function linkify(line: string): Part[] {
   }
   const parts: Part[] = [];
   let last = 0;
-  for (const found of line.matchAll(URLS)) {
-    const url = found[0].replace(TRAIL, '');
+  for (const found of line.matchAll(LINKS)) {
+    const isUrl = found[0].startsWith('http');
+    const link = isUrl ? found[0].replace(TRAIL, '') : found[0];
     if (found.index > last) parts.push({text: line.slice(last, found.index)});
-    parts.push({text: url, url});
-    last = found.index + url.length;
+    // GitHub sends an issue address on to the pull request of that number.
+    parts.push(isUrl ? {text: shortUrl(link, many), url: link} : {text: link, url: `https://github.com/${link.replace('#', '/issues/')}`});
+    last = found.index + link.length;
   }
   if (last < line.length) parts.push({text: line.slice(last)});
   return parts;
@@ -156,4 +224,120 @@ export function deurl(text: string): string {
 export function refLabel(url: string): string {
   const found = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)/.exec(url);
   return found ? `${found[1]}#${found[2]}` : hostOf(url);
+}
+
+/** The longest question that is its card's heading (#1415). */
+export const SHORT_QUESTION = 160;
+
+// A sentence ends at its mark and the space after it; "e.g. " and the like do not.
+const SENTENCE_END = /(?<!(?<!\p{L})(?:e\.g|i\.e|vs|cf|approx|т\.е|т\.к|см))[.!?…]["'”’»)\]]*[ \t]+|\n/gu;
+
+export function isShort(question: string): boolean {
+  const text = question.trim();
+  return text.length <= SHORT_QUESTION && !text.includes('\n') && [...text.matchAll(SENTENCE_END)].length < 2;
+}
+
+/** A card's heading: a short question itself, else its task's title, else the task's or its own id. */
+export function headingOf(id: string, ask: Pick<Ask, 'question' | 'task'>, tasks?: Record<string, unknown>, many = false): string {
+  if (isShort(ask.question)) return shortText(ask.question, many);
+  const title = ask.task ? (tasks?.[ask.task] as {title?: string} | undefined)?.title : undefined;
+  return title || ask.task?.replace(/^task:/, '') || id;
+}
+
+// `(1)` or `A)` with space around it, so `f(1)` is none; and every parenthesis, to know which are open.
+const MARKS = /(?<![^\s])(?:\((\d{1,2})\)|([A-ZА-Я])\))(?=\s)|[()]|\n[ \t]*\n/g;
+const LETTERS = ['ABCDEFGHIJ', 'АБВГДЕЖЗИК'];
+
+/** Where the lists written in one line start their items: `(1) (2)`, `A) B)`, at least two in turn. */
+function listStarts(text: string): number[] {
+  type Mark = {at: number; end: number};
+  const runs: Mark[][] = [];
+  const open = new Map<number, {next: number; run: Mark[]}>();
+  let depth = 0;
+  for (const found of text.matchAll(MARKS)) {
+    const [mark, digits, letter] = found;
+    if (mark.startsWith('\n')) depth = 0;
+    else if (mark === '(') depth++;
+    else if (mark === ')') depth = Math.max(0, depth - 1);
+    // "(see A)" closes a parenthesis: no mark.
+    else if (letter && depth > 0) depth--;
+    else {
+      const family = digits ? 0 : LETTERS.findIndex(l => l.includes(letter)) + 1;
+      const value = digits ? Number(digits) : LETTERS[family - 1]?.indexOf(letter) + 1;
+      if (!value) continue;
+      const item = {at: found.index, end: found.index + mark.length};
+      const list = open.get(family);
+      if (value === 1) {
+        const run = [item];
+        runs.push(run);
+        open.set(family, {next: 2, run});
+      } else if (list?.next === value) {
+        list.run.push(item);
+        list.next++;
+      }
+    }
+  }
+  // "(1) and (2)" names the items: it does not list them.
+  const isList = (run: Mark[]) => run.length > 1 && !/^\s*(?:,|and|or|и|или)?\s*$/.test(text.slice(run[0].end, run[1].at));
+  return runs.filter(isList).flat().map(m => m.at);
+}
+
+/** Starts a new line before a list's items and `Options:`, where the asker wrote none. */
+export function breakLists(text: string): string {
+  const starts = [...listStarts(text), ...[...text.matchAll(/(?<=\s)Options:/g)].map(m => m.index)].sort((a, b) => b - a);
+  return starts.reduce((out, at) => {
+    const before = out.slice(0, at).replace(/[ \t]+$/, '');
+    return before && !before.endsWith('\n') ? `${before}\n${out.slice(at)}` : out;
+  }, text);
+}
+
+const LIST_ITEM = /^(\(\d{1,2}\)|[A-ZА-Я]\)|[-•])\s+(.*)$/;
+// The marks `breakLists` knows: only after such a list is the advice set apart.
+const NUMBERED = /^(?:\(\d{1,2}\)|[A-ZА-Я]\))\s/;
+export function listItem(line: string): {mark: string; text: string} | null {
+  const found = LIST_ITEM.exec(line.trim());
+  return found && {mark: found[1], text: found[2]};
+}
+
+// How an asker starts what it advises, after the last item of a list.
+const ADVICE = /(?<=[.!?;]) +(?=(?:I recommend|We recommend|I suggest|Recommended:|Recommendation:|My recommendation|Рекомендую|Я рекомендую|Предлагаю) )/;
+
+/** Gives a list air: a gap before it and its `Options:`, and one before the advice after its last item. */
+function spaced(lines: string[]): string[][] {
+  const last = lines.findLastIndex(line => NUMBERED.test(line.trim()));
+  const out: string[][] = [[]];
+  const gap = () => out.at(-1)!.length && out.push([]);
+  lines.forEach((line, i) => {
+    const item = listItem(line);
+    const opens = /^Options:/.test(line.trim()) || (item && /^\(1\)$|^[AА]\)$/.test(item.mark) && !/^Options:\s*$/.test(lines[i - 1]?.trim() ?? ''));
+    if (opens) gap();
+    const [own, ...advice] = i === last ? line.split(ADVICE) : [line];
+    out.at(-1)!.push(own);
+    if (advice.length) {
+      gap();
+      out.at(-1)!.push(advice.join(' '));
+    }
+  });
+  return out;
+}
+
+/**
+ * A long question as body text (#1415): its paragraphs, and apart from them `asks`, the last
+ * sentence when it ends in a question mark: what the operator answers.
+ */
+export function layout(question: string): {body: string[][]; asks: string | null} {
+  const text = breakLists(question.replace(/\r\n?/g, '\n').trim());
+  let asks: string | null = null;
+  let rest = text;
+  if (/\?["'”’»)\]]*$/.test(text)) {
+    const ends = [...text.matchAll(SENTENCE_END)].map(m => m.index + m[0].length).filter(at => at < text.length);
+    const at = ends.at(-1) ?? 0;
+    const last = text.slice(at).trim();
+    // Nothing to stand out from, or the last item of a list: it stays where it is.
+    if (at && !listItem(last)) {
+      asks = last;
+      rest = text.slice(0, at);
+    }
+  }
+  return {body: paragraphs(rest).flatMap(spaced), asks};
 }

@@ -239,6 +239,33 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
 
+/// #1419: `init` ends at the web board, and names the token file without creating a data dir.
+#[test]
+fn init_brings_the_person_to_the_web_board() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .arg("init")
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
+        .env("AGENT_FLEET_HOME", &data)
+        .env_remove("AGENT_FLEET_TOKEN_FILE")
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Panes"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let token = data.join("token");
+    assert!(
+        text.contains(&format!("\"cat '{}'\"", token.display())),
+        "{text}"
+    );
+    assert!(!data.exists(), "init made a data dir");
+}
+
 #[test]
 fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_flags() {
     let home = tempfile::tempdir().unwrap();
@@ -1306,6 +1333,71 @@ fn write_script(path: &std::path::Path, body: &str) {
         .unwrap()
         .success();
     assert!(ok, "write {}", path.display());
+}
+
+/// #1415: `ask` refuses a long question before anything is raised, and says where the rest goes.
+#[test]
+fn ask_refuses_a_question_over_300_characters() {
+    let home = tempfile::tempdir().unwrap();
+    let ask = |question: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
+            cmd.env_remove(k);
+        }
+        let out = cmd
+            .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
+            .args(["ask", "task:p/1", question, "--image", "no-such-file"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", home.path().join("fleet"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let err = ask(&"я".repeat(301));
+    assert!(err.contains("301 characters, at most 300"), "{err}");
+    assert!(
+        err.contains("--context") && err.contains("--option"),
+        "{err}"
+    );
+    // 300 passes on, to the picture that is not there.
+    let err = ask(&"я".repeat(300));
+    assert!(err.contains("read no-such-file"), "{err}");
+}
+
+/// #1498: `ask` refuses a wall of text in `--context` before it reads or writes anything, and
+/// says how to write it.
+#[test]
+fn ask_refuses_a_wall_of_text_in_context() {
+    let home = tempfile::tempdir().unwrap();
+    let ask = |context: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
+            cmd.env_remove(k);
+        }
+        let out = cmd
+            .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
+            .args(["ask", "task:p/1", "Ship it?", "--context", context])
+            .args(["--image", "no-such-file"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", home.path().join("fleet"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let err = ask(&"word ".repeat(60));
+    assert!(err.contains("at most 280; nothing was raised"), "{err}");
+    assert!(err.contains("- owner/repo#101 "), "{err}");
+    let err = ask("https://example.com/1 https://example.com/2");
+    assert!(err.contains("has 2 links"), "{err}");
+    // A list passes on, to the picture that is not there.
+    let err = ask("- https://example.com/1 one\n- https://example.com/2 two");
+    assert!(err.contains("read no-such-file"), "{err}");
 }
 
 /// #761: `ask --image` reads and checks every picture before it raises anything, so a wrong file

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Board} from '../src/board.ts';
-import {agentRows, findingTags, gateRows, megabytes, taskRows} from '../src/tables.ts';
+import {agentRows, findingTags, gateRows, megabytes, outsideRows, taskRows} from '../src/tables.ts';
 
 const NOW = Date.parse('2026-01-31T00:00:00Z');
 const day = (n: number) => new Date(NOW - n * 864e5).toISOString();
@@ -50,8 +50,14 @@ test('agents: blocked first, with their open task, role, lead and branch', () =>
   assert.deepEqual(rows.map(r => r.id), ['agent:h/r/stopped', 'agent:h/r/busy', 'agent:h/r/idle']);
   assert.deepEqual(rows[0].stuck, {cause: 'question', detail: 'y/n'});
   const busy = rows[1];
-  assert.deepEqual([busy.task, busy.role, busy.lead, busy.branch], ['task:r/1', 'implementer · web', 'agent:h/r/idle', 'fix-cart']);
+  assert.deepEqual([busy.tasks, busy.role, busy.lead, busy.branch], [[{name: 'r/1', title: 'Open and old', state: 'working', url: undefined}], 'implementer · web', 'agent:h/r/idle', 'fix-cart']);
   assert.deepEqual(agentRows(board, 'WEB').map(r => r.id), ['agent:h/r/busy']);
+});
+
+test('an agent started by hand and adopted is marked beside its role', () => {
+  const spawns = {a: {adopted: true, request: {agent: 'agent:h/r/busy'}}, b: {adopted: true, request: {agent: 'agent:h/r/idle'}}};
+  const rows = agentRows({...board, state: {...board.state, spawns}}, '');
+  assert.deepEqual(rows.map(r => r.role), ['', 'implementer · web · adopted', 'adopted']);
 });
 
 test('tasks: open first, then ended; a week of ended ones unless all are shown', () => {
@@ -77,4 +83,18 @@ test('gate runs are newest first, and only the newest of a gate is current', () 
 
 test('memory reads in binary units', () => {
   assert.deepEqual([megabytes(2048), megabytes(3 * 1048576)], ['2 MB', '3.0 GB']);
+});
+
+test('sessions outside the fleet: by host, longest running first, and the filter', () => {
+  const unmanaged = {
+    'h:2': {host: 'h', pid: 2, program: 'codex', since: day(1)},
+    'h:1': {host: 'h', pid: 1, program: 'claude', cwd: '/src/shop', since: day(1), started: day(3)},
+  };
+  const seen = {...board, state: {...board.state, unmanaged}};
+  assert.deepEqual(outsideRows(seen, ''), [
+    {id: 'h:1', program: 'claude', folder: '/src/shop', host: 'h', since: day(3)},
+    {id: 'h:2', program: 'codex', folder: '?', host: 'h', since: day(1)},
+  ]);
+  assert.deepEqual(outsideRows(seen, 'codex').map(u => u.id), ['h:2']);
+  assert.deepEqual(outsideRows(board, ''), []);
 });

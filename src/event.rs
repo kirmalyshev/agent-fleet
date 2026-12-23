@@ -351,6 +351,8 @@ pub enum Known {
     ProcessDetached(ProcessDetached),
     #[serde(rename = "tree.claim")]
     TreeClaim(TreeClaim),
+    #[serde(rename = "agent.adopted")]
+    AgentAdopted(AgentAdopted),
     #[serde(rename = "proc.killed")]
     ProcessKilled(ProcessKilled),
     #[serde(rename = "proc.hog")]
@@ -385,6 +387,10 @@ pub enum Known {
     GateLane(GateLane),
     #[serde(rename = "gate.finished")]
     GateFinished(GateFinished),
+    #[serde(rename = "job.started")]
+    JobStarted(JobStarted),
+    #[serde(rename = "job.ended")]
+    JobEnded(JobEnded),
 }
 
 /// A release gate run began (#1167). Its event id names the run: every `gate.lane` and the
@@ -433,6 +439,31 @@ pub struct GateFinished {
     /// The commit the gate ran against.
     pub sha: String,
     pub verdict: GateVerdict,
+}
+
+/// A host detached long work from itself (#1412). Its event id names the job: its `job.ended`
+/// carries it as `re`. This event's `re`, when set, is the request the job serves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobStarted {
+    /// What runs, e.g. `gate`.
+    pub kind: String,
+    /// What it runs for, e.g. `owner/repo#7@<sha>`.
+    pub target: String,
+    pub pid: u32,
+    /// When `pid` started: a reused pid started later.
+    pub started: DateTime<Utc>,
+    /// The file on the host that takes the job's output.
+    pub output: String,
+}
+
+/// A job ended (`re` = its `job.started`). The first end of a job is final.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobEnded {
+    /// Its exit code; absent when the process is gone and left none (lost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
 }
 
 /// #456 point 8: the tell kinds the fleet writes or classifies, in one list. `msg.sent` `kind`
@@ -925,6 +956,27 @@ pub struct HostStats {
     pub write_failures: u64,
     /// Events this host sent to the spool instead of the hub.
     pub spooled: u64,
+    /// The last things that failed, newest last, at most 10. Empty from a host that sends
+    /// only the counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<HostError>,
+}
+
+/// One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's
+/// answer goes in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostError {
+    pub at: DateTime<Utc>,
+    /// The counter it is of: `ring`, `herdr` or `write`.
+    pub kind: String,
+    /// The agent or the command that failed.
+    pub subject: String,
+    /// What happened, in plain words.
+    pub text: String,
+    /// When a later try of it ended well; absent while none has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_at: Option<DateTime<Utc>>,
 }
 
 /// What an agent's processes cost: the pane's whole process tree, sampled by its host.
@@ -1647,6 +1699,31 @@ pub struct TreeClaim {
     pub host: String,
     /// The tree's absolute path on `host`.
     pub tree: String,
+}
+
+/// An agent somebody started by hand joins the fleet (#1382): what a spawn would have recorded.
+/// Folds as an answered spawn of its own, so its READY starts a reader and every check sees its
+/// work. Its lead, itself, the root coordinator or its host writes it, for an agent that is up
+/// and that no spawn record describes. The fleet never retires or hands it off on its own, and
+/// never removes its worktree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAdopted {
+    pub agent: String,
+    /// The repository it works on, `<owner>/<repo>`.
+    pub repo: String,
+    /// The profile of that repository's fleet.toml it counts as: it names the reader.
+    pub profile: String,
+    /// The linked worktree it works in, absolute. Absent when it works in the main checkout or
+    /// in none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// That worktree's branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Whom it reports to. Absent when its role names a lead already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
 }
 
 /// The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids
@@ -2431,6 +2508,7 @@ impl Known {
             Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
             Self::TreeClaim(_) => "tree.claim",
+            Self::AgentAdopted(_) => "agent.adopted",
             Self::ProcessKilled(_) => "proc.killed",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
@@ -2447,6 +2525,8 @@ impl Known {
             Self::GateStarted(_) => "gate.started",
             Self::GateLane(_) => "gate.lane",
             Self::GateFinished(_) => "gate.finished",
+            Self::JobStarted(_) => "job.started",
+            Self::JobEnded(_) => "job.ended",
             Self::PrState(_) => "pr.state",
         }
     }
@@ -2495,7 +2575,9 @@ impl Known {
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_)
             | Self::SweepResult(_)
-            | Self::SweepKept(_) => &[Host],
+            | Self::SweepKept(_)
+            | Self::JobStarted(_)
+            | Self::JobEnded(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
             Self::RestartRequested(_) => &[Agent, Host],
             Self::Handoff(_)
@@ -2518,6 +2600,7 @@ impl Known {
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) | Self::AnswerHeld(_) | Self::AnswerUndone(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
+            Self::AgentAdopted(_) => &[Agent, Host],
             Self::TaskRenamed(_) => &[Agent],
             _ => &[Agent, Host],
         }
@@ -2560,6 +2643,7 @@ impl Known {
                 | Self::SweepResult(_)
                 | Self::GateLane(_)
                 | Self::GateFinished(_)
+                | Self::JobEnded(_)
         )
     }
 }
@@ -2735,6 +2819,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::ProcessKept(k) => vec![&k.agent],
         Known::ProcessDetached(d) => vec![&d.agent],
         Known::TreeClaim(c) => vec![&c.agent],
+        Known::AgentAdopted(a) => a.lead.iter().chain([&a.agent]).collect(),
         Known::AgentSignal(s) => vec![&s.agent],
         _ => vec![],
     };
@@ -2982,6 +3067,21 @@ mod tests {
             serde_json::to_value(&legacy).unwrap(),
             serde_json::json!({"host": "h", "outcome": {"status": "failed", "error": ""}})
         );
+    }
+
+    #[test]
+    fn host_stats_read_with_and_without_the_recent_failures() {
+        let old = json!({"uptime_s": 1, "max_rss_kb": 1, "cpu_ms": 1, "rings": 1,
+            "ring_failures": 1, "herdr_errors": 0, "write_failures": 0, "spooled": 0});
+        let stats: HostStats = serde_json::from_value(old.clone()).unwrap();
+        assert!(stats.recent.is_empty());
+        assert_eq!(serde_json::to_value(&stats).unwrap(), old);
+
+        let mut new = old;
+        new["recent"] = json!([{"at": "2026-01-01T00:00:00Z", "kind": "ring",
+            "subject": "w", "text": "the agent did not start working"}]);
+        let stats: HostStats = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&stats).unwrap(), new);
     }
 
     #[test]
