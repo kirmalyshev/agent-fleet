@@ -190,6 +190,13 @@ pub async fn remove_unused(dir: &Path) -> Result<Option<Freed>, String> {
     remove_unused_with(dir, crate::scan::open_in).await
 }
 
+/// lsof escapes non-ASCII and control bytes in the names it prints: such a path could never
+/// match its table, so "nobody has it open" would be unproven.
+pub(crate) fn plain_path(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|p| p.chars().all(|c| c.is_ascii() && !c.is_ascii_control()))
+}
+
 /// The probe runs twice: on the dir, then on it moved aside under a dot-name no agent matches.
 /// The move closes the window the first probe leaves open (whatever opens the old name after
 /// it gets a fresh dir), and the second probe sees any holder that got in before it: open fds
@@ -219,12 +226,11 @@ pub(crate) async fn remove_unused_with(
             dir.display()
         ));
     }
-    // lsof escapes non-ASCII and control bytes in the names it prints: such a path could never
-    // match its table, so "nobody has it open" would be unproven.
-    let plain = dir
-        .to_str()
-        .is_some_and(|p| p.chars().all(|c| c.is_ascii() && !c.is_ascii_control()));
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()).filter(|_| plain) else {
+    let Some(name) = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|_| plain_path(dir))
+    else {
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
     let (bytes, exact) = crate::tmpdir::size_known(dir);

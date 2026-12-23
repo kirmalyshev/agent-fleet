@@ -390,6 +390,22 @@ pub(super) struct Sweeps {
     sent: HashSet<String>,
 }
 
+/// Whether the `/tmp` pass runs (#1477): under the floor, or with a temp dir in memory filling.
+/// `Some` is what it then passes over: every path of `held`.
+fn tmp_pass(
+    memory_full: bool,
+    floor_short: &[String],
+    held: impl Iterator<Item = PathBuf>,
+) -> Option<Vec<PathBuf>> {
+    if !memory_full && floor_short.is_empty() {
+        return None;
+    }
+    let mut protected: Vec<PathBuf> = held.collect();
+    protected.sort();
+    protected.dedup();
+    Some(protected)
+}
+
 /// What `run_sweep` is given: a snapshot, so the task never touches the scan's state.
 struct SweepJob {
     attr: crate::sweep::Attribution,
@@ -935,25 +951,24 @@ impl Host {
             let mut pads = crate::sweep::Report::default();
             // Before them, under the floor or with `/tmp` filling memory: what ended agents
             // left directly under it (#1477).
-            if job.memory_full || !job.floor_short.is_empty() {
+            let fleet = [
+                directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()),
+                crate::cache::root(),
+                crate::tmpdir::base(),
+                self.cfg.config_dir.clone(),
+                Some(self.cfg.data_dir.clone()),
+                Some(crate::transcripts::scratch_root()),
+                Some(std::env::temp_dir()),
+            ];
+            let held = job
+                .repos
+                .iter()
+                .chain(&job.spawn_trees)
+                .chain(job.not_orphans.iter())
+                .map(PathBuf::from)
+                .chain(fleet.into_iter().flatten());
+            if let Some(protected) = tmp_pass(job.memory_full, &job.floor_short, held) {
                 let repos: Vec<PathBuf> = job.repos.iter().map(PathBuf::from).collect();
-                let mut protected: Vec<PathBuf> = repos
-                    .iter()
-                    .cloned()
-                    .chain(job.spawn_trees.iter().map(PathBuf::from))
-                    .chain(job.not_orphans.iter().map(PathBuf::from))
-                    .chain(directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
-                    .chain(crate::cache::root())
-                    .chain(crate::tmpdir::base())
-                    .chain(self.cfg.config_dir.clone())
-                    .chain([
-                        self.cfg.data_dir.clone(),
-                        crate::transcripts::scratch_root(),
-                        std::env::temp_dir(),
-                    ])
-                    .collect();
-                protected.sort();
-                protected.dedup();
                 // SAFETY: getuid only reads the process's real user id.
                 let uid = unsafe { libc::getuid() };
                 crate::sweep::sweep_tmp(
@@ -2325,5 +2340,19 @@ mod tests {
                 .any(|(p, _, w)| p.contains("pre-up") && w.contains("not made while it was up")),
             "{rep:?}"
         );
+    }
+
+    #[test]
+    fn the_tmp_pass_runs_under_the_floor_or_a_full_tmpfs_and_passes_over_what_is_held() {
+        let held = || {
+            ["/tmp/b", "/tmp/a", "/tmp/b"]
+                .map(PathBuf::from)
+                .into_iter()
+        };
+        let protected = Some(vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
+        let short = ["/: 1.0 GB free".to_string()];
+        assert_eq!(tmp_pass(false, &[], held()), None);
+        assert_eq!(tmp_pass(true, &[], held()), protected);
+        assert_eq!(tmp_pass(false, &short, held()), protected);
     }
 }

@@ -218,6 +218,19 @@ async fn remove(
 ) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("remove failed: {e}");
     if !is_dir {
+        // The same guards a folder has: a name lsof can show, and both proofs read again.
+        if !crate::cache::plain_path(path) {
+            return Err("unproven: not plain ASCII".into());
+        }
+        if !probe(path).await?.holders.is_empty() {
+            return Err("in use".into());
+        }
+        let meta = std::fs::symlink_metadata(path).map_err(failed)?;
+        let mut again = Found::new(uid);
+        again.newest = meta.modified().ok();
+        if !meta.is_file() || meta.uid() != uid || !old(&again) {
+            return Err("changed since the proof".into());
+        }
         return std::fs::remove_file(path).map_err(failed);
     }
     let mut again = Found::new(uid);
@@ -349,6 +362,59 @@ mod tests {
         assert_eq!(why("unpushed"), Phrase::Unpushed.text());
         assert_eq!(why("new"), "written in the last 4 days");
         assert_eq!(why("unknown"), "nothing marks it as an agent's work");
+    }
+
+    /// A file is proven again right before it goes: written or opened meanwhile, it stays.
+    #[tokio::test]
+    async fn a_file_is_read_and_probed_again_before_it_goes() {
+        fn written(
+            p: &Path,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
+            Box::pin(async move {
+                let file = std::fs::File::open(p).unwrap();
+                file.set_modified(SystemTime::now()).unwrap();
+                Ok(Probe::default())
+            })
+        }
+        fn opened(
+            p: &Path,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static ASKED: AtomicUsize = AtomicUsize::new(0);
+            let holders = match ASKED.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![],
+                _ => vec![1],
+            };
+            let _ = p;
+            Box::pin(async {
+                Ok(Probe {
+                    holders,
+                    unseen: vec![],
+                })
+            })
+        }
+        let (_tmp, root, uid) = root();
+        std::fs::write(root.join("pr1"), "x").unwrap();
+        for (probe, why) in [
+            (written as Prober, "changed since the proof"),
+            (opened as Prober, "in use"),
+        ] {
+            age(&root);
+            let rep = run(&root, uid, &[], probe).await;
+            assert!(root.join("pr1").exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, why, "{rep:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_lsof_cannot_name_stays() {
+        let (_tmp, root, uid) = root();
+        let file = root.join("pr1-\u{e9}");
+        std::fs::write(&file, "x").unwrap();
+        age(&root);
+        let rep = run(&root, uid, &[], idle()).await;
+        assert!(file.exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, "unproven: not plain ASCII");
     }
 
     #[tokio::test]
