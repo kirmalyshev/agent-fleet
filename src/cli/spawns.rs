@@ -124,12 +124,19 @@ async fn reviews_writer(ctx: &Ctx, state: &State, queued: Option<&str>) -> Resul
 }
 
 /// The agent name a spawn without `--name` gets.
+///
+/// A domain lead is named for its job, the title's words: no profile prefix and no issue number,
+/// both of which change while the job stays (#1356).
 fn default_name(
+    level: Level,
     prefix: &str,
     issue: Option<u64>,
     reviews: Option<&(String, u64)>,
     title: &str,
 ) -> String {
+    if level == Level::DomainLead {
+        return spawn::title_slug(title, 32);
+    }
     match (issue, reviews) {
         (Some(n), _) => format!("{prefix}{n}"),
         (None, Some((_, pr))) => format!("{prefix}rv{pr}"),
@@ -260,9 +267,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if let Some(d) = decided.as_ref().ok().or(unlimited.as_ref()) {
         if let (Some((slug, pr)), Ok(me)) = (&reviews, &me) {
             let prefix = &cfg.profiles[&d.profile].prefix;
-            let name = name
-                .clone()
-                .unwrap_or_else(|| default_name(prefix, issue_n, reviews.as_ref(), &issue.title));
+            let name = name.clone().unwrap_or_else(|| {
+                default_name(d.level, prefix, issue_n, reviews.as_ref(), &issue.title)
+            });
             let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
             if let Some(why) = review_spawn_refused(&state, slug, *pr, &agent, &me.id) {
                 bail!("--reviews {slug}#{pr} refused: {why}");
@@ -342,9 +349,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     // conflicts with it) is a lead's opt-out back to a worktree.
     let in_place_flag = *in_place;
     let in_place = spawn::in_place(in_place_flag, branch, d.level);
-    let name = name
-        .clone()
-        .unwrap_or_else(|| default_name(&prof.prefix, issue_n, reviews.as_ref(), &issue.title));
+    let name = name.clone().unwrap_or_else(|| {
+        default_name(
+            d.level,
+            &prof.prefix,
+            issue_n,
+            reviews.as_ref(),
+            &issue.title,
+        )
+    });
     if let Some(why) = spawn::name_problem(&name) {
         bail!("{why}");
     }
@@ -732,6 +745,15 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_domain_lead_is_named_for_its_job_without_prefix_or_issue() {
+        let name = |level, issue| default_name(level, "c-", issue, None, "UI lead");
+        assert_eq!(name(Level::DomainLead, None), "ui-lead");
+        assert_eq!(name(Level::DomainLead, Some(7)), "ui-lead");
+        assert_eq!(name(Level::Implementer, None), "c-ui-lead");
+        assert_eq!(name(Level::Implementer, Some(7)), "c-7");
+    }
 
     #[test]
     fn a_retry_request_names_its_queue_entry_and_unqueue_says_what_happened() {
