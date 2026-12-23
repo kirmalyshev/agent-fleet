@@ -101,8 +101,8 @@ jobs:
     - name: Install and launch the host as root
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
 
-  # The binaries a machine can install instead of compiling (#1370). The same command as a host's
-  # self-update, so the same profile and features. No dependency cache and no third-party action:
+  # The binaries a machine can install instead of compiling (#1370). A host's own command plus
+  # `--target`, so the same profile and features. No dependency cache and no third-party action:
   # these run with the agents' rights. Beside the tests, not after them, so they cost no time.
   binary:
     if: true # TEMP: measured on the PR, reverted before review
@@ -112,22 +112,29 @@ jobs:
         # An older glibc than the hosts', so it runs there.
         - os: ubuntu-24.04
           target: x86_64-unknown-linux-gnu
-        - os: macos-26
+          file: 'ELF 64-bit .*x86-64'
+        # Built on Intel: an arm64 runner did not come within 19 minutes (tests/ci_workflow.rs).
+        - os: macos-26-intel
           target: aarch64-apple-darwin
+          file: 'Mach-O 64-bit .*arm64'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+      FILE: ${{ matrix.file }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     - name: Build
-      run: cargo install --locked --path . --root out
-    - name: It is this commit for this target
-      env:
-        TARGET: ${{ matrix.target }}
       run: |
-        rustc -vV | grep -Fx "host: $TARGET"
-        out/bin/agent-fleet --version | grep -Fw "$GITHUB_SHA"
+        rustup target add "$TARGET"
+        cargo install --locked --path . --root out --target "$TARGET"
+    # The arm64 one cannot run here: the host that installs it asks its `--version` (update.rs).
+    - name: It is this commit for this target
+      run: |
+        file out/bin/agent-fleet | tee /dev/stderr | grep -qE "$FILE"
+        grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
         mv out/bin/agent-fleet "agent-fleet-$TARGET"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:

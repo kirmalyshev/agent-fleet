@@ -119,7 +119,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     );
     let binary = job(&text, "binary");
     assert!(
-        binary.contains("run: cargo install --locked --path . --root out\n"),
+        binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
         "built as a host builds it (src/update.rs)"
     );
     // A moved tag must not reach a binary the machines run, nor a poisoned cache.
