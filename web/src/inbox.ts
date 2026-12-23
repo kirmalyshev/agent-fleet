@@ -159,7 +159,9 @@ export function namesManyRepos(texts: (string | null | undefined)[]): boolean {
   const repos = new Set<string>();
   for (const found of texts.join('\n').matchAll(LINKS)) {
     const link = found[0];
-    const repo = link.startsWith('http') ? (URL.canParse(link) ? githubRef(new URL(link.replace(TRAIL, '')))?.repo : undefined) : link.split('#')[0];
+    // The address as `linkify` cuts it: the cut can leave one that no longer parses.
+    const url = link.replace(TRAIL, '');
+    const repo = link.startsWith('http') ? (URL.canParse(url) ? githubRef(new URL(url))?.repo : undefined) : link.split('#')[0];
     if (repo) repos.add(repo.toLowerCase());
   }
   return repos.size > 1;

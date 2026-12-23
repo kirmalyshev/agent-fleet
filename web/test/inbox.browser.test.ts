@@ -406,7 +406,7 @@ test('line 9: context keeps its paragraphs; a picture is as wide as the card and
 test('what an asker writes stays text, its links open safely, and one option is marked', () =>
   open(async (page, hub) => {
     hub.change(() => {
-      hub.item('first')!.ask.context = 'A <img src=x onerror=alert(1)> tag, javascript:alert(1), and https://example.com/a';
+      hub.item('first')!.ask.context = 'A <img src=x onerror=alert(1)> tag, javascript:alert(1), http://[::1] and https://example.com/a';
     });
     const first = card(page, 'first');
     await first.getByText(/<img src=x onerror=alert\(1\)>/).waitFor();

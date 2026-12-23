@@ -209,3 +209,10 @@ test('a dash list keeps its items; no advice is split out of one (#1498)', () =>
   const text = 'Two are ready:\n- one\n- two. I recommend both.\n- Ship them?';
   assert.deepEqual(layout(text), {body: [text.split('\n')], asks: null});
 });
+
+test('an address the cut leaves unreadable stays as text and breaks nothing (#1498)', () => {
+  for (const text of ['http://[::1]', 'see https://[fe80::1].', 'https://[']) {
+    assert.ok(!namesManyRepos([text]), text);
+    assert.doesNotThrow(() => [linkify(text), shortText(text), linksIn(text)], text);
+  }
+});
