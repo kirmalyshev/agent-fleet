@@ -27,6 +27,7 @@ import {
   Moon,
   Server,
   Ship,
+  SquareTerminal,
   Sun,
   type LucideIcon,
 } from 'lucide-react';
@@ -46,12 +47,14 @@ import {Agents} from './tabs/Agents.tsx';
 import {Findings} from './tabs/Findings.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
 import {KanbanTab} from './tabs/Kanban.tsx';
+import {PanesTab} from './tabs/Panes.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {Tasks} from './tabs/Tasks.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
+  panes: {label: 'Panes', icon: SquareTerminal},
   kanban: {label: 'Kanban', icon: KanbanSquare},
   tree: {label: 'Tree', icon: ListTree},
   agents: {label: 'Agents', icon: Bot},
@@ -66,6 +69,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 
 /** Each tab but Inbox and Kanban, which take other props, with the width of its column. */
 const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'kanban'>, {View: ComponentType<TabProps>; width?: number}> = {
+  panes: {View: PanesTab},
   tree: {View: TreeTab},
   agents: {View: Agents},
   worktrees: {View: WorktreesTab},

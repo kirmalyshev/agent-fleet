@@ -34,6 +34,8 @@ use crate::state::{AskState, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod panes;
+
 /// How many recent `POST /events` timings the hub keeps for its percentiles.
 const TIMINGS: usize = 1000;
 
@@ -65,6 +67,8 @@ pub struct Hub {
     flow_gate: StatsGate,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
+    /// What this machine can show of the leads' panes (#1397).
+    local: panes::Local,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -327,6 +331,7 @@ impl Hub {
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
+            local: panes::Local::default(),
         })
     }
 
@@ -1566,6 +1571,7 @@ pub async fn serve(
     hub_file: Option<&Path>,
     tokens: Tokens,
     open_asks: bool,
+    host: String,
 ) -> Result<()> {
     if let Some(a) = listen.iter().find(|a| a.ip().is_unspecified()) {
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
@@ -1606,6 +1612,7 @@ pub async fn serve(
     // Pictures live beside the log, one directory per ask (#761).
     let images = db.with_file_name("ask-images");
     let mut hub = Hub::new(Store::open(db)?)?.with_images(images);
+    hub.local.host = host;
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
     {
@@ -1766,6 +1773,7 @@ pub fn scoped_router(hub: Hub, tokens: Tokens) -> Router {
 }
 
 fn router_shared(hub: Shared, tokens: Tokens) -> Router {
+    let tokens = Arc::new(tokens);
     let api = Router::new()
         .route("/events", post(post_event).get(get_events))
         .route("/events/stream", get(stream))
@@ -1775,16 +1783,22 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
+        .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
             post(post_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
         )
         .route("/asks/{ask}/images/{name}", get(get_image))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
-        .layer(middleware::from_fn_with_state(Arc::new(tokens), auth));
-    // The board page holds no data: it asks for the token and reads `/board` with it.
+        .layer(middleware::from_fn_with_state(tokens.clone(), auth));
+    // The board page holds no data: it asks for the token and reads `/board` with it. A
+    // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
     Router::new()
         .route("/", get(board_page))
+        .route(
+            "/board/pane",
+            get(panes::open_pane).layer(Extension(tokens)),
+        )
         .merge(api)
         .with_state(hub)
 }
@@ -6135,7 +6149,15 @@ console.log("ok");
             .collect();
         let (db, hf) = (dir.path().join("h.db"), hub_file.clone());
         let task = tokio::spawn(async move {
-            serve(&addrs, &db, Some(&hf), Tokens::new("t".into()), false).await
+            serve(
+                &addrs,
+                &db,
+                Some(&hf),
+                Tokens::new("t".into()),
+                false,
+                "h".into(),
+            )
+            .await
         });
         for _ in 0..100 {
             if std::fs::read_to_string(&hub_file).is_ok_and(|s| s.ends_with('\n')) {
@@ -6193,6 +6215,7 @@ console.log("ok");
                 Some(&dir.path().join("hub")),
                 Tokens::new("t".into()),
                 false,
+                "h".into(),
             )
             .await
             .unwrap_err();
