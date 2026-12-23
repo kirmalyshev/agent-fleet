@@ -145,6 +145,8 @@ const PHONE = {
   components: {
     heading: {base: {letterSpacing: '-0.01em'}, 'level:1': {textShadow: 'none'}},
     text: {'type:wordmark': {fontFamily: SYSTEM, textShadow: 'none'}},
+    // A button that is not the chosen one is a grey fill, with no line round it.
+    button: {'variant:secondary': {borderColor: 'transparent', backgroundColor: 'var(--color-neutral)'}},
     // A group of rows stands on the page by its colour, not by a line.
     card: {base: {borderColor: 'transparent'}},
     // A count of what waits, and what blocks work, stand out.

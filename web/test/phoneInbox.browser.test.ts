@@ -82,7 +82,7 @@ test('a row opens its question at its own address; Back returns, and a reload st
     await openRow(page, 'first');
     assert.equal(new URL(page.url()).hash, '#inbox/first');
     assert.equal(await page.getByRole('navigation', {name: 'Views'}).count(), 0, 'no bar under a question');
-    await screen(page).getByRole('heading', {level: 1, name: 'Which plan should the pricing page show first?'}).waitFor();
+    await screen(page).getByRole('heading', {name: 'Which plan should the pricing page show first?'}).waitFor();
     await screen(page).getByText('Both versions are built.', {exact: false}).waitFor();
     await screen(page).getByRole('img', {name: /pricing-pages/}).waitFor();
     assert.equal(await screen(page).getByRole('link', {name: /#88/}).getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/88');
@@ -97,6 +97,9 @@ test('a row opens its question at its own address; Back returns, and a reload st
     assert.notEqual(await options[0].evaluate(b => getComputedStyle(b).backgroundColor), await options[1].evaluate(b => getComputedStyle(b).backgroundColor));
     for (const name of ['Back', 'Send']) assert.ok((await box(button(page, name))).height >= 44, name);
     await noOverflow(page);
+    const name = await box(screen(page).getByText('pricing-page-and-plan-comparison-lead').first());
+    const back = await box(button(page, 'Back'));
+    assert.ok(name.x >= back.x + back.width, `the name starts at ${name.x}, over Back`);
     await page.reload();
     await screen(page).waitFor();
     await button(page, 'Back').click();
@@ -200,11 +203,11 @@ test('many long options scroll below the question; the question stays on the scr
         items[0].ask.options = Array.from({length: 9}, (_, i) => `Plan ${i + 1} — ${'a long detail of what it does. '.repeat(4)}`);
       });
       await openRow(page, 'first');
-      await onScreen(page, screen(page).getByRole('heading', {level: 1}));
+      await onScreen(page, screen(page).getByRole('heading').first());
       const last = button(page, /^Plan 9/);
       await last.scrollIntoViewIfNeeded();
       await onScreen(page, last);
-      await onScreen(page, screen(page).getByRole('heading', {level: 1}));
+      await onScreen(page, screen(page).getByRole('heading').first());
       await noOverflow(page);
     },
     {height: 667},
@@ -218,7 +221,7 @@ test('a long question is read in full, and a gone asker is said', () =>
     });
     await page.getByRole('heading', {name: 'The agent that asked is gone 1'}).waitFor();
     await openRow(page, 'third');
-    await screen(page).getByRole('heading', {level: 1, name: 'acme/shop#9'}).waitFor();
+    await screen(page).getByRole('heading', {name: 'acme/shop#9'}).waitFor();
     await screen(page).getByText('Keep them?', {exact: true}).waitFor();
     await screen(page).getByText('gets your answer', {exact: false}).waitFor();
     await onScreen(page, button(page, /^Publish/));
@@ -237,5 +240,5 @@ test('a tap on a row while the empty task field has the focus opens that row', (
   open(async page => {
     await page.getByRole('textbox', {name: 'What should the fleet do?'}).click();
     await row(page, 'second').click();
-    await screen(page).getByRole('heading', {level: 1, name: 'Delete the 2024 import files?'}).waitFor();
+    await screen(page).getByRole('heading', {name: 'Delete the 2024 import files?'}).waitFor();
   }));

@@ -1,6 +1,6 @@
 // The Inbox on a phone (#1504): a list, and one question a screen at the card's own address,
 // `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
-import {useEffect, useLayoutEffect, useRef, type ReactNode} from 'react';
+import {useLayoutEffect, useRef, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -96,10 +96,12 @@ function Agents({board, skew}: {board: Board; skew: number}) {
 export function PhoneList({board, skew, askedAt}: Props) {
   const mine = useAnswers();
   const actions = useActions();
+  const kept = useKept();
   useBoardTruth(board, askedAt);
+  useCardGuards();
   const all = board.inbox ?? [];
   // No filter here: the list is short enough to read, and has no field for one.
-  const {live, sent} = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined);
+  const {live, sent} = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const heading = (item: Item) => headingOf(item.id, item.ask, board.state.tasks);
   const {now, later, gone} = inboxOrder(live);
   const open = (items: Item[]) => items.filter(i => !folded(i, mine[i.id]));
@@ -109,8 +111,9 @@ export function PhoneList({board, skew, askedAt}: Props) {
       <Row
         key={item.id}
         to={href(item.id)}
-        mark={item.gone ? 'idle' : 'needs'}
-        state={item.gone ? 'the asker is gone' : 'needs you'}
+        // A gone asker's question that blocks work still needs you.
+        mark={item.gone && !item.blocks ? 'idle' : 'needs'}
+        state={item.gone && !item.blocks ? 'the asker is gone' : 'needs you'}
         label={heading(item)}
         description={[short(item.lead?.agent ?? item.ask.by), item.blocks && 'blocks work', mine[item.id]?.phase === 'failed' && 'not sent'].filter(Boolean).join(' · ')}
         since={ago(item.ask.since, skew)}
@@ -184,9 +187,6 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
     markMoved();
     root.current?.focus({preventScroll: true});
   }, [id]);
-  // Its own heading, not the list's: the tab's title stays "Inbox".
-  useEffect(() => void (document.title = 'Inbox · agent-fleet board'), []);
-
   const heading = headingOf(id, ask, board.state.tasks);
   const task = ask.task ? (board.state.tasks[ask.task] as {title?: string; url?: string | null} | undefined) : undefined;
   const work = lead ? lead.title : (task?.title ?? ask.task?.replace(/^task:/, ''));
@@ -206,8 +206,9 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
             <HStack gap={2} vAlign="center">
               <IconButton label="Back" variant="secondary" icon={<Icon icon={ChevronLeft} />} onClick={toList} />
               <StackItem size="fill" style={{minWidth: 0}}>
-                <VStack gap={0} hAlign="center">
-                  <Text weight="semibold" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
+                {/* Stretched, so a long name is cut inside its column and never lies over Back. */}
+                <VStack gap={0} style={{textAlign: 'center'}}>
+                  <Text weight="semibold" display="block" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
                   <Text type="supporting" color="secondary" hasTabularNumbers>
                     {item.blocks && !answer && (
                       <span style={{color: 'var(--color-text-orange)'}}>Blocks work · </span>
@@ -225,7 +226,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
           <LayoutContent padding={4}>
             <VStack gap={4}>
               {banner}
-              <Heading level={1}>{heading}</Heading>
+              <Heading level={2} accessibilityLevel={1}>{heading}</Heading>
               {isShort(ask.question) ? (
                 urlsIn(ask.question).map(u => (
                   <ExtLink key={u} href={u}>

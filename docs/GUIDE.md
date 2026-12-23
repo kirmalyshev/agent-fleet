@@ -846,6 +846,12 @@ More. More lists the other tabs with their counts, then sign out and the live st
 dark is the button on the page's title line. A phone also has its own look: neutral greys, the
 system font and larger controls.
 
+The Inbox on a phone is a list: the task field, then "Needs you" (a row per question), "Working"
+(three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
+at the card's address `#inbox/<id>`, with one large button per option at the bottom, the
+recommended one first, and a field for a note or your own answer. After an answer the list says
+what you chose, with Undo. The list has no filter.
+
 ## Configuration
 
 Flags or environment:
