@@ -2765,7 +2765,15 @@ takes ignored files, and a repository in an ignored dir with them), every reposi
 tree (submodules nested or deinited, any embedded `.git`) must be clean with no commit off a
 remote, reflogs included; a refusal names up to three of the commits by sha and subject, and for
 commits only a reflog holds says to check them, put what is needed on a branch and push it, and
-drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing). Before
+drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing).
+Where no `retire` hook judges the tree, the retire reads who is in it before any pane closes
+(#1444): a process outside the closing panes' own trees that it may not stop itself refuses
+with every pane up, as does a process table it cannot read; one that leaves within 5 s does
+not count. A retire a rule asked closes, with the agent's pane and before it, a bare shell pane
+(no agent in it) of the same workspace whose shell is in the tree, idle (the sweep's proof) and
+at an empty prompt (its last line ends in `$`, `%`, `#` or `❯`), only when such panes hold all
+of those processes. What `git worktree remove` would refuse on (a locked tree, work only the
+tree holds) is read at the same point. Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and the provable test
 daemons leaked into the tree with them (an `agent-fleet hub`/`host` on an instance and data
@@ -3152,8 +3160,14 @@ entries of those names, outside any checkout:
 `<cache dir>/agent-fleet/tmp/<session>/<name>` (`~/.cache/agent-fleet/tmp/...` on Linux,
 `~/Library/Caches/agent-fleet/tmp/...` on macOS), created by the same confirmed line. The host removes it when the agent's pane or workspace closes (not when
 the agent only leaves its pane, nor when a pane it left closes later), so `agent-fleet retire`,
-which closes the pane, removes it too; and when its spawn fails. A retire itself never touches it: it may end minutes after the close,
-when a respawn under the same name already uses the dir. Best effort — a pane that
+which closes the pane, removes it too; and when its spawn fails.
+A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
+`.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
+disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The retire
+that removes the tree stops what runs from the dir (#1440), then removes it; until then those
+processes are left with it; a new spawn under the name removes the hold first, so an
+older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
+the dir of an agent gone for good. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
 host, in a worktree with a `Cargo.toml`, when no config cargo reads sets `split-debuginfo` (the
 worktree's `Cargo.toml`, each `.cargo/config(.toml)` from the worktree up to `/`, and
