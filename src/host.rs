@@ -275,14 +275,16 @@ fn reap_targets(
         .collect()
 }
 
-/// The agents of this host and session that are gone (no live one under the name or the one it
-/// was renamed to, #711, and this log saw it retired or go away) and in whose scratch under
-/// `base` one of the `deleted` paths lies.
+/// The agents of this host and session in whose scratch under `base` one of the `deleted` paths
+/// lies, where that folder itself no longer exists and the agent is over at `now`: `Life` is
+/// `Retired` or `Gone` (an agent only away for a moment is `Down`), and none is live under the
+/// name or the one it was renamed to (#711). A folder that cannot be looked up proves nothing.
 fn gone_scratch_owners(
     state: &State,
     fleet: &scan::Fleet<'_>,
     base: &str,
     deleted: impl Iterator<Item = String>,
+    now: DateTime<Utc>,
 ) -> std::collections::BTreeSet<String> {
     let host = fleet
         .prefix
@@ -292,14 +294,19 @@ fn gone_scratch_owners(
         .filter_map(|path| {
             let mut parts = path.strip_prefix(base)?.strip_prefix('/')?.split('/');
             let (session, name) = (parts.next()?, parts.next()?);
-            Some(format!("agent:{}/{session}/{name}", host?))
+            let folder = Path::new(base).join(session).join(name);
+            matches!(folder.try_exists(), Ok(false))
+                .then(|| Some(format!("agent:{}/{session}/{name}", host?)))?
         })
         .filter(|a| a.starts_with(&fleet.prefix))
         .filter(|a| {
-            let now = state.renamed.get(a).unwrap_or(a);
+            let named = state.renamed.get(a).unwrap_or(a);
             !fleet.live.contains(a)
-                && !fleet.live.contains(now)
-                && (crate::sweep::retired(state, now) || state.agents.away_since(now).is_some())
+                && !fleet.live.contains(named)
+                && matches!(
+                    state.life(named, now),
+                    crate::presence::Life::Retired | crate::presence::Life::Gone { .. }
+                )
         })
         .collect()
 }
@@ -1947,8 +1954,8 @@ impl Host {
     }
 
     /// `scan_once`, in order: what an earlier retire left running in a scratch it deleted
-    /// (#1440). The kernel's deleted mark on the cwd or program file, and an agent this log
-    /// saw go away, are both needed; a keep spares its process.
+    /// (#1440). The kernel's deleted mark on the cwd or program file, the folder gone and its
+    /// agent retired or gone (`gone_scratch_owners`) are all needed; a keep spares its process.
     async fn stop_scratch_left(self: &Arc<Self>, view: Arc<View>, procs: &scan::Procs) {
         let (state, host) = (&view.state, &self.cfg.host);
         let Some(base) = crate::tmpdir::base() else {
@@ -1961,7 +1968,7 @@ impl Host {
             cwd.into_iter().chain(exe)
         });
         let base_real = scan::real(&base.to_string_lossy());
-        for agent in gone_scratch_owners(state, &fleet, &base_real, paths) {
+        for agent in gone_scratch_owners(state, &fleet, &base_real, paths, Utc::now()) {
             let Some(dir) = crate::kill::scratch_ground(&base, &agent) else {
                 continue;
             };
@@ -5071,7 +5078,8 @@ pub(crate) mod tests {
 
     /// `reap_targets`: only an orphan proven for the grace, the same process attempt, with no
     /// keep and not one `never_killable` names, is a target.
-    /// #1440: only a gone agent of this host and session owns a deleted path to clean up.
+    /// #1440: only a retired or gone agent of this host and session, whose scratch folder is
+    /// itself deleted, owns a deleted path to clean up.
     #[test]
     fn a_deleted_scratch_path_is_a_gone_agents_only() {
         let mut s = State::default();
@@ -5097,16 +5105,26 @@ pub(crate) mod tests {
             let e = crate::event::Envelope::new(actor.clone(), "p", body);
             s.apply(&e.into_event());
         }
-        let paths = [
-            "/b/s/gone/x",
-            "/b/s/live/x",
-            "/b/s/never-seen/x",
-            "/b/t/gone/x",
-            "/elsewhere/s/gone",
-        ];
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().to_str().unwrap();
         let fleet = scan::Fleet::of(&s, "h", "s", &[]);
-        let got = gone_scratch_owners(&s, &fleet, "/b", paths.into_iter().map(String::from));
-        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["agent:h/s/gone"]);
+        let owners = |at: DateTime<Utc>| -> Vec<String> {
+            let paths = [
+                format!("{base}/s/gone/x"),
+                format!("{base}/s/live/x"),
+                format!("{base}/s/never-seen/x"),
+                format!("{base}/t/gone/x"),
+                "/elsewhere/s/gone".into(),
+            ];
+            gone_scratch_owners(&s, &fleet, base, paths.into_iter(), at)
+                .into_iter()
+                .collect()
+        };
+        let past = Utc::now() + crate::tree::DEAD_AFTER + chrono::Duration::seconds(1);
+        assert!(owners(Utc::now()).is_empty(), "away for a moment");
+        assert_eq!(owners(past), ["agent:h/s/gone"]);
+        std::fs::create_dir_all(t.path().join("s/gone")).unwrap();
+        assert!(owners(past).is_empty(), "its folder is still there");
     }
 
     #[test]
