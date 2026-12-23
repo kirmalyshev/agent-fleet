@@ -1,4 +1,4 @@
-// The old board's number tiles, as one quiet row of facts.
+// A tab's numbers, as one quiet row of facts.
 import {MetadataList, MetadataListItem} from '@astryxdesign/core/MetadataList';
 import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';

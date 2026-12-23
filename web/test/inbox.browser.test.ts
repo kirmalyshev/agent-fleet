@@ -354,6 +354,21 @@ test('line 9: context keeps its paragraphs; a picture is as wide as the card and
     await page.getByRole('dialog').getByRole('img').waitFor();
   }));
 
+test('what an asker writes stays text, its links open safely, and one option is marked', () =>
+  open(async (page, hub) => {
+    hub.change(() => {
+      hub.item('first')!.ask.context = 'A <img src=x onerror=alert(1)> tag, javascript:alert(1), and https://example.com/a';
+    });
+    const first = card(page, 'first');
+    await first.getByText(/<img src=x onerror=alert\(1\)>/).waitFor();
+    assert.equal(await first.locator('img[src=x], a[href^="javascript:"]').count(), 0);
+    const link = first.locator('a[href="https://example.com/a"]');
+    assert.equal(await link.getAttribute('target'), '_blank');
+    assert.match((await link.getAttribute('rel'))!, /noopener/);
+    assert.equal(await first.getByText('Recommended', {exact: true}).count(), 1);
+    await first.getByText('the saving is shown next to the price').waitFor();
+  }));
+
 test('line 10: a card has its address: it is scrolled to, focused, and a reload lands on it', () =>
   open(
     async page => {

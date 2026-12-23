@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {doorbellFacts, doorbellRows, dur, flowFacts, hostRows, hubFacts, resourceRows} from '../src/rest.ts';
 import {FLOW, rest, STATS} from './fleetFixture.ts';
 
-test('durations read as the old board wrote them', () => {
+test('durations read in minutes, hours and days', () => {
   assert.deepEqual([dur(null), dur(900), dur(4200), dur(190_000)], ['–', '900 ms', '4.2 s', '3m 10s']);
 });
 

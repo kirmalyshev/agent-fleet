@@ -71,7 +71,7 @@ export const codeParts = (text: string) => text.split(/`([^`]+)`/);
 /** A home directory reads as `~/`. */
 export const home = (path: string | null | undefined) => (path ?? '').replace(/(^|[\s:+])\/(home|Users)\/[^/]+\//g, '$1~/');
 
-/** `filter` is what was typed; it matches what the old tab matches. */
+/** `filter` is what was typed; it matches the kind, the subject and the detail. */
 export function matches(filter: string, ...parts: unknown[]): boolean {
   const wanted = filter.trim().toLowerCase();
   return !wanted || parts.join(' ').toLowerCase().includes(wanted);

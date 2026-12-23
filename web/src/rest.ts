@@ -1,4 +1,4 @@
-// What Resources, Flow, Doorbells and Hosts show. Ported from the old board's `resourcesTab`,
+// What Resources, Flow, Doorbells and Hosts show. Ported from `resourcesTab`,
 // `flowTab`, `doorbellsTab` and `hostsTab`.
 import {matches} from './findings.ts';
 import {mb, plural, type Fleet} from './fleet.ts';

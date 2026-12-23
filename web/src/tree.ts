@@ -1,4 +1,4 @@
-// The Tree tab's rows: repository, worktree, agent, task. Ported from the old board's `treeTab`.
+// The Tree tab's rows: repository, worktree, agent, task.
 import {matches, shortId} from './findings.ts';
 import {taskState} from './board.ts';
 import {branchName, indexes, isOpenTask, taskOwner, type Blocker, type Flag, type Fleet, type FleetTask, type Indexes, type Procs, type Usage, type Worktree} from './fleet.ts';

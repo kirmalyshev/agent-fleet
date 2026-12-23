@@ -9,7 +9,7 @@ const task = (kind: string, rest: object = {}) => ({since: AT, phase: {kind, ...
 const fleet = (rest: Partial<Fleet>): Fleet => ({agents: {}, tasks: {}, ...rest});
 const columns = (s: Fleet) => Object.fromEntries(kanbanCards(s, NOW).map(c => [c.askId ?? c.id ?? c.agent, c.col]));
 
-// The cases of the old board's test, `the_board_lists_every_open_ask_and_no_idle_agent_for_you`.
+// Every open ask is listed, and no idle agent that asked nothing.
 test('every open ask is its own card, and an idle agent that asked nothing is not waiting on you', () => {
   const url = 'http://h:1/product/design/very/long';
   const cards = kanbanCards(

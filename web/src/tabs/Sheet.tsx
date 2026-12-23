@@ -33,7 +33,7 @@ export const DimWords = ({children}: {children: string}) => <Text type="supporti
 export const Plain = ({children}: {children: ReactNode}) => <Text type="supporting" hasTabularNumbers>{children}</Text>;
 export const Dim = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" wordBreak="break-word">{children}</Text>;
 
-/** `empty` is the old tab's own two lines; a filter that matches nothing has its own. */
+/** `empty` is the tab's own two lines; a filter that matches nothing has its own. */
 export function Sheet<T extends {key: string}>({rows, columns, filter, empty}: {rows: T[]; columns: Column<T>[]; filter: string; empty?: [string, string]}) {
   const isNarrow = useMediaQuery('(max-width: 640px)');
   if (!rows.length) {

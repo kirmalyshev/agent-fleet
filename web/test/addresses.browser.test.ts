@@ -1,8 +1,8 @@
-// The switch (#1253, brief 7a): `/` is the new page, and an old address opens it too. Both pages
-// as built, on one fake hub.
+// Old addresses and the one sign-in (#1253): the page as built, on a fake hub.
 import assert from 'node:assert/strict';
 import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
+import {TABS} from '../src/address.ts';
 import {fakeHub} from './fakeHub.ts';
 import {fleet} from './kanbanFleet.ts';
 
@@ -38,57 +38,69 @@ const signIn = async (page: Page, root: string) => {
   await heading(page, 'Inbox');
 };
 
-test('condition 1: an answer given just before a tab change is in the hub', () =>
+test('an answer given just before a tab change is in the hub', () =>
   open(async (page, root, hub) => {
     await signIn(page, root);
     await page.getByRole('button', {name: /Yearly first/}).click();
     await page.getByRole('link', {name: /^Resources/}).click();
     await heading(page, 'Resources');
     assert.equal(hub.posts.length, 1);
-    assert.ok(hub.item('first').pending);
+    assert.ok(hub.item('first')!.pending);
   }));
 
-test('condition 2: old addresses keep working, and a token never stays in one', () =>
+test('every old address lands on its tab, with a token and without, keeps it, and loads once', () =>
   open(async (page, root) => {
-    for (const [address, lands, name] of [
-      ['/#tab=inbox&token=good', '#inbox', 'Inbox'],
-      ['/#tab=hosts&token=good', '#hosts', 'Hosts'],
-      ['/#resources', '#resources', 'Resources'],
-      ['/?next#flow', '?next#flow', 'Flow'],
-      ['/', '#flow', 'Flow'],
-    ]) {
+    let loads = 0;
+    let opened = 0;
+    page.on('request', request => void (request.isNavigationRequest() && loads++));
+    await signIn(page, root);
+    for (const base of ['/', '/?old', '/?new', '/?next']) {
+      for (const tab of TABS) {
+        for (const token of ['', '&token=good']) {
+          const address = `${base}#tab=${tab}${token}`;
+          // From an empty page, so that each address is a load of its own and not a hash change.
+          await page.goto('about:blank');
+          await page.goto(root + address);
+          opened++;
+          await heading(page, tab[0].toUpperCase() + tab.slice(1));
+          assert.equal(at(page), `${base.slice(1)}#${tab}`, address);
+          assert.equal(await page.evaluate(() => localStorage.getItem('agent-fleet-token')), 'good', address);
+        }
+      }
+    }
+    // The sign-in was one more.
+    assert.equal(loads, opened + 1);
+    for (const address of ['/', '/?old', '/?new']) {
+      await page.goto('about:blank');
       await page.goto(root + address);
-      await heading(page, name);
-      assert.equal(at(page), lands, address);
+      await heading(page, 'Hosts');
+      assert.equal(at(page), `${address.slice(1)}#hosts`);
     }
   }));
 
-test('condition 3: the old page has no tab of its own; every old address opens the new one', () =>
+test('an old address typed into an open page keeps the filter', () =>
   open(async (page, root) => {
     await signIn(page, root);
-    for (const [address, lands, name] of [
-      ['/?old#tab=inbox', '#inbox', 'Inbox'],
-      ['/?old#tab=doorbells', '#doorbells', 'Doorbells'],
-      ['/?old#inbox/second', '#inbox/second', 'Inbox'],
-      ['/?old', '#inbox', 'Inbox'],
-    ]) {
-      await page.goto(root + address);
-      await heading(page, name);
-      assert.equal(at(page), lands, address);
-    }
+    await page.goto(`${root}/#findings`);
+    await page.getByRole('textbox', {name: 'Filter'}).fill('cart');
+    await page.evaluate(() => void (location.hash = '#tab=tree'));
+    await heading(page, 'Tree');
+    await page.evaluate(() => void (location.hash = '#tab=findings'));
+    await heading(page, 'Findings');
+    assert.equal(await page.getByRole('textbox', {name: 'Filter'}).inputValue(), 'cart');
   }));
 
-test('condition 4: signing out in one browser tab signs the other out; one sign-in opens both', () =>
+test('signing out in one browser tab signs the others out, and one sign-in opens them all', () =>
   open(async (page, root, _hub, context) => {
     await signIn(page, root);
     const other = await context.newPage();
-    await other.goto(`${root}/#doorbells`);
-    await heading(other, 'Doorbells');
+    await other.goto(`${root}/#kanban`);
+    await heading(other, 'Kanban');
     await page.getByRole('button', {name: 'Sign out'}).click();
     await other.getByLabel('Hub token').waitFor();
     await other.getByLabel('Hub token').fill('good');
     await other.getByLabel('Hub token').press('Enter');
-    await heading(other, 'Doorbells');
+    await heading(other, 'Kanban');
     await heading(page, 'Inbox');
   }));
 

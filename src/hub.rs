@@ -1720,21 +1720,16 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .with_state(hub)
 }
 
-#[derive(Deserialize)]
-struct PageQuery {
-    old: Option<String>,
-}
-
-/// `/` is the board's new version; `/?old` the one it replaces, for the tabs that have not moved
-/// yet (#1253). `/?next`, its address before, still opens the new one.
-async fn board_page(Query(q): Query<PageQuery>) -> Response {
+/// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
+/// design, still open it (#1253).
+async fn board_page() -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
             (header::CONTENT_SECURITY_POLICY, BOARD_CSP),
         ],
-        if q.old.is_some() { BOARD } else { BOARD_NEXT },
+        BOARD,
     )
         .into_response()
 }
@@ -2432,23 +2427,11 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
         .into_response()
 }
 
-const BOARD: &str = include_str!("board.html");
 /// Built from `web/` and committed, so `cargo build` needs no Node; CI fails while it is stale.
-const BOARD_NEXT: &str = include_str!("board-next.html");
+const BOARD: &str = include_str!("board-next.html");
 
 #[cfg(test)]
 mod tests {
-    /// #504: the board reads the maps `/state` serves; a removed one throws on every render.
-    #[test]
-    fn the_board_reads_tells_from_the_mail_map() {
-        let state = serde_json::to_value(crate::state::State::default()).unwrap();
-        assert!(state.get("mail").is_some());
-        for gone in ["s.msgs", "s.unread", "s.digested", "s.read["] {
-            assert!(!super::BOARD.contains(gone), "{gone}");
-        }
-        assert!(super::BOARD.contains("s.mail"));
-    }
-
     #[tokio::test]
     async fn a_file_replaced_again_while_it_was_being_checked_is_checked_again_before_the_exec() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4043,15 +4026,17 @@ mod tests {
         let http = reqwest::Client::new();
         let page = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(page.status(), 200);
-        assert_eq!(page.text().await.unwrap(), super::BOARD_NEXT);
-        let old = http.get(format!("{base}/?old")).send().await.unwrap();
-        assert_eq!(old.text().await.unwrap(), super::BOARD);
+        assert_eq!(page.text().await.unwrap(), super::BOARD);
+        for before in ["/?old", "/?new"] {
+            let old = http.get(format!("{base}{before}")).send().await.unwrap();
+            assert_eq!(old.text().await.unwrap(), super::BOARD, "{before}");
+        }
         let next = http.get(format!("{base}/?next")).send().await.unwrap();
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap();
         assert!(csp.contains("font-src data:"), "{csp}");
-        assert_eq!(next.text().await.unwrap(), super::BOARD_NEXT);
+        assert_eq!(next.text().await.unwrap(), super::BOARD);
         let anon = http.get(format!("{base}/board")).send().await.unwrap();
         assert_eq!(anon.status(), 401);
         let board: Value = http
@@ -4299,24 +4284,6 @@ mod tests {
                 t.elapsed()
             );
         }
-    }
-
-    /// #774: a poll with nothing new (304, or the same body) leaves the DOM alone.
-    #[test]
-    fn a_quiet_poll_does_not_rebuild_the_board() {
-        for needle in [
-            "text === lastBody",
-            "if (quiet && !news && !err)",
-            "id=\"live-txt\"",
-        ] {
-            assert!(BOARD.contains(needle), "missing {needle}");
-        }
-    }
-
-    /// #774: a long kanban column paints a capped slice, not hundreds of cards.
-    #[test]
-    fn the_kanban_caps_long_columns() {
-        assert!(BOARD.contains("const KCAP = 50;") && BOARD.contains("data-more"));
     }
 
     fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
@@ -4627,32 +4594,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_board_page_polls_conditionally_and_fetches_all_tasks_on_demand() {
-        for needle in [
-            "If-None-Match",
-            "r.status === 304",
-            "/board?all=1",
-            "task_window",
-        ] {
-            assert!(BOARD.contains(needle), "missing {needle}");
-        }
-    }
-
-    /// One `const name = …;` declaration from the board page. The page is plain JavaScript,
-    /// so the behaviour tests execute the exact function they ship rather than a Rust copy.
-    fn board_js_const(name: &str) -> String {
-        let needle = format!("const {name} = ");
-        let start = super::BOARD
-            .find(&needle)
-            .unwrap_or_else(|| panic!("missing {name}"));
-        let rest = &super::BOARD[start..];
-        let end = rest
-            .find(";\n")
-            .unwrap_or_else(|| panic!("{name} is not a one-statement const"));
-        rest[..end + 1].to_string()
-    }
-
     /// Run JavaScript in Node. GitHub's runners carry Node; a contributor's machine may not,
     /// so only CI treats its absence as a failure.
     fn run_board_js(script: &str) -> Option<String> {
@@ -4678,222 +4619,6 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         Some(String::from_utf8(out.stdout).unwrap())
-    }
-
-    /// #849: the conditional-request guard and the reply application are pure functions with
-    /// executable behaviour: a reply carries its body, path and ETag into the page's state in
-    /// one indivisible update, and only data from the same path may revalidate conditionally.
-    #[test]
-    fn the_board_applies_a_reply_and_its_etag_together() {
-        for needle in [
-            "boardIfNoneMatch(data, dataPath, path, etags[path])",
-            "boardReplyState({ data, dataPath, etags }, path, fresh)",
-        ] {
-            assert!(super::BOARD.contains(needle), "missing call site {needle}");
-        }
-        let harness = r#"
-const path = "/board";
-const all = "/board?all=1";
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-assert(boardIfNoneMatch({ v: 1 }, path, path, "etag") === "etag", "matching data revalidates");
-assert(boardIfNoneMatch({ v: 1 }, all, path, "etag") === null, "data of another mode never revalidates");
-assert(boardIfNoneMatch(null, path, path, "etag") === null, "no data never revalidates");
-assert(boardIfNoneMatch({ v: 1 }, path, path, null) === null, "an old hub gets no conditional header");
-
-const current = { data: { v: "new" }, dataPath: path, etags: { [path]: "new-etag" } };
-const next = boardReplyState(current, path, { body: { v: "old" }, etag: "old-etag" });
-assert(next.data.v === "old", "the reply body lands");
-assert(next.dataPath === path, "the reply path lands");
-assert(next.etags[path] === "old-etag", "the reply etag lands");
-assert(boardIfNoneMatch(next.data, next.dataPath, path, next.etags[path]) === "old-etag", "an older body keeps its own etag, so the next poll cannot 304 against newer state");
-assert(current.data.v === "new" && current.etags[path] === "new-etag", "the update copies instead of mutating");
-
-const untagged = boardReplyState(current, path, { body: { v: "plain" }, etag: null });
-assert(!(path in untagged.etags), "a hub without ETags clears the stored one");
-console.log("ok");
-"#;
-        let script = format!(
-            "{}
-{}
-{}",
-            board_js_const("boardIfNoneMatch"),
-            board_js_const("boardReplyState"),
-            harness
-        );
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// The text of `function <name>(` up to its closing brace at column 0, out of the board.
-    fn board_fn(name: &str) -> &'static str {
-        let start = super::BOARD
-            .find(&format!("function {name}("))
-            .unwrap_or_else(|| panic!("no function {name}"));
-        let end = start + super::BOARD[start..].find("\n}\n").unwrap() + 2;
-        &super::BOARD[start..end]
-    }
-
-    /// The `const <name> = ...;` line of the board.
-    fn board_const(name: &str) -> &'static str {
-        let start = super::BOARD
-            .find(&format!("const {name} = "))
-            .unwrap_or_else(|| panic!("no const {name}"));
-        let rest = &super::BOARD[start..];
-        // A one-line const ends at its `;`, a block one at the `};` closing it at column 0.
-        let block = rest.lines().next().unwrap_or("").ends_with('{');
-        let end = start
-            + if block {
-                rest.find("\n};\n").unwrap() + 3
-            } else {
-                rest.find(";\n").unwrap() + 1
-            };
-        &super::BOARD[start..end]
-    }
-
-    /// #1239 item 1: the Inbox shows no bars at all, and an ask that has its Inbox card is no
-    /// "waiting for" bar on any tab; elsewhere an agent stopped on a question, an ask with no
-    /// card and the work-breaking findings still show.
-    #[test]
-    fn the_inbox_shows_no_findings_bars_and_no_ask_twice() {
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-const s = {
-  agents: { a1: {} },
-  episodes: { a1: { program: { cause: "question", since: "2026-01-01T00:00:00Z", detail: "y/n?" } } },
-  asks: {
-    carded: { by: "lead", question: "on a card", since: "2026-01-01T00:00:00Z" },
-    loose: { by: "impl", question: "no card", since: "2026-01-02T00:00:00Z" },
-  },
-};
-const findings = [
-  { kind: "duplicate", subject: "x", detail: "two agents edit one file" },
-  { kind: "orphan", subject: "pid 1", detail: "" },
-  { kind: "host", subject: "h", detail: "5-minute load 36.0 on 8 cores" },
-  { kind: "rotate", subject: "agent:h/s/c", detail: "coordinator rotate failed" },
-];
-const inbox = new Set(["carded"]);
-assert(boardAlerts(s, "inbox", findings, inbox).length === 0, "the Inbox has no bars");
-const other = boardAlerts(s, "agents", findings, inbox);
-assert(!other.some(b => b.text === "on a card"), "an ask with a card is no bar");
-assert(other.some(b => b.text === "no card"), "an ask with no card still waits");
-assert(other.some(b => b.text === "y/n?"), "a question stop still waits");
-assert(other.filter(b => !b.wait).map(b => b.kind).join() === "rotate", "only what a person must act on: " + other.filter(b => !b.wait).map(b => b.kind).join());
-console.log("ok");
-"#;
-        let script = format!(
-            "{}\n{}\n{}",
-            board_const("FINDING_PLAIN"),
-            board_const("findingPlain"),
-            board_fn("boardAlerts")
-        ) + "\n"
-            + harness;
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// #1239 items 7 and 9: an option that asks for a note (its wording, or a label ending in
-    /// "…") needs one; a plain pick does not. The labels are real ones from the Inbox.
-    #[test]
-    fn an_option_that_asks_for_a_note_needs_one() {
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-for (const o of [
-  "Нужны правки — напишите их в заметке",
-  "Ни одна — напишите в заметке, что изменить",
-  "Напишу свою — впишите её в заметку",
-  "Other…",
-  "Changes needed — say which",
-  "Нужны изменения",
-  "Changes requested",
-  "Request changes",
-  "Не так, переделать",
-  "Другое",
-  "Other",
-  "Другой вариант",
-  "Edit first",
-  "Changes",
-  "Да, но с поправками",
-]) assert(needsNote(o), "needs a note: " + o);
-assert(needsNote("Yes", { note_options: ["Yes"] }), "the asker's note_options name one exactly");
-assert(!needsNote("Yes", { note_options: ["No"] }), "and only those");
-for (const o of [
-  "Да, делаем так — начинаем сборку",
-  "Оставить — ничего не менять",
-  "Нет, пропустить — отметить как непроверенное",
-  "Пока никому — держим выключенным",
-  "Сайт €9.99, США $9.99 — поднять сейчас",
-  "Deploy — canary first",
-  "Да, отправка сейчас",
-  "Справка — оставить",
-  "Publish the release notes",
-  "Без комментариев — закрыть",
-  "Оставить без изменений",
-  "Не нравится само яблоко — другой фрукт",
-  "No other changes — ship",
-]) assert(!needsNote(o), "a plain pick: " + o);
-console.log("ok");
-"#;
-        let script = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            board_const("optParts"),
-            board_const("NOTE_WORDS"),
-            board_const("NO_NOTE"),
-            board_const("needsNote"),
-            harness
-        );
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// #1239 item 3: the recommendation marks its option by text or label, or by its 1-based
-    /// place when the asker gave a bare number; anything else marks none.
-    #[test]
-    fn the_recommendation_marks_its_option_by_text_or_number() {
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-const opts = ["Yes — ship it", "No — wait"];
-assert(recommendedIndex(opts, "No") === 1, "by label");
-assert(recommendedIndex(opts, "Yes — ship it") === 0, "by text");
-assert(recommendedIndex(opts, "2") === 1, "by number");
-assert(recommendedIndex(opts, "3") === -1 && recommendedIndex(opts, "0") === -1, "out of range");
-assert(recommendedIndex(opts, "Maybe") === -1 && recommendedIndex(opts, null) === -1, "no match");
-console.log("ok");
-"#;
-        let script = format!(
-            "{}\n{}\n{}",
-            board_const("optParts"),
-            board_fn("recommendedIndex"),
-            harness
-        );
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// #1239 item 4: open asks that block work come first, then oldest; not urgent ones sit
-    /// apart in the same order.
-    #[test]
-    fn the_inbox_puts_what_blocks_work_first_and_not_urgent_apart() {
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-const it = (id, since, extra = {}) => ({ id, ask: { since, ...(extra.ask || {}) }, blocks: !!extra.blocks });
-const { now, later } = inboxOrder([
-  it("old", "2026-01-01T00:00:00Z"),
-  it("new-blocks", "2026-01-03T00:00:00Z", { blocks: true }),
-  it("mid", "2026-01-02T00:00:00Z"),
-  it("later", "2026-01-01T00:00:00Z", { ask: { not_urgent: true } }),
-]);
-assert(now.map(i => i.id).join() === "new-blocks,old,mid", now.map(i => i.id).join());
-assert(later.map(i => i.id).join() === "later", "not urgent apart");
-console.log("ok");
-"#;
-        let script = format!("{}\n{}", board_fn("inboxOrder"), harness);
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
     }
 
     /// #1239 item 2: every finding kind `doctor` emits has a row in `FINDING_PLAIN`; only what a
@@ -4924,16 +4649,9 @@ console.log("ok");
             "{kinds:?}"
         );
         let kinds: Vec<&String> = kinds.iter().collect();
-        // The next version carries its own copy (#1253): the same rows must hold there.
-        let next = include_str!("../web/src/findings.ts");
-        let next = &next[next.find("export const FINDING_PLAIN").unwrap()..];
-        let next = &next[next.find(" = {").unwrap()..next.find("\n};\n").unwrap() + 3];
-        let next = format!("const FINDING_PLAIN{next}");
-        assert_eq!(
-            next,
-            board_const("FINDING_PLAIN").trim_end(),
-            "the words differ between board.html and web/src/findings.ts"
-        );
+        let page = include_str!("../web/src/findings.ts");
+        let table = &page[page.find("export const FINDING_PLAIN").unwrap()..];
+        let table = &table[table.find(" = {").unwrap()..table.find("\n};\n").unwrap() + 3];
         let harness = format!(
             r#"
 const assert = (ok, name) => {{ if (!ok) throw new Error(name); }};
@@ -4941,273 +4659,22 @@ const missing = {kinds:?}.filter(k => !FINDING_PLAIN[k]);
 assert(!missing.length, "no plain words for: " + missing.join(", "));
 const extra = Object.keys(FINDING_PLAIN).filter(k => !{kinds:?}.includes(k));
 assert(!extra.length, "rows for kinds doctor never emits: " + extra.join(", "));
-assert(!findingPlain("host").you && /spawns go to other hosts/.test(findingPlain("host").next), "a busy host is the fleet's");
-assert(!findingPlain("duplicate").you && !findingPlain("hung").you && !findingPlain("hog").you, "the fleet's own");
-assert(/restarts nothing/.test(findingPlain("hung").next), "hung: the host restarts nothing");
-assert(/only when every member is a proven orphan/.test(findingPlain("hog").next), "hog: only proven orphans");
-assert(findingPlain("bug").you && findingPlain("rotate").you, "these need a person");
-const x = findingPlain("never-heard-of-it");
-assert(!x.you && /No rule/.test(x.next) && !/Nothing for you/.test(x.next), "an unknown kind promises nothing");
+const you = k => !!FINDING_PLAIN[k][2], next = k => FINDING_PLAIN[k][1];
+assert(!you("host") && /spawns go to other hosts/.test(next("host")), "a busy host is the fleet's");
+assert(!you("duplicate") && !you("hung") && !you("hog"), "the fleet's own");
+assert(/restarts nothing/.test(next("hung")), "hung: the host restarts nothing");
+assert(/only when every member is a proven orphan/.test(next("hog")), "hog: only proven orphans");
+assert(you("bug") && you("rotate"), "these need a person");
 console.log("ok");
 "#
         );
-        let script = format!(
-            "{}\n{}\n{}",
-            board_const("FINDING_PLAIN"),
-            board_const("findingPlain"),
-            harness
-        );
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-        assert!(!super::BOARD.contains(".k-duplicate, .k-breach, .b-bad"));
-        assert!(
-            super::BOARD
-                .contains("[\"findings\", `<b>${data.findings.length}</b> findings`, \"quiet\"]")
-        );
-    }
-
-    /// #1252: one card under another at every width; an answered card folds to one line and is
-    /// never focused again; the focus goes to the next open card below, else the first above.
-    #[test]
-    fn the_inbox_is_one_column_and_an_answer_moves_on_to_the_next_open_card() {
-        assert!(!super::BOARD.contains("repeat(2, minmax(0, 1fr)); max-width: none"));
-        assert!(
-            super::BOARD.contains(".inbox { display: grid; grid-template-columns: minmax(0, 1fr);")
-        );
-        let card = board_fn("inboxCard");
-        assert!(card.contains(
-            r#"<article class="icard fold" data-card="${id}">${q1}<div class="ic-pending">"#
-        ));
-        assert!(card.contains(r#"<article class="icard sent fold" data-card="${id}">"#));
-        assert!(card.contains(r#"<article class="icard" data-card="${id}" data-open tabindex="-1" data-fk="${id}:card">"#));
-        let render = board_fn("render");
-        assert!(
-            render.contains("keepAnchor(app, anchor)") && render.contains("preventScroll: true")
-        );
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-const c = (id, open) => ({ id, open });
-// Answer the first of three: the second.
-assert(pickNext([c("a", false), c("b", true), c("c", true)], "a") === "b", "next below");
-// Answer the last open one: the first open one above, never the answered one.
-assert(pickNext([c("a", true), c("b", false), c("c", false)], "c") === "a", "first open above");
-assert(pickNext([c("a", false), c("b", false)], "b") === null, "nothing left");
-// A folded (answered) card between is skipped.
-assert(pickNext([c("a", false), c("b", false), c("c", true)], "a") === "c", "skips folded cards");
-// #1254: no answer within SETTLE_MS of moving on, and never from a key repeat.
-assert(settling(1000, 900, false), "a click 100 ms after moving on is ignored");
-assert(!settling(1600, 900, false), "a click 700 ms after is taken");
-assert(settling(5000, 0, true), "a key repeat is ignored");
-console.log("ok");
-"#;
-        let script = format!(
-            "{}\n{}\n{}\n{}",
-            board_const("SETTLE_MS"),
-            board_const("settling"),
-            board_fn("pickNext"),
-            harness
-        );
-        let next = board_fn("nextCard");
-        assert!(
-            next.contains("next.focus({ preventScroll: true })") && !next.contains("[data-opt]")
-        );
+        let script = format!("const FINDING_PLAIN{table}\n{harness}");
         if let Some(stdout) = run_board_js(&script) {
             assert_eq!(stdout.trim(), "ok");
         }
     }
 
-    /// #1252: a "waiting on you" card in Kanban draws the board's chevron, not the browser's
-    /// triangle, and keeps name, task and age on one line inside the card.
-    #[test]
-    fn a_kanban_ask_card_has_the_boards_chevron_on_one_line() {
-        assert!(board_fn("askCard").contains(r#"<summary><div class="kc-top">${ICON.chev}"#));
-        assert!(
-            super::BOARD.contains(".kask > summary::-webkit-details-marker { display: none; }")
-        );
-    }
-
-    /// #1239 item 8, #1242: an answer waits `UNDO_MS` and Undo inside the window sends nothing;
-    /// past it, it is sent once, with the answer the card held at the CLICK as `replaces`, so an
-    /// answer given elsewhere meanwhile is refused (409), not overwritten; a second click while
-    /// one waits does nothing.
-    #[test]
-    fn an_answer_waits_for_undo_and_replaces_what_the_click_saw() {
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-const UNDO_MS = 30;
-const pending = {}, sending = {}, confirming = {}, changing = {};
-let data = { inbox: [{ id: "q", answer: { answer: "Yes" } }] };
-const render = () => {};
-const sent = [];
-const sendAnswer = (...a) => sent.push(a);
-const wait = ms => new Promise(r => setTimeout(r, ms));
-(async () => {
-  hold("q", "No", false, "No");
-  hold("q", "No", false, "No");
-  await wait(10);
-  unhold("q");
-  await wait(60);
-  assert(sent.length === 0, "an undone answer was sent");
-  hold("q", "No", false, "No");
-  hold("q", "Again", false, "Again");
-  await wait(60);
-  assert(sent.length === 1 && sent[0][1] === "No", "sent once: " + JSON.stringify(sent));
-  assert(sent[0][4] === undefined, "a first answer replaces nothing");
-  changing.q = true;
-  hold("q", "Wait", false, "Wait");
-  data = { inbox: [{ id: "q", answer: { answer: "STOP, from my phone" } }] };
-  await wait(60);
-  assert(sent.length === 2 && sent[1][4] === "Yes", "replaces is what the click saw: " + JSON.stringify(sent[1]));
-  console.log("ok");
-})().catch(e => { console.error(e.message); process.exit(1); });
-"#;
-        let script = format!("{}\n{}\n{}", board_fn("hold"), board_fn("unhold"), harness);
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// #1242: nothing redraws the page between a button's press and its release. The countdown
-    /// writes only its own text, a redraw waits while a pointer is down, Undo acts on the press,
-    /// and a note option with no note opens the field instead of sending.
-    #[test]
-    fn no_redraw_swallows_a_click_and_a_note_option_opens_the_field() {
-        let tick = super::BOARD
-            .split("setInterval(() => {\n  for (const el of document.querySelectorAll(\"[data-left]\"))")
-            .nth(1)
-            .expect("the countdown ticks its own text");
-        let tick = &tick[..tick.find("}, 1000);").unwrap()];
-        assert!(!tick.contains("render("), "the countdown redraws the page");
-        assert!(board_fn("render").contains(
-            "if (pointerHeld && Date.now() - heldSince < 5000) { renderLater = true; return; }"
-        ));
-        assert!(super::BOARD.contains("document.addEventListener(\"pointerdown\""));
-        let bind = board_fn("bindInbox");
-        assert!(bind.contains("b.onpointerdown = b.onclick"));
-        assert!(bind.contains(
-            "if (needsNote(pick, (data.inbox || []).find(i => i.id === ask)?.ask) && !note) { noteFor[ask] = pick;"
-        ));
-        assert!(
-            !bind.contains("sendAnswer("),
-            "a click sends past the undo window"
-        );
-    }
-
-    /// #1181: every open ask is one "Waiting on you" card, an idle agent that asked nothing is
-    /// not, and the card opens to the ask's full text with live links.
-    #[test]
-    fn the_board_lists_every_open_ask_and_no_idle_agent_for_you() {
-        let start = super::BOARD.find("function kanbanCards(").unwrap();
-        let end = start + super::BOARD[start..].find("\n}\n").unwrap() + 2;
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-const TERMINAL = ["completed"], FOR_YOU = ["question", "permission"];
-const taskState = t => t?.state, taskOwner = t => t?.owner, taskPrevOwner = () => null, taskOwnerOrFinisher = () => null;
-const indexes = () => ({ blockers: {} });
-const url = "http://h:1/product/design/very/long";
-const s = {
-  tasks: { "task:r/1": { state: "working", owner: "a1", since: "2026-01-01T00:00:00Z", blocked_by: [] } },
-  agents: { a1: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" }, a2: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" }, a3: { state: "idle", host: "h", since: "2026-01-01T00:00:00Z" } },
-  episodes: { a2: { cause: "waiting", detail: "idle, nothing blocking on screen", since: "2026-01-01T00:00:00Z" } },
-  asks: {
-    x1: { task: "task:r/1", by: "a1", question: "see " + url, options: [], since: "2026-01-01T00:00:00Z" },
-    x2: { task: "task:r/1", by: "a1", question: "second", options: [], since: "2026-01-02T00:00:00Z" },
-    x3: { task: null, by: "a3", question: "no task", options: [], since: "2026-01-03T00:00:00Z" },
-  },
-};
-const cards = kanbanCards(s);
-const you = cards.filter(c => c.col === "you");
-assert(you.length === 3, "one card per open ask: " + you.length);
-assert(you[0].ask.question.includes(url), "the full ask rides on the card");
-assert(!cards.some(c => c.who === "a2" && c.col === "you"), "an idle agent that asked nothing is not waiting on you");
-assert(!cards.some(c => c.col !== "you" && (c.id === "task:r/1" || c.agent === "a3")), "an asked task or agent has no second card");
-console.log("ok");
-"#;
-        let script = format!("{}\n{}", &super::BOARD[start..end], harness);
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// #856: a task's `url` becomes an href only for http(s); anything else renders as text.
-    #[test]
-    fn the_board_links_only_http_task_urls() {
-        assert_eq!(
-            super::BOARD.matches("webUrl(").count(),
-            3,
-            "the tree leaf, the kanban card and the tasks table all gate their link"
-        );
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-assert(webUrl("https://github.com/o/r/pull/1"), "https links");
-assert(webUrl("HTTP://example.com"), "http links, any case");
-for (const u of ["javascript:alert(1)", " javascript:alert(1)", "data:text/html,x", "//evil.example", "", null, undefined])
-  assert(!webUrl(u), "not a link: " + u);
-console.log("ok");
-"#;
-        let script = format!("{}\n{}", board_js_const("webUrl"), harness);
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// #849: the click commits to the mode the label offers. While a slow or failing fetch
-    /// leaves `dataPath` unchanged, a second click chooses that same target again rather than
-    /// flipping back.
-    #[test]
-    fn the_show_all_click_targets_the_mode_its_label_offers() {
-        assert!(
-            super::BOARD.contains(
-                "openState[\"all:\" + b.dataset.all] = boardAllTasksClickTarget(dataPath);"
-            ),
-            "missing the click target call site"
-        );
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-assert(boardAllTasksClickTarget("/board") === true, "the show-all label opens all tasks");
-assert(boardAllTasksClickTarget("/board?all=1") === false, "the last-7-days label closes show-all");
-console.log("ok");
-"#;
-        let script = format!(
-            "{}
-{}",
-            board_js_const("boardAllTasksClickTarget"),
-            harness
-        );
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// #920: an implementer's open ask is shown as waiting for its lead; only an ask the Inbox
-    /// holds (a host, or an implementation lead or higher) is shown as waiting for the principal.
-    #[test]
-    fn the_board_names_the_lead_an_implementers_ask_waits_for() {
-        let harness = r#"
-const assert = (ok, name) => { if (!ok) throw new Error(name); };
-const short = id => String(id ?? "").split("/").pop();
-const s = { agents: { "agent:h/s/lead": {}, "agent:h/s/root": {} }, roles: {
-  "agent:h/s/impl": { level: "implementer", lead: "agent:h/s/lead" },
-  "agent:h/s/downlead": { level: "implementer", lead: "agent:h/s/gone" },
-  "agent:h/s/orphan": { level: "implementer" },
-  "agent:h/s/lead": { level: "implementation-lead" },
-  "agent:h/s/root": { level: "root-coordinator" } } };
-assert(waitsFor(s, "agent:h/s/impl") === "lead", "an implementer's ask waits for its lead");
-assert(waitsFor(s, "agent:h/s/downlead") === "root", "a down lead falls back to the root");
-assert(waitsFor(s, "agent:h/s/orphan") === "root", "no lead: the root");
-assert(waitsFor(s, "agent:h/s/renamed") === "root", "an unknown asker: the root");
-assert(waitsFor(s, "agent:h/s/lead") === "the principal", "a lead's ask is in the Inbox");
-assert(waitsFor(s, "host:h") === "the principal", "a host escalation is in the Inbox");
-console.log("ok");
-"#;
-        let script = format!("{}\n{}", board_js_const("waitsFor"), harness);
-        if let Some(stdout) = run_board_js(&script) {
-            assert_eq!(stdout.trim(), "ok");
-        }
-    }
-
-    /// #842: the projection is a data test, not a source grep: every state field `board.html`
+    /// #842: the projection is a data test, not a source grep: every state field the board page
     /// reads keeps the row the views render, while only the documented filters apply.
     #[test]
     fn the_board_projection_keeps_every_field_the_page_reads() {
@@ -6842,125 +6309,5 @@ console.log("ok");
             .await
             .unwrap();
         assert_eq!(missing.status(), 404);
-    }
-
-    /// The board page draws an ask's pictures from `/board`'s `images` map, fetched with the
-    /// token (an `<img src>` cannot send one), and opens on the tab a link names.
-    #[test]
-    fn the_board_shows_an_asks_pictures_and_opens_on_a_named_tab() {
-        // Every text an asker or the hub supplies goes through `esc`.
-        for needle in [
-            "data.images",
-            "/images/",
-            "createObjectURL",
-            "revokeObjectURL",
-            "\"tab\"",
-            "alt=\"${esc(n)}\"",
-            "${esc(a.question)}",
-        ] {
-            assert!(super::BOARD.contains(needle), "{needle}");
-        }
-    }
-
-    /// #772: on an Inbox card every URL in the question, the context and the options is a link
-    /// (http(s) only, `noopener noreferrer`, the host in the link's title, escaped text
-    /// around it; an option's URLs sit as links under its button and out of the text it
-    /// shows, since a button cannot hold a link), a `Label: <url>` line reads "Open <label>",
-    /// an option's `label — detail` shows the detail under its label, the recommended
-    /// option is the marked primary button (the first matching option only; the
-    /// `Recommended:` line only when the recommendation is no option), and `Approve…` is
-    /// the quiet secondary act its hint explains.
-    #[test]
-    fn the_ask_card_links_context_and_marks_the_recommended_option() {
-        for needle in [
-            "linkify(a.question)",
-            "linkify(a.context)",
-            "opt-url",
-            "noopener noreferrer",
-            "Open ",
-            "opt-detail",
-            "rec-tag",
-            "indexOf(\" — \")",
-            "Recommended:",
-            "not an option",
-            // The link's title names its host so the reader sees where it goes.
-            "hostOf(url)",
-            "new URL(",
-            // URLs leave the button text when they render as links under it.
-            "deurl",
-            // The recommendation marks the first matching option, never two.
-            "findIndex(",
-        ] {
-            assert!(super::BOARD.contains(needle), "{needle}");
-        }
-        // A javascript: or data: "URL" stays text: only http(s) is linked.
-        let linkify = super::BOARD
-            .split("linkify")
-            .nth(1)
-            .unwrap_or("")
-            .split("};")
-            .next()
-            .unwrap_or("");
-        assert!(linkify.contains("https?:"), "{linkify}");
-        // Every href and link text goes through esc: dropping esc breaks these needles.
-        for esc in ["href=\"${esc(url)}\"", "title=\"${esc(hostOf(url))}\""] {
-            assert!(
-                super::BOARD.contains(esc),
-                "unescaped link attribute: {esc}"
-            );
-        }
-        // And no agent-supplied field reaches the markup but through esc.
-        for raw in [
-            "${a.context}",
-            "${a.recommendation}",
-            "${o}",
-            "${a.question}</",
-            "${url}",
-            "${label}",
-            "${detail}",
-        ] {
-            assert!(!super::BOARD.contains(raw), "unescaped agent text: {raw}");
-        }
-    }
-
-    /// #785 part 3: the Queued column is the spawn queue only, every open task with no
-    /// live owner collapses into one lazy "Needs an owner" group (and the tree owes one
-    /// line for them), Tasks keeps open plus ended-in-7-days behind a show-all, and a
-    /// merged-clean-agentless worktree folds into a quiet group — all rendered lazily so
-    /// a closed group puts no cards in the DOM (#774).
-    #[test]
-    fn the_board_folds_ownerless_tasks_and_quiet_worktrees() {
-        for needle in [
-            "s.queued",  // spawn-queue entries become Queued cards
-            "col-owner", // the pseudo-column group outside the grid
-            "Needs an owner",
-            "\"open task\")} need",
-            "their agent is retired or gone",
-            "data-lazy", // children join the DOM only when the group opens
-            "all:tasks", // the show-all flag
-            "864e5",     // the seven-day window
-            "quiet worktree",
-            "in_main",
-            "taskPrevOwner",         // an orphaned card names the owner it lost
-            "filled !== d.open",     // a lazy node's landed toggle re-renders only on a mismatch
-            "released_at) > 0",      // an epoch released_at is missing, not an age
-            "p.procs || p.orphaned", // a tree with processes never folds
-            "lazy && !openState",    // the done column is lazy too
-        ] {
-            assert!(super::BOARD.contains(needle), "{needle}");
-        }
-        // A task card never lands in the Queued column — that column is the spawn queue's.
-        assert!(
-            !super::BOARD.contains("task ? \"queued\""),
-            "a held task is its owner's work, not the queue's"
-        );
-        // The owner group and the tree's line start closed and lazy.
-        for lazy in [
-            "det(\"k:owner\", false)",
-            "det(\"tasks\", false)",
-            "det(\"w:quiet\", false)",
-        ] {
-            assert!(super::BOARD.contains(lazy), "{lazy}");
-        }
     }
 }

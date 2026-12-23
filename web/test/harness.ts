@@ -25,7 +25,7 @@ export function fakeHub(answers: (path: string) => unknown) {
   let base: string;
   before(async () => {
     await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
-    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/?next`;
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
     browser = await chromium.launch();
   });
   after(async () => {
