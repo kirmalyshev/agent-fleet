@@ -1744,10 +1744,13 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
     // newcomer. The workspace id is not in the spawn result; herdr still knows it by pane.
     // Only a positive name match closes (the rule `retire::close_leftover` follows): herdr
     // reuses pane ids, so an unreadable pane, or one naming no agent, may be a newcomer's.
-    let name = agent.rsplit('/').next().unwrap_or(agent);
+    // A succession cut off after its pane rename leaves the pane under a `-prev` name while the
+    // records still say `agent` (#1356): that is the replaced agent too.
+    let (base, name) = agent.rsplit_once('/').unwrap_or(("", agent));
+    let its = |n: &str| n == name || crate::state::is_prev_of(&format!("{base}/{n}"), agent);
     let workspace = match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
         Ok(info) => match info["agent"]["name"].as_str() {
-            Some(n) if n == name => info["agent"]["workspace_id"].as_str().map(str::to_string),
+            Some(n) if its(n) => info["agent"]["workspace_id"].as_str().map(str::to_string),
             other => {
                 let holds = other.unwrap_or("no agent");
                 eprintln!("agent-fleet host: pane {pane} holds {holds} now, not {agent}");
@@ -2254,7 +2257,7 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
 /// What an ok answer does next: the role the request asked for, the tasks, and the close of a
 /// replaced agent. Shared by a fresh start and an adopted one (#573). `landed` is whether the
 /// log is known to hold the success.
-async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
+pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     let r = &sp.request;
     let lead = spawned_lead(sp);
     if let Some(level) = r.level {
@@ -2348,10 +2351,21 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             }
         }
     }
+    // The name goes before the old session does, so a pane that will not close costs no suffix
+    // (#1356). Taken or not, one view gives both records below: the agent and the old session
+    // each under the id they have in it.
+    if landed && tasks_known && untransferred.is_empty() {
+        host.take_name(r).await;
+    }
+    let view = host.view().ok();
+    let sp = view
+        .as_ref()
+        .and_then(|v| v.state.under_its_name(r))
+        .unwrap_or(sp);
+    let r = &sp.request;
     // The old agent closes only once the start is verified and all its work moved; else
     // it stays, and the lead hears why.
     if let Some(replaces) = r.replaces.as_deref() {
-        let view = host.view().ok();
         let mut late = Some(Vec::new());
         let mut left_open = false;
         let old_agent = view
@@ -3087,6 +3101,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut rename_failed = std::collections::HashMap::new();
+    let mut successions_failed = std::collections::HashMap::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
     let mut merge_terminal_seen: HashSet<String> = HashSet::new();
     let mut review_warned: HashSet<String> = HashSet::new();
@@ -3182,6 +3197,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         host.restarts_serve().await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
+        host.successions(state, &mut successions_failed).await;
         host.renamed(state, &mut rename_failed).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
@@ -3529,6 +3545,7 @@ pub(crate) mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
             ts: Utc::now(),
             started: None,
@@ -3594,6 +3611,7 @@ pub(crate) mod tests {
             worktree: None,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
             mcp: Vec::new(),
             why: String::new(),
@@ -3883,6 +3901,7 @@ profile = "devin"
             worktree: wt,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
             mcp: Vec::new(),
             why: "t".into(),
@@ -4185,6 +4204,7 @@ profile = "devin"
             crate::handoff::Handoff::Replaced {
                 by: by.into(),
                 old_closed: true,
+                name: Default::default(),
             };
     }
     #[test]
@@ -5097,10 +5117,12 @@ profile = "devin"
         s.spawns.get_mut("e0").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/dv-2".into(),
             old_closed: false,
+            name: Default::default(),
         };
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/s".into(),
             old_closed: false,
+            name: Default::default(),
         };
         for a in ["agent:h/s/dv", "agent:h/s/dv-2", "agent:h/s/s"] {
             s.agents.insert(a.into(), live_agent());

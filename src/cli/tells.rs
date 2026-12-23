@@ -76,9 +76,7 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
     if !agent.starts_with("agent:") {
         return up_named(s, agent);
     }
-    if let Some(now) = s.renamed_to(agent).filter(|id| s.agents.contains_key(id)) {
-        return Ok(now.clone());
-    }
+    let agent = s.current(agent);
     if !s.agents.contains_key(agent) {
         bail!("{agent} is not up; nothing would deliver the message (see `agent-fleet ps`)");
     }

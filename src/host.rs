@@ -33,6 +33,7 @@ mod presence;
 mod quota;
 mod restart;
 mod retire;
+mod succession;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -854,6 +855,8 @@ impl Host {
                 // Free to read, and the hub replaces the whole record: without it `rename`
                 // is refused until the first full report.
                 renames: Some(self.cfg.mux.renames()),
+                // Wire phase 1 (#1356): read, not sent, until every host reads it.
+                succeeds: None,
                 scanned_at: None,
             }))))
             .await;
@@ -960,6 +963,8 @@ impl Host {
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(self.cfg.mux.renames()),
+                // Wire phase 1 (#1356): read, not sent, until every host reads it.
+                succeeds: None,
                 scanned_at,
             }))))
             .await;
@@ -3288,6 +3293,9 @@ pub(crate) mod tests {
         subs: tokio::sync::Mutex<Vec<OwnedWriteHalf>>,
         /// The `(target, name)` of each `agent.rename`.
         pub(super) renames: Mutex<Vec<(String, String)>>,
+        /// pane -> the name `agent.get` gives it, which `agent.rename` changes; a pane not here
+        /// is always `a`.
+        pub(super) names: Mutex<HashMap<String, String>>,
         /// The `(target, keys)` of each `agent.send_keys`.
         pub(super) keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
@@ -3369,7 +3377,10 @@ pub(crate) mod tests {
                         }
                         "agent.get" => {
                             let status = fake.status.lock().unwrap().clone();
-                            let agent = json!({ "name": "a", "agent": "claude", "agent_status": status, "pane_id": "w:1" });
+                            let target = req["params"]["target"].as_str().unwrap_or_default();
+                            let name = fake.names.lock().unwrap().get(target).cloned();
+                            let name = name.unwrap_or_else(|| "a".into());
+                            let agent = json!({ "name": name, "agent": "claude", "agent_status": status, "pane_id": "w:1" });
                             wr.write_all(reply(json!({ "agent": agent })).as_bytes())
                                 .await
                                 .unwrap();
@@ -3431,6 +3442,10 @@ pub(crate) mod tests {
                                     json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
                                 )
                             } else {
+                                let mut names = fake.names.lock().unwrap();
+                                if let Some(n) = names.get_mut(p["target"].as_str().unwrap()) {
+                                    *n = p["name"].as_str().unwrap().into();
+                                }
                                 reply(json!({ "type": "ok" }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();
@@ -4556,6 +4571,7 @@ pub(crate) mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                 })),
             )

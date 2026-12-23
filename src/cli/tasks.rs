@@ -1373,6 +1373,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
             })),
         ))
@@ -1491,6 +1492,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
             })),
         );

@@ -975,6 +975,8 @@ impl State {
     /// Tells to `me` (by id, or by a role it holds) not read yet and not expired at `now`,
     /// delivered or not, oldest first: what `agent-fleet read` shows and acks.
     pub fn unread_for(&self, me: &str, now: DateTime<Utc>) -> Vec<(&String, &Msg)> {
+        // herdr may still call the pane what a rename or a succession replaced.
+        let me = self.current(me);
         let mine = |m: &Msg| m.to == me || self.recipient(&m.to) == Some(me);
         let mut v: Vec<_> = self
             .queued()
@@ -989,6 +991,7 @@ impl State {
     /// it holds (what `agent-fleet read` shows and releases): the oldest.
     pub fn unread_brake(&self, repo: &str, pr: u64, me: &str) -> Option<(&String, &Msg)> {
         let target = format!("{repo}#{pr}");
+        let me = self.current(me);
         self.queued()
             .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| m.to == me || self.recipient(&m.to) == Some(me))
@@ -1000,6 +1003,7 @@ impl State {
     /// Whether the last ring of the tell `id` is proven taken by `me` (#811): rung to `me`, not
     /// to another holder of its role.
     pub fn taken(&self, id: &str, me: &str) -> bool {
+        let me = self.current(me);
         matches!(
             self.mail.get(id).map(Mail::state),
             Some(MailState::Delivered { taken: true, to: Some(to), .. }) if to == me
@@ -1008,6 +1012,7 @@ impl State {
 
     /// Tells `me` sent that the state still holds, oldest first, with where each is.
     pub fn outbox(&self, me: &str) -> Vec<(&String, &str, DateTime<Utc>, MailStatus)> {
+        let me = self.current(me);
         let mut v: Vec<_> = self
             .mail
             .iter()
@@ -2255,6 +2260,7 @@ mod tests {
         s.spawns.get_mut("r1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: new.into(),
             old_closed: true,
+            name: Default::default(),
         };
         s.agents
             .insert_away(old.into(), now - chrono::Duration::minutes(11));
