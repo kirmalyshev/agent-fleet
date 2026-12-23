@@ -1,4 +1,4 @@
-import {useEffect, useState, type ComponentType, type ReactNode, type Ref} from 'react';
+import {useEffect, useState, type ComponentType, type ReactNode} from 'react';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -43,6 +43,7 @@ import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {More, TabBar} from './Phone.tsx';
+import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
 import {Agents} from './tabs/Agents.tsx';
 import {Findings} from './tabs/Findings.tsx';
@@ -157,29 +158,37 @@ const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab ===
 
 /** The tab under the shell. A phone has its bar below and the light or dark button on the title's line. */
 function Body({
-  scroller,
   tab,
+  card,
+  isReady,
+  question,
   waiting,
   alerts,
   onAppearance,
   children,
 }: {
-  scroller: Ref<HTMLDivElement>;
   tab: Tab;
+  /** The card the address names. */
+  card: string | null;
+  isReady: boolean;
+  /** That question, which a phone shows alone, with no bar under it. */
+  question: ReactNode;
   waiting: number;
   alerts: ReactNode;
   onAppearance: (mode: 'light' | 'dark') => void;
   children: ReactNode;
 }) {
   const {isMobile} = useAppShellMobile();
+  const isAlone = isMobile && !!question;
+  // Not while a question is up: the tab's place is kept for the way back.
+  const scroller = useTabScroll(tab, isReady && !isAlone, card !== null);
+  if (isAlone) return question;
   return (
     <Layout
       height="fill"
       contentWidth={widthOf(tab)}
-      // The room a jump to a card leaves above it on a phone: the Inbox's next question, under
-      // the line of the one just answered and its Undo.
       content={
-        <LayoutContent ref={scroller} padding={4} style={isMobile ? {scrollPaddingTop: 48} : undefined}>
+        <LayoutContent ref={scroller} padding={4}>
           <VStack gap={6}>
             {alerts}
             {/* One element at every width, so a turned phone keeps what a tab holds. */}
@@ -228,7 +237,7 @@ export function Frame({
   // A question with an answer on its way no longer waits for the person.
   const open = (live.data?.inbox ?? []).filter(i => !i.answer);
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
-  const scroller = useTabScroll(tab, live.data !== null, address.card !== null);
+  const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
   const {filter} = useKept();
   const {label} = VIEWS[tab];
   useEffect(() => {
@@ -270,8 +279,23 @@ export function Frame({
         </SideNav>
       }>
       <Body
-        scroller={scroller}
         tab={tab}
+        card={address.card}
+        isReady={live.data !== null}
+        question={
+          item &&
+          live.data && (
+            <QuestionScreen
+              key={item.id}
+              item={item}
+              board={live.data}
+              token={token}
+              skew={live.skew}
+              askedAt={live.askedAt}
+              banner={live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
+            />
+          )
+        }
         waiting={counts.inbox ?? 0}
         onAppearance={onAppearance}
         alerts={

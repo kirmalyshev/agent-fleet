@@ -937,6 +937,11 @@
     text-shadow: none;
   }
 
+    .astryx-button[data-variant="secondary"] {
+    border-color: transparent;
+    background-color: var(--color-neutral);
+  }
+
     .astryx-card {
     border-color: transparent;
   }

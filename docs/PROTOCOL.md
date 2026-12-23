@@ -124,7 +124,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `msg.read` | — (a second one for a tell already read is acknowledged as a duplicate and not logged, #456) | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, takes_name? (the new agent takes the name of the one it `replaces`; #1356), expect? ({seconds, source}), mcp? (MCP servers to keep, by exact name; #1271), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
-| | `agent.adopted` | agent, repo, profile, worktree?, branch?, lead? — an agent somebody started by hand joins the fleet (#1382). It folds as an answered spawn (`State.spawns`, `adopted: true`), so its `READY`, one sent before it too, starts a reader and every check sees its work; `lead` gives it a role when it has none that names one. The hub refuses (409) it for an agent that is not up or has a spawn record that did not fail, for a `worktree` that is a main checkout or another live agent's, for a `lead` that is no lead or not the one its role names, and from an agent that is neither itself, on its lead chain, that `lead` nor the root. The fleet never retires or hands off an adopted agent on its own, and never removes its worktree; `ps` and the board mark it `adopted`. Nothing writes it yet: readers ship first | | agent, host |
+| | `agent.adopted` | agent, repo, profile, worktree?, branch?, lead? — an agent somebody started by hand joins the fleet (#1382). It folds as an answered spawn (`State.spawns`, `adopted: true`), so its `READY`, one sent before it too, starts a reader and every check sees its work; `lead` gives it a role when it has none that names one. The hub refuses (409) it for an agent that is not up or has a spawn record that did not fail, for a `worktree` that is a main checkout or another live agent's, for a `lead` that is no lead or not the one its role names, and from an agent that is neither itself, on its lead chain, that `lead` nor the root. The fleet never retires or hands off an adopted agent on its own (its lead gets the `HANDOFF?`), and never removes its worktree: that is no tree the fleet made, so once the agent is gone the adoption proves no process left in it an orphan; `ps` and the board mark it `adopted`. Nothing writes it yet: readers ship first | | agent, host |
 | | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr; its worktree from the request, else the one tree this start marked, else the request branch's; `branch` from that fresh tree when it is on another than the requested one, and none when it cannot be read), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. With no agent up, and only once the start is older than the longest spawn step — the ready hook's 15-minute cap, with margin; a younger one could still be a live overlapping host process inside it, nothing stopping two host processes running at once — it is handed back what the cut-off attempt took, through the same undo a spawn that failed in process uses and never anything not proved the attempt's own: the pane only when the mux shows it named for the agent with no agent running in it (a live agent is adoption's or the operator's), the workspace only the one the spawn's label names or, on a proved fresh tree, the mux's window on that tree, and the tree and branch only for the one tree whose spawn marker names the agent and was written since the start, with the branch that tree is on (no start recorded, or two such trees, proves none) and no up agent works inside, under the ordinary uncommitted-work guards — a handoff's branch is the replaced agent's work and is never deleted, a borrowed or in-place tree never touched. What cannot be proved stays, the answer naming it, and the request is answered `host restarted`, never run again (an unfolded reject answer is retried as `spawn.result` says); one no process started is run. A host that dies after its ok answer and before the role and task writes leaves them to its next process, which fills, once, what is missing for spawns answered in the 10 minutes before it started (a handoff: the role only, #1225). | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error?, branch? — `branch` is the one the spawn used when not the requested one; readers prefer it to the request's; `None` when it is the requested one and on a failed answer (#1219). folds only from the host the request names, for the agent it names, except that a failed answer from any other host folds when the named host's last `host.health` is older than the request and more than 3 minutes older than the answer (the host is down and cannot answer; its own later ok still corrects it to up; a live host writes it for an unstarted request whose host has sent no health since before the request and for 10 minutes, #109); the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands. A failed answer is one recorded attempt in the host process's memory: its first send rings `SPAWN-FAILED` whether or not the answer is written, and while no result for the request folds the host re-sends it after 1 min, then 2, 4, 8 and every 15 min after that, ending after the 8th send with one log line. A capped reject leaves the request open; the cap is seen only in the host log. A hub verdict that refuses the answer itself is logged once and ends that request's retries. A restart loses the attempt count and ring marker, so a restarted process may ring once again; `spawn_next` still refuses a duplicate answer | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
@@ -1227,7 +1227,8 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   100 lines per sync pass and schedules another pass when more remain, while ordinary writes may
   drain the whole spool.
   Only a verdict (400, 403, 409, 413, 415, 422 with the hub's error body) or an unreadable line
-  moves an event to `spool.rejected.jsonl`. While events wait, every later write says why.
+  moves an event to `spool.rejected.jsonl`. A 2xx that is not JSON is no hub's: the event waits
+  (#1480). While events wait, every later write says why.
   A refusal also goes to `spool.verdicts.jsonl` (id, status, reason), for the host's replica.
 - **Exclusive writes never spool.** `agent-fleet task add` with the hub unreachable fails: two
   partitioned copies cannot both grant the same task. It also waits for the spool to drain, so
@@ -1482,10 +1483,10 @@ pass:
   stands and has not reset (the agent's own, or its account's), unless its tasks are all finished, a PR it sent a
   `READY` for has its `merge.done`, or a retire is under way. It is the same worktree and branch, the new agent takes the next free `<name>-N`
   (`cl-7-2`, then `cl-7-3`; an issue-less `cl-a-2` gives `cl-a-2-2`, cut to herdr's 32), and
-  `replaces` closes the old pane: one implementer, one PR, one context. Without `--stuck-act`, or
-  when the host's own handoff fails, its lead gets one `HANDOFF?` tell (`ref` the agent's id)
-  after each later compaction instead. A handoff to an agent's own profile takes the next free
-  `<name>-N` from the CLI as well.
+  `replaces` closes the old pane: one implementer, one PR, one context. Without `--stuck-act`, for
+  an adopted agent (#1382), or when the host's own handoff fails, its lead gets one `HANDOFF?` tell
+  (`ref` the agent's id) after each later compaction instead. A handoff to an agent's own profile
+  takes the next free `<name>-N` from the CLI as well.
 - `rate_limit`: one `RATE_LIMIT` tell to the lead naming `until` while it is ahead; `continue`
   once after `until`. A `blocked` agent with a `rate_limit` cause is rate limited, not at a
   permission prompt; for Devin both act at once, without the `--stall-min` grace.
@@ -2093,7 +2094,8 @@ tool-call hook that adds context for the agent, so their tells keep arriving by 
   "command": "agent-fleet hook unread || true" } ] } ] } }
 ```
 
-`agent-fleet hook statusline` stays the status-line wrapper: it stores the `rate_limits`
+`agent-fleet hook statusline` stays the status-line wrapper (a lean claude's runs with
+`--line`, see `agent-fleet restart`): it stores the `rate_limits`
 it is fed for the host's `agent.quota` read, emits `context_full` as above when the process
 sits in a herdr pane, and passes the input on to the command it wraps. For a pane in herdr it
 also drops the session's live context size (the last request's input,
@@ -3334,6 +3336,17 @@ lean start carries herdr's own `SessionStart` hook (`herdr-agent-state`) from th
 settings: without it herdr never learns the session, and a restart was refused with "no session id
 is known".
 
+A lean start's status line (#1502) is `agent-fleet hook statusline --line`, wrapping the
+`statusLine` command of the operator's settings as `-- /bin/sh -c '<command>'` when they have one
+of `type` `command`; a broken one is left out. Its `refreshInterval` is always 60 s, whatever
+theirs says: a few seconds across a fleet costs cores, and the snapshot above must not go stale. The wrapped command gets the same stdin, and
+its output shows when it exits 0 within 5 s, empty too. Otherwise, or with none, the fleet's own
+line shows: `ctx 42% · 5h 12% (resets 14:00) · week 63% (resets Fri 09:00)`, local time, what
+Claude did not send left out. A `hook statusline` the wrapped command runs in turn stores nothing
+(it sees `AGENT_FLEET_STATUSLINE_WRAPPED`). Claude Code reads a `--settings` file only as it
+starts (tested on 2.1.357), so no live agent's file is rewritten: a restart writes the line as it
+is then, before `/exit`.
+
 Rollout (#1271): `mcp` on a profile is refused by an older binary, so it goes into a fleet.toml
 only once every host that reads the file runs this build. `spawn --mcp <name>` and `restart --mcp
 <name>` (both repeatable) write the `mcp` of `spawn.requested` and `restart.requested`, in a later
@@ -3721,11 +3734,13 @@ on another machine gets that file by hand: its one line is the hub's URL.
 
 `AGENT_FLEET_HUB`, `--hub` and that file take one URL or a comma-separated list of one hub's URLs
 (#1427). With a list, a client asks each for `GET /schema` with its token, 250 ms apart in the
-list's order, and uses the first that accepts it. It keeps that one until a request to it fails or
-gets a `401` (a hub is there, but another one), also when an earlier one comes back. Then it looks
-again, and a request that never connected or got the `401` is sent to the new one at once. When
-every URL refuses the token, the first is used and the error says `every hub refused our token`. It
-logs the URL when that changes. A single URL is never probed.
+list's order, and uses the first that accepts it. It keeps that one until a request to it fails,
+gets a `401` (a hub is there, but another one) or gets an answer that is neither JSON nor an event
+stream (no hub is there), also when an earlier one comes back. Then it looks again, and a request
+that never connected or got the `401` is sent to the new one at once. When every URL refuses the
+token, the first is used and the error says `every hub refused our token`. When none can be
+connected to, the call fails without a request of its own (#1480). It logs the URL when that
+changes. A single URL is never probed.
 
 Two hubs on one machine need two `--listen` ports. A host agent serves one instance and one herdr
 session.

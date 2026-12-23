@@ -572,6 +572,13 @@ show each tell twice.
   for a worn-out context; `doctor`, run on that host, says so.
 - `hook statusline` records Claude's rate limits for the host to publish as the agent's quota.
   To keep your own status line, wrap it: `agent-fleet hook statusline -- <your command>`.
+- A spawned claude and the coordinator do not read your user settings, so the fleet gives them
+  their status line: your `statusLine` command from `~/.claude/settings.json` (or
+  `$CLAUDE_CONFIG_DIR/settings.json`) run by `/bin/sh`. It runs every 60 s and after each message; your `refreshInterval` is not
+  carried.
+  Without one, or when it fails or takes over 5 s, they show context used and the 5 hour and
+  week limits with their reset times. It is read when the agent starts; for one already running,
+  `agent-fleet restart` reads it again.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
@@ -846,6 +853,12 @@ On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox,
 More. More lists the other tabs with their counts, then sign out and the live status; light or
 dark is the button on the page's title line. A phone also has its own look: neutral greys, the
 system font and larger controls.
+
+The Inbox on a phone is a list: the task field, then "Needs you" (a row per question), "Working"
+(three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
+at the card's address `#inbox/<id>`, with one large button per option at the bottom, the
+recommended one first, and a field for a note or your own answer. After an answer the list says
+what you chose, with Undo. The list has no filter.
 
 ## Configuration
 

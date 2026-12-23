@@ -179,9 +179,10 @@ async fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             }
-            HookCmd::Statusline { cmd } => {
+            HookCmd::Statusline { line, cmd } => {
                 quota::statusline(
                     cmd,
+                    *line,
                     paths.as_ref(),
                     cli.hub.as_deref(),
                     cli.token_file.as_deref(),
