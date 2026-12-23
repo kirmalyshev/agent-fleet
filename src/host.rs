@@ -138,6 +138,9 @@ pub(crate) type Others = (
     anyhow::Result<Vec<std::path::PathBuf>>,
 );
 
+pub(crate) type OpenHeads =
+    Arc<dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>> + Send + Sync>;
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -177,6 +180,11 @@ pub(crate) struct Host {
     pub(crate) restarts: Mutex<restart::Runs>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
     pub(crate) quiet: Mutex<crate::idle::Quiet>,
+    /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
+    /// test's says none.
+    pub(crate) open_heads: Mutex<OpenHeads>,
+    /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
+    pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
@@ -450,6 +458,12 @@ impl Host {
             restarts,
             typing: Default::default(),
             quiet: Default::default(),
+            open_heads: Mutex::new(Arc::new(if cfg!(test) {
+                |_: &str| Ok(Vec::new())
+            } else {
+                crate::worktree::open_heads
+            })),
+            pr_looked: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
