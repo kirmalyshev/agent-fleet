@@ -1216,7 +1216,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 }
             } else if matches!(&open.verdict, VerdictState::Changes { sha: kept, .. } if same_sha(&sha, kept))
             {
-                same_sha_changes(open, *verdict, by, *at, *at_head, *lifts_veto, held);
+                same_sha_changes(&mut *open, *verdict, by, *at, *at_head, *lifts_veto, held);
             } else {
                 let at_head = *at_head;
                 let replace = match &open.verdict {
