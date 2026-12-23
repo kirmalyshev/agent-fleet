@@ -2217,6 +2217,19 @@ refuses, killing nothing, when any pid is:
 - inside another agent's process tree, unless a `proc.hung` report names it and `kill`'s own
   look at the process agrees (below).
 
+The caller's own fleet scratch dir (`<cache dir>/agent-fleet/tmp/<session>/<name>`, of an agent
+spawned on this host) counts as a worktree it holds, a process with an empty environment there
+included (#1440). The dir is taken only resolved and with no link below the scratch base;
+another agent's, the base itself and an unreadable cwd stay refused.
+
+The fleet also stops what an agent leaves in that dir, reparented processes and what runs under
+them: at its retire and when its pane's close deletes the dir (a cwd, program file or
+`AGENT_FLEET_HOME` in it), and, on later scans, once an earlier delete left them there (a cwd or
+program file the kernel marks deleted, which only Linux reports, once the dir itself is gone and
+its agent is retired or gone: down past the window, not away for a moment). An `agent-fleet` process there goes only as a proven test daemon or the agent's own
+CLI call. A kept one, one marked as a live agent's, a login shell and whatever `kill` never
+signals stay; a retire ends the retiring agent's own keeps, as for its other processes.
+
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
 main checkout), still in that directory where the proof is cwd-backed; a cwd that cannot
@@ -2371,7 +2384,11 @@ a program's own infrastructure — an `app-server` or `daemon` in the subcommand
 first argument; a `daemon` inside a `-p` prompt is no daemon), as in `codex app-server
 daemon` or `claude daemon`, and everything under such a process; the
 process's directory is known on Linux only), re-sent without `program` once the process is gone;
-`agent-fleet doctor` shows them as `unmanaged` findings.
+`agent-fleet doctor` shows them as `unmanaged` findings, and `ps`, the `tui`'s Agents tab and the
+board's Agents tab list them in a group of their own, `Running outside the fleet`: program,
+folder, host and how long (since the process started, else since a scan first saw it). The group
+is absent when there are none, its sessions are counted as no fleet agent, and nothing acts on
+them.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
@@ -3327,9 +3344,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `merge` refuses naming its writer, as it does a kept
    `changes`, no verdict at all, or a hub it cannot read. A READY at another sha still counts —
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
-   clean two-parent merge: the other parent an ancestor of `origin/<base>` and the merge's tree
-   equal to `git merge-tree --write-tree`'s own answer, so the verdict covered exactly this
-   content. Up to 50 merges, proved in this machine's checkout (step 8's); anything else
+   two-parent merge with nothing hand-edited in: the other parent an ancestor of `origin/<base>`
+   and the merge's tree equal to `git merge-tree --write-tree`'s own answer, or to the rebuilt
+   merge of step 7 (built again to prove it), so the verdict covered exactly this content. Up to
+   50 merges, proved in this machine's checkout (step 8's); anything else
    refuses.
 5. When the worker's profile names `review`, the independent review at the READY's sha must be
    accounted for in the PR lifecycle before the merge. The lifecycle enters that evidence on the
@@ -3367,7 +3385,19 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    base's. A pin off GitHub, missing on the base branch, or one compare cannot prove is refused
    like a rewind; `--allow-pin-rewind=<reason>` lets it through with the reason printed.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
-   GitHub refuses a conflicting merge itself).
+   GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
+   rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:
+   `--list` prints the committed files a build writes, one per line; without arguments it builds
+   them. The base branch's copy runs with `sh`, like a gate: in a scratch worktree of the merge
+   (`merge-gate.base.*`, removed after the run or by the next one), under the gate's lock, in its
+   own process group, 60 min. It runs the PR's code. The merge is pushed only when every conflict
+   is in a listed file, the build wrote every listed file it had and changed no other, and the
+   PR's changed lines outside the listed files are the same against the base before and after.
+   The push is a plain one of a two-parent merge (PR head, base tip) to the PR's own branch,
+   refused when the branch moved or lives in another repository. The merge then goes on at the
+   new head: the verdict carries over it (step 4), the gate runs on it and its required checks are
+   waited for (30 min; none yet is waited on for 3 min). A refusal after the push names the new
+   head to ask with again. Any other conflict refuses with `CONFLICTS with <base>`.
 8. With a `gate`: this machine's checkout (the connected one, `agent-fleet repo add`, else the
    current one, or a host's `--repo`, when its `origin` is the repository) is only the source of
    the repository's objects and locks. When that checkout is itself on `<base>`, it must be at a
@@ -3642,8 +3672,18 @@ One machine can run several fleets, one per project or product. `--instance <nam
 replica, and its own config directory, so its own `fleet.toml`, brief and connected repos.
 `agent-fleet hub` writes its URL into the instance's directory, and every other command of that
 instance finds its hub there, unless `AGENT_FLEET_HUB` says otherwise. An instance whose hub runs
-on another machine gets that file by hand: its one line is the hub's URL. Two hubs on one machine
-need two `--listen` ports. A host agent serves one instance and one herdr session.
+on another machine gets that file by hand: its one line is the hub's URL.
+
+`AGENT_FLEET_HUB`, `--hub` and that file take one URL or a comma-separated list of one hub's URLs
+(#1427). With a list, a client asks each for `GET /schema` with its token, 250 ms apart in the
+list's order, and uses the first that accepts it. It keeps that one until a request to it fails or
+gets a `401` (a hub is there, but another one), also when an earlier one comes back. Then it looks
+again, and a request that never connected or got the `401` is sent to the new one at once. When
+every URL refuses the token, the first is used and the error says `every hub refused our token`. It
+logs the URL when that changes. A single URL is never probed.
+
+Two hubs on one machine need two `--listen` ports. A host agent serves one instance and one herdr
+session.
 `agent-fleet instances` lists them.
 
 With neither `--instance` nor `AGENT_FLEET_INSTANCE`, a command run in a herdr pane (`HERDR_SESSION`

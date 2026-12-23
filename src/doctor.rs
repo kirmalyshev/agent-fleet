@@ -2313,10 +2313,10 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             "unmanaged",
             format!("{}:pid {}", u.host, u.pid),
             format!(
-                "{} running outside herdr in {} for {}",
+                "{} running outside the fleet in {} for {}",
                 u.program,
                 u.cwd.as_deref().unwrap_or("?"),
-                ago(now, u.since)
+                ago(now, u.running_since())
             ),
         ));
     }
@@ -5496,7 +5496,7 @@ mod tests {
         let f = findings(&s, now);
         let u = f.iter().find(|f| f.kind == "unmanaged").unwrap();
         assert_eq!(u.subject, "h:pid 77");
-        assert!(u.detail.contains("devin") && u.detail.contains("/w/x"));
+        assert_eq!(u.detail, "devin running outside the fleet in /w/x for 20m");
     }
 
     #[test]

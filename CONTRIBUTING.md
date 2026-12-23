@@ -178,6 +178,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
+| `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
@@ -221,7 +222,9 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 - **The board in `web/` is built and committed.** `cargo build` embeds `src/board-next.html` and
   needs no Node. After a change in `web/`, run `npm ci && npm run build && npm test` there (Node 22;
   the browser tests want `npx playwright install chromium` once) and commit the built file with it.
-  Never merge that file by hand: on a conflict take either side and build again. `npm run dev`
+  Never merge that file by hand: on a conflict take either side and build again (`agent-fleet
+  merge` does this itself for an approved PR whose only conflicts are the files
+  `.agent-fleet/rebuild.sh --list` names). `npm run dev`
   serves the page against the hub in `AGENT_FLEET_HUB`. Use Astryx components and theme tokens, no
   CSS of our own; `npx astryx component <Name>` prints a component's props.
 - **This repo is public.** No hostnames, user names, home paths, tokens, or private project names
@@ -243,8 +246,9 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
-clippy and tests on the Intel macOS runner image, with the whole job bounded at thirty-five
-minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold build,
+clippy and tests on the ARM macOS runner image, without debug info, with the whole job bounded at
+thirty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
+build,
 not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. A PR whose diff touches only paths that `scripts/ci-macos-needed.sh` lists (docs,
 `web/` and the built page) skips `build-macos`, which counts as success; a push to `main` always
