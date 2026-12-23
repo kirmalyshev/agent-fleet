@@ -143,14 +143,19 @@ fn verdict<'a>(
         VerdictState::Refused { by, why, .. } => {
             Err(format!("the verdict by {by} is refused: {why}"))
         }
-        VerdictState::Changes { sha, by, at, .. } => {
-            let mut why = format!(
-                "CHANGES at {} by {by}, written {}",
-                sha8(sha),
-                at.format("%Y-%m-%d %H:%M:%S UTC")
-            );
-            if state.open_pr(repo, pr).is_some_and(|o| state.holds(o, by)) {
-                why.push_str("; only its writer or the root lifts it at this sha");
+        VerdictState::Changes { sha, .. } => {
+            let open = state.open_pr(repo, pr);
+            let changes = open.map(|o| o.open_changes()).unwrap_or_default();
+            let named: Vec<String> = changes
+                .iter()
+                .map(|(by, at)| format!("by {by}, written {}", at.format("%Y-%m-%d %H:%M:%S UTC")))
+                .collect();
+            let mut why = format!("CHANGES at {} {}", sha8(sha), named.join("; "));
+            if changes
+                .iter()
+                .any(|(by, _)| open.is_some_and(|o| state.holds(o, by)))
+            {
+                why.push_str("; a lead's or the root's is lifted only by its writer or the root");
             }
             Err(why)
         }

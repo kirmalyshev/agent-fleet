@@ -926,9 +926,9 @@ The same tick tells an open PR's implementer straight from the host (#454), kind
 `merge.result` with `ok` false whose last line names `MERGE GATE FAILED (<status>): MERGE GATE: <the gate's failing step>`, `REQUIRED CHECK
 FAILED` or `CONFLICTS`. A kept `changes` that is a hold (by a lead of the task or the root, #1377)
 reads `CHANGES held by <writer> at <sha>: ...` instead and goes to the PR's reviewer (the one the
-review lifecycle or a naming names) as well: its `ready` does not lift it. At that sha only the
-writer or the root lifts a hold, and a lead above the writer may take it over with its own
-`changes`; a new head clears it. Each needs the sha to be the one the implementer's newest READY names, and
+review lifecycle or a naming names) as well: its `ready` does not lift it. Each writer's `changes`
+at a sha stays open (`other_changes` beside the kept verdict) until a `ready` lifts it or the head
+moves: a writer lifts its own, the root any, and the reviewer any that is not a hold. Each needs the sha to be the one the implementer's newest READY names, and
 is sent once per kind, recipient and sha (a hold: per writer too; a same-kind tell naming the sha in
 the recipient's mail or this host's spool stops it). It needs no `gh`. The root coordinator is never told.
 

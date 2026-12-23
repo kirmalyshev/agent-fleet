@@ -302,21 +302,18 @@ impl State {
                 .any(|author| self.chain(author).contains(&by))
     }
 
-    /// Whether `writer`'s `verdict` leaves the kept CHANGES of `<repo>#<pr>` in place because it
-    /// is a hold (`holds`): only its own writer or the root moves it, and a lead above that
-    /// writer may take it over with a CHANGES.
-    fn veto_held(&self, repo: &str, pr: u64, writer: &str, verdict: crate::event::Verdict) -> bool {
-        use crate::pr_lifecycle::VerdictState;
+    /// The writers of `<repo>#<pr>`'s open CHANGES that are holds (`holds`) against `writer`:
+    /// a hold is lifted only by its own writer or the root (#1377).
+    fn held_against(&self, repo: &str, pr: u64, writer: &str) -> Vec<String> {
         let Some(open) = self.open_pr(repo, pr) else {
-            return false;
+            return Vec::new();
         };
-        let VerdictState::Changes { by, .. } = &open.verdict else {
-            return false;
-        };
-        by != writer
-            && !self.is_root(writer)
-            && self.holds(open, by)
-            && !(verdict == crate::event::Verdict::Changes && self.chain(by).contains(&writer))
+        open.open_changes()
+            .into_iter()
+            .map(|(by, _)| by)
+            .filter(|by| *by != writer && !self.is_root(writer) && self.holds(open, by))
+            .map(str::to_string)
+            .collect()
     }
 
     /// Whether `agent` is the PR's named reviewer (#1265), at any head after its naming, and still
@@ -687,7 +684,7 @@ impl State {
                         by: e.actor.id.clone(),
                         refused: self.verdict_refused(&e.actor.id, d, ts),
                         lifts_veto: self.lifts_veto(&e.actor.id, &d.repo, d.pr, ts),
-                        held: self.veto_held(&d.repo, d.pr, &e.actor.id, d.verdict),
+                        held: self.held_against(&d.repo, d.pr, &e.actor.id),
                         at: ts,
                         at_head: d.at_head,
                     },
@@ -1106,7 +1103,7 @@ impl State {
                         by: by.clone(),
                         refused,
                         lifts_veto: self.lifts_veto(by, repo, pr, *at),
-                        held: self.veto_held(repo, pr, by, crate::event::Verdict::Ready),
+                        held: self.held_against(repo, pr, by),
                         at: *at,
                         at_head: *at_head,
                     },
@@ -1194,6 +1191,7 @@ mod tests {
     use crate::state::tests::{
         agent_ev, ev, from, prior_spawn_req_ev, ready_by, role, role_led, spawn_req_ev,
     };
+    use std::collections::BTreeMap;
 
     fn pr_state_at(pr: u64, state: PrPhase, seconds: i64) -> Event {
         let mut e = ev(
@@ -2759,8 +2757,7 @@ mod tests {
         assert!(ready(&s));
     }
 
-    /// #1377: every writer's CHANGES, then every writer's CHANGES or READY at the same sha, and
-    /// the same at a new head.
+    /// #1377: every order of two writers' CHANGES and a third's READY at one sha, and a new head.
     #[test]
     fn a_leads_changes_falls_only_to_that_lead_or_the_root() {
         use crate::event::Verdict::{self, Changes, Ready};
@@ -2771,15 +2768,17 @@ mod tests {
         const AUTHOR: &str = "agent:h/s/x";
         const OTHER: &str = "agent:h/s/other";
         const ALL: [&str; 6] = [ROOT, UPPER, LEAD, READER, AUTHOR, OTHER];
-        // Who wrote the kept CHANGES, whose CHANGES replaces it, whose READY lifts it.
-        let table: [(&str, &[&str], &[&str]); 6] = [
-            (ROOT, &[ROOT], &[ROOT]),
-            (UPPER, &[ROOT, UPPER], &[ROOT, UPPER]),
-            (LEAD, &[ROOT, UPPER, LEAD], &[ROOT, LEAD]),
-            (READER, &ALL, &[ROOT, READER]),
-            (AUTHOR, &ALL, &[ROOT, READER]),
-            (OTHER, &ALL, &[ROOT, READER]),
-        ];
+        // Whose CHANGES, and whose READY removes it. The author's and the other agent's own
+        // READY is refused, so it removes nothing.
+        let lifts: BTreeMap<&str, [&str; 2]> = [
+            (ROOT, [ROOT, ROOT]),
+            (UPPER, [ROOT, UPPER]),
+            (LEAD, [ROOT, LEAD]),
+            (READER, [ROOT, READER]),
+            (AUTHOR, [ROOT, READER]),
+            (OTHER, [ROOT, READER]),
+        ]
+        .into();
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let later = "89abcdef0123456789abcdef0123456789abcdef";
         let t0 = Utc::now();
@@ -2812,38 +2811,87 @@ mod tests {
             }
             s
         };
-        let kept = |s: &State| {
-            let v = kept_verdict(s);
-            (v.verdict, v.by)
+        let open_changes = |s: &State| -> std::collections::BTreeSet<String> {
+            let open = s.open_pr("o/r", 7).expect("open");
+            open.open_changes()
+                .into_iter()
+                .map(|(by, _)| by.to_string())
+                .collect()
         };
-        for (holder, replaces, lifts) in table {
-            for writer in ALL {
-                for (verdict, moves) in [(Changes, replaces), (Ready, lifts)] {
-                    let want = if moves.contains(&writer) {
-                        (verdict, writer.to_string())
+        for first in ALL {
+            for second in ALL {
+                for reader in ALL {
+                    let s = folded(&[(first, Changes), (second, Changes), (reader, Ready)]);
+                    let left: std::collections::BTreeSet<String> = [first, second]
+                        .into_iter()
+                        .filter(|c| !lifts[c].contains(&reader))
+                        .map(str::to_string)
+                        .collect();
+                    let order = format!("{first} CHANGES, {second} CHANGES, {reader} READY");
+                    assert_eq!(open_changes(&s), left, "{order}");
+                    let kept = kept_verdict(&s);
+                    if left.is_empty() {
+                        assert_eq!((kept.verdict, kept.by.as_str()), (Ready, reader), "{order}");
                     } else {
-                        (Changes, holder.to_string())
-                    };
-                    let s = folded(&[(holder, Changes), (writer, verdict)]);
-                    assert_eq!(kept(&s), want, "{holder} CHANGES, {writer} {verdict:?}");
+                        assert_eq!(kept.verdict, Changes, "{order}");
+                    }
                 }
             }
-            // A new head clears it.
-            let mut s = folded(&[(holder, Changes)]);
+            // A new head clears them all.
+            let mut s = folded(&[(first, Changes), (LEAD, Changes)]);
             s.apply(&at(ready_by(AUTHOR, "o/r", 7, later), 20));
             s.apply(&at(verdict_by(READER, Ready, later), 21));
-            assert_eq!(kept(&s), (Ready, READER.to_string()), "{holder}, new head");
+            assert_eq!(kept_verdict(&s).verdict, Ready, "{first}, new head");
+            assert!(open_changes(&s).is_empty(), "{first}, new head");
         }
+        let kept = |verdicts: &[(&str, Verdict)]| {
+            let v = kept_verdict(&folded(verdicts));
+            (v.verdict, v.by)
+        };
         // The issue's three cases.
-        let s = folded(&[(LEAD, Changes), (READER, Ready)]);
-        assert_eq!(kept(&s), (Changes, LEAD.to_string()));
-        let s = folded(&[(LEAD, Changes), (LEAD, Ready), (READER, Ready)]);
-        assert_eq!(kept(&s), (Ready, READER.to_string()));
-        let s = folded(&[(READER, Changes), (READER, Ready)]);
-        assert_eq!(kept(&s), (Ready, READER.to_string()));
-        // The reader's CHANGES does not take the lead's hold over for its READY to lift.
-        let s = folded(&[(LEAD, Changes), (READER, Changes), (READER, Ready)]);
-        assert_eq!(kept(&s), (Changes, LEAD.to_string()));
+        assert_eq!(
+            kept(&[(LEAD, Changes), (READER, Ready)]),
+            (Changes, LEAD.to_string())
+        );
+        assert_eq!(
+            kept(&[(LEAD, Changes), (LEAD, Ready), (READER, Ready)]),
+            (Ready, READER.to_string())
+        );
+        assert_eq!(
+            kept(&[(READER, Changes), (READER, Ready)]),
+            (Ready, READER.to_string())
+        );
+        // The review's two: the lead's READY leaves the reader's CHANGES, and a lead above
+        // does not lift the lead's.
+        assert_eq!(
+            kept(&[(LEAD, Changes), (READER, Changes), (LEAD, Ready)]),
+            (Changes, READER.to_string())
+        );
+        assert_eq!(
+            kept(&[(LEAD, Changes), (UPPER, Changes), (UPPER, Ready)]),
+            (Changes, LEAD.to_string())
+        );
+    }
+
+    /// A state from before `other_changes` loads, and one with it keeps it.
+    #[test]
+    fn an_open_pr_from_before_the_other_changes_loads() {
+        let mut s = leads();
+        for by in ["agent:h/s/a", "agent:h/s/b"] {
+            s.apply(&verdict_by(by, crate::event::Verdict::Changes, PR_SHA));
+        }
+        let mut v = serde_json::to_value(&s).unwrap();
+        let again: State = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(again.prs, s.prs);
+        let open = v["prs"]["o/r#7"]["open"]
+            .as_object_mut()
+            .expect("the open PR");
+        assert!(open.remove("other_changes").is_some(), "{open:?}");
+        let old: State = serde_json::from_value(v).unwrap();
+        assert!(
+            old.open_pr("o/r", 7)
+                .is_some_and(|o| o.other_changes.is_empty())
+        );
     }
 
     #[test]

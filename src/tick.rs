@@ -914,10 +914,11 @@ pub fn changes_rings(
         let imp = o.implementer.as_deref().filter(|a| up(a));
         // (recipient, how the text starts, sha, text)
         let mut owed: Vec<(&str, String, &str, String)> = Vec::new();
-        if let VerdictState::Changes { sha, by, .. } = &o.verdict
+        if let VerdictState::Changes { sha, .. } = &o.verdict
             && same_sha(sha, &ready.sha)
         {
-            if s.holds(o, by) {
+            let changes = o.open_changes();
+            for (by, _) in changes.iter().filter(|(by, _)| s.holds(o, by)) {
                 let lead = format!("CHANGES held by {by}");
                 let text = format!(
                     "{lead} at {sha}: only {by} or the root lifts it, or a new head; a reader's READY does not"
@@ -926,13 +927,16 @@ pub fn changes_rings(
                 let mut readers: Vec<&str> = [o.review.reviewer_named_at(sha), named]
                     .into_iter()
                     .flatten()
-                    .filter(|a| up(a) && *a != by.as_str() && Some(*a) != imp)
+                    .filter(|a| up(a) && a != by && Some(*a) != imp)
                     .collect();
                 readers.dedup();
                 for to in imp.into_iter().chain(readers) {
                     owed.push((to, lead.clone(), sha, text.clone()));
                 }
-            } else if let Some(imp) = imp {
+            }
+            if let Some(imp) = imp
+                && let Some((by, _)) = changes.iter().find(|(by, _)| !s.holds(o, by))
+            {
                 owed.push((
                     imp,
                     "review CHANGES".into(),

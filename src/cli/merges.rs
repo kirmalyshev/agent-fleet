@@ -198,7 +198,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             &at[..8.min(at.len())]
         ),
         Some(VerdictState::Changes { sha: at, by, .. }) => bail!(
-            "the kept verdict for {key} is CHANGES at {} by {by}; this one counts for nothing",
+            "the kept verdict for {key} is still CHANGES at {} by {by}; this one does not clear it",
             &at[..8.min(at.len())]
         ),
         Some(VerdictState::Refused { by, why, .. }) => {

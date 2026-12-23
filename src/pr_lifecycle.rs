@@ -2,6 +2,8 @@
 //! verdict and merge. The reducer keeps one value per `<owner/repo>#<pr>`; every event that
 //! changes any of those facts goes through `next`, never directly into its fields.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -89,6 +91,10 @@ pub struct OpenPr {
     pub named_reviewer: Option<NamedReviewer>,
     #[serde(default)]
     pub verdict: VerdictState,
+    /// The open CHANGES at the kept one's sha by writers other than its own (#1377), each
+    /// writer's newest. Empty unless `verdict` is CHANGES.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub other_changes: BTreeMap<String, DateTime<Utc>>,
     #[serde(default)]
     pub merge: MergeState,
 }
@@ -429,9 +435,9 @@ pub enum PrEvent {
         refused: Option<String>,
         /// The writer is the root or a reviewer made for the PR: its READY lifts a veto at its sha.
         lifts_veto: bool,
-        /// The kept CHANGES is a hold this writer may not move at its sha (#1377,
-        /// `State::veto_held`).
-        held: bool,
+        /// The writers of open CHANGES that are holds against this writer (#1377,
+        /// `State::held_against`): `lifts_veto` does not reach theirs.
+        held: Vec<String>,
         at: DateTime<Utc>,
         at_head: Option<bool>,
     },
@@ -681,6 +687,19 @@ fn settle_review(open: &mut OpenPr) {
     }
 }
 
+impl OpenPr {
+    /// Every open CHANGES and when it was written: the kept one first, then `other_changes`.
+    /// Empty unless the kept verdict is CHANGES.
+    pub fn open_changes(&self) -> Vec<(&str, DateTime<Utc>)> {
+        let VerdictState::Changes { by, at, .. } = &self.verdict else {
+            return Vec::new();
+        };
+        std::iter::once((by.as_str(), *at))
+            .chain(self.other_changes.iter().map(|(by, at)| (by.as_str(), *at)))
+            .collect()
+    }
+}
+
 /// Keep a `Reviewed` state among the attempt's recorded reviews, once.
 fn remember_review(open: &mut OpenPr) {
     let ReviewState::Reviewed {
@@ -749,33 +768,21 @@ fn refuse_verdict(verdict: &mut VerdictState, worker: &str, why: String) {
 /// An accepted verdict, kept or incoming, as the transition table reads it.
 struct Judged<'a> {
     sha: &'a str,
-    by: &'a str,
     at: DateTime<Utc>,
-    changes: bool,
-    /// The writer may lift a veto at this sha: the root, or a reviewer made or named for the
-    /// PR.
-    lifts_veto: bool,
-    /// The kept verdict is a hold against this writer (#1377); false on the kept side.
-    held: bool,
     /// The hub's observation: was `sha` the live head. `None`: it could not look.
     at_head: Option<bool>,
 }
 
 /// The one transition table of the kept verdict: whether `new` replaces `kept`. `ready` is the
-/// newest READY, the head's stand-in only where the hub could not observe the live one.
+/// newest READY, the head's stand-in only where the hub could not observe the live one. A
+/// kept CHANGES and a verdict at its sha are `same_sha_changes`' instead.
 fn verdict_replaces(kept: &Judged, new: &Judged, ready: Option<&Ready>) -> bool {
     if new.at < kept.at {
         return false;
     }
     let named_by_ready = |sha: &str| ready.is_some_and(|r| same_sha(sha, &r.sha));
     match (same_sha(kept.sha, new.sha), new.at_head) {
-        // A veto at this sha falls to its own writer, to the root, or to a reviewer made or named
-        // for the PR (a later round); the CHANGES stays in the log.
-        // A lead's or the root's hold falls to neither verdict of a writer it holds against,
-        // whatever `lifts_veto` says (#1377).
-        (true, _) => {
-            !(kept.changes && (new.held || (!new.changes && kept.by != new.by && !new.lifts_veto)))
-        }
+        (true, _) => true,
         (false, Some(true)) => true,
         (false, Some(false)) => false,
         // Unobserved: it must not erase a verdict at the live head or at the newest READY's
@@ -785,6 +792,70 @@ fn verdict_replaces(kept: &Judged, new: &Judged, ready: Option<&Ready>) -> bool 
         }
         (false, None) => named_by_ready(new.sha) || !named_by_ready(kept.sha),
     }
+}
+
+/// A verdict at the sha of a kept CHANGES (#1377). Every writer's CHANGES stays open, the
+/// newest one kept and the others in `other_changes`. A READY removes, of those written no
+/// later than it, its writer's own and, with `lifts_veto`, every one `held` does not name. The
+/// kept verdict turns READY once none is left. The events stay in the log.
+fn same_sha_changes(
+    open: &mut OpenPr,
+    verdict: crate::event::Verdict,
+    by: &str,
+    at: DateTime<Utc>,
+    at_head: Option<bool>,
+    lifts_veto: bool,
+    held: &[String],
+) {
+    let VerdictState::Changes {
+        sha,
+        by: kept_by,
+        at: kept_at,
+        at_head: kept_head,
+    } = open.verdict.clone()
+    else {
+        return;
+    };
+    // An unobserved second verdict at the same sha keeps what was seen of the head, unless a
+    // READY has moved it since.
+    let seen = if at >= kept_at && open.ready.as_ref().is_none_or(|r| r.at <= kept_at) {
+        at_head.or(kept_head)
+    } else {
+        kept_head
+    };
+    let mut changes = std::mem::take(&mut open.other_changes);
+    changes.insert(kept_by, kept_at);
+    match verdict {
+        crate::event::Verdict::Changes => {
+            let newest = changes.entry(by.to_string()).or_insert(at);
+            *newest = (*newest).max(at);
+        }
+        crate::event::Verdict::Ready => changes.retain(|writer, written| {
+            *written > at || !(writer == by || (lifts_veto && !held.contains(writer)))
+        }),
+    }
+    let newest = changes
+        .iter()
+        .max_by_key(|(writer, written)| (**written, writer.as_str() == by))
+        .map(|(writer, written)| (writer.clone(), *written));
+    open.verdict = match newest {
+        Some((writer, written)) => {
+            changes.remove(&writer);
+            VerdictState::Changes {
+                sha,
+                by: writer,
+                at: written,
+                at_head: seen,
+            }
+        }
+        None => VerdictState::Ready {
+            sha,
+            by: by.to_string(),
+            at,
+            at_head: seen,
+        },
+    };
+    open.other_changes = changes;
 }
 
 fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
@@ -1143,52 +1214,56 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                         at_head: *at_head,
                     };
                 }
+            } else if matches!(&open.verdict, VerdictState::Changes { sha: kept, .. } if same_sha(&sha, kept))
+            {
+                same_sha_changes(open, *verdict, by, *at, *at_head, *lifts_veto, held);
             } else {
-                let mut at_head = *at_head;
+                let at_head = *at_head;
                 let replace = match &open.verdict {
                     VerdictState::None => true,
                     VerdictState::Refused { at: since, .. } => since <= at,
                     VerdictState::Ready {
                         sha: kept_sha,
-                        by: kept_by,
                         at: kept_at,
                         at_head: kept_head,
+                        ..
                     }
                     | VerdictState::Changes {
                         sha: kept_sha,
-                        by: kept_by,
                         at: kept_at,
                         at_head: kept_head,
+                        ..
                     } => {
                         let kept = Judged {
                             sha: kept_sha,
-                            by: kept_by,
                             at: *kept_at,
-                            changes: matches!(open.verdict, VerdictState::Changes { .. }),
-                            lifts_veto: false,
-                            held: false,
                             at_head: *kept_head,
                         };
                         let new = Judged {
                             sha: &sha,
-                            by,
                             at: *at,
-                            changes: *verdict == crate::event::Verdict::Changes,
-                            lifts_veto: *lifts_veto,
-                            held: *held,
                             at_head,
                         };
-                        // An unobserved second verdict at the same sha keeps what was seen of
-                        // the head, unless a READY has moved it since.
-                        if same_sha(&sha, kept.sha)
-                            && open.ready.as_ref().is_none_or(|r| r.at <= kept.at)
-                        {
-                            at_head = at_head.or(kept.at_head);
-                        }
                         verdict_replaces(&kept, &new, open.ready.as_ref())
                     }
                 };
+                // An unobserved second verdict at the same sha keeps what was seen of the
+                // head, unless a READY has moved it since.
+                let at_head = match &open.verdict {
+                    VerdictState::Ready {
+                        sha: kept,
+                        at: since,
+                        at_head: seen,
+                        ..
+                    } if same_sha(&sha, kept)
+                        && open.ready.as_ref().is_none_or(|r| r.at <= *since) =>
+                    {
+                        at_head.or(*seen)
+                    }
+                    _ => at_head,
+                };
                 if replace {
+                    open.other_changes.clear();
                     open.verdict = match verdict {
                         crate::event::Verdict::Ready => VerdictState::Ready {
                             sha,
@@ -1522,7 +1597,7 @@ mod tests {
                 by: "agent:h/s/lead".into(),
                 refused: None,
                 lifts_veto: false,
-                held: false,
+                held: Vec::new(),
                 at: at(2),
                 at_head: None,
             },
@@ -1537,7 +1612,7 @@ mod tests {
                 by: "agent:h/s/lead".into(),
                 refused: None,
                 lifts_veto: false,
-                held: false,
+                held: Vec::new(),
                 at: at(3),
                 at_head: None,
             },
@@ -1572,7 +1647,7 @@ mod tests {
                 by: "agent:h/s/lead".into(),
                 refused: None,
                 lifts_veto: false,
-                held: false,
+                held: Vec::new(),
                 at: at(6),
                 at_head: None,
             },
@@ -2106,7 +2181,7 @@ mod tests {
             by: "agent:h/s/lead".into(),
             refused: None,
             lifts_veto: false,
-            held: false,
+            held: Vec::new(),
             at: at(seconds),
             at_head,
         };
@@ -2152,7 +2227,7 @@ mod tests {
             by: "agent:h/s/lead".into(),
             refused: None,
             lifts_veto: false,
-            held: false,
+            held: Vec::new(),
             at: at(seconds),
             at_head,
         };
@@ -2207,7 +2282,7 @@ mod tests {
             by: "agent:h/s/lead".into(),
             refused: None,
             lifts_veto: false,
-            held: false,
+            held: Vec::new(),
             at: at(seconds),
             at_head: head,
         };
@@ -2229,7 +2304,7 @@ mod tests {
             by: by.into(),
             refused: None,
             lifts_veto: false,
-            held: false,
+            held: Vec::new(),
             at: at(seconds),
             at_head,
         };
@@ -2303,7 +2378,7 @@ mod tests {
             by: by.into(),
             refused: None,
             lifts_veto,
-            held: false,
+            held: Vec::new(),
             at: at(seconds),
             at_head: Some(true),
         };
@@ -2345,7 +2420,7 @@ mod tests {
                 by: "agent:h/s/dv".into(),
                 refused: Some("agent:h/s/dv is no reviewer, lead or root for o/r#7".into()),
                 lifts_veto: false,
-                held: false,
+                held: Vec::new(),
                 at: at(1),
                 at_head: None,
             },
@@ -2853,7 +2928,7 @@ mod tests {
                 by: "agent:h/s/dv".into(),
                 refused: None,
                 lifts_veto: false,
-                held: false,
+                held: Vec::new(),
                 at: at(1),
                 at_head: None,
             },

@@ -59,12 +59,12 @@ a spawn result, a post or a verdict names its sha (or spawn id), and the table c
 the state's. The reducer only counts; asks and tells that follow from the count or the state
 (the ask after round 3, the host's CHANGES tell) are written by the host after the fold.
 
-The kept verdict (`VerdictState`, table `verdict_replaces`) has one more move. A CHANGES at a sha
-falls to a READY at the same sha from its own writer, or from the root or a reviewer made for
-that PR (`State::lifts_veto` decides, the table only reads it). It is for a fix outside the
-code, such as the PR body, where the head never moves. A READY from another agent, or one older
-than the CHANGES, leaves it. Both verdicts stay in the log.
-
-A CHANGES by a lead of the task, or by the root, is a hold (`State::holds`, #1377): at its sha
-only its own writer or the root moves it, and a lead above that writer may take it over with a
-CHANGES. A reader's READY or CHANGES leaves it. A new head clears it.
+The kept verdict (`VerdictState`, table `verdict_replaces`) has one more move. Each writer's
+CHANGES at a sha stays open (`same_sha_changes`): the newest is the kept verdict, the others are
+`OpenPr.other_changes`. A READY at that sha removes its own writer's and, from the root or a
+reviewer made or named for the PR (`State::lifts_veto` decides, the table only reads it), every
+one that is not a hold. A CHANGES by a lead of the task, or by the root, is a hold
+(`State::holds`, #1377): only its writer or the root removes it. The verdict turns READY once
+none is left. It is for a fix outside the code, such as the PR body, where the head never moves.
+A READY older than a CHANGES leaves it, and a new head clears them all. The events stay in the
+log.
