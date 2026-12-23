@@ -15,7 +15,7 @@ const LEFTOVER_IDLE: Duration = super::DAILY;
 const KEEP: &str = "keep";
 
 /// Whether `path` is in a scratchpad a person keeps by name, or that cannot be said not to be.
-pub(super) fn kept_by_name(path: &Path) -> bool {
+pub(crate) fn kept_by_name(path: &Path) -> bool {
     path.ancestors()
         .filter(|a| a.file_name().is_some_and(|n| n == "scratchpad"))
         .any(|a| !matches!(a.join(KEEP).try_exists(), Ok(false)))
