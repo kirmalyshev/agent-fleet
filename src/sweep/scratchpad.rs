@@ -766,7 +766,11 @@ mod tests {
                 sh(&clone, &["submodule", "deinit", "-q", "-f", "s"]);
             }
             age(&r.pad);
-            let why = "submodule s: has linked worktrees";
+            let why = if deinit {
+                "submodule s: not checked out"
+            } else {
+                "submodule s: has linked worktrees"
+            };
             let rep = run(&r, idle()).await;
             assert!(clone.exists(), "{rep:?}");
             assert_eq!(rep.kept[0].2, why, "{rep:?}");
