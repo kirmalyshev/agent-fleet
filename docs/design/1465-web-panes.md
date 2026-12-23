@@ -1,0 +1,220 @@
+# Design: talking with agents in the web UI, in Orca's language (#1465, step 1)
+
+Status: **proposal, nothing is built.** The operator says yes or changes it first.
+
+How it was looked at: Orca's source at commit `446c7c3f` (MIT) and the pictures its repository
+publishes. **Orca itself was not run yet**: computer-use access to the app was not approved. So
+every point about how Orca *feels* (speed, hover, drag, its light theme on a desktop) is
+unchecked. Our board is shown over invented data.
+
+Orca pictures: © 2026 Lovecast Inc., MIT ([licence](1465/LICENSE-orca)).
+
+## What we have today
+
+| 1440, dark | 1440, light |
+|---|---|
+| ![](1465/ours-panes-1440-dark.jpg) | ![](1465/ours-panes-1440-light.jpg) |
+| ![](1465/ours-inbox-1440-dark.jpg) | ![](1465/ours-inbox-1440-light.jpg) |
+
+| 390 Panes, dark | 390 Panes, light | 390 Inbox, dark | 390 Inbox, light |
+|---|---|---|---|
+| ![](1465/ours-panes-390-dark.jpg) | ![](1465/ours-panes-390-light.jpg) | ![](1465/ours-inbox-390-dark.jpg) | ![](1465/ours-inbox-390-light.jpg) |
+
+## What makes Orca good for many agents, and what we lack
+
+![](1465/orca-hero.jpg)
+
+| # | Orca | Ours today |
+|---|---|---|
+| 1 | A sidebar row per agent with a state mark, the time, and the last thing it said (hero, left) | A row of buttons, `name · state`, wrapping to two or three lines |
+| 2 | Unread is bold with a blue dot; "needs you" sorts first | No unread. A blocked lead looks like the others |
+| 3 | Tabs and splits: several sessions at once ([below](#splits)) | One pane |
+| 4 | A composer: several lines, paste of pictures and files, drafts, history (hero, bottom) | Type into the terminal |
+| 5 | A question replaces the composer, where the agent is read | The question is on another tab |
+| 6 | Keys for switching, splitting, searching | None outside the terminal |
+| 7 | Scrollback, find, "jump to latest" | A `History` button, a snapshot, no find |
+| 8 | A phone app that opens on "Needs you" | The desktop page, narrowed: the terminal is about 6 px text |
+
+State marks (from the source, `AgentStateDot.tsx`): working is a spinner, waiting an orange
+question bubble, done a green check until read and grey after, idle a hollow ring.
+
+![](1465/orca-orchestration.jpg)
+
+### Splits
+
+![](1465/orca-split-anything.jpg)
+
+### Terminal and composer side by side
+
+![](1465/orca-chat-or-terminal.jpg)
+
+### Phone
+
+![](1465/orca-mobile-companion.jpg)
+
+Orca has no key for "next agent that waits for me" (none among its key bindings). We add one.
+
+## What we take and what we write
+
+Orca is Electron, React, Tailwind, shadcn and zustand. Our board is Vite, React and Astryx. Its
+sidebar, tabs and chat are tied to its store and IPC, so **most is written anew**.
+
+| Part | Taken or new |
+|---|---|
+| State marks: which mark means what, the spinner's CSS (`AgentStateDot`, `AgentWorkingSpinner`) | Taken, restyled |
+| Split resize: ratio arithmetic (`pane-split-drag-ratio.ts`) | Taken as is |
+| Send or newline (`native-chat-send-shortcut.ts`) | Taken as is |
+| Sidebar, splits, composer, palette, phone screens | New, after Orca's design |
+| Terminal find | `@xterm/addon-search` (MIT, from npm) |
+| Colours | Our Astryx theme. From Orca only the state colours: working amber, question orange, done green, unread blue |
+
+A file that holds taken code starts with Orca's copyright line, the licence text goes in
+`web/third-party/orca-LICENSE`, and the notice stays in the built page. No new request to any
+third party, no telemetry, no server of theirs.
+
+Not copied: Orca's native chat, which redraws the conversation from the agent's transcript. Ours
+stays the real herdr terminal (#1397).
+
+## The frame
+
+The Panes tab becomes **Talk**: the coordinator and the leads on the left, one large pane on the
+right. The board's own navigation folds to icons on this tab.
+
+```
+┌──┬────────────────┬───────────────────────────────────────────┐
+│▢ │ Agents      ⌘K │ pricing-lead · storefront · blocked   ⋯   │
+│▢ │ ◌ Coordinator  │ ┌───────────────────────────────────────┐ │
+│▢ │ ● pricing-lead │ │ real terminal                         │ │
+│▢ │   Which plan…  │ │                                       │ │
+│▢ │ ○ storage-lead │ └───────────────────────────────────────┘ │
+│▢ │ ✓ release-lead │ ┌ question card (when it asks) ─────────┐ │
+│▢ │ – search-lead  │ └───────────────────────────────────────┘ │
+│  │                │ ┌ composer ─────────────────────── Send ┐ │
+└──┴────────────────┴─└───────────────────────────────────────┘─┘
+```
+
+**Row.** State mark, name, time in this state. Second line: the open question's text, else
+`domain · host`. There is no "last message" line: the hub does not send one.
+
+**States** are the hub's: `working`, `blocked`, `done`, `idle`, `unknown`, plus `no terminal` and
+`gone`. An open question by that agent shows the question mark whatever the state is.
+
+**Unread** is kept per browser: the pane changed state or asked something since you last showed
+it. Another device has its own marks.
+
+**Order.** The coordinator first, always. Then leads: asking or blocked, unread done, working,
+the rest. A row does not move while the pointer or keyboard focus is in the list.
+
+**Splits.** Up to three panes, stacked or side by side, with a draggable divider. Splitting
+watches, it never resizes a herdr pane. A split pane does not shrink its text below 11 px: it
+crops at the right and scrolls. The focused pane has the accent border and the composer.
+
+**Keys.** `Mod` is ⌘ on a Mac, Ctrl elsewhere. A browser keeps ⌘1–9, ⌘T and ⌘W, so switching
+uses `Alt` (Option), read by physical key. These chords no longer reach the program in the pane.
+
+| Keys | Does |
+|---|---|
+| Alt+1…9 | Agent by row |
+| Alt+J | Next agent that waits for you |
+| Alt+Backquote | Back to the previous agent |
+| Mod+K | Jump to an agent by name |
+| Alt+I / Alt+T | Focus composer / terminal |
+| Alt+D / Alt+Shift+D | Split right / down |
+| Alt+[ / Alt+] | Previous / next split |
+| Alt+W | Close split |
+| Alt+U | Read back (history) / return to live |
+| Mod+F | Find, while reading back |
+| Alt+/ | Show this table |
+
+The measure of done, by keyboard: Alt+1, type the task, Enter; Alt+J to the lead that waits;
+press its option's number, or type and Enter; Alt+Backquote back.
+
+## The composer
+
+- A box under the terminal that grows to 8 lines. It sends the text as one bracketed paste, then
+  Enter. Desktop: Enter sends, Shift+Enter is a new line. Phone: Enter is a new line, the button
+  sends. An input method's composing Enter never sends.
+- A draft per agent, kept in this browser. ↑ on the first line brings back what you sent here.
+- **It does not send into a menu by accident.** While the pane is `blocked` (a permission prompt
+  or a choice on screen), a paste plus Enter would pick whatever is highlighted. Then Enter does
+  not send; the composer says so and shows keys: 1 2 3 ↑ ↓ Enter Esc. "Send text anyway" is a
+  click. This relies on the host's `blocked` being right; where it is late, the risk stays.
+- Typing straight into the terminal works as today.
+- **Pictures and files** (question 1): the browser uploads to the hub, which writes the file on
+  its machine and puts the path in the composer. New server work, so its own PR.
+
+**A question from that agent** shows as a card above the composer: the Inbox's own card, with its
+Undo. Answering there and in the Inbox is one code path.
+
+## Reading output
+
+- Scroll up at the top of the live screen, or Alt+U, opens the read-back: herdr's last 2000
+  lines. A bar says "Reading back" with **Jump to live** and Find.
+- While reading back, new output raises a "New output" pill. The view does not jump.
+- On a narrow screen read-back text wraps to the screen's width, so it reads at 13 px.
+
+## Phone (390)
+
+Two screens. **List**: "Needs you" first (questions, answerable there), then the agents.
+**Agent**: a back arrow with the count of others waiting, then **Read** (wrapped recent output,
+the default) or **Screen** (the exact terminal, pan and pinch), the question card, the composer.
+A key row (Esc, Tab, ↑, ↓, Enter, Ctrl+C) sits above the phone's keyboard. No splits.
+
+`Fit to this screen` stays, off by default, with its warning: it changes the pane's size in herdr.
+
+## One set of parts
+
+| Part | Talk | Inbox | Kanban and elsewhere |
+|---|---|---|---|
+| `StateMark` | row, header | card's asker | agent cells |
+| `AskCard` (today's card) | above composer | the list | |
+| `Composer` | under terminal | the note field, without terminal keys | the note field |
+| `PaneView` | main area, splits | "Open pane" (Alt+O) goes to Talk | link to Talk |
+
+The Inbox keeps its cards, number keys and Undo. It gains "Open pane" for an asker that has a
+seat.
+
+## Empty, loading, lost
+
+| State | Shows |
+|---|---|
+| Loading | Skeleton rows; the frame does not jump |
+| No coordinator or lead up | "Nobody to show", and the command that starts a coordinator |
+| Connecting | The last screen dimmed, a thin progress line |
+| Connection lost | A banner "Reconnecting"; composer keeps the draft, Send is off |
+| Pane closed or agent left | The reason, and the next occupant when there is one |
+| No terminal (other host, not herdr) | The reason; its question is still answerable here |
+
+**Notifications.** The tab title and favicon show how many wait. A system notification is opt-in,
+and browsers allow it only on `localhost` or HTTPS, so not on another device over plain HTTP.
+
+## What stays as it is
+
+Real herdr terminals. Opening or splitting never resizes or takes over the operator's terminal.
+The shared token and sign-in. Works from another device on the network. Panes are still only the
+coordinator's and the leads', on the hub's machine.
+
+To check while building: a pane under a second (the socket opens on row focus); typing with no
+visible delay; whether a program takes Enter right after a paste.
+
+## Build order
+
+1. Frame: list, state, unread, one pane, keys, phone list.
+2. Splits.
+3. Composer and read-back.
+4. The same parts in the Inbox.
+5. Pictures and files (hub endpoint).
+
+## Questions for the operator
+
+1. Pictures and files mean the hub writes uploads to disk, for whoever holds the shared token.
+   Build it? Proposed: yes, images and text files, 10 MB each, removed after 7 days.
+2. The terminal stays dark in the light theme too, since agents' colours are made for dark. A
+   light terminal instead?
+3. Alt chords are taken from the pane. Is one of them needed by a program you use?
+
+## Screens still to draw
+
+Talk at 1440 (one pane; two stacked splits; blocked pane with question card and key row; read-back;
+connection lost; empty), Talk at 390 (list; agent in Read; agent in Screen; blocked with keys),
+Inbox at 1440 and 390 with the shared card. Each in light and dark.
