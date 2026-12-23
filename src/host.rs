@@ -3362,8 +3362,6 @@ pub(crate) mod tests {
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
         pub(super) worktrees: Mutex<Vec<Value>>,
-        /// What `workspace.list` answers.
-        pub(super) workspaces: Mutex<Vec<Value>>,
         /// Each `pane.close` target.
         pub(super) closed: Mutex<Vec<String>>,
     }
@@ -3560,7 +3558,15 @@ pub(crate) mod tests {
                                 .unwrap();
                         }
                         "workspace.list" => {
-                            let all = fake.workspaces.lock().unwrap().clone();
+                            let all: Vec<Value> = fake
+                                .workspaces
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(id, (label, _))| {
+                                    json!({ "workspace_id": id, "label": label })
+                                })
+                                .collect();
                             wr.write_all(
                                 reply(json!({ "type": "workspace_list", "workspaces": all }))
                                     .as_bytes(),

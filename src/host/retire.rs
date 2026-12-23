@@ -522,6 +522,8 @@ struct DeadScan<'a> {
     shells: HashMap<u32, ShellPane>,
     names: HashMap<String, String>,
     wtl: HashMap<String, Vec<Value>>,
+    /// `window_labels`.
+    windows: HashMap<String, String>,
     procs: scan::Procs,
     prs: HashMap<String, Result<Vec<crate::worktree::Pr>, String>>,
 }
@@ -3279,10 +3281,10 @@ mod tests {
             json!({ "path": wt1, "label": "repo", "open_workspace_id": "ws9" }),
             json!({ "path": wt2, "label": "repo", "open_workspace_id": "ws10" }),
         ];
-        *fake.workspaces.lock().unwrap() = vec![
-            json!({ "workspace_id": "ws9", "label": "rv" }),
-            json!({ "workspace_id": "ws10", "label": "mine" }),
-        ];
+        *fake.workspaces.lock().unwrap() = HashMap::from([
+            ("ws9".into(), ("rv".into(), 1)),
+            ("ws10".into(), ("mine".into(), 1)),
+        ]);
         let made: Vec<(PathBuf, String)> = [(&wt1, &co1), (&wt2, &co2)]
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .into();
