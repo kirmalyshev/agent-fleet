@@ -145,6 +145,9 @@ press its option's number, or type and Enter; Alt+Backquote back.
   10 MB each, removed after 7 days. Anyone who holds the shared token can upload. New server
   work, so its own PR.
 
+**A question from that agent** shows as a card above the composer: the Inbox's own card, with its
+Undo. Answering there and in the Inbox is one code path.
+
 ## Reading output
 
 - Scroll up at the top of the live screen, or Alt+U, opens the read-back: herdr's last 2000
