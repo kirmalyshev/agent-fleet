@@ -4,7 +4,6 @@ import {Button} from '@astryxdesign/core/Button';
 import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Card} from '@astryxdesign/core/Card';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
-import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {Kbd} from '@astryxdesign/core/Kbd';
@@ -26,7 +25,7 @@ import {
   currentIndex, deurl, hostOf, inboxItems, inboxOrder, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
   type Item,
 } from '../inbox.ts';
-import {answers, cardOf, prune, setCard, setFilter, setOpen, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
+import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -329,6 +328,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   actions: Actions;
 }) {
   const {id, ask, answer} = item;
+  const holder = short(item.holder ?? ask.by);
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} />;
   const late = lateLine(mine);
@@ -338,12 +338,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
       <Folded
         item={item}
         dot="success"
-        status={
-          <>
-            {late ?? `${answer.approve ? 'Approved' : 'Answered'}: ${answer.answer}`}{' '}
-            <Token size="sm" color={answer.acked ? 'green' : 'orange'} label={answer.acked ? 'acked' : 'sent'} description={answer.acked ? 'the agent took it' : 'waiting for the agent to read it'} />
-          </>
-        }
+        status={`${late ?? `${answer.approve ? 'Approved' : 'Answered'}: ${answer.answer}.`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}`}
         action={<Button label="Change" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: true})} />}
       />
     );
@@ -470,7 +465,7 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
 /** Keeps the first open card in view where it is when a refresh adds, folds or moves one above it. */
 function useAnchor() {
   const anchor = useRef<{id: string; top: number} | null>(null);
-  // An open card first: an answered one leaves for the answered line, and the page must not follow it.
+  // An open card first: an answered one moves to "Answered", and the page must not follow it.
   const visible = cardElements().filter(card => card.getBoundingClientRect().bottom > 0 && card.getBoundingClientRect().top < innerHeight);
   const first = visible.find(card => card.dataset.open !== undefined) ?? visible[0];
   anchor.current = first ? {id: first.dataset.card!, top: first.getBoundingClientRect().top} : null;
@@ -545,10 +540,9 @@ export function InboxTab({board, token, skew, askedAt, address}: {board: Board; 
     };
   }, []);
 
-  const {live, done} = inboxItems(all, kept.filter, id => mine[id] !== undefined);
+  const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const {now, later} = inboxOrder(live);
-  const waiting = live.filter(i => !i.answer && !folded(i, mine[i.id])).length;
-  const showsDone = kept.open.answered ?? false;
+  const waiting = live.filter(i => !folded(i, mine[i.id])).length;
   const cards = (items: Item[]) =>
     items.map(item => (
       <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} />
@@ -574,7 +568,7 @@ export function InboxTab({board, token, skew, askedAt, address}: {board: Board; 
         </StackItem>
         <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={kept.filter} onChange={setFilter} />
       </HStack>
-      {!live.length && !done.length ? (
+      {!live.length && !sent.length ? (
         kept.filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (
@@ -582,14 +576,10 @@ export function InboxTab({board, token, skew, askedAt, address}: {board: Board; 
         )
       ) : (
         <VStack gap={4}>
-          {waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
+          {live.length > 0 && waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
           {cards(now)}
           {section('Not urgent', later)}
-          {done.length > 0 && (
-            <Collapsible chevronPosition="start" isOpen={showsDone} onOpenChange={next => setOpen('answered', next)} trigger={<Text color="secondary">{`${done.length} answered`}</Text>}>
-              {showsDone && <VStack gap={4} paddingBlockStart={3}>{cards(done)}</VStack>}
-            </Collapsible>
-          )}
+          {section('Answered', sent)}
         </VStack>
       )}
     </VStack>

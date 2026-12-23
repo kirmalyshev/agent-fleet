@@ -108,6 +108,12 @@ pub fn queues_input(kind: Option<&str>) -> bool {
 }
 
 impl Msg {
+    /// Whether this doorbell carries an answer of the operator's: the asker's, or one handed on.
+    pub fn carries_answer(&self) -> bool {
+        self.from == crate::event::BOARD_ACTOR
+            && ["ANSWER", "APPROVED"].contains(&self.kind.as_str())
+    }
+
     /// Why ringing this doorbell now would be a false alarm, if it would: a status report that
     /// waited out a host reconnect. Questions and instructions (`ASK`, `BLOCKED`, ...) never go
     /// stale; past `MSG_EXPIRE` a tell goes to the coordinator (`dead_letters`) or, a quiet
@@ -610,8 +616,7 @@ impl State {
     /// recipient, naming every such tell, as `(first tell id, letter)`; the letter's `closes` holds
     /// the other tells. Each tell goes back once (`escalated`) and stays queued. A recipient that
     /// is mid-turn is never bounced for it. Status reports, informational tells and the fleet's own
-    /// letters never go back. The operator's answer has no sender to go back to: it goes up the
-    /// recipient's lead chain, else to the coordinator (#1350).
+    /// letters never go back.
     pub fn escalations(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
         let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
@@ -627,10 +632,10 @@ impl State {
                     && !quiet_kind(&m.kind)
                     && now - m.since >= UNREAD_ESCALATE
                     && !m.expired(now)
+                    && self.agents.contains_key(&m.from)
                     // A pane outside the fleet tree is never rung on the fleet's own
                     // initiative.
-                    && (m.from == crate::event::BOARD_ACTOR
-                        || self.agents.contains_key(&m.from) && self.in_tree(&m.from))
+                    && self.in_tree(&m.from)
             })
         {
             let Some(to) = self.recipient(&m.to) else {
@@ -676,31 +681,12 @@ impl State {
                 }
                 AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
             };
-            let back = if m.from == crate::event::BOARD_ACTOR {
-                let lead = self.chain(to).into_iter().find(|l| {
-                    self.agents.contains_key(*l) && !self.stopped_on_account(l) && self.in_tree(l)
-                });
-                match lead.or(self.coordinator()).filter(|l| *l != to) {
-                    Some(lead) => lead,
-                    None => continue,
-                }
-            } else {
-                m.from.as_str()
-            };
             groups
-                .entry((back, to))
+                .entry((m.from.as_str(), to))
                 .or_insert_with(|| (why, Vec::new()))
                 .1
                 .push((id, m));
         }
-        // What the lead needs to act on the operator's answer: the question it answers.
-        let said = |m: &Msg| match self.asks.get(&m.reference) {
-            Some(AskState::Answered(a)) if m.from == crate::event::BOARD_ACTOR => format!(
-                "{} (the operator's answer to \"{}\")",
-                m.text, a.ask.question
-            ),
-            _ => m.text.clone(),
-        };
         groups
             .into_iter()
             .map(|((from, to), (why, mut tells))| {
@@ -713,7 +699,7 @@ impl State {
                         m.reference,
                         age.num_hours(),
                         age.num_minutes() % 60,
-                        said(m)
+                        m.text
                     )
                 };
                 // The oldest that fit one written event; the rest go back on a later pass.
@@ -727,7 +713,7 @@ impl State {
                         age.num_minutes() % 60,
                         m.kind,
                         m.reference,
-                        said(m)
+                        m.text
                     )
                 } else {
                     let lines: Vec<String> = tells.iter().map(line).collect();
@@ -2600,63 +2586,6 @@ mod tests {
                 .into_event(),
         );
         assert!(s.escalations("h", now).is_empty());
-    }
-
-    #[test]
-    fn an_unread_answer_of_the_operator_goes_up_the_askers_chain_or_to_the_root() {
-        let now = Utc::now();
-        let mut s = State::default();
-        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
-        s.apply(&role_led(
-            "agent:h/s/lead",
-            Level::DomainLead,
-            Some("agent:h/s/root"),
-        ));
-        s.apply(&role_led(
-            "agent:h/s/a",
-            Level::Implementer,
-            Some("agent:h/s/lead"),
-        ));
-        for id in ["agent:h/s/root", "agent:h/s/lead", "agent:h/s/a"] {
-            s.agents.insert(
-                id.into(),
-                serde_json::from_value(serde_json::json!({
-                    "host": "h", "state": "idle", "since": now
-                }))
-                .unwrap(),
-            );
-        }
-        let answer = |to: &str| Msg {
-            from: crate::event::BOARD_ACTOR.into(),
-            to: to.into(),
-            kind: "ANSWER".into(),
-            reference: "ask1".into(),
-            text: "yes".into(),
-            since: now - chrono::Duration::minutes(30),
-        };
-        let delivered = now - chrono::Duration::minutes(11);
-        s.mail.insert(
-            "t".into(),
-            crate::tell::Mail::delivered(answer("agent:h/s/a"), delivered, 1),
-        );
-        let to = |s: &State| {
-            s.escalations("h", now)
-                .into_iter()
-                .map(|(_, l)| l.to)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(to(&s), ["agent:h/s/lead"]);
-        // The lead down: the root.
-        let lead = s.agents.clone()["agent:h/s/lead"].clone();
-        s.agents.remove("agent:h/s/lead");
-        assert_eq!(to(&s), ["agent:h/s/root"]);
-        // Nobody above the root: the tell stays for its rings and its dead letter.
-        s.agents.insert("agent:h/s/lead".into(), lead);
-        s.mail.insert(
-            "t".into(),
-            crate::tell::Mail::delivered(answer("agent:h/s/root"), delivered, 1),
-        );
-        assert!(to(&s).is_empty());
     }
 
     #[test]

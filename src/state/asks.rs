@@ -365,6 +365,9 @@ pub struct InboxItem {
     pub level: Level,
     pub ask: Ask,
     pub answer: Option<Answered>,
+    /// Who has the answer now (#1350): the asker, or the lead or root it was handed on to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
     /// The answer pressed and not sent yet (#1269); `answer` is then the one it would replace.
     #[serde(default)]
     pub pending: Option<PendingAnswer>,
@@ -453,6 +456,7 @@ impl State {
                     level: level(&ask.by)?,
                     ask: ask.clone(),
                     answer: None,
+                    holder: None,
                     pending: None,
                     blocks: self.ask_blocks(ask),
                     lead: self.ask_lead(ask),
@@ -462,6 +466,7 @@ impl State {
                     level: level(&p.ask.by)?,
                     ask: p.ask.clone(),
                     answer: p.prior.as_deref().cloned(),
+                    holder: p.prior.as_deref().map(|a| self.holder(id, a)),
                     pending: Some(p.into()),
                     blocks: p.prior.is_none() && self.ask_blocks(&p.ask),
                     lead: self.ask_lead(&p.ask),
@@ -471,6 +476,7 @@ impl State {
                     level: level(&a.ask.by)?,
                     ask: a.ask.clone(),
                     answer: Some(a.clone()),
+                    holder: Some(self.holder(id, a)),
                     pending: None,
                     blocks: false,
                     lead: self.ask_lead(&a.ask),
@@ -597,6 +603,50 @@ impl State {
                     o.blocked_by.contains(t) && !matches!(o.phase, TaskPhase::Finished { .. })
                 })
             })
+    }
+
+    /// Who has the answer of `ask` now: the last one it was sent to.
+    fn holder(&self, ask: &str, a: &Answered) -> String {
+        self.answer_tells(ask, a)
+            .last()
+            .map_or_else(|| a.ask.by.clone(), |(_, m)| m.to.clone())
+    }
+
+    /// The doorbells that carried the operator's answer of `ask` as it stands: the one to the
+    /// asker, then each the hub handed on (#1350), oldest first.
+    pub fn answer_tells<'a>(&'a self, ask: &str, a: &Answered) -> Vec<(&'a String, &'a Msg)> {
+        let mut tells: Vec<(&String, &Msg)> = self
+            .mail
+            .iter()
+            .map(|(id, m)| (id, &m.msg))
+            .filter(|(_, m)| m.carries_answer() && m.reference == ask && m.since >= a.at)
+            .collect();
+        tells.sort_by_key(|(id, m)| (m.since, *id));
+        tells
+    }
+
+    /// The host saw `tell` taken, or its recipient read it. Whoever takes a doorbell that carries
+    /// an answer, the asker or one it was handed on to, acks the answer (#1350).
+    pub(super) fn answer_taken(&mut self, tell: &str, at: DateTime<Utc>) {
+        let answer = self
+            .mail
+            .get(tell)
+            .map(|m| &m.msg)
+            .filter(|m| m.carries_answer())
+            .and_then(|m| {
+                let a = match self.asks.get(&m.reference)? {
+                    AskState::Answered(a) => a,
+                    AskState::Pending(p) => p.prior.as_deref()?,
+                    _ => return None,
+                };
+                (m.since >= a.at).then(|| a.msg.clone())
+            });
+        let msg = answer.as_deref().unwrap_or(tell);
+        for a in self.asks.values_mut() {
+            if let Some(next) = a.next(&AskMove::Delivered { msg, at }) {
+                *a = next;
+            }
+        }
     }
 
     /// The Inbox in the order a person answers it (#1239): open asks that block work, then the
