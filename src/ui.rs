@@ -736,13 +736,14 @@ pub fn stats(v: &serde_json::Value) -> anyhow::Result<String> {
     let _ = writeln!(o, "== doorbells (last {})", dur(log.window_s as u64 * 1000));
     let _ = writeln!(
         o,
-        "sent {}  delivered {}  read unrung {}  pending {}  lost {} (>{}m)  retried {}",
+        "sent {}  delivered {}  read unrung {}  pending {}  lost {} (>{}m)  recipient closed {}  retried {}",
         d.sent,
         d.delivered,
         d.read_unrung,
         d.pending,
         d.lost,
         crate::stats::LOST_AFTER_S / 60,
+        d.closed,
         d.retried
     );
     o += &dist("total", &d.total_ms, dur);
