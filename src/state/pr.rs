@@ -2771,12 +2771,16 @@ mod tests {
         ));
     }
 
-    /// #1493, step by step: A's CHANGES, the author's READY again at that sha, B named, B's
-    /// review and READY. A is not up.
+    /// #1493, step by step: A's review and CHANGES, the author's READY again at that sha, B
+    /// named, B's review and READY. A is not up. A naming or a post in another order, or by
+    /// another, leaves A's review standing.
     #[test]
     fn a_reviewer_named_after_a_changes_replaces_it_at_that_sha() {
         use crate::event::Verdict::{Changes, Ready};
+        use crate::pr_lifecycle::ReviewState;
         const ROOT: &str = "agent:h/s/root";
+        const A: &str = "agent:h/s/a";
+        const B: &str = "agent:h/s/b";
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let t0 = Utc::now();
         let at = |mut e: Event, secs: i64| {
@@ -2795,33 +2799,62 @@ mod tests {
             e.actor.id = ROOT.into();
             e.into_event()
         };
-        let mut post = ev(
-            ActorKind::Agent,
-            Known::ReviewPosted(ReviewPosted {
-                repo: "o/r".into(),
-                pr: 7,
-                sha: sha.into(),
-                findings: 0,
-            }),
-        );
-        post.actor.id = "agent:h/s/b".into();
-        let mut s = State::default();
-        s.apply(&at(role(ROOT, Level::RootCoordinator), 0));
-        s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 1));
-        s.apply(&at(naming("agent:h/s/a"), 2));
-        s.apply(&at(verdict_by("agent:h/s/a", Changes, sha), 5));
-        s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 10));
-        s.apply(&at(naming("agent:h/s/b"), 20));
-        s.apply(&at(post.into_event(), 25));
-        s.apply(&at(verdict_by("agent:h/s/b", Ready, sha), 30));
+        let post = |by: &str, findings: u64| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings,
+                }),
+            );
+            e.actor.id = by.into();
+            e.into_event()
+        };
+        // Who is named at 20 (or at 2, before A's review), and who posts when.
+        let after = |named: &str, named_at: i64, poster: &str, posted_at: i64| {
+            let mut s = State::default();
+            s.apply(&at(role(ROOT, Level::RootCoordinator), 0));
+            s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 1));
+            s.apply(&at(naming(A), 2));
+            s.apply(&at(post(A, 1), 4));
+            s.apply(&at(verdict_by(A, Changes, sha), 5));
+            s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 10));
+            s.apply(&at(naming(named), named_at));
+            s.apply(&at(post(poster, 0), posted_at));
+            s
+        };
+        let reviewed_by = |s: &State| match &s.open_pr("o/r", 7).expect("open").review {
+            ReviewState::Reviewed { by, .. } => by.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut s = after(B, 20, B, 25);
+        assert_eq!(reviewed_by(&s), B);
+        s.apply(&at(verdict_by(B, Ready, sha), 30));
         let kept = s.verdict_of("o/r", 7);
         assert!(
             matches!(
                 kept,
-                Some(crate::pr_lifecycle::VerdictState::Ready { by, .. }) if by == "agent:h/s/b"
+                Some(crate::pr_lifecycle::VerdictState::Ready { by, .. }) if by == B
             ),
             "{kept:?}"
         );
+        // The author's next READY at that sha keeps B's review.
+        s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 40));
+        assert_eq!(reviewed_by(&s), B);
+        assert_eq!(
+            reviewed_by(&after(B, 20, B, 15)),
+            A,
+            "posted before the naming"
+        );
+        assert_eq!(
+            reviewed_by(&after(B, 3, B, 25)),
+            A,
+            "named before A's review"
+        );
+        assert_eq!(reviewed_by(&after(B, 20, "agent:h/s/c", 25)), A, "unnamed");
+        assert_eq!(reviewed_by(&after(A, 20, A, 25)), A, "the same reviewer");
     }
 
     /// #1268: a naming counts for a verdict written after it, in whichever order the two fold; a
