@@ -1,5 +1,8 @@
 # agent-fleet guide
 
+New here? Read [your first day](FIRST-DAY.md): when you need the fleet, what to say to it and
+where you decide.
+
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
 Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
 few. With five or ten of them at work, it is hard to keep track: which agent works on which
@@ -373,6 +376,10 @@ A host started by hand stays down after an update. The hub follows a replaced bi
 (same pid), so it needs a supervisor only to start at login and to recover from a crash. The new hub
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
+
+An update that is due goes before the next merge gate: the gates that run end, the next
+`agent-fleet merge` waits at its gate until the host has updated (at most 30 min, then it starts
+whether or not it has).
 
 To hold updates on one machine (say a release must not reach it until a fix is merged), hold
 the update lock of the clone its binary was built from. One update runs per clone, under an

@@ -175,7 +175,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
 | `src/review/release.rs` | `[review] release = "ready"`: which implementers the host releases (pane closed, tree kept) and the live clean/pushed check. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
-| `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, and the work-in-flight list behind the same lock. |
+| `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
@@ -195,7 +195,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `build.rs` | Embeds the commit the binary is built from. |
 | `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084); `merge-gate.known-failures` lists the #740 tests it skips. With `AGENT_FLEET_REPLAY_DB` set on the merging host, a PR touching the reducer or event types also gets `agent-fleet api replay` of that log against the base tip's build (#1052); a changed fold refuses unless the PR body has a `replay: expected` line. |
 | `tests/` | Tests that run the built binary, the README diagram check, and the [state machine example](docs/STATE-MACHINES.md). |
-| `docs/images/` | Screenshots, and the README's animated diagrams: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. |
+| `docs/images/` | Screenshots, and the animated diagrams of the README and the guide: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. |
 
 ## Conventions
 
