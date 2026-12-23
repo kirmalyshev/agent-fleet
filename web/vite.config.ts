@@ -48,7 +48,8 @@ function oneFile(name: string): Plugin {
   };
 }
 
-const hub = process.env.AGENT_FLEET_HUB ?? 'http://127.0.0.1:7710';
+// Of a list, the first: the proxy takes one address.
+const hub = (process.env.AGENT_FLEET_HUB ?? 'http://127.0.0.1:7710').split(',')[0].trim();
 
 export default defineConfig({
   plugins: [react(), oneFile('board-next.html')],

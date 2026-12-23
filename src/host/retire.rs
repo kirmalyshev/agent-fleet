@@ -209,7 +209,9 @@ pub(super) fn spawn_claims(
                     claimed.insert(crate::scan::real(w));
                 }
             }
-            Some(r) if r.ok => {
+            // An adopted agent's tree is a person's (#1382): the fleet did not make it, so once
+            // the agent is gone the record proves nothing about what runs there.
+            Some(r) if r.ok && (!s.adopted || up.contains(&s.request.agent)) => {
                 if let Some(w) = r.worktree.as_deref() {
                     owners
                         .entry(crate::scan::real(w))
@@ -222,7 +224,7 @@ pub(super) fn spawn_claims(
                     }
                 }
             }
-            // A failed spawn keeps no claim — its tree's uncommitted work is for a
+            // Nor does a failed spawn keep a claim — its tree's uncommitted work is for a
             // retire's --decide, not for holding the ground hostage.
             Some(_) => {}
         }
@@ -2172,6 +2174,19 @@ mod tests {
         );
         let (owners, _) = spawn_claims(&booting, "h", &up, &all, stale, &none);
         assert_eq!(owners["/w/a"], [a], "a stale boot still owns its tree");
+        // #1430: an adopted agent's tree is its own while it is up, and never a grave after.
+        let mut adopted = booting.clone();
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = true;
+        }
+        let is_up = HashSet::from([a.to_string()]);
+        let (owners, _) = spawn_claims(&adopted, "h", &is_up, &all, stale, &none);
+        assert_eq!(owners["/w/a"], [a]);
+        let (owners, claims) = spawn_claims(&adopted, "h", &up, &all, fresh, &none);
+        assert!(
+            owners.is_empty() && claims.is_empty(),
+            "{owners:?} {claims:?}"
+        );
         let failed = answered_state(false, vec![]);
         assert!(
             claimed(&failed, fresh, &marked).is_empty(),

@@ -7386,6 +7386,47 @@ profile = "devin"
         assert_eq!(fresh.owner_of(&task), Some(r.agent.as_str()));
     }
 
+    /// #1430: an adoption has no start to finish: no task is made up for the agent.
+    #[tokio::test]
+    async fn a_new_host_process_gives_an_adopted_agent_no_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_hubbed(dir.path(), &[]).await;
+        let (lead, hand) = ("agent:h/s/lead", "agent:h/s/dv-7");
+        let up = |agent: &str| {
+            Known::AgentUp(crate::event::AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            })
+        };
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: hand.into(),
+            repo: "o/r".into(),
+            profile: "devin".into(),
+            worktree: Some("/w/dv-7".into()),
+            branch: None,
+            lead: Some(lead.into()),
+        });
+        for body in [up(lead), up(hand), role, adopted] {
+            let e = Envelope::new(host_actor(), "p", body).into_event();
+            write_replayed(&host, &e).await;
+        }
+        let before = host.client.state().await.unwrap();
+        assert!(before.adopted(hand));
+        let task = spawn_task(&before.spawn_of(hand).unwrap().request).unwrap();
+        assert!(finish_lost(&host, Utc::now()).await);
+        let after = host.client.state().await.unwrap();
+        assert_eq!(after.owner_of(&task), None);
+    }
+
     /// #743: once the handoff lands, the replaced agent's sub-agents report to the new agent.
     #[tokio::test]
     async fn a_handoff_repoints_the_old_agents_sub_agents_to_the_new_one() {
