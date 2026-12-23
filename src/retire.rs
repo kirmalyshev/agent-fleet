@@ -1321,6 +1321,271 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
     }
 }
 
+/// The panes a retire closes, as `clear_to_close` reads them.
+struct Closing<'a> {
+    state: &'a crate::state::State,
+    host: &'a str,
+    /// The retiring agent, and any replaced one whose pane goes with it.
+    agents: Vec<&'a str>,
+    panes: Vec<&'a str>,
+    sock: Option<&'a Mux>,
+    /// A rule asked: a bare idle shell pane beside the agent's goes with it.
+    rule: bool,
+}
+
+fn table_or_why(
+    procs: Option<crate::scan::Procs>,
+) -> std::result::Result<crate::scan::Procs, String> {
+    procs
+        .filter(|p| p.0.contains_key(&std::process::id()))
+        .ok_or_else(|| "the process table cannot be read; nothing closed or removed".into())
+}
+
+/// The processes in `wt` that `finish` may not stop and no `stop_detached` ends: all that a
+/// pane's close must take with it, or the tree stays busy.
+fn unstoppable_in(
+    procs: &crate::scan::Procs,
+    plan: &Plan<'_>,
+    wt: &str,
+    c: &Closing<'_>,
+) -> BTreeSet<u32> {
+    let dir = crate::scan::real(wt);
+    let own = std::process::id();
+    let mut left: BTreeSet<u32> = procs
+        .0
+        .iter()
+        .filter(|(pid, p)| {
+            **pid != own
+                && !p.zombie
+                && !p.deleted
+                && p.cwd
+                    .as_deref()
+                    .is_some_and(|c| crate::scan::inside(c, &dir))
+        })
+        .map(|(&pid, _)| pid)
+        .collect();
+    let me = crate::scan::lineage(procs, own);
+    if let Some(protect) = plan.protect.as_deref() {
+        let (theirs, _) = crate::scan::occupants(procs, wt, &me);
+        for l in theirs
+            .into_iter()
+            .chain(test_daemons(procs, wt, &me, plan.agent))
+        {
+            if !protect(procs, l.pid) {
+                left.remove(&l.pid);
+            }
+        }
+    }
+    for agent in &c.agents {
+        let attrib =
+            crate::scan::Attrib::of(c.state, c.host, procs, Vec::new(), crate::scan::env_mark);
+        let groups: BTreeSet<u32> = c
+            .state
+            .detached
+            .values()
+            .filter(|d| d.owns() && d.host == c.host && d.agent == *agent)
+            .filter(|d| {
+                crate::scan::env_mark(d.pid)
+                    .and_then(|m| m.agent)
+                    .as_deref()
+                    == Some(*agent)
+            })
+            .map(|d| d.pid)
+            .collect();
+        let marked = crate::scan::attributed(procs, &attrib, agent, &me);
+        let grouped = procs
+            .0
+            .iter()
+            .filter(|(_, p)| p.pgid.is_some_and(|g| groups.contains(&g)))
+            .map(|(&pid, _)| pid);
+        for pid in marked.iter().map(|l| l.pid).chain(grouped) {
+            let at = chrono::Utc::now();
+            if !crate::scan::keep_protected_except(c.state, procs, c.host, pid, at, agent) {
+                left.remove(&pid);
+            }
+        }
+    }
+    left
+}
+
+/// A mux's panes: `pane.list` names every one, `agent.list` only where the mux has no
+/// `pane.list`.
+pub(crate) async fn pane_rows(mux: &Mux) -> Option<Vec<serde_json::Value>> {
+    let (list, key) = match crate::host::herdr_call(mux, "pane.list", serde_json::json!({})).await {
+        Ok(l) => (l, "panes"),
+        Err(_) => (
+            crate::host::herdr_call(mux, "agent.list", serde_json::json!({}))
+                .await
+                .ok()?,
+            "agents",
+        ),
+    };
+    list[key].as_array().cloned()
+}
+
+async fn shell_of(mux: &Mux, pane: &str) -> Option<u32> {
+    let target = serde_json::json!({ "pane_id": pane });
+    let info = crate::host::herdr_call(mux, "pane.process_info", target)
+        .await
+        .ok()?;
+    info["process_info"]["shell_pid"].as_u64().map(|p| p as u32)
+}
+
+/// Whether the pane's last line is a shell prompt with nothing after it. A prompt that ends
+/// otherwise reads as typed text, and the pane stays.
+async fn at_empty_prompt(mux: &Mux, pane: &str) -> bool {
+    let params = serde_json::json!({ "pane_id": pane, "source": "visible" });
+    let Ok(got) = crate::host::herdr_call(mux, "pane.read", params).await else {
+        return false;
+    };
+    got["read"]["text"].as_str().is_some_and(|text| {
+        crate::restart::plain(text)
+            .lines()
+            .map(str::trim_end)
+            .rfind(|l| !l.is_empty())
+            .is_some_and(|l| l.ends_with(['$', '%', '#', '❯']))
+    })
+}
+
+/// The bare panes that hold every process of `left`: each a pane no agent runs in, in the
+/// workspace of a pane this retire closes, its shell idle (`sweep::idle_shell`, the sweep's
+/// proof) and at an empty prompt. `None` when one process is anything else.
+async fn bare_holders(
+    mux: &Mux,
+    procs: &crate::scan::Procs,
+    left: &BTreeSet<u32>,
+    closing: &[&str],
+) -> Option<Vec<String>> {
+    let rows = pane_rows(mux).await?;
+    let workspaces: BTreeSet<&str> = rows
+        .iter()
+        .filter(|r| r["pane_id"].as_str().is_some_and(|p| closing.contains(&p)))
+        .filter_map(|r| r["workspace_id"].as_str())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut shells = std::collections::HashMap::new();
+    for r in &rows {
+        let tied = r["agent"].is_null()
+            && r["workspace_id"]
+                .as_str()
+                .is_some_and(|w| workspaces.contains(w));
+        let Some(pane) = r["pane_id"]
+            .as_str()
+            .filter(|p| tied && !closing.contains(p))
+        else {
+            continue;
+        };
+        if let Some(pid) = shell_of(mux, pane).await {
+            shells.insert(pid, pane.to_string());
+        }
+    }
+    let pids: BTreeSet<u32> = shells.keys().copied().collect();
+    let mut out = Vec::new();
+    for &pid in left {
+        let pane = shells.get(&pid)?;
+        if !crate::sweep::idle_shell(procs, pid, &pids) || !at_empty_prompt(mux, pane).await {
+            return None;
+        }
+        out.push(pane.clone());
+    }
+    Some(out)
+}
+
+/// What `run_hook`'s `git worktree remove` would refuse on, as far as it can be read while the
+/// agent is still up.
+fn removal_refuses(wt: &str, reviewer: bool) -> Option<String> {
+    let tree = Path::new(wt);
+    if !tree.join(".git").exists() {
+        return None;
+    }
+    let locked = git(
+        tree,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "locked",
+        ],
+    );
+    if locked.is_some_and(|l| Path::new(l.trim()).exists()) {
+        return Some(format!("{wt} is a locked worktree (`git worktree unlock`)"));
+    }
+    if let Err(why) = repos_pushed(tree, reviewer) {
+        return Some(format!(
+            "`git worktree remove` would delete work in {wt}: {why}"
+        ));
+    }
+    (submodules_pushed(tree, reviewer) == Some(false)).then(|| {
+        format!("{wt} has a submodule with work `git worktree remove --force` would delete")
+    })
+}
+
+/// Reads who is in the tree before any pane closes (#1444). Ok: the bare panes to close with
+/// the agent's, usually none. Err: someone stays in the tree after the close, so nothing
+/// closes. A tree with a `retire` hook is the hook's to judge.
+async fn clear_to_close(
+    plan: &Plan<'_>,
+    wt: &str,
+    c: &Closing<'_>,
+) -> std::result::Result<Vec<String>, String> {
+    if plan.script.is_some() {
+        return Ok(Vec::new());
+    }
+    if let Some(why) = removal_refuses(wt, plan.reviewer) {
+        return Err(format!("{why}; nothing closed or removed"));
+    }
+    let end = tokio::time::Instant::now() + LINGER;
+    loop {
+        let procs = table_or_why(crate::scan::table_wait().await)?;
+        let mut left = unstoppable_in(&procs, plan, wt, c);
+        if let Some(mux) = c.sock
+            && !left.is_empty()
+        {
+            for pane in &c.panes {
+                if let Some(shell) = shell_of(mux, pane).await {
+                    for pid in procs.tree(shell) {
+                        left.remove(&pid);
+                    }
+                }
+            }
+            if c.rule
+                && !left.is_empty()
+                && let Some(panes) = bare_holders(mux, &procs, &left, &c.panes).await
+            {
+                return Ok(panes);
+            }
+        }
+        if left.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A short-lived one (a status line, a scan's `git`) is gone by the next look.
+        if tokio::time::Instant::now() >= end {
+            let who: Vec<String> = left
+                .iter()
+                .filter_map(|p| Some(format!("{} (pid {p})", procs.0.get(p)?.name)))
+                .collect();
+            return Err(format!(
+                "{wt} has processes in it that closing the agent's pane does not end: {}; no `retire` hook judges them; nothing closed or removed",
+                who.join(", ")
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Closes the bare panes `clear_to_close` proved, before the agent's own.
+async fn close_bare(panes: &[String], sock: Option<&Mux>, wt: &str) -> Result<()> {
+    for p in panes {
+        let Some(mux) = sock else { break };
+        crate::host::herdr_call(mux, "pane.close", serde_json::json!({ "pane_id": p }))
+            .await
+            .with_context(|| {
+                format!("refusing to retire {wt}: pane {p} did not close; nothing removed")
+            })?;
+    }
+    Ok(())
+}
+
 /// Whether a retire of `wt` with `decide` goes on: real changes and no decision stop it here,
 /// before a pane closes or a file moves.
 pub fn assess(plan: &Plan<'_>, wt: &str, decide: Option<Decide>) -> Ready {
@@ -2494,13 +2759,40 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             let up = h.state.agents.contains_key(&sp.request.agent);
             let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e}; nothing removed"))?;
+            // A handoff that could not close the replaced pane left a writer in this tree
+            // (#652): it goes first — a refusal must leave every pane up.
+            let superseded = superseded_up_in(h.state, h.host, &wt, &sp.request.agent);
+            let closing = Closing {
+                state: h.state,
+                host: h.host,
+                agents: std::iter::once(sp.request.agent.as_str())
+                    .chain(superseded.iter().map(|(id, _)| *id))
+                    .collect(),
+                panes: pane
+                    .as_deref()
+                    .into_iter()
+                    .chain(superseded.iter().filter_map(|(_, p)| *p))
+                    .collect(),
+                sock: h.sock.as_ref(),
+                rule: h.rule,
+            };
+            let bare = match clear_to_close(&plan, &wt, &closing).await {
+                Ok(bare) => bare,
+                Err(why) => {
+                    return Ok(Done {
+                        ok: false,
+                        outcome: RetireOutcome::Refused,
+                        blocked: Some(blocked(h.state, sp, &repo, issue, &why)),
+                        text: why,
+                    });
+                }
+            };
             // Last thing before the panes: the locks and the assessment take minutes.
             if let Some(d) = refused_by(h.recheck) {
                 return Ok(d);
             }
-            // A handoff that could not close the replaced pane left a writer in this tree
-            // (#652): it goes first — a refusal must leave every pane up.
-            let superseded = superseded_up_in(h.state, h.host, &wt, &sp.request.agent);
+            close_bare(&bare, h.sock.as_ref(), &wt).await?;
+            crate::tmpdir::hold(&sp.request.agent, &wt);
             for (id, pane) in &superseded {
                 close_pane(id, *pane, h.sock.as_ref()).await.map_err(|e| {
                     anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed")
@@ -2530,6 +2822,12 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             (o, clean)
         }
     };
+    if matches!(
+        outcome,
+        Outcome::Retired | Outcome::Stashed(_) | Outcome::Gone
+    ) {
+        crate::tmpdir::retired_tree(&sp.request.agent, &wt);
+    }
     let tail = match clean.text() {
         t if t.is_empty() => String::new(),
         t => format!(" ({t})"),
@@ -3423,6 +3721,42 @@ async fn try_path(
         .unwrap_or_default();
     let retiring = me;
     if !superseded.is_empty() {
+        // Every pane this retire closes is read at once, before the first one goes.
+        let closing = Closing {
+            state: h.state,
+            host: h.host,
+            agents: me
+                .into_iter()
+                .chain(superseded.iter().map(|(id, _)| *id))
+                .collect(),
+            panes: up
+                .and_then(|(u, _)| u.pane.as_deref())
+                .into_iter()
+                .chain(superseded.iter().filter_map(|(_, p)| *p))
+                .collect(),
+            sock: up.and_then(|(_, s)| s),
+            rule: false,
+        };
+        let plan = Plan {
+            checkout: &repo,
+            script: cfg.as_ref().and_then(|c| c.retire_script()),
+            base: &base,
+            patches: &patches,
+            decide_cmd: &cmd,
+            cache: &cache,
+            extra: &extra.take,
+            unproven: &extra.kept,
+            merged: &merged,
+            reviewer,
+            transcripts: &transcripts,
+            protect: Some(protect_for(h.state, h.host, retiring)),
+            agent: retiring,
+        };
+        if assess(&plan, &wt, h.decide) == Ready::Go
+            && let Err(why) = clear_to_close(&plan, &wt, &closing).await
+        {
+            anyhow::bail!(why);
+        }
         if let Some(d) = refused_by(recheck) {
             return Ok(d);
         }
@@ -3468,9 +3802,23 @@ async fn try_path(
                 Ready::Kept => (Outcome::Kept, Clean::default()),
                 Ready::Refused(why) => (Outcome::Refused(why), Clean::default()),
                 Ready::Go => {
+                    let closing = Closing {
+                        state: h.state,
+                        host: h.host,
+                        agents: vec![u.agent.as_str()],
+                        panes: u.pane.as_deref().into_iter().collect(),
+                        sock,
+                        rule: h.rule,
+                    };
+                    let bare = match clear_to_close(&plan, &wt, &closing).await {
+                        Ok(bare) => bare,
+                        Err(why) => return Ok(done(RetireOutcome::Refused, why)),
+                    };
                     if let Some(d) = refused_by(recheck) {
                         return Ok(d);
                     }
+                    close_bare(&bare, sock, &wt).await?;
+                    crate::tmpdir::hold(&u.agent, &wt);
                     close_unrecorded(u, sock, &wt).await?;
                     // The retiring agent's detached jobs go before the tree (#449).
                     let notes = stop_detached(h.state, h.host, &u.agent).await;
@@ -3494,6 +3842,13 @@ async fn try_path(
             }
         }
     };
+    if matches!(
+        outcome,
+        Outcome::Retired | Outcome::Stashed(_) | Outcome::Gone
+    ) && let Some(agent) = owner
+    {
+        crate::tmpdir::retired_tree(agent, &wt);
+    }
     let tail = match clean.text() {
         t if t.is_empty() => String::new(),
         t => format!(" ({t})"),
@@ -5401,6 +5756,250 @@ profile = "p"
         }
         let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
         assert!(why.contains("reflog"), "{why}");
+    }
+
+    /// A process with its cwd in `dir` that waits on its stdin: a child of this test, so
+    /// nobody's leftover. `sh` with no argument is what a pane's shell looks like.
+    fn standing_in(dir: &Path) -> std::process::Child {
+        std::process::Command::new("sh")
+            .current_dir(dir)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn end(mut c: std::process::Child) {
+        drop(c.stdin.take());
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    type Shell = std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>;
+
+    /// A herdr with the agent's pane `p1` (shell `agent`) and a bare pane `p2` in the same
+    /// workspace (shell `bare`, showing `screen`). Closing `p2` ends its shell.
+    fn herdr_two_panes(dir: &Path, agent: u32, bare: Shell, screen: &'static str) -> (Mux, Calls) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = dir.join("herdr.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        let calls = Calls::default();
+        let log = calls.clone();
+        let second = bare.lock().unwrap().as_ref().map(std::process::Child::id);
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let (rd, mut wr) = c.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    continue;
+                };
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let m = v["method"].as_str().unwrap().to_string();
+                let pane = v["params"]["pane_id"].as_str().unwrap_or_default();
+                log.lock()
+                    .unwrap()
+                    .push(format!("{m} {pane}").trim().to_string());
+                let result = match m.as_str() {
+                    "pane.list" => serde_json::json!({ "panes": [
+                        { "pane_id": "p1", "workspace_id": "w1", "agent": "claude" },
+                        { "pane_id": "p2", "workspace_id": "w1", "agent": null },
+                    ]}),
+                    "pane.process_info" => serde_json::json!({ "process_info": {
+                        "shell_pid": if pane == "p1" { Some(agent) } else { second },
+                    }}),
+                    "pane.read" => serde_json::json!({ "read": { "text": screen } }),
+                    "pane.close" => {
+                        if pane == "p2"
+                            && let Some(c) = bare.lock().unwrap().take()
+                        {
+                            end(c);
+                        }
+                        serde_json::json!({})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let reply = serde_json::json!({ "id": "fleet", "result": result });
+                let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        (Mux::herdr(sock), calls)
+    }
+
+    /// A tree with no `retire` hook, the checkout being `o/r`'s.
+    fn no_hook_spawn(f: &Fx) -> (crate::state::State, crate::state::Spawn) {
+        let (mut s, sp) = spawned_in(f, "agent:h/s/t-1");
+        unstoppable(&mut s, "agent:h/s/t-1");
+        let url = "https://github.com/o/r.git";
+        sh(&f.co, &["remote", "add", "origin", url]);
+        crate::spawn::tests::fleet_toml(&f.co);
+        (s, sp)
+    }
+
+    /// The retire of `sp` over a second pane in the tree, by a rule or a person.
+    async fn over_a_second_pane(
+        second: impl FnOnce(&Path) -> std::process::Child,
+        screen: &'static str,
+        rule: bool,
+    ) -> (Done, Vec<String>, u32) {
+        let f = fx();
+        let (s, sp) = no_hook_spawn(&f);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let own = standing_in(elsewhere.path());
+        let child = second(&f.wt);
+        let pid = child.id();
+        let bare: Shell = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+        let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), own.id(), bare.clone(), screen);
+        let nothing = || None;
+        let mut here = here_with(&f, &s, &sp, sock, &nothing);
+        here.rule = rule;
+        let d = run_here(&here).await;
+        end(own);
+        if let Some(c) = bare.lock().unwrap().take() {
+            end(c);
+        }
+        let closed = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("pane.close"))
+            .cloned()
+            .collect();
+        (d, closed, pid)
+    }
+
+    /// #1444: a second pane that is no idle bare shell at an empty prompt refuses BEFORE any
+    /// pane closes: typed text, a shell that runs something, and a person's ask.
+    #[tokio::test]
+    async fn a_busy_second_pane_refuses_before_any_pane_closes() {
+        let runs = |dir: &Path| {
+            let mut c = standing_in(dir);
+            use std::io::Write as _;
+            c.stdin.as_mut().unwrap().write_all(b"sleep 8\n").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            c
+        };
+        for (d, closed, pid) in [
+            over_a_second_pane(standing_in, "$ git push", true).await,
+            over_a_second_pane(standing_in, "$ ", false).await,
+            over_a_second_pane(runs, "$ ", true).await,
+        ] {
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+            assert!(d.text.contains(&format!("pid {pid}")), "{}", d.text);
+            assert!(closed.is_empty(), "every pane stays up: {closed:?}");
+        }
+    }
+
+    /// #1444: a rule's retire closes an idle bare shell pane with the agent's.
+    #[tokio::test]
+    async fn a_rules_retire_closes_an_idle_bare_shell_pane_with_the_agents() {
+        let (d, closed, _) = over_a_second_pane(standing_in, "host % \n\n", true).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert_eq!(closed, ["pane.close p2", "pane.close p1"]);
+    }
+
+    /// #1444: the retiring pane's own processes are no reason to refuse.
+    #[tokio::test]
+    async fn the_retiring_panes_own_processes_do_not_refuse_before_the_close() {
+        let f = fx();
+        let (s, sp) = no_hook_spawn(&f);
+        let own = standing_in(&f.wt);
+        let none: Shell = Default::default();
+        let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), own.id(), none, "");
+        // The fake closes no `p1` process: it leaves here, just before the close.
+        let own = std::sync::Mutex::new(Some(own));
+        let closing = || {
+            if let Some(c) = own.lock().unwrap().take() {
+                end(c);
+            }
+            None
+        };
+        let d = run_here(&here_with(&f, &s, &sp, sock, &closing)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(calls.lock().unwrap().iter().any(|c| c == "pane.close p1"));
+    }
+
+    /// #1444: what starts after the check is still caught after the close, as before.
+    #[tokio::test]
+    async fn a_process_that_starts_after_the_check_is_still_refused_after_the_close() {
+        let f = fx();
+        let (s, sp) = no_hook_spawn(&f);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let late = std::sync::Mutex::new(None);
+        let closing = || {
+            *late.lock().unwrap() = Some(standing_in(&f.wt));
+            None
+        };
+        let d = run_here(&here_with(&f, &s, &sp, sock, &closing)).await;
+        if let Some(c) = late.lock().unwrap().take() {
+            end(c);
+        }
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert!(f.wt.exists());
+    }
+
+    /// #1444: a retire refused after the close keeps the agent's scratch, from the pane close
+    /// and from the floor pass; one that removes the tree takes it.
+    #[tokio::test]
+    async fn the_scratch_goes_only_with_a_retire_that_removed_the_tree() {
+        let id = "agent:h/s/t-1";
+        for late in [true, false] {
+            let f = fx();
+            let (s, sp) = no_hook_spawn(&f);
+            let scratch = crate::tmpdir::dir(id).unwrap();
+            std::fs::create_dir_all(&scratch).unwrap();
+            std::fs::write(scratch.join("data"), "measured\n").unwrap();
+            let (sock, _) = herdr(f.co.parent().unwrap());
+            let child = std::sync::Mutex::new(None);
+            let closing = || {
+                if late {
+                    *child.lock().unwrap() = Some(standing_in(&f.wt));
+                }
+                None
+            };
+            let d = run_here(&here_with(&f, &s, &sp, sock, &closing)).await;
+            if let Some(c) = child.lock().unwrap().take() {
+                end(c);
+            }
+            if late {
+                assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+                assert!(crate::tmpdir::held(&scratch), "the pane close keeps it");
+                assert!(scratch.join("data").exists());
+            } else {
+                assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+                assert!(!scratch.exists());
+            }
+            crate::tmpdir::remove(&scratch).unwrap();
+        }
+    }
+
+    /// #1444: what `git worktree remove` would refuse on refuses before the close too.
+    #[tokio::test]
+    async fn a_tree_the_removal_would_refuse_keeps_the_pane_up() {
+        for locked in [true, false] {
+            let f = fx();
+            let (s, sp) = no_hook_spawn(&f);
+            if locked {
+                sh(&f.co, &["worktree", "lock", f.wt()]);
+            } else {
+                // A commit only the tree's own HEAD reflog holds.
+                sh(&f.wt, &["switch", "-q", "--detach"]);
+                sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+                sh(&f.wt, &["switch", "-q", "feat"]);
+            }
+            let (sock, calls) = herdr(f.co.parent().unwrap());
+            let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+            assert!(calls.lock().unwrap().is_empty(), "{locked}: {calls:?}");
+            assert!(f.wt.exists());
+        }
+    }
+
+    #[test]
+    fn an_unreadable_process_table_refuses_before_the_close() {
+        for table in [None, Some(crate::scan::Procs::default())] {
+            let why = table_or_why(table).expect_err("refused");
+            assert!(why.contains("cannot be read"), "{why}");
+        }
     }
 
     #[tokio::test]

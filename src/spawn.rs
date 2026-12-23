@@ -1246,6 +1246,7 @@ async fn run_spawn(
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
+    crate::tmpdir::release(&r.agent);
     match crate::tmpdir::dir(&r.agent) {
         _ if !shell => {}
         Some(d) => {
