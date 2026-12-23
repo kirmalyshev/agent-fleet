@@ -812,7 +812,8 @@ and tasks, and the Inbox where you answer agents' questions. An Inbox card shows
 apart), its
 context with its links, the options (each its own button, `label — detail` with the detail under
 the label, the recommended one highlighted), and any pictures the asker attached
-(`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick.
+(`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
+⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
 `Approve…` signs off on the exact question text, never an option. A question whose asker is down,
