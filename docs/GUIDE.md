@@ -377,6 +377,10 @@ A host started by hand stays down after an update. The hub follows a replaced bi
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
 
+An update that is due goes before the next merge gate: the gates that run end, the next
+`agent-fleet merge` waits at its gate until the host has updated (at most 30 min, then it starts
+whether or not it has).
+
 To hold updates on one machine (say a release must not reach it until a fix is merged), hold
 the update lock of the clone its binary was built from. One update runs per clone, under an
 `flock` on `agent-fleet-update.lock` in the clone's git dir. While another process holds it,
@@ -822,11 +826,32 @@ when no lead is known it names the asker.
 `Approve…` signs off on the exact question text, never an option. A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
-most 300 characters: put the facts in `--context` and the choices in `--option`. The
+most 300 characters: put the facts in `--context` and the choices in `--option`. It refuses a
+`--context` line over 280 characters (links not counted) or with two links: write one item per line
+with `- `, the link inside its item. The card shows a GitHub pull request or issue address as `#n`
+(`owner/repo#n` when the card names more than one repository) and another address as its host and a
+short path; the tooltip has all of it. `owner/repo#n` written like that is a link too. The
 hub prints the Inbox address for each new ask, and with `[hub] open_asks = true` in its machine's
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
+
+The field above the questions, "What should the fleet do?", gives the fleet new work: what you
+send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides who
+does it. ⌘/Ctrl+Enter sends, Enter makes a new line. Under the field the last three show whether
+each was delivered and read; a day after it was read it leaves the list. One not delivered in 10
+minutes says so. With no coordinator up the field says so and keeps your text.
+
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
+More. More lists the other tabs with their counts, then sign out and the live status; light or
+dark is the button on the page's title line. A phone also has its own look: neutral greys, the
+system font and larger controls.
+
+The Inbox on a phone is a list: the task field, then "Needs you" (a row per question), "Working"
+(three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
+at the card's address `#inbox/<id>`, with one large button per option at the bottom, the
+recommended one first, and a field for a note or your own answer. After an answer the list says
+what you chose, with Undo. The list has no filter.
 
 ## Configuration
 

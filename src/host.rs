@@ -194,6 +194,8 @@ pub(crate) struct Host {
     /// The run mode (serving, draining for a replaced binary, exiting) with the work in flight
     /// behind its one lock, so a mode change and a guard's registration cannot slip apart.
     run: Mutex<crate::run_mode::Run>,
+    /// The `merge::update_lock`s held now (`sync_gate_holds`).
+    gate_holds: tokio::sync::Mutex<BTreeMap<PathBuf, crate::client::Held>>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
     /// When a `host.health` last went out or a health pass last finished (its report written,
@@ -514,6 +516,7 @@ impl Host {
             started: Instant::now(),
             n: Counters::default(),
             run: Mutex::default(),
+            gate_holds: Default::default(),
             rotation_wait_logged: Mutex::default(),
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
@@ -536,6 +539,41 @@ impl Host {
     /// Counts a failed herdr call, reported in `host.health`.
     pub(crate) fn herdr_error(&self) {
         bump(&self.n.herdr_errors);
+    }
+
+    /// Moves who goes first, a due update or a new merge gate (`run_mode::MergeOrder`), and the
+    /// gate locks with it.
+    pub(crate) async fn order(&self, event: crate::run_mode::OrderEvent) {
+        self.run.lock().unwrap().order(event);
+        self.sync_gate_holds().await;
+    }
+
+    /// Holds each connected checkout's `merge::update_lock` while a due update goes first, and
+    /// lets all go once it no longer does, its bound included.
+    pub(crate) async fn sync_gate_holds(&self) {
+        let mut held = self.gate_holds.lock().await;
+        if !self.holds_merges() {
+            held.clear();
+            return;
+        }
+        for checkout in self.cfg.checkouts_now().unwrap_or_default().into_values() {
+            let Ok(lock) = crate::merge::update_lock(&checkout).await else {
+                continue;
+            };
+            if held.contains_key(&lock) {
+                continue;
+            }
+            // A waiting gate's probe is momentary. One not taken now is tried again.
+            let wait = Duration::from_secs(1);
+            if let Ok(h) = crate::retire::lock_file(&lock, wait, "a self-update").await {
+                held.insert(lock, h);
+            }
+        }
+    }
+
+    pub(crate) fn holds_merges(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.run.lock().unwrap().holds_merges(now)
     }
 
     pub(crate) fn is_busy(&self) -> bool {

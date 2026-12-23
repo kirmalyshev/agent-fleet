@@ -1367,6 +1367,39 @@ fn ask_refuses_a_question_over_300_characters() {
     assert!(err.contains("read no-such-file"), "{err}");
 }
 
+/// #1498: `ask` refuses a wall of text in `--context` before it reads or writes anything, and
+/// says how to write it.
+#[test]
+fn ask_refuses_a_wall_of_text_in_context() {
+    let home = tempfile::tempdir().unwrap();
+    let ask = |context: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
+            cmd.env_remove(k);
+        }
+        let out = cmd
+            .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
+            .args(["ask", "task:p/1", "Ship it?", "--context", context])
+            .args(["--image", "no-such-file"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", home.path().join("fleet"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let err = ask(&"word ".repeat(60));
+    assert!(err.contains("at most 280; nothing was raised"), "{err}");
+    assert!(err.contains("- owner/repo#101 "), "{err}");
+    let err = ask("https://example.com/1 https://example.com/2");
+    assert!(err.contains("has 2 links"), "{err}");
+    // A list passes on, to the picture that is not there.
+    let err = ask("- https://example.com/1 one\n- https://example.com/2 two");
+    assert!(err.contains("read no-such-file"), "{err}");
+}
+
 /// #761: `ask --image` reads and checks every picture before it raises anything, so a wrong file
 /// is refused with no hub in reach and nothing written.
 #[test]

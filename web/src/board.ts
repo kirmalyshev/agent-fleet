@@ -24,11 +24,16 @@ export type Board = {
   };
   findings: Finding[];
   inbox?: Item[];
+  /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
+  given?: {coordinator: string | null; sent: Given[]};
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
   task_window?: {total: number; shipped: number};
 };
+
+/** `late`: not rung for as long as `doctor` waits before it says so. `dead`: handed back unread. */
+export type Given = {id: string; press: string; text: string; since: string; state: 'sent' | 'late' | 'delivered' | 'read' | 'dead'};
 
 export const TERMINAL = ['completed', 'failed', 'canceled'];
 

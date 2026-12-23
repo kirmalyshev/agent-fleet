@@ -807,6 +807,15 @@ async fn main() -> Result<()> {
                 .transpose()?
                 .unwrap_or_default();
             let mut f = doctor::findings_with(&state, now, heavy);
+            // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                for checkout in setup::registered(&d)?.into_values() {
+                    if merge::gate_running(&checkout).await {
+                        doctor::waits_for_merge(&mut f, &state, &ctx.host_name(), now);
+                        break;
+                    }
+                }
+            }
             if let Some(t) = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::coordinator_rotate_at_tokens(&d).ok().flatten())
             {
