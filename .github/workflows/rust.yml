@@ -53,9 +53,16 @@ jobs:
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
+    - name: TEMP measure lsof (1367)
+      run: |
+        bash scripts/tmp-lsof-measure.sh > /tmp/lsof-measure.log 2>&1 &
+        sleep 60
     - name: Run tests
       timeout-minutes: 20
       run: cargo test --verbose
+    - name: TEMP lsof timings (1367)
+      if: always()
+      run: cat /tmp/lsof-measure.log
     # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
     # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
     - name: Host install refuses off Linux
