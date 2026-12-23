@@ -10,7 +10,13 @@ fn workflow() -> String {
 }
 
 fn macos_job(text: &str) -> &str {
-    let at = text.find("\n  build-macos:\n").expect("build-macos job");
+    job(text, "build-macos")
+}
+
+fn job<'a>(text: &'a str, name: &str) -> &'a str {
+    let at = text
+        .find(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("{name} job"));
     let rest = &text[at + 1..];
     let end = rest
         .match_indices('\n')
@@ -101,6 +107,62 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     assert!(!macos_job(&text).contains("tmux"));
 }
 
+/// #1370: a machine runs the published binary with its agents' rights.
+#[test]
+fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
+    let text = workflow();
+    let publish = job(&text, "publish");
+    // `changes` is skipped on a push, and a skip runs down the whole chain unless the condition
+    // has a status function; with one, each need's result has to be asked for by name.
+    let needs = ["build", "build-macos", "web", "host-install", "binary"];
+    let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
+    let condition = format!(
+        "    if: >-\n      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&\n{}\n    needs: [{}]\n",
+        green.join(" &&\n"),
+        needs.join(", ")
+    );
+    assert!(publish.contains(&condition), "publish lacks {condition}");
+    let (top, _) = text.split_once("\njobs:\n").expect("jobs");
+    assert!(
+        top.contains("\npermissions:\n  contents: read\n"),
+        "without it the jobs take the repository's default rights"
+    );
+    assert_eq!(
+        text.matches(": write").count(),
+        publish.matches(": write").count(),
+        "another job may write"
+    );
+    let binary = job(&text, "binary");
+    assert!(
+        binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
+        "built as a host builds it (src/update.rs)"
+    );
+    let code = |job: &str| -> String {
+        let lines = job.lines().filter(|l| !l.trim_start().starts_with('#'));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    assert!(!code(binary).contains("cache"), "a cache can be poisoned");
+    for own in ["checkout", "cargo", "rustup"] {
+        assert!(
+            !code(publish).contains(own),
+            "the job that can write must run no code of the crate: {own}"
+        );
+    }
+    assert!(!text.contains("write-all"));
+    // A moved tag must not reach a binary the machines run.
+    for j in [binary, publish] {
+        for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
+            let (name, rev) = uses.1.split_once('@').expect("a pinned action");
+            let rev = rev.split(' ').next().unwrap();
+            assert!(name.starts_with("actions/"), "{name} is not GitHub's own");
+            assert!(
+                rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{name} is pinned to a full commit, not {rev}"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
     let text = workflow();
@@ -124,7 +186,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 3, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 4, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
@@ -138,7 +200,10 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
     assert_eq!(text.matches("runs-on: macos").count(), 1);
-    assert!(!text.contains("matrix"));
+    // The arm64 binary takes a second place, on a push only.
+    let binary = job(&text, "binary");
+    assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
+    assert!(!text.replace(binary, "").contains("matrix"));
     let lint = step(macos_job(&text), "Lint AGENTS.md rules");
     assert!(lint.contains("run: scripts/lint-agents.sh"), "{lint}");
     assert!(macos_job(&text).contains("fetch-depth: 0"));

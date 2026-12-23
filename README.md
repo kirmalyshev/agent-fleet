@@ -7,7 +7,7 @@ Run a team of AI agents. Get the most from your machines. Save your attention an
 One person can follow a few agents. With ten or more, their questions and stuck terminals pile up
 on that person.
 
-<img width="500" alt="Without a fleet, Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, OpenCode and Devin each wait in their own terminal with a question, a reached limit or a permission prompt. With agent-fleet, Claude Code, Codex, Antigravity, Devin and Oh My Pi agents report to leads, leads to a coordinator, and fewer questions reach you." src="docs/images/bottleneck.gif">
+<img width="500" alt="Without a fleet, Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, OpenCode and Devin each wait in their own terminal with a question, a reached limit or a permission prompt, and their questions pile up on you. With agent-fleet, Claude Code, Codex, Antigravity, Devin and Oh My Pi agents report to leads, leads to a coordinator; they answer most questions, and fewer reach you." src="docs/images/bottleneck.gif">
 
 New here? [Start with your first day](docs/FIRST-DAY.md).
 
@@ -33,7 +33,7 @@ its Inbox.
 The Talk tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
 into it.
 
-<img width="900" alt="The web board's Panes tab in a browser: the coordinator's terminal, with buttons for the two leads" src="docs/images/board-panes-wide.png">
+<img width="900" alt="The web board's Talk tab in a browser: the coordinator's terminal, with buttons for the two leads" src="docs/images/board-panes-wide.png">
 
 The same board works on a phone.
 

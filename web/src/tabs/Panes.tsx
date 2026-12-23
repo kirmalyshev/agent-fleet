@@ -187,8 +187,14 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
     return () => window.removeEventListener('keydown', onKey, true);
   });
 
-  if (answer && !slots.length) {
-    return <EmptyState headingLevel={2} title="Nobody to show" description="No coordinator or lead is up. Start one: agent-fleet coordinator claude" />;
+  // The answer itself too: the slots fill one render after it, and a screen reader would hear "Nobody".
+  if (answer && !answer.panes.length && !slots.length) {
+    return (
+      <VStack gap={3} padding={4}>
+        <Heading level={1}>Talk</Heading>
+        <EmptyState headingLevel={2} title="Nobody to show" description="No coordinator or lead is up. Start one: agent-fleet coordinator claude" />
+      </VStack>
+    );
   }
 
   const list = (some: Row[]) => (
@@ -313,6 +319,10 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
                 {TALK_KEYS.map(([keys, does]) => (
                   <Text key={keys} type="supporting">{`${keys}: ${does}`}</Text>
                 ))}
+                <Text type="supporting" color="secondary">
+                  Only panes on the hub’s machine, herdr and tmux; an Orca pane has no terminal yet. No mouse. History is the recent output, read when you ask. The
+                  browser keeps some shortcuts, such as Ctrl+W.
+                </Text>
               </VStack>
             </Card>
           )}

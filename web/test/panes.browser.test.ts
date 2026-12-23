@@ -141,6 +141,8 @@ test('a screen without touch has no key row, and keeps the hint', () =>
     await live(page);
     await shows(page, count => count === 30);
     assert.equal(await page.getByRole('button', {name: 'Esc'}).count(), 0);
+    await page.getByRole('button', {name: 'Keys'}).click();
+    await page.getByText('an Orca pane has no terminal yet').waitFor();
     await page.getByText('Fitting also changes').waitFor();
   }));
 
@@ -172,7 +174,7 @@ test('a phone opens Talk on the list, and a row opens that agent without the bar
   hub.open('#tab=panes&token=good', PHONE, async page => {
     await page.routeWebSocket(/\/board\/pane\?/, () => {});
     await page.getByRole('heading', {name: 'Talk'}).waitFor();
-    await page.getByText('Coordinator').click();
+    await page.getByRole('button', {name: /^Coordinator/}).click();
     await page.getByRole('button', {name: 'Back'}).waitFor();
     assert.equal(await page.getByRole('link', {name: /^Agents/}).count(), 0);
     await page.getByRole('button', {name: 'Back'}).click();
