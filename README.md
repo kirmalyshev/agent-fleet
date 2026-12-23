@@ -47,6 +47,16 @@ cargo install --locked --path .        # puts agent-fleet in ~/.cargo/bin
 agent-fleet init                       # this machine's fleet.toml, brief.md and coordinator.md
 ```
 
+## If an agent installs this for you
+
+After [Install](#install), run the hub and host as in the quick start. Then:
+
+- Start a coordinator: `agent-fleet coordinator claude --pane <herdr pane at a shell prompt>`.
+- Give your person the address `agent-fleet ui --url` prints and the lines `agent-fleet init` ends
+  with.
+- If the hub is on another machine than theirs, they run the two `ssh` commands `init` prints.
+- Do not open the TUI unless they ask. Never print the token into your chat.
+
 ## Quick start
 
 With herdr running. The **hub** keeps the fleet's log, and a **host** on each machine watches that

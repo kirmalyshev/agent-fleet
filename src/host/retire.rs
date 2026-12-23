@@ -901,10 +901,16 @@ impl Host {
     /// pane. A failure means none are proved: every tree a holder sits in is kept.
     async fn shell_panes(&self) -> HashMap<u32, ShellPane> {
         let mut out = HashMap::new();
-        let Ok(list) = herdr_call(&self.cfg.mux, "agent.list", json!({})).await else {
-            return out;
+        // herdr's `agent.list` names only panes an agent runs in; the bare ones are in
+        // `pane.list`. A mux with no `pane.list` lists them in `agent.list`.
+        let (list, key) = match herdr_call(&self.cfg.mux, "pane.list", json!({})).await {
+            Ok(l) => (l, "panes"),
+            Err(_) => match herdr_call(&self.cfg.mux, "agent.list", json!({})).await {
+                Ok(l) => (l, "agents"),
+                Err(_) => return out,
+            },
         };
-        for a in list["agents"].as_array().into_iter().flatten() {
+        for a in list[key].as_array().into_iter().flatten() {
             if !a["agent"].is_null() {
                 continue;
             }
@@ -1878,7 +1884,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::tests::{a_listed, host_on_fake, logged, put, put_at, repo_tree, role_of};
+    use crate::host::tests::{host_on_fake, logged, put, put_at, repo_tree, role_of};
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.
     fn stale_state(after: Vec<Known>) -> (State, DateTime<Utc>) {
@@ -3321,7 +3327,7 @@ mod tests {
         let sh1 = shell(&wt1, root.join("in1"));
         let pane = json!({ "pane_id": "w9", "workspace_id": "ws9", "agent": null,
             "agent_status": "unknown" });
-        *fake.list.lock().unwrap() = vec![a_listed(), pane];
+        *fake.bare.lock().unwrap() = vec![pane];
         *fake.shell_pids.lock().unwrap() = HashMap::from([("w9".into(), sh1 as u64)]);
         // herdr labels every tree with the repo's name; the window carries the spawn's label.
         let windows = [
@@ -3506,8 +3512,7 @@ mod tests {
         };
         let sh1 = shell(&wt1);
         let sh4 = shell(&wt4);
-        *fake.list.lock().unwrap() = vec![
-            a_listed(),
+        *fake.bare.lock().unwrap() = vec![
             json!({ "pane_id": "w9", "workspace_id": "w9ws", "agent": null,
                 "agent_status": "unknown" }),
             json!({ "pane_id": "w10", "workspace_id": "w10ws", "agent": null,
