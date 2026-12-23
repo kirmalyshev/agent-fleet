@@ -31,6 +31,8 @@ struct Found {
     trees: Vec<PathBuf>,
     newest: Option<SystemTime>,
     entries: usize,
+    /// Where the walk started.
+    top: PathBuf,
 }
 
 /// `Err` is a keep: something in `dir` could not be read, or is a repository `judge` cannot see.
@@ -42,6 +44,9 @@ fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
     // The directory's own mtime too: a file moved in keeps its old one.
     let own = std::fs::symlink_metadata(dir).map_err(|e| unproven(dir, e))?;
     out.newest = out.newest.max(own.modified().ok());
+    if out.top.as_os_str().is_empty() {
+        out.top = dir.to_path_buf();
+    }
     for e in std::fs::read_dir(dir).map_err(|e| unproven(dir, e))? {
         let e = e.map_err(|e| unproven(dir, e))?;
         let path = e.path();
@@ -51,6 +56,8 @@ fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
         if e.file_name() == ".git" {
             if meta.is_dir() {
                 out.clones.push(dir.to_path_buf());
+            } else if meta.is_file() && submodule_of_walked(dir, &out.top) {
+                // Judged with its clone (#1516).
             } else if meta.is_file() && super::is_linked(dir) {
                 out.trees.push(dir.to_path_buf());
             } else {
@@ -64,6 +71,18 @@ fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
         }
     }
     Ok(())
+}
+
+/// Whether `dir` is the checkout of a submodule of a clone that encloses it, at or below `top`.
+fn submodule_of_walked(dir: &Path, top: &Path) -> bool {
+    let gitdir = crate::scan::worktree_gitdir(&dir.to_string_lossy());
+    let Some(gitdir) = gitdir.and_then(|g| std::fs::canonicalize(g).ok()) else {
+        return false;
+    };
+    dir.ancestors()
+        .skip(1)
+        .take_while(|a| a.starts_with(top))
+        .any(|a| gitdir.starts_with(a.join(".git/modules")))
 }
 
 /// Whether a clone among `others` outside `pad` borrows objects from inside it.
@@ -635,5 +654,71 @@ mod tests {
         sh(&tree, &["bisect", "start"]);
         let rep = run(&r, idle()).await;
         assert_kept(&r, &rep, Phrase::Rebase.text());
+    }
+
+    /// A clone at `r.pad/super` with the submodule `s`, both pushed.
+    fn with_submodule(r: &Rig) -> PathBuf {
+        let remotes = r.root.parent().unwrap();
+        let (lib, app) = (remotes.join("lib"), remotes.join("app"));
+        clone_at(&lib);
+        clone_at(&app);
+        let allow = "protocol.file.allow=always";
+        let url = |p: &Path| p.to_str().unwrap().to_string();
+        sh(
+            &app,
+            &["-c", allow, "submodule", "add", "-q", &url(&lib), "s"],
+        );
+        sh(&app, &["commit", "-qm", "sub"]);
+        let (from, clone) = (url(&app), r.pad.join("super"));
+        let into = ["clone", "-q", "--recurse-submodules", &from, "super"];
+        sh(&r.pad, &[&["-c", allow][..], &into].concat());
+        clone
+    }
+
+    #[tokio::test]
+    async fn a_pushed_clone_with_a_pushed_submodule_goes() {
+        let r = rig();
+        let clone = with_submodule(&r);
+        let rep = run(&r, idle()).await;
+        assert!(!clone.exists(), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_submodules_work_keeps_its_clone_and_is_named() {
+        for dirty in [true, false] {
+            let r = rig();
+            let clone = with_submodule(&r);
+            let inner = clone.join("s");
+            if dirty {
+                std::fs::write(inner.join("f"), "x").unwrap();
+            } else {
+                sh(&inner, &["commit", "-q", "--allow-empty", "-m", "local"]);
+            }
+            age(&r.pad);
+            let rep = run(&r, idle()).await;
+            assert!(clone.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].0, clone.display().to_string(), "{rep:?}");
+            let why = if dirty {
+                Phrase::Uncommitted
+            } else {
+                Phrase::Unpushed
+            };
+            assert_eq!(rep.kept[0].2, format!("submodule s: {}", why.text()));
+            assert!(super::super::unique_work_keep(&rep.kept[0].2), "{rep:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_submodule_checkout_without_its_clone_stays_unproven() {
+        let r = rig();
+        let gitdir = r.root.parent().unwrap().join("app/.git/modules/s");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::create_dir_all(r.pad.join("s")).unwrap();
+        let pointer = format!("gitdir: {}\n", gitdir.display());
+        std::fs::write(r.pad.join("s/.git"), pointer).unwrap();
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert!(r.pad.join("s").exists(), "{rep:?}");
+        assert!(rep.kept[0].2.starts_with("unproven"), "{rep:?}");
     }
 }

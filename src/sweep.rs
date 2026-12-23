@@ -1988,8 +1988,48 @@ async fn scratch_merge(dir: &Path) -> Result<bool, String> {
     Ok(head.trim() == "HEAD" && git(dir, &own).await?.trim() == "0")
 }
 
+/// Whether every submodule of the clone at `dir` goes with it (#1516): each checked-out one
+/// clean, its HEAD on a ref of its own remote, and no git dir under the clone's `modules/`
+/// (nested, deinited) with a commit on no remote. `Err` names the one that keeps the clone.
+async fn judge_submodules(dir: &Path) -> Result<(), String> {
+    if !dir.join(".gitmodules").exists() && !dir.join(".git/modules").exists() {
+        return Ok(());
+    }
+    let list = [
+        "submodule",
+        "foreach",
+        "--recursive",
+        "--quiet",
+        "echo \"$displaypath\"",
+    ];
+    for name in git(dir, &list).await?.lines() {
+        let sub = dir.join(name);
+        let named = |why: String| format!("submodule {name}: {why}");
+        let gitdir = crate::scan::worktree_gitdir(&sub.to_string_lossy());
+        if gitdir.is_some_and(|g| scratchpad::in_progress(&g)) {
+            return Err(named(Phrase::Rebase.to_string()));
+        }
+        only_build_output_ignored(&sub).await.map_err(|why| {
+            let dirty = why == Phrase::Dirty.text();
+            named(if dirty {
+                Phrase::Uncommitted.to_string()
+            } else {
+                why
+            })
+        })?;
+        let on = git(&sub, &["branch", "-r", "--contains", "HEAD"]).await?;
+        if on.trim().is_empty() {
+            return Err(named(Phrase::Unpushed.to_string()));
+        }
+    }
+    let clone = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::retire::repos_pushed(&clone, false))
+        .await
+        .map_err(|e| format!("unproven: {e}"))?
+}
+
 /// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
-/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
+/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule with work, and every local
 /// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
 /// With `pad`, an ended session's scratchpad that holds it (#1402): its worktrees may lie in
 /// the pad, a detached scratch merge is no work, and a commit only a reflog holds is.
@@ -1997,9 +2037,8 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
     if scratchpad::in_progress(&dir.join(".git")) {
         return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
     }
-    if dir.join(".gitmodules").exists() {
-        return Err("has submodules".into());
-    }
+    // Before the clone's own status, which would call a submodule's work the clone's.
+    judge_submodules(dir).await?;
     only_build_output_ignored(dir).await?;
     if !git(dir, &["stash", "list"]).await?.trim().is_empty() {
         return Err("has a stash".into());
