@@ -376,7 +376,7 @@ pub struct InboxItem {
     #[serde(default)]
     pub blocks: bool,
     /// Who runs the work the question is about, now (#1252): `None` when the ask names no lead
-    /// and no work ("lead not named" on the board).
+    /// and no work (the board then names no lead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<InboxLead>,
     /// Set on a question whose asker is down with nobody in its place (#1415): the card moves to

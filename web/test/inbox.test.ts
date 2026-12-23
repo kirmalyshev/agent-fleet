@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, webUrl, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, webUrl, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -164,4 +164,13 @@ test("a gone asker's question goes last unless it blocks work", () => {
   const item = (id: string, more: Partial<Item> = {}): Item => ({id, ask: {by: 'a', question: 'q', since: '2026-01-01T00:00:00Z'}, ...more});
   const {now, later, gone} = inboxOrder([item('up'), item('gone', {gone: {to: 'x'}}), item('stuck', {gone: {}, blocks: true})]);
   assert.deepEqual([now.map(i => i.id), later, gone.map(i => i.id)], [['stuck', 'up'], [], ['gone']]);
+});
+
+test('a list gets a gap before it, and the advice after its last item one of its own', () => {
+  assert.deepEqual(layout('Two ways. Options: A) keep B) drop. I recommend B: it is small. Implement B?'), {
+    body: [['Two ways.'], ['Options:', 'A) keep', 'B) drop.'], ['I recommend B: it is small.']],
+    asks: 'Implement B?',
+  });
+  assert.deepEqual(listItem('(2) drop it'), {mark: '(2)', text: 'drop it'});
+  assert.equal(listItem('Options:'), null);
 });

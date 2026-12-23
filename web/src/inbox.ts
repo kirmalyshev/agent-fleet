@@ -230,6 +230,34 @@ export function breakLists(text: string): string {
   }, text);
 }
 
+const LIST_ITEM = /^(\(\d{1,2}\)|[A-ZА-Я]\))\s+(.*)$/;
+export function listItem(line: string): {mark: string; text: string} | null {
+  const found = LIST_ITEM.exec(line.trim());
+  return found && {mark: found[1], text: found[2]};
+}
+
+// How an asker starts what it advises, after the last item of a list.
+const ADVICE = /(?<=[.!?;]) +(?=(?:I recommend|We recommend|I suggest|Recommended:|Recommendation:|My recommendation|Рекомендую|Я рекомендую|Предлагаю) )/;
+
+/** Gives a list air: a gap before it and its `Options:`, and one before the advice after its last item. */
+function spaced(lines: string[]): string[][] {
+  const last = lines.findLastIndex(line => listItem(line));
+  const out: string[][] = [[]];
+  const gap = () => out.at(-1)!.length && out.push([]);
+  lines.forEach((line, i) => {
+    const item = listItem(line);
+    const opens = /^Options:/.test(line.trim()) || (item && /^\(1\)$|^[AА]\)$/.test(item.mark) && !/^Options:\s*$/.test(lines[i - 1]?.trim() ?? ''));
+    if (opens) gap();
+    const [own, ...advice] = i === last ? line.split(ADVICE) : [line];
+    out.at(-1)!.push(own);
+    if (advice.length) {
+      gap();
+      out.at(-1)!.push(advice.join(' '));
+    }
+  });
+  return out;
+}
+
 /**
  * A long question as body text (#1415): its paragraphs, and apart from them `asks`, the last
  * sentence when it ends in a question mark: what the operator answers.
@@ -248,5 +276,5 @@ export function layout(question: string): {body: string[][]; asks: string | null
       rest = text.slice(0, at);
     }
   }
-  return {body: paragraphs(rest), asks};
+  return {body: paragraphs(rest).flatMap(spaced), asks};
 }

@@ -22,7 +22,7 @@ import {PencilLine, Search} from 'lucide-react';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {
-  currentIndex, deurl, headingOf, hostOf, inboxItems, inboxOrder, isShort, layout, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
+  currentIndex, deurl, headingOf, hostOf, inboxItems, inboxOrder, isShort, layout, linkify, listItem, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
   type Item,
 } from '../inbox.ts';
 import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
@@ -72,15 +72,30 @@ function Linked({children}: {children: string}) {
   );
 }
 
+/** A line of an asker's text; a list item's wrapped lines stand under its text, not its mark. */
+function Line({text}: {text: string}) {
+  const item = listItem(text);
+  const line = (part: string) => (
+    <Text display="block" wordBreak="break-word">
+      <Linked>{part}</Linked>
+    </Text>
+  );
+  if (!item) return line(text);
+  return (
+    <HStack gap={1.5}>
+      <StackItem style={{flexShrink: 0}}>{line(item.mark)}</StackItem>
+      <StackItem size="fill" style={{minWidth: 0}}>{line(item.text)}</StackItem>
+    </HStack>
+  );
+}
+
 function Paragraphs({of}: {of: string[][]}) {
   return (
     <>
       {of.map((lines, p) => (
         <VStack key={p} gap={0}>
           {lines.map((line, i) => (
-            <Text key={i} display="block" wordBreak="break-word">
-              <Linked>{line}</Linked>
-            </Text>
+            <Line key={i} text={line} />
           ))}
         </VStack>
       ))}
@@ -117,7 +132,8 @@ function GoneNote({gone, board}: {gone: NonNullable<Item['gone']>; board: Board}
   const roles = board.state.roles ?? {};
   const who = to && `${roles[to]?.level === 'root-coordinator' ? 'The coordinator' : 'The lead'} ${short(to)}`;
   return (
-    <Text display="block" wordBreak="break-word">
+    <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
+      {'The agent that asked is gone. '}
       {who ? `${who} gets your answer.` : 'No lead or coordinator is up: your answer waits for a coordinator.'}
       {finished && ' The task is finished.'}
     </Text>
@@ -174,9 +190,11 @@ function Who({item, board, heading}: {item: Item; board: Board; heading: string}
     <VStack gap={0.5}>
       <HStack gap={1.5} vAlign="center" wrap="wrap">
         <HStack gap={1.5} vAlign="center" maxWidth="100%" style={{minWidth: 0}}>
-          <StackItem>
-            <Text type="supporting" color="secondary">{lead ? 'Lead' : 'lead not named ·'}</Text>
-          </StackItem>
+          {lead && (
+            <StackItem>
+              <Text type="supporting" color="secondary">Lead</Text>
+            </StackItem>
+          )}
           <Name>{short(lead?.agent ?? item.ask.by)}</Name>
           <StackItem>
             <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{`· ${age(Date.now() - Date.parse(item.ask.since))} ago`}</Text>
@@ -411,7 +429,6 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
         </VStack>
         {late && <Text wordBreak="break-word">{late}</Text>}
         {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
-        {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
         {isShort(ask.question) ? (
           urlsIn(ask.question).map(url => (
             <Link key={url} href={url} isExternalLink>
@@ -443,6 +460,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
         ) : (
           <NoteBox item={item} kept={kept} actions={actions} />
         )}
+        {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
       </VStack>
     </Card>
   );
