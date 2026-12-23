@@ -2267,6 +2267,12 @@ mod tests {
         assert_eq!(by_scan.map(|sp| sp.request.agent.as_str()), Some(b));
         let all = s.successful_replacements();
         assert_eq!(all, BTreeMap::from([(a.to_string(), b.to_string())]));
+        // Two equally new records of the handoff: both readings still name the same agent.
+        let mut tied = s.clone();
+        let twin = tied.spawns[&replacement.id].clone();
+        tied.spawns.insert("twin".into(), twin);
+        let by_scan = tied.successful_replacement_spawn_of(a).unwrap();
+        assert_eq!(by_scan.request.agent, tied.successful_replacements()[a]);
     }
 
     #[test]

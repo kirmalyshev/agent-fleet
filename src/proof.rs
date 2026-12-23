@@ -285,7 +285,7 @@ fn unproved(host: &str, pid: u32, started: Option<DateTime<Utc>>, at: DateTime<U
 }
 
 fn scan_proof(host: &str, pid: u32, at: DateTime<Utc>, o: Orphan) -> ProcProof {
-    let state = if o.why == crate::scan::LIVE_WHY {
+    let state = if crate::scan::report_only(&o.why) {
         ProofState::ReportOnly(o)
     } else {
         ProofState::Orphan(o)

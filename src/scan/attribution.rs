@@ -88,6 +88,11 @@ pub fn env_value(pid: u32, key: &str) -> Option<String> {
         .find_map(|e| e.strip_prefix(want.as_str()).map(str::to_string))
 }
 
+/// `pid`'s [`FleetEnv`](super::FleetEnv), `None` when its environment cannot be read.
+pub fn fleet_env(pid: u32) -> Option<super::FleetEnv> {
+    env_blob(pid).map(|b| super::fleet_env_of(&b))
+}
+
 #[cfg(target_os = "linux")]
 fn env_blob(pid: u32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/environ")).ok()
