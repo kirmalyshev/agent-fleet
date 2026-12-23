@@ -331,7 +331,8 @@ async fn main() -> Result<()> {
             };
             // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
             host::init_path().await;
-            hub::serve(listen, &db, hub_file.as_deref(), tokens, open_asks).await?;
+            let host = ctx.host_name();
+            hub::serve(listen, &db, hub_file.as_deref(), tokens, open_asks, host).await?;
         }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
