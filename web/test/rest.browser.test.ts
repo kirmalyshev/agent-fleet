@@ -136,7 +136,7 @@ for (const width of [390, 1440]) {
     }));
 
   test(`Doorbells: a long tell folds after 3 lines and opens at ${width} px`, () => {
-    data.state.mail.m2.text = `${'The sandbox key arrived, and the run is queued. '.repeat(20)}https://example.com/${'a'.repeat(90)}`;
+    data.state.mail.m2.text = 'The sandbox key arrived, and the run is queued. '.repeat(20);
     return open('#tab=doorbells&token=good', {viewport: {width, height: 900}}, async tab => {
       const tell = tab.getByRole('button', {name: /^The sandbox key arrived/}).filter({visible: true});
       const folded = (await tell.boundingBox())!.height;

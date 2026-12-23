@@ -7,7 +7,6 @@ import {Token} from '@astryxdesign/core/Token';
 import {ago, plural} from '../fleet.ts';
 import {PlainWords} from '../PlainWords.tsx';
 import {toDo, type hostRows} from '../rest.ts';
-import {ANYWHERE} from './marks.tsx';
 
 type Row = ReturnType<typeof hostRows>[number];
 
@@ -47,8 +46,8 @@ export function Failures({host, of, labels}: {host: Row; of: 'rings' | 'errors';
                   {counted(host, of).map(line => line && <Text key={line} display="block">{line}</Text>)}
                   {list.map((e, i) => (
                     <VStack key={i} gap={0.5}>
-                      <Text type="supporting" color="secondary" style={ANYWHERE}>{`${ago(e.at)} ago · ${e.subject}`}</Text>
-                      <Text display="block" style={ANYWHERE}>{e.text}</Text>
+                      <Text type="supporting" color="secondary">{`${ago(e.at)} ago · ${e.subject}`}</Text>
+                      <Text display="block">{e.text}</Text>
                       <Text type="supporting" color="secondary" display="block">
                         {e.recovered_at ? `Tried again and ended well ${ago(e.recovered_at)} ago. ` : 'Not ended well since. '}
                         {toDo(e)}

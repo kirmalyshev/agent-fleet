@@ -1,7 +1,6 @@
-// The small marks rows share: a state with its word, findings, a path cut to `~/`,
-// a link out and a long text folded.
-import {useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent} from 'react';
-import {Link} from '@astryxdesign/core/Link';
+// The small marks rows share: a state with its word, findings, a path cut to `~/`
+// and a long text folded.
+import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
 import {HStack} from '@astryxdesign/core/Layout';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Text} from '@astryxdesign/core/Text';
@@ -49,12 +48,6 @@ export function Path({path}: {path: string}) {
   return cut === path ? text : <Tooltip content={path}>{text}</Tooltip>;
 }
 
-/** A long link or word breaks wherever it has to. */
-export const ANYWHERE = {overflowWrap: 'anywhere'} as const;
-
-/** A link that leaves the board: it wraps, and the new-tab mark stays beside its end. */
-export const Out = (props: ComponentProps<typeof Link>) => <Link isExternalLink style={{display: 'inline', ...ANYWHERE}} {...props} />;
-
 /** A text folded after three lines; a tap or Enter opens it. A short one is just text. */
 export function Fold({children, type, color}: {children: string; type?: 'supporting'; color?: 'secondary'}) {
   const [isOpen, setOpen] = useState(false);
@@ -77,7 +70,7 @@ export function Fold({children, type, color}: {children: string; type?: 'support
   };
   const opens = isCut || isOpen ? {role: 'button', tabIndex: 0, 'aria-expanded': isOpen, onClick: toggle, onKeyDown: press} : {};
   return (
-    <Text ref={ref} type={type} color={color} display="block" maxLines={isOpen ? 0 : 3} hasTruncateTooltip={false} style={ANYWHERE} {...opens}>
+    <Text ref={ref} type={type} color={color} display="block" maxLines={isOpen ? 0 : 3} hasTruncateTooltip={false} {...opens}>
       {children}
     </Text>
   );

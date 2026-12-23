@@ -18,7 +18,6 @@ import {hostOf, optParts, refLabel, webUrl} from '../inbox.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {Context, FailedPress, NoteBox, OnTheWay, Options, lateLine, Name, useActions, useBoardTruth} from './Inbox.tsx';
-import {ANYWHERE, Out} from './marks.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const since = (at: string) => age(Date.now() - Date.parse(at));
@@ -26,7 +25,7 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 /** A reason this short is a Token; a longer one is text that wraps. */
 const TOKEN_LENGTH = 40;
 
-const Small = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word" style={ANYWHERE}>{children}</Text>;
+const Small = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">{children}</Text>;
 
 function Reason({text}: {text?: string}) {
   if (!text) return null;
@@ -35,7 +34,7 @@ function Reason({text}: {text?: string}) {
       <Token size="sm" color="orange" label={text} />
     </HStack>
   ) : (
-    <Text type="supporting" wordBreak="break-word" style={ANYWHERE}>{text}</Text>
+    <Text type="supporting" wordBreak="break-word">{text}</Text>
   );
 }
 
@@ -44,7 +43,7 @@ function Head({name, url, at}: {name: string; url?: string | null; at: string}) 
     <HStack gap={2} hAlign="between" vAlign="start">
       <StackItem size="fill">
         {url && webUrl(url) ? (
-          <Out type="code" href={url} tooltip={hostOf(url)}>{name}</Out>
+          <Link type="code" href={url} isExternalLink tooltip={hostOf(url)}>{name}</Link>
         ) : (
           <Text type="code" wordBreak="break-all">{name}</Text>
         )}
@@ -79,7 +78,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
     <Card padding={3}>
       <VStack gap={1}>
         <Head name={name} url={task?.url} at={card.since} />
-        {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word" style={ANYWHERE}>{title}</Text>}
+        {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
         <HStack gap={1} vAlign="center">
           {task && (who ? <Name>{who}</Name> : <Small>no owner</Small>)}
           {where && (
@@ -121,7 +120,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
       <Collapsible isOpen={isOpen} onOpenChange={open => setOpen(`ask:${id}`, open)} trigger={
         // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
         <VStack gap={1} style={{contain: 'inline-size'}}>
-          <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word" style={ANYWHERE}>{ask.question}</Text>
+          <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word">{ask.question}</Text>
           <Name>{short(item?.lead?.agent ?? ask.by)}</Name>
           <Small>{[reference, since(ask.since)].filter(Boolean).join(' · ')}</Small>
           {!item && <Small>Its lead answers this one.</Small>}
