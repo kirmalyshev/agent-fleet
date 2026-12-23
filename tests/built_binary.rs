@@ -239,6 +239,33 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
 
+/// #1419: `init` ends at the web board, and names the token file without creating a data dir.
+#[test]
+fn init_brings_the_person_to_the_web_board() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .arg("init")
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
+        .env("AGENT_FLEET_HOME", &data)
+        .env_remove("AGENT_FLEET_TOKEN_FILE")
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Panes"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let token = data.join("token");
+    assert!(
+        text.contains(&format!("\"cat '{}'\"", token.display())),
+        "{text}"
+    );
+    assert!(!data.exists(), "init made a data dir");
+}
+
 #[test]
 fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_flags() {
     let home = tempfile::tempdir().unwrap();
@@ -310,16 +337,39 @@ fn http(addr: &str, method: &str, token: &str, body: &str) -> (String, String) {
 /// request from the agent and the result from the host, which alone may write it (#546).
 #[test]
 fn a_local_retire_with_an_agent_token_is_asked_and_answered_through_the_hub() {
-    local_retire(true);
+    local_retire(Case::Local);
+}
+
+/// #1390: a retire of another host's agent is queued and the command returns, before any
+/// answer; `--result` reads it later.
+#[test]
+fn a_retire_for_another_host_returns_at_once_and_its_result_is_read_later() {
+    local_retire(Case::OtherHost);
+}
+
+/// #1390: `--result` of a retire the host refused fails and says why.
+#[test]
+fn the_result_of_a_refused_retire_fails() {
+    local_retire(Case::OtherHostRefused);
 }
 
 /// The host is down: nothing is asked and the CLI says how to restart it, at once.
 #[test]
 fn a_retire_on_a_host_not_heard_from_fails_at_once() {
-    local_retire(false);
+    local_retire(Case::Unheard);
 }
 
-fn local_retire(host_heard: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Local,
+    Unheard,
+    OtherHost,
+    OtherHostRefused,
+}
+
+fn local_retire(case: Case) {
+    let host_heard = case != Case::Unheard;
+    let far = matches!(case, Case::OtherHost | Case::OtherHostRefused);
     use std::time::{Duration, Instant};
     struct Kill(std::process::Child);
     impl Drop for Kill {
@@ -419,18 +469,15 @@ fn local_retire(host_heard: bool) {
         std::thread::sleep(Duration::from_millis(50));
     }
     let shared = std::fs::read_to_string(&host_token).unwrap();
-    let mut cli = spawn_bin(&[
-        "--hub",
-        &format!("http://{addr}"),
-        "--token-file",
-        token.to_str().unwrap(),
-        "--host-name",
-        "h",
-        "--as",
-        "agent:h/s/me",
-        "retire",
-        "t-1",
-    ]);
+    let url = format!("http://{addr}");
+    let caller = if far { "far" } else { "h" };
+    let cli_of = |args: &[&str]| {
+        let mut all = vec!["--hub", &url, "--token-file", token.to_str().unwrap()];
+        all.extend(["--host-name", caller, "--as", "agent:h/s/me", "retire"]);
+        all.extend(args);
+        spawn_bin(&all)
+    };
+    let mut cli = cli_of(&[if far { agent } else { "t-1" }]);
     if !host_heard {
         let out = cli.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
@@ -441,6 +488,62 @@ fn local_retire(host_heard: bool) {
         let state: serde_json::Value = serde_json::from_str(&state).unwrap();
         let none = state["retires"].as_object().is_none_or(|r| r.is_empty());
         assert!(none, "{state}");
+        return;
+    }
+    if far {
+        // Nobody answers, and the command still ends.
+        let out = cli.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let id = printed.split_whitespace().last().unwrap().to_string();
+        assert!(err.contains(&format!("--result {id}")), "{err}");
+        let pending = cli_of(&["--result", &id]).wait_with_output().unwrap();
+        assert!(!pending.status.success(), "{pending:?}");
+        let post = |event: String| {
+            let posted = http(&addr, "POST", shared.trim(), &event);
+            assert!(posted.0.contains("200"), "{posted:?}");
+        };
+        // The retiring host asks another for the trees the agent left there.
+        let trees = "01J0000000000000000000000G";
+        post(row(
+            trees,
+            "trees.requested",
+            "host:h",
+            &format!(r#"{{"agent":"{agent}","host":"x","repo":"o/r"}}"#),
+            &format!(r#""re":"{id}","#),
+        ));
+        post(row(
+            "01J0000000000000000000000H",
+            "trees.result",
+            "host:x",
+            &format!(r#"{{"agent":"{agent}","ok":true,"text":"took one tree"}}"#),
+            &format!(r#""re":"{trees}","#),
+        ));
+        let (ok, outcome, text) = match case {
+            Case::OtherHostRefused => (false, "refused", "not retired: dirty"),
+            _ => (true, "retired", "retired by h"),
+        };
+        let answer = row(
+            "01J0000000000000000000000E",
+            "retire.result",
+            "host:h",
+            &format!(r#"{{"agent":"{agent}","ok":{ok},"outcome":"{outcome}","text":"{text}"}}"#),
+            &format!(r#""re":"{id}","#),
+        );
+        post(answer);
+        let read = cli_of(&["--result", &id]).wait_with_output().unwrap();
+        let (out, err) = (
+            String::from_utf8_lossy(&read.stdout),
+            String::from_utf8_lossy(&read.stderr),
+        );
+        assert_eq!(read.status.success(), ok, "{out}{err}");
+        if ok {
+            assert!(out.contains(text), "{out}");
+            assert!(out.contains("on x: took one tree"), "{out}");
+        } else {
+            assert!(err.contains(text), "{err}");
+        }
         return;
     }
     let id = loop {
@@ -1230,6 +1333,38 @@ fn write_script(path: &std::path::Path, body: &str) {
         .unwrap()
         .success();
     assert!(ok, "write {}", path.display());
+}
+
+/// #1415: `ask` refuses a long question before anything is raised, and says where the rest goes.
+#[test]
+fn ask_refuses_a_question_over_300_characters() {
+    let home = tempfile::tempdir().unwrap();
+    let ask = |question: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
+            cmd.env_remove(k);
+        }
+        let out = cmd
+            .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
+            .args(["ask", "task:p/1", question, "--image", "no-such-file"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", home.path().join("fleet"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let err = ask(&"я".repeat(301));
+    assert!(err.contains("301 characters, at most 300"), "{err}");
+    assert!(
+        err.contains("--context") && err.contains("--option"),
+        "{err}"
+    );
+    // 300 passes on, to the picture that is not there.
+    let err = ask(&"я".repeat(300));
+    assert!(err.contains("read no-such-file"), "{err}");
 }
 
 /// #761: `ask --image` reads and checks every picture before it raises anything, so a wrong file

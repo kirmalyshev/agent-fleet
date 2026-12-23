@@ -1,0 +1,639 @@
+//! #1402: the scratchpads of ended Claude sessions (`<root>/s/<id>/scratchpad`). Unlike every
+//! other pass, this one takes a whole scratchpad. It goes only when no live session owns it,
+//! nothing holds a file in it and every git repository in it holds no unique work: its clones
+//! and worktrees go at once, what git cannot judge (logs, builds, downloads) once nothing in the
+//! scratchpad was written for `LEFTOVER_IDLE`. Unique work keeps the scratchpad at any age.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use super::{Phrase, PrHead, Prober, Report};
+
+const LEFTOVER_IDLE: Duration = super::DAILY;
+
+/// A file or directory of this name at the top of a scratchpad holds it: a person keeps it.
+const KEEP: &str = "keep";
+
+/// Whether `path` is in a scratchpad a person keeps by name, or that cannot be said not to be.
+pub(crate) fn kept_by_name(path: &Path) -> bool {
+    path.ancestors()
+        .filter(|a| a.file_name().is_some_and(|n| n == "scratchpad"))
+        .any(|a| !matches!(a.join(KEEP).try_exists(), Ok(false)))
+}
+
+/// What a walk of one scratchpad found. Symlinks are never followed: removing one takes the
+/// link, not what it names.
+#[derive(Default)]
+struct Found {
+    /// Directories holding a `.git` directory.
+    clones: Vec<PathBuf>,
+    /// Directories holding a `.git` file.
+    trees: Vec<PathBuf>,
+    newest: Option<SystemTime>,
+    entries: usize,
+}
+
+/// `Err` is a keep: something in `dir` could not be read, or is a repository `judge` cannot see.
+fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
+    let unproven = |p: &Path, e: std::io::Error| (p.to_path_buf(), format!("unproven: {e}"));
+    if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
+        return Err((dir.to_path_buf(), "unproven: a bare repository".into()));
+    }
+    // The directory's own mtime too: a file moved in keeps its old one.
+    let own = std::fs::symlink_metadata(dir).map_err(|e| unproven(dir, e))?;
+    out.newest = out.newest.max(own.modified().ok());
+    for e in std::fs::read_dir(dir).map_err(|e| unproven(dir, e))? {
+        let e = e.map_err(|e| unproven(dir, e))?;
+        let path = e.path();
+        let meta = e.metadata().map_err(|e| unproven(&path, e))?;
+        out.newest = out.newest.max(meta.modified().ok());
+        out.entries += 1;
+        if e.file_name() == ".git" {
+            if meta.is_dir() {
+                out.clones.push(dir.to_path_buf());
+            } else if meta.is_file() && super::is_linked(dir) {
+                out.trees.push(dir.to_path_buf());
+            } else {
+                return Err((
+                    dir.to_path_buf(),
+                    "unproven: its .git is no clone's and no worktree's".into(),
+                ));
+            }
+        } else if meta.is_dir() {
+            walk(&path, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a clone among `others` outside `pad` borrows objects from inside it.
+fn lends(pad: &Path, others: &[PathBuf]) -> bool {
+    others.iter().filter(|c| !c.starts_with(pad)).any(|c| {
+        let objects = c.join(".git/objects");
+        std::fs::read_to_string(objects.join("info/alternates")).is_ok_and(|t| {
+            t.lines().filter(|l| !l.starts_with('#')).any(|l| {
+                std::fs::canonicalize(objects.join(l.trim())).is_ok_and(|a| a.starts_with(pad))
+            })
+        })
+    })
+}
+
+/// Every repository of `found` proven to hold no unique work, or the first one that is not.
+async fn prove(pad: &Path, found: &Found, pr_head: PrHead) -> Result<(), (PathBuf, String)> {
+    for c in &found.clones {
+        super::judge_clone(c, Some(pad), pr_head)
+            .await
+            .map_err(|why| (c.clone(), why))?;
+    }
+    for t in &found.trees {
+        judge_scratch_tree(t, pr_head)
+            .await
+            .map_err(|why| (t.clone(), why))?;
+    }
+    Ok(())
+}
+
+/// Whether an operation stopped half way in the git dir `gitdir`: someone's state.
+pub(super) fn in_progress(gitdir: &Path) -> bool {
+    [
+        "rebase-merge",
+        "rebase-apply",
+        "BISECT_LOG",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+    ]
+    .iter()
+    .any(|f| gitdir.join(f).exists())
+}
+
+/// `judge_clone`'s counterpart for a linked worktree: the HEAD that may go.
+async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, String> {
+    // Before the scratch-merge shortcut: a stopped bisect reads clean and detached.
+    let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
+    if gitdir.is_some_and(|g| in_progress(&g)) {
+        return Err(Phrase::Rebase.to_string());
+    }
+    super::only_build_output_ignored(tree).await?;
+    let head = super::git(tree, &["rev-parse", "HEAD"])
+        .await?
+        .trim()
+        .to_string();
+    // Its own reflog goes with it: a commit only that holds would be lost.
+    let log = super::git(tree, &["reflog", "show", "--format=%H", "HEAD"]).await?;
+    let mut args = vec!["rev-list", "--no-merges", "--count"];
+    args.extend(log.split_whitespace());
+    args.extend(["--not", "--remotes", "--all"]);
+    if !log.trim().is_empty() && super::git(tree, &args).await?.trim() != "0" {
+        return Err(Phrase::Reflog.to_string());
+    }
+    if super::scratch_merge(tree).await? {
+        return Ok(head);
+    }
+    super::vet(tree, pr_head).await
+}
+
+/// Remove the scratchpad of each ended session under `root` (Claude's per-uid scratch root).
+/// `configs` are the Claude config dirs whose sessions may own one; `others` is any clone
+/// elsewhere under `root`.
+pub async fn sweep_scratchpads(
+    root: &Path,
+    configs: &[PathBuf],
+    probe: Prober,
+    pr_head: PrHead,
+    rep: &mut Report,
+) {
+    // Like the targets: only a root this user made and no one else may write in is walked.
+    let mine = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| super::private_dir(&m));
+    if !mine(root) || !mine(&root.join("s")) {
+        return;
+    }
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return;
+    };
+    let mut pads: Vec<(String, PathBuf)> = std::fs::read_dir(root.join("s"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| mine(&e.path()) && mine(&e.path().join("scratchpad")))
+        .map(|e| {
+            let id = e.file_name().to_string_lossy().into_owned();
+            (id, e.path().join("scratchpad"))
+        })
+        .collect();
+    pads.sort();
+    if pads.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = pads.iter().map(|p| p.0.clone()).collect();
+    let owned = |configs: &[PathBuf], ids: &[String]| {
+        let (configs, ids) = (configs.to_vec(), ids.to_vec());
+        async move {
+            tokio::task::spawn_blocking(move || crate::transcripts::live_owners(&configs, &ids))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        }
+    };
+    let live = owned(configs, &ids).await;
+    let mut clones = Vec::new();
+    super::scratch_clones(&root, 0, &mut clones);
+    for (id, pad) in pads {
+        let mut found = Found::default();
+        let walked = walk(&pad, &mut found);
+        if walked.is_ok() && found.entries == 0 {
+            continue;
+        }
+        let bytes = super::measured_size(&pad).await;
+        let keep = |rep: &mut Report, at: &Path, why: String| {
+            rep.kept.push((at.display().to_string(), bytes, why));
+        };
+        if kept_by_name(&pad) {
+            keep(rep, &pad, Phrase::KeptByName.to_string());
+            continue;
+        }
+        match &live {
+            Err(e) => {
+                keep(rep, &pad, format!("unproven: {e}"));
+                continue;
+            }
+            Ok(l) if l.contains(&id) => {
+                keep(rep, &pad, Phrase::SessionLive.to_string());
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if let Err((at, why)) = walked {
+            keep(rep, &at, why);
+            continue;
+        }
+        match probe(&pad).await {
+            Err(e) => {
+                keep(rep, &pad, format!("unproven: {e}"));
+                continue;
+            }
+            Ok(p) if !p.holders.is_empty() => {
+                keep(rep, &pad, "in use".into());
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if lends(&pad, &clones) {
+            keep(rep, &pad, "another clone borrows its objects".into());
+            continue;
+        }
+        if let Err((at, why)) = prove(&pad, &found, pr_head).await {
+            keep(rep, &at, why);
+            continue;
+        }
+        // The PR lookups take time: the session and the proof are read again before removing.
+        let mut again = Found::default();
+        let still = match owned(configs, std::slice::from_ref(&id)).await {
+            Ok(l) if l.is_empty() => !kept_by_name(&pad) && walk(&pad, &mut again).is_ok(),
+            _ => false,
+        };
+        if !still || prove(&pad, &again, pr_head).await.is_err() {
+            keep(rep, &pad, "changed since the proof".into());
+            continue;
+        }
+        // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
+        let mut failed = None;
+        for t in &again.trees {
+            let size = super::measured_size(t).await;
+            let gone = match judge_scratch_tree(t, pr_head).await {
+                Ok(head) => super::remove_tree(t, &head).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = gone {
+                failed = Some((t.clone(), format!("remove failed: {e}")));
+                break;
+            }
+            rep.freed += size;
+            rep.removed
+                .push(format!("{} ({:.1} GB)", t.display(), size as f64 / 1e9));
+        }
+        if let Some((at, why)) = failed {
+            keep(rep, &at, why);
+            continue;
+        }
+        let old = again
+            .newest
+            .is_some_and(|t| t.elapsed().unwrap_or_default() >= LEFTOVER_IDLE);
+        if old {
+            super::reap_target(&pad, probe, None, rep).await;
+            continue;
+        }
+        for c in &again.clones {
+            if c.exists() && *c != pad {
+                super::reap_target(c, probe, None, rep).await;
+            }
+        }
+        let left = super::measured_size(&pad).await;
+        if left > 0 {
+            rep.kept.push((
+                pad.display().to_string(),
+                left,
+                Phrase::FreshLeftovers.to_string(),
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::Probe;
+
+    /// A scratch root, its pad `s/<ID>/scratchpad`, and a config dir with no session yet.
+    struct Rig {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        pad: PathBuf,
+        config: PathBuf,
+    }
+
+    const ID: &str = "000011112222";
+
+    fn rig() -> Rig {
+        // `private_dir` refuses group-writable dirs (#740).
+        // SAFETY: umask only sets this process's file-creation mask.
+        unsafe { libc::umask(0o022) };
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (root, config) = (base.join("claude-1"), base.join("config"));
+        let pad = root.join("s").join(ID).join("scratchpad");
+        std::fs::create_dir_all(&pad).unwrap();
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        std::fs::create_dir_all(config.join("projects/p")).unwrap();
+        Rig {
+            _tmp: tmp,
+            root,
+            pad,
+            config,
+        }
+    }
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// A clean clone at `dir` whose one commit is on a remote ref.
+    fn clone_at(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        sh(dir, &["init", "-q", "-b", "main"]);
+        sh(dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        sh(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
+    fn age(p: &Path) {
+        if p.is_dir() {
+            for e in std::fs::read_dir(p).unwrap() {
+                age(&e.unwrap().path());
+            }
+        }
+        let t = SystemTime::now() - LEFTOVER_IDLE * 2;
+        std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    /// A live session (this process) whose transcript holds `line`.
+    fn session(r: &Rig, line: &str) {
+        let v = format!(r#"{{"pid":{},"sessionId":"sid"}}"#, std::process::id());
+        std::fs::write(r.config.join("sessions/1.json"), v).unwrap();
+        std::fs::write(r.config.join("projects/p/sid.jsonl"), line).unwrap();
+    }
+
+    fn idle() -> Prober {
+        |_| Box::pin(async { Ok(Probe::default()) })
+    }
+
+    fn held() -> Prober {
+        |_| {
+            Box::pin(async {
+                Ok(Probe {
+                    holders: vec![1],
+                    unseen: vec![],
+                })
+            })
+        }
+    }
+
+    fn no_pr<'a>(
+        _: &'a Path,
+        _: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    async fn run(r: &Rig, probe: Prober) -> Report {
+        let mut rep = Report::default();
+        let configs = std::slice::from_ref(&r.config);
+        sweep_scratchpads(&r.root, configs, probe, no_pr, &mut rep).await;
+        rep
+    }
+
+    #[tokio::test]
+    async fn an_ended_sessions_clean_clones_go_at_once() {
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        clone_at(&r.pad.join("b"));
+        let rep = run(&r, idle()).await;
+        assert!(!r.pad.join("a").exists() && !r.pad.join("b").exists());
+        assert!(rep.kept.is_empty(), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_live_session_or_a_held_file_keeps_the_scratchpad() {
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        age(&r.pad);
+        let rep = run(&r, held()).await;
+        assert!(r.pad.join("a").exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, "in use");
+        session(
+            &r,
+            &format!(r#"{{"scratchpadDirectory":"/tmp/claude-1/s/{ID}/scratchpad"}}"#),
+        );
+        let rep = run(&r, idle()).await;
+        assert!(r.pad.join("a").exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::SessionLive.text());
+    }
+
+    /// A live session that only mentions another's id (an `ls` of the root) does not own it.
+    #[tokio::test]
+    async fn only_the_recorded_scratchpad_is_a_sessions_own() {
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        session(
+            &r,
+            &format!(r#"{{"scratchpadDirectory":"/tmp/claude-1/s/9/scratchpad","out":"{ID}"}}"#),
+        );
+        run(&r, idle()).await;
+        assert!(!r.pad.join("a").exists());
+        // With no record at all, a mention keeps it.
+        clone_at(&r.pad.join("a"));
+        session(&r, ID);
+        run(&r, idle()).await;
+        assert!(r.pad.join("a").exists());
+    }
+
+    #[tokio::test]
+    async fn unique_work_keeps_the_scratchpad_at_any_age() {
+        for dirty in [true, false] {
+            let r = rig();
+            let (clean, work) = (r.pad.join("clean"), r.pad.join("work"));
+            clone_at(&clean);
+            clone_at(&work);
+            if dirty {
+                std::fs::write(work.join("f"), "x").unwrap();
+            } else {
+                sh(&work, &["commit", "-q", "--allow-empty", "-m", "local"]);
+            }
+            age(&r.pad);
+            let rep = run(&r, idle()).await;
+            assert!(clean.exists() && work.exists(), "{rep:?}");
+            let why = if dirty {
+                Phrase::Dirty
+            } else {
+                Phrase::Unpushed
+            };
+            assert_eq!(rep.kept[0].2, why.text(), "{rep:?}");
+            assert!(super::super::unique_work_keep(&rep.kept[0].2), "{rep:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_detached_scratch_merge_goes() {
+        let r = rig();
+        let c = r.pad.join("a");
+        clone_at(&c);
+        sh(&c, &["checkout", "-q", "-b", "pr"]);
+        sh(&c, &["commit", "-q", "--allow-empty", "-m", "pr"]);
+        sh(&c, &["update-ref", "refs/remotes/origin/pr", "HEAD"]);
+        // Both sides move, so the merge below makes a commit that is on no remote.
+        sh(&c, &["checkout", "-q", "main"]);
+        sh(&c, &["commit", "-q", "--allow-empty", "-m", "m"]);
+        sh(&c, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        sh(&c, &["checkout", "-q", "--detach", "origin/pr"]);
+        sh(&c, &["branch", "-q", "-D", "pr"]);
+        sh(&c, &["merge", "-q", "--no-edit", "main"]);
+        let rep = run(&r, idle()).await;
+        assert!(!c.exists(), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_of_a_clone_elsewhere_is_removed_through_git() {
+        let r = rig();
+        let main = r.root.parent().unwrap().join("main");
+        clone_at(&main);
+        let tree = r.pad.join("wt");
+        sh(
+            &main,
+            &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+        );
+        let rep = run(&r, idle()).await;
+        assert!(!tree.exists(), "{rep:?}");
+        assert!(!main.join(".git/worktrees/wt").exists(), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn files_git_cannot_judge_wait_a_day() {
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        std::fs::write(r.pad.join("build.log"), "x").unwrap();
+        let rep = run(&r, idle()).await;
+        assert!(!r.pad.join("a").exists(), "{rep:?}");
+        assert!(r.pad.join("build.log").exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::FreshLeftovers.text());
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert!(!r.pad.exists(), "{rep:?}");
+    }
+
+    fn assert_kept(r: &Rig, rep: &Report, why: &str) {
+        assert!(r.pad.join("a").exists(), "{rep:?}");
+        assert!(rep.kept[0].2.contains(why), "{why}: {rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_file_moved_in_with_an_old_mtime_is_fresh() {
+        let r = rig();
+        let outside = r.root.parent().unwrap().join("report");
+        std::fs::write(&outside, "x").unwrap();
+        age(&outside);
+        age(&r.pad);
+        std::fs::rename(&outside, r.pad.join("report")).unwrap();
+        let rep = run(&r, idle()).await;
+        assert!(r.pad.join("report").exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::FreshLeftovers.text());
+    }
+
+    #[tokio::test]
+    async fn a_scratchpad_holding_a_keep_stays() {
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        std::fs::write(r.pad.join(KEEP), "").unwrap();
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, Phrase::KeptByName.text());
+        assert!(kept_by_name(&r.pad.join("a")));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_session_or_a_missing_transcript_keeps_everything() {
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        std::fs::write(r.config.join("sessions/2.json"), "{").unwrap();
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "2.json");
+        std::fs::remove_file(r.config.join("sessions/2.json")).unwrap();
+        session(&r, "");
+        std::fs::remove_file(r.config.join("projects/p/sid.jsonl")).unwrap();
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "has no transcript");
+    }
+
+    #[test]
+    fn a_config_that_does_not_load_proves_no_config_dirs() {
+        let r = rig();
+        let home = r.root.parent().unwrap();
+        let repo = home.join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        let dirs = |c| crate::transcripts::config_dirs(c, None, home, |_| None);
+        assert_eq!(dirs(Ok(vec![repo.clone()])), Ok(vec![home.join(".claude")]));
+        let file = repo.join(".agent-fleet/fleet.toml");
+        // Host settings only: no profile to ask about.
+        std::fs::write(&file, "[repos]\n").unwrap();
+        assert_eq!(dirs(Ok(vec![repo.clone()])), Ok(vec![home.join(".claude")]));
+        std::fs::write(&file, "[profiles.p]\nkind = \"claude\"\n").unwrap();
+        assert!(dirs(Ok(vec![repo.clone()])).is_err(), "no brief: no load");
+        std::fs::write(&file, "not toml [").unwrap();
+        assert!(dirs(Ok(vec![repo])).is_err());
+        assert!(dirs(Err("unreadable".into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_commit_only_a_reflog_holds_keeps_a_clone_and_a_worktree() {
+        let lose = |dir: &Path| {
+            sh(dir, &["commit", "-q", "--allow-empty", "-m", "lost"]);
+            sh(dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        };
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        lose(&r.pad.join("a"));
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, Phrase::Reflog.text());
+
+        let r = rig();
+        let main = r.root.parent().unwrap().join("main");
+        clone_at(&main);
+        let tree = r.pad.join("a");
+        sh(
+            &main,
+            &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+        );
+        lose(&tree);
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, Phrase::Reflog.text());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_outside_a_bare_repository_or_a_borrower_keeps_it() {
+        let r = rig();
+        let a = r.pad.join("a");
+        clone_at(&a);
+        let outside = r.root.parent().unwrap().join("outside");
+        sh(
+            &a,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                outside.to_str().unwrap(),
+            ],
+        );
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "has linked worktrees");
+
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        sh(&r.pad, &["init", "-q", "--bare", "b.git"]);
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "a bare repository");
+
+        let r = rig();
+        let a = r.pad.join("a");
+        clone_at(&a);
+        // Four down from the root, where the clone walk looks, and in no scratchpad.
+        let borrower = r.root.join("w/x/y");
+        std::fs::create_dir_all(&borrower).unwrap();
+        sh(
+            &borrower,
+            &["clone", "-q", "--shared", a.to_str().unwrap(), "b"],
+        );
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "borrows its objects");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_stopped_in_a_bisect_stays() {
+        let r = rig();
+        let main = r.root.parent().unwrap().join("main");
+        clone_at(&main);
+        let tree = r.pad.join("a");
+        sh(
+            &main,
+            &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+        );
+        sh(&tree, &["bisect", "start"]);
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, Phrase::Rebase.text());
+    }
+}

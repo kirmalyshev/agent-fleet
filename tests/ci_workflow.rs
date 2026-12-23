@@ -1,4 +1,6 @@
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 fn workflow() -> String {
     std::fs::read_to_string(
@@ -106,12 +108,16 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
 fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     let text = workflow();
     let publish = job(&text, "publish");
-    for line in [
-        "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'",
-        "    needs: [build, build-macos, web, host-install, binary]",
-    ] {
-        assert!(publish.lines().any(|l| l == line), "publish lacks {line:?}");
-    }
+    // `changes` is skipped on a push, and a skip runs down the whole chain unless the condition
+    // has a status function; with one, each need's result has to be asked for by name.
+    let needs = ["build", "build-macos", "web", "host-install", "binary"];
+    let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
+    let condition = format!(
+        "    if: >-\n      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&\n{}\n    needs: [{}]\n",
+        green.join(" &&\n"),
+        needs.join(", ")
+    );
+    assert!(publish.contains(&condition), "publish lacks {condition}");
     let (top, _) = text.split_once("\njobs:\n").expect("jobs");
     assert!(
         top.contains("\npermissions:\n  contents: read\n"),
@@ -151,4 +157,110 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
             );
         }
     }
+}
+
+#[test]
+fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
+    let text = workflow();
+    let jobs = text.split_once("\njobs:\n").expect("jobs").1;
+    let (mut steps, mut caches) = (0, 0);
+    // A step runs from its `    - ` line to the next line indented less than its keys.
+    for block in jobs.split("\n    - ").skip(1) {
+        let step: Vec<&str> = block
+            .lines()
+            .enumerate()
+            .take_while(|(i, l)| *i == 0 || l.starts_with("      "))
+            .map(|(_, l)| l.trim())
+            .collect();
+        steps += 1;
+        assert!(
+            step.iter().any(|l| l.starts_with("timeout-minutes: ")),
+            "a step without a timeout: {step:?}"
+        );
+        if step[0].contains("rust-cache") {
+            caches += 1;
+            assert!(step.contains(&"continue-on-error: true"), "{step:?}");
+        }
+    }
+    assert!(steps > 20 && caches == 3, "{steps} steps, {caches} caches");
+    let names = jobs.lines().filter(|l| {
+        l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
+    });
+    let bounded = jobs
+        .lines()
+        .filter(|l| l.starts_with("    timeout-minutes: "));
+    assert_eq!(names.count(), bounded.count(), "a job without a timeout");
+}
+
+#[test]
+fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
+    let text = workflow();
+    assert_eq!(text.matches("runs-on: macos").count(), 1);
+    // The arm64 binary takes a second place, on a push only.
+    let binary = job(&text, "binary");
+    assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
+    assert!(!text.replace(binary, "").contains("matrix"));
+    let lint = step(macos_job(&text), "Lint AGENTS.md rules");
+    assert!(lint.contains("run: scripts/lint-agents.sh"), "{lint}");
+    assert!(macos_job(&text).contains("fetch-depth: 0"));
+}
+
+#[test]
+fn only_an_explicit_false_skips_the_macos_build() {
+    let text = workflow();
+    let macos = macos_job(&text);
+    for line in [
+        "    needs: changes\n",
+        "    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}\n",
+    ] {
+        assert!(macos.contains(line), "{line}");
+    }
+    assert!(text.contains("  changes:\n    if: github.event_name == 'pull_request'\n"));
+}
+
+fn macos_needed(paths: &[&str]) -> String {
+    let mut child =
+        Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-macos-needed.sh"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(paths.join("\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{paths:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_diff_of_safe_paths_skips_the_macos_build_and_anything_else_runs_it() {
+    let safe = [
+        "README.md",
+        "docs/GUIDE.md",
+        "docs/images/claim.gif",
+        "web/src/findings.ts",
+        "src/board-next.html",
+        "src/board-next.licenses.md",
+    ];
+    assert_eq!(macos_needed(&safe), "false");
+    for path in [
+        "src/hub.rs",
+        "tests/ci_workflow.rs",
+        "Cargo.lock",
+        "build.rs",
+        ".github/workflows/rust.yml",
+        "scripts/lint-agents.sh",
+        "agents/coordinator.md",
+        "docs/brief.example.md",
+        "docs/fleet.example.toml",
+        "schema/agent-fleet.schema.json",
+        "a/new/thing",
+    ] {
+        assert_eq!(macos_needed(&["README.md", path]), "true", "{path}");
+    }
+    assert_eq!(macos_needed(&[]), "true", "an empty diff proves nothing");
 }

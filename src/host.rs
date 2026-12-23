@@ -138,6 +138,9 @@ pub(crate) type Others = (
     anyhow::Result<Vec<std::path::PathBuf>>,
 );
 
+pub(crate) type OpenHeads =
+    Arc<dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>> + Send + Sync>;
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -175,6 +178,13 @@ pub(crate) struct Host {
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
     pub(crate) restarts: Mutex<restart::Runs>,
+    /// What each pane up for the task.ended retire showed, and since when (#1390).
+    pub(crate) quiet: Mutex<crate::idle::Quiet>,
+    /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
+    /// test's says none.
+    pub(crate) open_heads: Mutex<OpenHeads>,
+    /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
+    pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
@@ -447,6 +457,13 @@ impl Host {
             wake: Notify::new(),
             restarts,
             typing: Default::default(),
+            quiet: Default::default(),
+            open_heads: Mutex::new(Arc::new(if cfg!(test) {
+                |_: &str| Ok(Vec::new())
+            } else {
+                crate::worktree::open_heads
+            })),
+            pr_looked: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
@@ -855,8 +872,8 @@ impl Host {
                 // Free to read, and the hub replaces the whole record: without it `rename`
                 // is refused until the first full report.
                 renames: Some(self.cfg.mux.renames()),
-                // Wire phase 1 (#1356): read, not sent, until every host reads it.
-                succeeds: None,
+                // This build folds a succession (#1356).
+                succeeds: Some(true),
                 scanned_at: None,
             }))))
             .await;
@@ -963,8 +980,8 @@ impl Host {
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(self.cfg.mux.renames()),
-                // Wire phase 1 (#1356): read, not sent, until every host reads it.
-                succeeds: None,
+                // This build folds a succession (#1356).
+                succeeds: Some(true),
                 scanned_at,
             }))))
             .await;
@@ -1193,6 +1210,8 @@ impl Host {
             &assigned,
             &all,
         );
+        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all)
+            .await;
         let now = chrono::Utc::now();
         // Proof descends before the keep cover is applied: a kept process can carry proof
         // down to a descendant its own cover does not prove. What a live keep covers is no
@@ -1795,6 +1814,36 @@ impl Host {
         }
     }
 
+    /// `scan_once`, in order: what a gone agent left running (#1371), added to `proved`. A
+    /// deleted-file read that does not answer adds nothing.
+    async fn prove_left_behind(
+        &self,
+        proved: &mut HashMap<u32, String>,
+        state: &State,
+        procs: &scan::Procs,
+        exclude: &HashSet<u32>,
+        all: &[(String, bool)],
+    ) {
+        let spawned: Vec<(String, String)> = all
+            .iter()
+            .filter(|(_, linked)| *linked)
+            .filter_map(|(path, _)| Some((path.clone(), scan::marked_agent(path)?)))
+            .collect();
+        let trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        let fleet = scan::Fleet::of(state, &self.cfg.host, &self.cfg.session, &trees);
+        let now = Utc::now();
+        let found = scan::candidates(procs, &fleet, &scan::fleet_env, exclude, now);
+        if found.is_empty() {
+            return;
+        }
+        let pids: Vec<u32> = found.iter().map(|c| c.pid).collect();
+        let Some(deleted) = scan::deleted_files(&pids).await else {
+            return;
+        };
+        let exists = |p: &Path| p.try_exists().ok();
+        scan::merge(proved, scan::judge(procs, &found, &deleted, &exists, now));
+    }
+
     /// `scan_once`, in order: a proven orphan the fleet has held proven for `REAP_AFTER` is
     /// stopped here, with `agent-fleet kill`'s safety: only what `doctor::killable` offers (a
     /// live proof, no keep) that this scan still proves, never an agent, pane, multiplexer or
@@ -1816,7 +1865,11 @@ impl Host {
             procs,
             &table,
             now,
-            &|pid| offered.contains_key(&pid),
+            // The second test holds against a hub too old to know a report-only `why`.
+            &|pid| {
+                offered.contains_key(&pid)
+                    && !proved.get(&pid).is_some_and(|w| scan::report_only(w))
+            },
             &|pid| state.orphan(host, pid).map(|o| (o.started, o.since)),
             &|pid| scan::keep_covers_for_automation(state, procs, host, pid, now),
         );
@@ -3319,6 +3372,8 @@ pub(crate) mod tests {
         pub(super) blind: Mutex<bool>,
         /// `pane.process_info` fails, as when herdr cannot list the pane's processes.
         pub(super) info_fails: Mutex<bool>,
+        /// Panes with no agent: `pane.list` names them and `agent.list` does not, as herdr.
+        pub(super) bare: Mutex<Vec<Value>>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -3477,6 +3532,15 @@ pub(crate) mod tests {
                                 .await
                                 .unwrap();
                         }
+                        "pane.list" => {
+                            let mut panes = fake.list.lock().unwrap().clone();
+                            panes.extend(fake.bare.lock().unwrap().clone());
+                            wr.write_all(
+                                reply(json!({ "type": "pane_list", "panes": panes })).as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
                         "agent.list" => {
                             *fake.list_calls.lock().unwrap() += 1;
                             let agents = fake.list.lock().unwrap().clone();
@@ -3517,6 +3581,23 @@ pub(crate) mod tests {
                             wr.write_all(reply(json!({ "type": "ok" })).as_bytes())
                                 .await
                                 .unwrap();
+                        }
+                        "workspace.list" => {
+                            let all: Vec<Value> = fake
+                                .workspaces
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(id, (label, _))| {
+                                    json!({ "workspace_id": id, "label": label })
+                                })
+                                .collect();
+                            wr.write_all(
+                                reply(json!({ "type": "workspace_list", "workspaces": all }))
+                                    .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
                         }
                         "worktree.list" => {
                             let wts = fake.worktrees.lock().unwrap().clone();

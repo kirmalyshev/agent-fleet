@@ -664,8 +664,8 @@ pub const SCRATCHPAD_MIN: u64 = 100 * 1024 * 1024;
 
 /// `scratchpad` (#1179): each Claude scratchpad (`<root>/s/<id>/scratchpad`, `root` being
 /// `transcripts::scratch_root`) of at least `min` bytes, with its size and its owner: the
-/// processes holding it open (`probe`), else "owner gone". Only a listing: no sweep removes a
-/// scratchpad, since an owner gone is a proof by absence (#902).
+/// processes holding it open (`probe`), else "owner gone". Only a listing: the disk sweep
+/// decides what goes, with its own proofs (`sweep::sweep_scratchpads`).
 pub async fn scratchpad_findings(
     root: &std::path::Path,
     min: u64,
@@ -826,6 +826,17 @@ pub fn lead_findings(
             )
         })
         .collect()
+}
+
+/// `watch`: the machine's `[idle]` in `dir` does not load, so this host retires no agent for
+/// an ended task (#1422).
+pub fn idle_findings(dir: &std::path::Path) -> Option<Finding> {
+    let e = crate::setup::idle_repos(dir).err()?;
+    Some(finding(
+        "watch",
+        dir.join("fleet.toml").display().to_string(),
+        format!("{e:#}; no agent is retired for an ended task until this is fixed"),
+    ))
 }
 
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
@@ -1953,7 +1964,23 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         let key = format!("{}:{}", o.host, o.pid);
         // A stray in a live agent's tree is reported, not killable: nobody's `kill` should
         // reach into a worktree an agent still runs.
-        let how = if p.report_only() {
+        let how = if o.why.starts_with(crate::scan::LEFT_REPORT) {
+            format!(
+                "reparented {}, {}; started {} — a person can: kill {}",
+                o.pid,
+                o.why,
+                ago(now, o.started),
+                o.pid
+            )
+        } else if o.why.starts_with(crate::scan::LEFT) {
+            format!(
+                "reparented {}, {}; started {} — kill: agent-fleet kill {}",
+                o.pid,
+                o.why,
+                ago(now, o.started),
+                o.pid
+            )
+        } else if p.report_only() {
             format!("reparented {}, {}", o.pid, o.why)
         } else {
             format!(

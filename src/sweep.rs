@@ -15,6 +15,10 @@ use crate::presence::Life;
 use crate::scan::Probe;
 use crate::state::State;
 
+mod scratchpad;
+pub(crate) use scratchpad::kept_by_name;
+pub use scratchpad::sweep_scratchpads;
+
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
 const PRESSURE_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -24,6 +28,15 @@ const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
 /// An orphan cargo target must be older than this.
 const TARGET_IDLE: Duration = Duration::from_secs(3600);
 const UV_LIMIT: Duration = Duration::from_secs(120);
+/// How long uv itself waits for the cache lock. A `uv run` holds it for as long as it lives, so
+/// waiting longer only delays the sweep (#1396).
+const UV_LOCK_WAIT_S: &str = "5";
+/// uv's message when `UV_LOCK_TIMEOUT` ran out: the cache is in use, the prune did not fail.
+const UV_LOCKED: &str = "when waiting for lock on";
+/// How the kept line of a held uv cache starts; what follows changes with the holders.
+const UV_IN_USE: &str = "cache in use";
+/// The most holders of the uv cache lock one kept line names.
+const UV_HOLDERS_NAMED: usize = 5;
 const TARGET_PREFIX: &str = "agent-fleet-target-";
 /// How long a sent sweep key suppresses its repeat. The cap keeps the store finite and lets a
 /// fixed problem that later returns be heard as a new episode.
@@ -633,6 +646,9 @@ pub(crate) enum Phrase {
     Unreadable,
     NotIdle,
     FleetNeeds,
+    SessionLive,
+    FreshLeftovers,
+    KeptByName,
 }
 
 impl Phrase {
@@ -657,6 +673,9 @@ impl Phrase {
             Self::Unreadable => "unproven: unreadable ",
             Self::NotIdle => "idle too short",
             Self::FleetNeeds => "the fleet needs it",
+            Self::SessionLive => "its session is live",
+            Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
+            Self::KeptByName => "a person keeps it: it holds a `keep`",
         }
     }
 }
@@ -675,6 +694,9 @@ pub fn quiet_keep(why: &str) -> bool {
         || why.starts_with(Phrase::LiveUses.text())
         || why.starts_with(Phrase::NotIdle.text())
         || why.starts_with(Phrase::FleetNeeds.text())
+        || why == Phrase::SessionLive.text()
+        || why == Phrase::FreshLeftovers.text()
+        || why == Phrase::KeptByName.text()
         || why
             .split("; its work is in ")
             .next()
@@ -706,7 +728,7 @@ pub(crate) fn unique_work_keep(why: &str) -> bool {
 fn problem_keep(path: &str, why: &str) -> bool {
     matches!(
         path,
-        "docker" | "uv cache" | "target caches" | "dead worktrees" | "transcripts"
+        "docker" | "uv cache" | "target caches" | "dead worktrees" | "transcripts" | "scratchpads"
     ) || path.starts_with("clean ")
         || why.starts_with(Phrase::CachesSkipped.text())
         || why.starts_with(Phrase::ScratchSkipped.text())
@@ -788,6 +810,9 @@ fn stable_reason(path: &str, why: &str) -> String {
         if core.starts_with("spawn") {
             return "spawn error".into();
         }
+    }
+    if path == "uv cache" && core.starts_with(UV_IN_USE) {
+        return UV_IN_USE.into();
     }
     let command_output = path == "docker"
         || (path == "uv cache" && core.starts_with("prune "))
@@ -979,6 +1004,9 @@ pub async fn judge(
 
 /// `judge`'s git half: the HEAD of a tree that holds no unique work, or why it stays.
 pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, String> {
+    if kept_by_name(tree) {
+        return Err(Phrase::KeptByName.to_string());
+    }
     // A rebase or bisect stopped in it is someone's state, though the tree reads clean.
     let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
     if gitdir.is_some_and(|g| {
@@ -1296,7 +1324,7 @@ pub async fn sweep_orphans(
             reap_target(&d, probe, Some(TARGET_IDLE), &mut rep).await;
         }
     }
-    uv_prune(&mut rep).await;
+    uv_prune(probe, &mut rep).await;
     rep
 }
 
@@ -1879,7 +1907,7 @@ async fn sweep_scratch_targets_with(
     .await
     .unwrap_or_default();
     targets.sort();
-    for t in targets {
+    for t in targets.into_iter().filter(|t| !kept_by_name(t)) {
         if !short(rep) {
             return;
         }
@@ -1921,30 +1949,9 @@ fn scratch_clones(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
-/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
-/// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
-async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
-    let gitdir = dir.join(".git");
-    if [
-        "rebase-merge",
-        "rebase-apply",
-        "BISECT_LOG",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "sequencer",
-    ]
-    .iter()
-    .any(|f| gitdir.join(f).exists())
-    {
-        return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
-    }
-    if dir.join(".gitmodules").exists() {
-        return Err("has submodules".into());
-    }
-    // Ignored files can be the only copy of a `.env` or review notes: only regenerable build
-    // output may be among them.
+/// Ignored files can be the only copy of a `.env` or review notes: a clean tree may hold only
+/// regenerable build output among them.
+async fn only_build_output_ignored(dir: &Path) -> Result<(), String> {
     let status = [
         "status",
         "--porcelain",
@@ -1964,14 +1971,64 @@ async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
             return Err(why.into());
         }
     }
+    Ok(())
+}
+
+/// A scratch merge: HEAD detached, and all it adds to the remotes is merge commits.
+async fn scratch_merge(dir: &Path) -> Result<bool, String> {
+    let head = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let own = [
+        "rev-list",
+        "--no-merges",
+        "--count",
+        "HEAD",
+        "--not",
+        "--remotes",
+    ];
+    Ok(head.trim() == "HEAD" && git(dir, &own).await?.trim() == "0")
+}
+
+/// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
+/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
+/// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
+/// With `pad`, an ended session's scratchpad that holds it (#1402): its worktrees may lie in
+/// the pad, a detached scratch merge is no work, and a commit only a reflog holds is.
+async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<String, String> {
+    if scratchpad::in_progress(&dir.join(".git")) {
+        return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
+    }
+    if dir.join(".gitmodules").exists() {
+        return Err("has submodules".into());
+    }
+    only_build_output_ignored(dir).await?;
     if !git(dir, &["stash", "list"]).await?.trim().is_empty() {
         return Err("has a stash".into());
     }
     let wt = git(dir, &["worktree", "list", "--porcelain"]).await?;
-    if wt.lines().filter(|l| l.starts_with("worktree ")).count() > 1 {
+    // The first one listed is the clone itself.
+    let mut linked = wt
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .skip(1);
+    if linked.any(|w| !pad.is_some_and(|p| Path::new(w).starts_with(p))) {
         return Err("has linked worktrees".into());
     }
     let head = git(dir, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    if pad.is_some() {
+        let lost = [
+            "rev-list",
+            "--no-merges",
+            "--count",
+            "--reflog",
+            "--not",
+            "--remotes",
+            "--all",
+        ];
+        if git(dir, &lost).await?.trim() != "0" {
+            return Err(Phrase::Reflog.to_string());
+        }
+    }
+    let scratch = pad.is_some() && scratch_merge(dir).await?;
     let extra = git(dir, &["rev-list", "--count", "--all", "--not", "--remotes"]).await?;
     if extra.trim() != "0" {
         // Commits on no remote are fine only as the head of a merged or closed PR.
@@ -1980,7 +2037,7 @@ async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
             .lines()
             .filter(|l| !l.starts_with("refs/remotes/"))
             .filter_map(|l| l.rsplit(' ').next())
-            .chain([head.as_str()])
+            .chain((!scratch).then_some(head.as_str()))
             .collect();
         for tip in tips {
             if git(dir, &["branch", "-r", "--contains", tip])
@@ -2056,7 +2113,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
     .unwrap_or_default();
     clones.sort();
     let lent = lent(&clones);
-    for c in clones {
+    for c in clones.into_iter().filter(|c| !kept_by_name(c)) {
         let path = c.display().to_string();
         if lent.contains(&c) {
             rep.kept.push((
@@ -2077,7 +2134,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
         let verdict = match probe(&c).await {
             Err(e) => Err(format!("unproven: {e}")),
             Ok(p) if !p.holders.is_empty() => Err("in use".into()),
-            Ok(_) => judge_clone(&c, pr_head).await,
+            Ok(_) => judge_clone(&c, None, pr_head).await,
         };
         let vetted = match verdict {
             Ok(v) => v,
@@ -2087,7 +2144,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
             }
         };
         // The PR lookups take time: the whole proof is read again right before the move.
-        if judge_clone(&c, pr_head).await.as_deref() != Ok(vetted.as_str()) {
+        if judge_clone(&c, None, pr_head).await.as_deref() != Ok(vetted.as_str()) {
             rep.kept.push((
                 path,
                 measured_size(&c).await,
@@ -2239,35 +2296,93 @@ async fn run_repo_clean_with(
     }
 }
 
-async fn uv_prune(rep: &mut Report) {
+async fn uv_prune(probe: Prober, rep: &mut Report) {
     // A test's sweep never prunes the real uv cache: it can wait on a lock another agent
-    // holds, and the sweep job never finishes (#599).
+    // holds, and the sweep job never finishes (#599). Its tests run `uv_prune_with` on a stub.
     if cfg!(test) {
         return;
     }
-    let mut c = tokio::process::Command::new("uv");
-    c.args(["cache", "prune"]);
-    match crate::kill::limited(c, UV_LIMIT).await {
-        // What it freed is not measured: a success is only logged, not a report line.
-        Ok(o) if o.status.success() => eprintln!("agent-fleet host: uv cache pruned"),
-        Ok(o) => rep.kept.push((
-            "uv cache".into(),
-            0,
-            format!(
-                "prune {}: {}",
-                o.status,
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
-        )),
+    if let Some(removed) = uv_prune_with(Path::new("uv"), probe, rep).await {
+        eprintln!("agent-fleet host: uv cache pruned: {removed}");
+    }
+}
+
+/// `uv cache prune` with the uv at `uv`. `Some`: it pruned, and what uv said it removed — the
+/// bytes are not measured, so a success is only logged. Never `--force`, which removes files
+/// another uv is using (#902), and the holder of the lock is never stopped.
+async fn uv_prune_with(uv: &Path, probe: Prober, rep: &mut Report) -> Option<String> {
+    let mut c = tokio::process::Command::new(uv);
+    c.args(["cache", "prune"])
+        .env("UV_LOCK_TIMEOUT", UV_LOCK_WAIT_S);
+    let why = match crate::kill::limited(c, UV_LIMIT).await {
+        Ok(o) if o.status.success() => {
+            let said = String::from_utf8_lossy(&o.stderr);
+            return Some(
+                said.lines()
+                    .find(|l| l.starts_with("Removed ") || l.starts_with("No unused "))
+                    .unwrap_or("uv did not say what it removed")
+                    .to_string(),
+            );
+        }
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if stderr.contains(UV_LOCKED) {
+                uv_in_use(uv, probe).await
+            } else {
+                format!("prune {}: {}", o.status, stderr.trim())
+            }
+        }
         Err(e)
             if e.chain().any(|c| {
                 c.downcast_ref::<std::io::Error>()
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            }) => {}
-        Err(e) => rep
-            .kept
-            .push(("uv cache".into(), 0, format!("skipped: {e}"))),
+            }) =>
+        {
+            return None;
+        }
+        Err(e) => format!("skipped: {e}"),
+    };
+    rep.kept.push(("uv cache".into(), 0, why));
+    None
+}
+
+/// The kept line of a held uv cache: who has its lock file open, each one's agent when its
+/// environment names one, and since when it runs. No path: the line goes into a tell.
+async fn uv_in_use(uv: &Path, probe: Prober) -> String {
+    let mut c = tokio::process::Command::new(uv);
+    c.args(["cache", "dir"]);
+    let holders = match crate::kill::limited(c, UV_LIMIT).await {
+        Ok(o) if o.status.success() => {
+            let dir = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+            probe(&dir.join(".lock")).await.ok().map(|p| p.holders)
+        }
+        _ => None,
     }
+    .unwrap_or_default();
+    let mut named: Vec<String> = holders
+        .iter()
+        .take(UV_HOLDERS_NAMED)
+        .map(|&pid| {
+            let agent = ["AGENT_FLEET_JOB", "AGENT_FLEET_AGENT"]
+                .iter()
+                .find_map(|k| crate::scan::env_value(pid, k))
+                .filter(|a| a.starts_with("agent:"))
+                .map_or_else(String::new, |a| format!(" {a}"));
+            let since = crate::scan::started_of(pid).map_or_else(String::new, |t| {
+                format!(" since {}", t.format("%Y-%m-%d %H:%M UTC"))
+            });
+            format!("pid {pid}{agent}{since}")
+        })
+        .collect();
+    if holders.len() > UV_HOLDERS_NAMED {
+        named.push(format!("{} more", holders.len() - UV_HOLDERS_NAMED));
+    }
+    let who = if named.is_empty() {
+        "a process that could not be found".to_string()
+    } else {
+        named.join(", ")
+    };
+    format!("{UV_IN_USE}: {who}; not pruned, the next sweep tries again")
 }
 
 /// How long `agent` has been dead at `now` (#438): its `agent.down` (`gone`), or — never
@@ -2292,13 +2407,14 @@ pub fn owners_down(
     }
 }
 
-/// The shell names an idle restored pane's root may be: argv[0] `-<shell>`.
-const LOGIN_SHELLS: &[&str] = &["zsh", "bash", "sh", "fish"];
+/// The shell names an idle pane's root may be.
+const SHELLS: &[&str] = &["zsh", "bash", "sh", "fish"];
 
-/// Whether `pid` is an expendable pane shell (#438): a login shell — argv[0] `-<shell>` —
-/// with no live children, that is the shell of a pane no agent runs in (`shell_panes`).
-/// Anything else — a process of a pane's agent, a login shell in a person's own session, a
-/// shell that forked — keeps its tree.
+/// Whether `pid` is an expendable pane shell (#438): a shell with no live children, that is
+/// the shell of a pane no agent runs in (`shell_panes`) — a login one (argv[0] `-<shell>`), or
+/// one with no argument at all, as the mux starts it on Linux (#1390). Anything else — a
+/// process of a pane's agent, a shell in a person's own session, a shell that forked or runs a
+/// script — keeps its tree.
 pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u32>) -> bool {
     if !shell_panes.contains(&pid) {
         return false;
@@ -2306,14 +2422,15 @@ pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u
     let Some(p) = procs.0.get(&pid) else {
         return false;
     };
-    let login = p
-        .args
-        .as_deref()
-        .and_then(|a| a.split_whitespace().next())
-        .and_then(|a0| a0.strip_prefix('-'))
-        .and_then(|n| n.rsplit('/').next())
-        .is_some_and(|n| LOGIN_SHELLS.contains(&n));
-    login && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
+    let mut words = p.args.as_deref().unwrap_or_default().split_whitespace();
+    let Some(a0) = words.next() else {
+        return false;
+    };
+    let login = a0.starts_with('-');
+    let name = a0.trim_start_matches('-').rsplit('/').next();
+    name.is_some_and(|n| SHELLS.contains(&n))
+        && (login || words.next().is_none())
+        && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
 }
 
 /// Whether a dead tree's commits outlive its removal (#438): `ahead` counts HEAD commits on
@@ -2830,6 +2947,88 @@ mod tests {
 
     use super::*;
 
+    /// A stub `uv` in `dir`: `cache dir` prints `dir`; `cache prune` notes the lock timeout
+    /// it got, then runs `prune`.
+    fn stub_uv(dir: &Path, prune: &str) -> PathBuf {
+        let uv = dir.join("uv");
+        let d = dir.display();
+        crate::write_script(
+            &uv,
+            &format!(
+                "#!/bin/sh\n[ \"$2\" = dir ] && {{ echo '{d}'; exit 0; }}\n\
+                 echo \"$* $UV_LOCK_TIMEOUT\" > '{d}/ran'\n{prune}\n"
+            ),
+        );
+        uv
+    }
+
+    const STUB_HELD: &str = "echo 'error: Timeout (5s) when waiting for lock on `/c` at `/c/.lock`, \
+                             is another uv process running?' >&2; exit 2";
+
+    #[tokio::test]
+    async fn a_free_uv_cache_is_pruned_and_says_what_was_removed() {
+        let d = tmp("uvfree");
+        let uv = stub_uv(
+            &d,
+            "echo 'Pruning cache at: /c' >&2; echo 'Removed 3 files (1.0KiB)' >&2",
+        );
+        let mut rep = Report::default();
+        let got = uv_prune_with(&uv, holders_only_probe, &mut rep).await;
+        assert_eq!(got.as_deref(), Some("Removed 3 files (1.0KiB)"));
+        assert!(rep.kept.is_empty(), "{:?}", rep.kept);
+        let ran = std::fs::read_to_string(d.join("ran")).unwrap();
+        assert_eq!(ran.trim(), "cache prune 5");
+    }
+
+    #[tokio::test]
+    async fn a_held_uv_cache_names_its_holder_under_one_stable_key() {
+        let d = tmp("uvheld");
+        let lock = std::fs::File::create(d.join(".lock")).unwrap();
+        let mut holder = std::process::Command::new("sleep")
+            .arg("60")
+            .env("AGENT_FLEET_JOB", "agent:h/s/holder")
+            .stdin(lock)
+            .spawn()
+            .unwrap();
+        let mut rep = Report::default();
+        let got = uv_prune_with(&stub_uv(&d, STUB_HELD), holders_only_probe, &mut rep).await;
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert_eq!(got, None);
+        let [(path, 0, why)] = &rep.kept[..] else {
+            panic!("{:?}", rep.kept)
+        };
+        let named = format!("cache in use: pid {} agent:h/s/holder since ", holder.id());
+        assert!(why.starts_with(&named), "{why}");
+        assert!(why.ends_with("the next sweep tries again"), "{why}");
+        assert!(!why.contains(&d.display().to_string()), "{why}");
+        assert_eq!(
+            kept_key(path, why),
+            kept_key(path, "cache in use: a process that could not be found")
+        );
+        assert!(problem_keep(path, why));
+    }
+
+    #[tokio::test]
+    async fn a_uv_prune_that_fails_otherwise_is_a_failure_and_a_missing_uv_is_nothing() {
+        let d = tmp("uvfail");
+        let uv = stub_uv(&d, "echo 'error: disk on fire' >&2; exit 1");
+        let mut rep = Report::default();
+        assert_eq!(uv_prune_with(&uv, holders_only_probe, &mut rep).await, None);
+        let [(_, _, why)] = &rep.kept[..] else {
+            panic!("{:?}", rep.kept)
+        };
+        assert_eq!(why, "prune exit status: 1: error: disk on fire");
+
+        let mut rep = Report::default();
+        let none = d.join("no-uv");
+        assert_eq!(
+            uv_prune_with(&none, holders_only_probe, &mut rep).await,
+            None
+        );
+        assert!(rep.kept.is_empty(), "{:?}", rep.kept);
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         // Test trees must not take the machine's umask: `private_dir` refuses group-writable dirs (#740).
         // SAFETY: umask only sets this process's file-creation mask.
@@ -2951,6 +3150,33 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_orphan_sweep_leaves_a_tree_in_a_kept_scratchpad() {
+        let root = tmp("keepwt").join("scratchpad");
+        std::fs::create_dir_all(&root).unwrap();
+        let (_, tree) = repo_with_tree(&root, "wt", true);
+        std::fs::write(root.join("keep"), "").unwrap();
+        old(&tree);
+        let sweep = || async {
+            sweep_orphans(
+                std::slice::from_ref(&tree),
+                &Attribution::new(),
+                &set(&[]),
+                &set(&[]),
+                None,
+                idle_probe(),
+                no_pr,
+            )
+            .await
+        };
+        let rep = sweep().await;
+        assert!(tree.exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::KeptByName.text(), "{rep:?}");
+        std::fs::remove_file(root.join("keep")).unwrap();
+        let rep = sweep().await;
+        assert!(!tree.exists(), "{rep:?}");
     }
 
     #[test]
@@ -5682,16 +5908,18 @@ mod tests {
         let after = Duration::from_secs(6 * 3600);
         let dead = Some(Duration::from_secs(7 * 3600));
         // 10: an agent-less pane's idle login shell; 11: a process in it; 12: a pane shell
-        // that forked 13; 14: a login shell no pane holds; 15: a non-login shell argv.
+        // that forked 13; 14: a login shell no pane holds; 15: a bare shell (#1390); 16: a
+        // shell running a script.
         let procs = procs_of(&[
             (10, 2, "zsh", "-zsh"),
             (11, 2, "vim", "vim a.rs"),
             (12, 2, "zsh", "-zsh"),
             (13, 12, "sleep", "sleep 9"),
             (14, 2, "zsh", "-zsh"),
-            (15, 2, "zsh", "zsh"),
+            (15, 2, "zsh", "/usr/bin/zsh"),
+            (16, 2, "bash", "/bin/bash build.sh"),
         ]);
-        let panes = BTreeSet::from([10, 12, 15]);
+        let panes = BTreeSet::from([10, 12, 15, 16]);
         let prs = |state: &str| {
             vec![crate::worktree::Pr {
                 branch: "feat".into(),
@@ -5750,9 +5978,10 @@ mod tests {
         // A PR head the tree has moved past is no proof, and nor is a detached HEAD.
         assert!(v(dead, Some("feat"), "t2", &merged, 2, &[10], 0).is_err());
         assert!(v(dead, None, "t1", &merged, 2, &[10], 0).is_err());
+        assert!(v(dead, Some("feat"), "t1", &[], 0, &[15], 0).is_ok());
         // A non-shell process, a shell that forked, a shell in no agent-less pane, and a
-        // non-login shell: each keeps the tree.
-        for pid in [11, 12, 14, 15] {
+        // shell running a script: each keeps the tree.
+        for pid in [11, 12, 14, 16] {
             assert!(
                 v(dead, Some("feat"), "t1", &[], 0, &[pid], 0).is_err(),
                 "pid {pid}"

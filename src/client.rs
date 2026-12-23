@@ -61,11 +61,17 @@ impl Paths {
         if !valid_instance_name(instance) {
             bail!("instance names are letters, digits, - and _: {instance:?}");
         }
+        let paths = Self::resolve(instance)?;
+        std::fs::create_dir_all(&paths.dir)?;
+        Ok(paths)
+    }
+
+    /// `from_env` without creating the directory: for naming a file in it.
+    pub fn resolve(instance: &str) -> Result<Self> {
         let dir = match std::env::var_os("AGENT_FLEET_HOME") {
             Some(d) => PathBuf::from(d),
             None => instance_dir(&Self::base()?, instance),
         };
-        std::fs::create_dir_all(&dir)?;
         Ok(Self { dir })
     }
 
@@ -788,11 +794,15 @@ impl Client {
     }
 
     async fn get(&self, path: &str) -> Result<reqwest::Response> {
+        self.get_within(path, Duration::from_secs(10)).await
+    }
+
+    async fn get_within(&self, path: &str, limit: Duration) -> Result<reqwest::Response> {
         let res = self
             .http
             .get(self.url(path))
             .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(10))
+            .timeout(limit)
             .send()
             .await?;
         if !res.status().is_success() {
@@ -808,7 +818,12 @@ impl Client {
     }
 
     pub async fn state(&self) -> Result<State> {
-        let mut state: State = self.get("/state").await?.json().await?;
+        self.state_within(Duration::from_secs(10)).await
+    }
+
+    /// `state`, for a caller that would rather wait for a slow hub than do without it.
+    pub(crate) async fn state_within(&self, limit: Duration) -> Result<State> {
+        let mut state: State = self.get_within("/state", limit).await?.json().await?;
         state.read_starts();
         Ok(state)
     }

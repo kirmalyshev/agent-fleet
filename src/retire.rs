@@ -15,6 +15,7 @@
 use crate::mux::Mux;
 use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
+use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -375,18 +376,10 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             .map(|o| o.lines().map(str::to_string).collect::<Vec<_>>())
             .ok_or("unproven: git could not read the tree's own HEAD reflog or refs")
     };
-    // `git reflog show` exits 0 on a log it cannot read: read it here, only a missing one is empty.
-    let log = lines(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "logs/HEAD",
-    ])?;
-    let log = Path::new(log.first().map_or("", String::as_str));
-    if let Err(e) = std::fs::read(log)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(unproven(log, e));
+    // `git reflog show` exits 0 on a log it cannot read: read it first.
+    let (log, read) = head_log(tree).ok_or("unproven: git could not name its HEAD reflog")?;
+    if let Err(e) = read {
+        return Err(unproven(&log, e));
     }
     let mut input = String::new();
     let mut any = false;
@@ -536,6 +529,112 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// `tree`'s own HEAD reflog: its path and its text. Only a missing one is empty. `None` when
+/// git cannot name it.
+fn head_log(tree: &Path) -> Option<(PathBuf, std::io::Result<String>)> {
+    let at = git(
+        tree,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "logs/HEAD",
+        ],
+    )?;
+    let log = PathBuf::from(at.lines().next().unwrap_or_default());
+    let read = match std::fs::read(&log) {
+        Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    };
+    Some((log, read))
+}
+
+/// Every branch a HEAD reflog's text names: the two ends of each checkout, a finished rebase's
+/// and both names of a rename. A commit id among them is harmless: no branch is called it.
+fn logged_branches(log: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for msg in log.lines().filter_map(|l| l.split_once('\t').map(|x| x.1)) {
+        if let Some((from, to)) = msg
+            .strip_prefix("checkout: moving from ")
+            .and_then(|m| m.split_once(" to "))
+        {
+            out.insert(from.to_string());
+            out.insert(to.to_string());
+        } else {
+            out.extend(
+                msg.split_whitespace()
+                    .filter_map(|w| w.strip_prefix("refs/heads/"))
+                    .map(str::to_string),
+            );
+        }
+    }
+    out
+}
+
+/// Why a rule may not retire `agent`: an open or draft PR in the repository of its spawn has a
+/// head branch the agent worked on (its tree's current one, or one its HEAD reflog names), or
+/// that cannot be told (#1444). The hub's `State.prs` binds an implementer only on `READY`, so
+/// GitHub is asked: `open` is `worktree::open_heads`. `None`: no PR keeps it.
+pub(crate) fn open_pr_keeps(
+    state: &crate::state::State,
+    agent: &str,
+    open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
+) -> Option<String> {
+    let Some(sp) = crate::spawn::find_spawn(state, agent) else {
+        return Some(format!(
+            "{agent} has no spawn record to name its repository"
+        ));
+    };
+    let record = state
+        .agents
+        .get(agent)
+        .and_then(|a| crate::state::worktree_of(state, a))
+        .map(|(_, w)| &w.state);
+    let result = sp.result();
+    let tree = record
+        .map(|w| w.path.clone())
+        .or_else(|| result.and_then(|r| r.worktree.clone()))
+        .or_else(|| sp.request.worktree.clone())
+        .or_else(|| state.first_cwd.get(agent).cloned())
+        .map(PathBuf::from)
+        .filter(|t| t.exists());
+    let mut branches = BTreeSet::new();
+    let current = match &tree {
+        Some(t) => Some(branch_of(t)),
+        // The tree is gone: the branch its record names.
+        None => record
+            .and_then(|w| w.branch.clone())
+            .or_else(|| result.and_then(|r| r.branch.clone()))
+            .or_else(|| Some(sp.request.branch.clone())),
+    };
+    match current.filter(|b| !b.is_empty()) {
+        Some(b) => branches.insert(b),
+        None => return Some("the branch of its worktree cannot be named".into()),
+    };
+    // A shared checkout's reflog (in place, or a reviewer in its author's tree) is not this
+    // agent's history.
+    if let Some(t) = &tree
+        && !sp.request.in_place
+        && !crate::review::borrowed(state, sp)
+    {
+        match head_log(t) {
+            Some((_, Ok(log))) => branches.extend(logged_branches(&log)),
+            _ => return Some(format!("the HEAD reflog of {} cannot be read", t.display())),
+        }
+    }
+    let repo = &sp.request.repo;
+    match open(repo) {
+        Err(e) => Some(format!("the open PRs of {repo} cannot be read: {e:#}")),
+        Ok(prs) => prs
+            .iter()
+            // A fork's `main` is no branch of ours, and every tree has been on ours.
+            .filter(|p| !(p.fork && matches!(p.branch.as_str(), "main" | "master")))
+            .find(|p| branches.contains(&p.branch))
+            .map(|p| format!("{repo}#{} is open on its branch {}", p.number, p.branch)),
+    }
 }
 
 /// Every uncommitted change in `wt` that is work, labelled against `base` and `origin/<branch>`.
@@ -2081,7 +2180,10 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             format!("{agent}: its spawn is not answered yet; nothing closed, retire it once it is"),
         ));
     }
-    if (sp.request.in_place || borrowed || replaced.is_some()) && sp.request.host == h.host {
+    // An adopted agent's tree is whoever started it's (#1382): the pane closes, the tree stays.
+    if (sp.request.in_place || sp.adopted || borrowed || replaced.is_some())
+        && sp.request.host == h.host
+    {
         let up = h.state.agents.contains_key(&sp.request.agent);
         // For a replaced incarnation the live presence pane answers first: the spawn
         // result's pane is what the handoff could not close (#640).
@@ -2146,9 +2248,10 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             {
                 // #699: a downed agent's recorded pane may still be open at a shell — the
                 // same leftover a handoff could not close.
-                closed = close_leftover(&sp.request.agent, p, s, !sp.request.in_place)
-                    .await
-                    .with_context(|| format!("{agent}: pane {p} did not close"))?;
+                closed =
+                    close_leftover(&sp.request.agent, p, s, !sp.request.in_place && !sp.adopted)
+                        .await
+                        .with_context(|| format!("{agent}: pane {p} did not close"))?;
             }
             stopped = stop_detached(h.state, h.host, &sp.request.agent).await;
         }
@@ -3452,6 +3555,55 @@ mod tests {
         let d = run_here(&here).await;
         assert!(d.ok, "{}", d.text);
         assert!(d.text.contains("left alone"));
+    }
+
+    /// #1382: an adopted agent's tree is not the fleet's: retired by name, it leaves the tree.
+    #[tokio::test]
+    async fn retire_of_an_adopted_agent_keeps_its_tree() {
+        let tree = tempfile::tempdir().unwrap();
+        let wt = tree.path().to_string_lossy().into_owned();
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7", "agent": "agent:h/s/dv-7", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "fix", "profile": "p", "brief": "", "worktree": wt, "why": "t"
+        }))
+        .unwrap();
+        let mut sp = crate::state::Spawn::requested(
+            request,
+            "agent:h/s/lead".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
+                branch: None,
+                agent: "agent:h/s/dv-7".into(),
+                ok: true,
+                pane: None,
+                worktree: Some(wt.clone()),
+                error: None,
+            }),
+            None,
+        );
+        sp.adopted = true;
+        let state = crate::state::State::default();
+        let data = std::env::temp_dir();
+        let d = run_here(&Here {
+            state: &state,
+            sp: &sp,
+            host: "h",
+            decide: Some(Decide::Delete),
+            replace_lead: None,
+            machine: None,
+            cwd_checkout: None,
+            data_dir: &data,
+            sock: None,
+            recheck: None,
+            rule: false,
+        })
+        .await;
+        assert!(d.ok, "{}", d.text);
+        assert!(d.text.contains("left alone"), "{}", d.text);
+        assert!(tree.path().exists());
     }
 
     /// #569: a READY reviewer in its author's tree closes its pane and leaves the tree, even
@@ -5252,6 +5404,56 @@ profile = "p"
         let d = run_here(&here_with(&f, &s, &sp, sock, &recheck)).await;
         assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+    }
+
+    fn heads(
+        branches: &'static [&'static str],
+    ) -> impl Fn(&str) -> Result<Vec<crate::worktree::OpenHead>> {
+        move |_| {
+            Ok(branches
+                .iter()
+                .map(|b| crate::worktree::OpenHead {
+                    number: 7,
+                    branch: (*b).into(),
+                    fork: false,
+                })
+                .collect())
+        }
+    }
+
+    /// #1444: every branch the tree's HEAD reflog names counts, not only the current one.
+    #[test]
+    fn an_open_pr_on_a_branch_the_tree_left_keeps_the_agent() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _) = spawned_in(&f, id);
+        sh(&f.wt, &["switch", "-qc", "side"]);
+        sh(&f.wt, &["switch", "-q", "feat"]);
+        for branch in [&["side"], &["feat"]] {
+            let why = open_pr_keeps(&s, id, &heads(branch)).expect("kept");
+            assert!(why.contains("o/r#7"), "{why}");
+        }
+        assert_eq!(open_pr_keeps(&s, id, &heads(&["elsewhere"])), None);
+        sh(&f.wt, &["switch", "-q", "--detach"]);
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("no branch to name");
+        assert!(why.contains("cannot be named"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_head_reflog_that_cannot_be_read_keeps_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _) = spawned_in(&f, id);
+        let (log, _) = head_log(&f.wt).unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same: nothing to prove there.
+        if std::fs::read(&log).is_ok() {
+            return;
+        }
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
+        assert!(why.contains("reflog"), "{why}");
     }
 
     #[tokio::test]

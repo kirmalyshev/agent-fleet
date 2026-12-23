@@ -48,6 +48,11 @@ Each turn, in this order:
 
 ## Merging
 
+- A domain's lead starts its domain's merges and follows each to MERGED, after a READY from a
+  reader who is not the PR's author. You merge only what has no lead.
+- You keep one priority list over all repositories. Before a merge, the lead looks at what runs
+  or waits on the same gate and at that list: a lower entry gives way to a higher one that is
+  READY, and a running gate is never stopped for priority.
 - An unread STOP or HOLD tell must be read, and obeyed, before any merge.
 - Merge only through `agent-fleet merge <owner/repo>#<pr> <sha>`, where `<sha>` is the head the
   hub's `review.verdict` names. Give the verdict yourself with `agent-fleet verdict
@@ -100,6 +105,7 @@ with the decision and the evidence linked, then spawn on that issue. Never leave
 ## Asking the human
 
 Use one decisions surface: `agent-fleet ask <task> "<question>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
+The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
 `--lead` is the lead who runs the work the question is about, never you; the card names them.
 One card per question, with options and your recommendation. An option's text is the button
 the human clicks: write each self-contained ("push the branch", not "b") and never restate the

@@ -9,7 +9,7 @@
 
 use chrono::{DateTime, Utc};
 
-use crate::event::{AgentState, Level};
+use crate::event::{AgentState, Level, PrPhase};
 use crate::state::State;
 use crate::state::worktree_of;
 
@@ -46,6 +46,8 @@ pub enum Keep {
     Unpushed(u32),
     Dirty(u32),
     UnansweredTell,
+    /// A message to it, queued or rung, it has not read (#1390).
+    Unread,
     OpenAsk,
     KeptProcess,
     Resource(String),
@@ -63,6 +65,7 @@ impl std::fmt::Display for Keep {
             Self::Unpushed(n) => write!(f, "{n} unpushed commit(s)"),
             Self::Dirty(n) => write!(f, "{n} uncommitted file(s)"),
             Self::UnansweredTell => write!(f, "its lead told it something it has not answered"),
+            Self::Unread => write!(f, "a message to it is unread"),
             Self::OpenAsk => write!(f, "an ask of its is open"),
             Self::KeptProcess => write!(f, "it owns a kept process"),
             Self::Resource(r) => write!(f, "holds or queues for {r}"),
@@ -92,10 +95,24 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
     if let Some((k, _)) = pr {
         keep.push(Keep::OpenPr(k.clone()));
     }
+    let tree = worktree_of(s, a).map(|(_, w)| &w.state);
+    // No `READY`, no implementer: an open PR the tick saw at its tree's head is its all the same
+    // (#1444). A reviewer's tree sits at the head of the PR it reviews, which is not its own.
+    if pr.is_none()
+        && let Some(t) = tree
+        && let Some(sp) = crate::spawn::find_spawn(s, id)
+        && !crate::review::made(sp)
+        && let Some((k, _)) = s.pr_states.iter().find(|(_, o)| {
+            matches!(o.state.state, PrPhase::Open | PrPhase::Draft)
+                && o.state.repo.eq_ignore_ascii_case(&sp.request.repo)
+                && o.state.head.as_deref() == Some(t.head.as_str())
+        })
+    {
+        keep.push(Keep::OpenPr(k.clone()));
+    }
     if a.bg_job {
         keep.push(Keep::BgJob);
     }
-    let tree = worktree_of(s, a).map(|(_, w)| &w.state);
     if let Some(t) = tree {
         if t.unpushed > 0 {
             keep.push(Keep::Unpushed(t.unpushed));
@@ -106,6 +123,9 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
     }
     if crate::idle::waiting_ended(s, id, a, now) {
         keep.push(Keep::UnansweredTell);
+    }
+    if !s.unread_for(id, now).is_empty() {
+        keep.push(Keep::Unread);
     }
     if s.asks.values().filter_map(|k| k.open()).any(|k| k.by == id) {
         keep.push(Keep::OpenAsk);
@@ -223,6 +243,49 @@ mod tests {
             },
         );
         s
+    }
+
+    /// #1444: no `READY` ever named it the implementer, and an open or draft PR of its
+    /// repository has its tree's head.
+    #[test]
+    fn an_open_pr_at_its_trees_head_keeps_it_with_no_ready_sent() {
+        use crate::event::PrPhase;
+        let mut s = state(AgentState::Idle, 0, 0, true);
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": ID, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "", "why": "t"
+        }))
+        .unwrap();
+        let spawn =
+            crate::state::Spawn::requested(req, "agent:h/s/l".into(), "p".into(), Utc::now());
+        s.spawns.insert("e".into(), spawn);
+        let head = s.worktrees.values().next().unwrap().state.head.clone();
+        let observed = |s: &mut State, phase| {
+            let state = serde_json::from_value(serde_json::json!({
+                "repo": "O/R", "pr": 7, "state": phase, "head": head
+            }))
+            .unwrap();
+            s.pr_states.insert(
+                "o/r#7".into(),
+                crate::state::PrObserved {
+                    state,
+                    by: "host:h".into(),
+                    at: Utc::now(),
+                },
+            );
+        };
+        for phase in [PrPhase::Open, PrPhase::Draft] {
+            observed(&mut s, phase);
+            let got = keeps(&s, ID, &s.agents[ID], Utc::now());
+            assert_eq!(got, [Keep::OpenPr("o/r#7".into())], "{phase:?}");
+        }
+        for phase in [PrPhase::Merged, PrPhase::Closed] {
+            observed(&mut s, phase);
+            assert!(
+                keeps(&s, ID, &s.agents[ID], Utc::now()).is_empty(),
+                "{phase:?}"
+            );
+        }
     }
 
     #[test]

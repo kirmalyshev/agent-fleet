@@ -143,7 +143,22 @@ fn verdict<'a>(
         VerdictState::Refused { by, why, .. } => {
             Err(format!("the verdict by {by} is refused: {why}"))
         }
-        VerdictState::Changes { sha, by, .. } => Err(format!("CHANGES at {} by {}", sha8(sha), by)),
+        VerdictState::Changes { sha, .. } => {
+            let open = state.open_pr(repo, pr);
+            let changes = open.map(|o| o.open_changes()).unwrap_or_default();
+            let named: Vec<String> = changes
+                .iter()
+                .map(|(by, at)| format!("by {by}, written {}", at.format("%Y-%m-%d %H:%M:%S UTC")))
+                .collect();
+            let mut why = format!("CHANGES at {} {}", sha8(sha), named.join("; "));
+            if changes
+                .iter()
+                .any(|(by, _)| open.is_some_and(|o| state.holds(o, by)))
+            {
+                why.push_str("; a lead's or the root's is lifted only by its writer or the root");
+            }
+            Err(why)
+        }
         VerdictState::Ready { sha, by, .. } => Ok((sha.as_str(), by.as_str())),
     }
 }
@@ -1367,7 +1382,7 @@ async fn run_gate(
     )
     .await
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
-    let lock = PathBuf::from(common).join("agent-fleet-merge.lock");
+    let lock = PathBuf::from(common).join(GATE_LOCK);
     let _held = crate::retire::lock_file(&lock, GATE_MAX, "another merge gate").await?;
     let (tree, at) = gate_tree(&checkout, base, gate)
         .await
@@ -1441,6 +1456,22 @@ async fn run_gate(
         bail!("#{}: MERGE GATE FAILED ({}){step}", a.pr, out.status);
     }
     Ok(())
+}
+
+/// The lock a gate run holds, in its checkout's git common dir.
+const GATE_LOCK: &str = "agent-fleet-merge.lock";
+
+/// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
+pub(crate) async fn gate_running(checkout: &Path) -> bool {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let Ok(common) = git(checkout, &args).await else {
+        return false;
+    };
+    let lock = PathBuf::from(common).join(GATE_LOCK);
+    lock.exists()
+        && crate::retire::lock_file(&lock, Duration::ZERO, "a merge gate")
+            .await
+            .is_err()
 }
 
 /// How long a gate may run, and wait for another gate on this machine.
@@ -2491,7 +2522,10 @@ esac
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(
-            e.contains(&format!("CHANGES at {} by agent:h/s/lead", &H[..8])),
+            e.contains(&format!(
+                "CHANGES at {} by agent:h/s/lead, written ",
+                &H[..8]
+            )),
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
@@ -3814,6 +3848,21 @@ prefix = \"s-\"
     }
 
     /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.
+    /// #1285: a gate is running exactly while its lock is held.
+    #[tokio::test]
+    async fn a_gate_runs_while_its_checkouts_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        sh(dir.path(), &["init", "-q"]);
+        assert!(!gate_running(dir.path()).await, "no lock file");
+        let lock = dir.path().join(".git").join(GATE_LOCK);
+        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+            .await
+            .unwrap();
+        assert!(gate_running(dir.path()).await);
+        drop(held);
+        assert!(!gate_running(dir.path()).await, "the file stays, unheld");
+    }
+
     fn sh(dir: &Path, args: &[&str]) -> String {
         let o = std::process::Command::new("git")
             .arg("-C")

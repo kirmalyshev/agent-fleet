@@ -14,10 +14,11 @@ import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {Search} from 'lucide-react';
 import {folded} from '../answers.ts';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
-import {hostOf, optParts, refLabel, webUrl} from '../inbox.ts';
+import {ExtLink} from '../ExtLink.tsx';
+import {headingOf, hostOf, isShort, optParts, refLabel, webUrl} from '../inbox.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
-import {Context, FailedPress, NoteBox, OnTheWay, Options, lateLine, Name, useActions, useBoardTruth} from './Inbox.tsx';
+import {Context, QuestionBody, FailedPress, NoteBox, OnTheWay, Options, lateLine, Name, useActions, useBoardTruth} from './Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const since = (at: string) => age(Date.now() - Date.parse(at));
@@ -43,7 +44,7 @@ function Head({name, url, at}: {name: string; url?: string | null; at: string}) 
     <HStack gap={2} hAlign="between" vAlign="start">
       <StackItem size="fill">
         {url && webUrl(url) ? (
-          <Link type="code" href={url} isExternalLink tooltip={hostOf(url)}>{name}</Link>
+          <ExtLink type="code" href={url} tooltip={hostOf(url)}>{name}</ExtLink>
         ) : (
           <Text type="code" wordBreak="break-all">{name}</Text>
         )}
@@ -120,7 +121,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
       <Collapsible isOpen={isOpen} onOpenChange={open => setOpen(`ask:${id}`, open)} trigger={
         // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
         <VStack gap={1} style={{contain: 'inline-size'}}>
-          <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word">{ask.question}</Text>
+          <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word">{headingOf(id, ask, board.state.tasks)}</Text>
           <Name>{short(item?.lead?.agent ?? ask.by)}</Name>
           <Small>{[reference, since(ask.since)].filter(Boolean).join(' · ')}</Small>
           {!item && <Small>Its lead answers this one.</Small>}
@@ -128,6 +129,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
       }>
         {isOpen && (
           <VStack gap={3} paddingBlockStart={3}>
+            {!isShort(ask.question) && <QuestionBody text={ask.question} />}
             {ask.context && <Context text={ask.context} />}
             {pictures > 0 && (
               <Text display="block">
@@ -143,7 +145,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
                 {ask.recommendation && <Small>{`Recommended: ${ask.recommendation}`}</Small>}
               </>
             )}
-            {item && going && <OnTheWay item={item} mine={mine} skew={skew} answer={going} isUnderQuestion />}
+            {item && going && <OnTheWay item={item} mine={mine} skew={skew} answer={going} />}
             {!going && (late ? <Text display="block" wordBreak="break-word">{late}</Text> : item?.answer && <Small>{`Answered: ${item.answer.answer}`}</Small>)}
             {item && !item.answer && !going && (
               <>

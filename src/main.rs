@@ -248,13 +248,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
-        return machine_config(&cli.cmd, &cli.instance);
+        return machine_config(&cli);
     }
     if let Cmd::Repo {
         cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
     } = &cli.cmd
     {
-        return machine_config(&cli.cmd, &cli.instance);
+        return machine_config(&cli);
     }
     if let Cmd::Dev { cmd } = &cli.cmd
         && !matches!(
@@ -331,7 +331,8 @@ async fn main() -> Result<()> {
             };
             // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
             host::init_path().await;
-            hub::serve(listen, &db, hub_file.as_deref(), tokens, open_asks).await?;
+            let host = ctx.host_name();
+            hub::serve(listen, &db, hub_file.as_deref(), tokens, open_asks, host).await?;
         }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
@@ -508,7 +509,7 @@ async fn main() -> Result<()> {
             let checkouts = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::registered(&d).ok())
                 .unwrap_or_default();
-            let mut s = ctx.state().await?;
+            let mut s = ctx.state_to_show().await?;
             s.context = rotate::context_sizes(&s, &ctx.host_name(), &ctx.paths.dir, now);
             // Detached jobs beyond the records: the reparented roots this host's
             // attribution gives to a live agent show under their owner too (#449).
@@ -542,29 +543,70 @@ async fn main() -> Result<()> {
             }
             print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
         }
-        Cmd::Top => print!("{}", top::run(&ctx.state().await?, &ctx.host_name())),
-        Cmd::SelfUpdate => {
+        Cmd::Top => print!(
+            "{}",
+            top::run(&ctx.state_to_show().await?, &ctx.host_name())
+        ),
+        Cmd::SelfUpdate { host: only } => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.
-            let hosts: Vec<String> = s
+            let mut hosts: Vec<String> = s
                 .hosts
                 .iter()
                 .filter(|(_, h)| now - h.ts < chrono::Duration::minutes(3))
                 .map(|(name, _)| name.clone())
+                .filter(|name| only.as_ref().is_none_or(|only| only == name))
                 .collect();
             if hosts.is_empty() {
-                bail!("no host has reported in the last 3 minutes");
+                match only {
+                    Some(only) => bail!("{only} has not reported in the last 3 minutes"),
+                    None => bail!("no host has reported in the last 3 minutes"),
+                }
             }
-            let body = Known::UpdateRequested(UpdateRequested::default());
+            let up = hosts.len();
+            hosts.retain(|h| match update::merge_under_way(&s, h, now) {
+                Some(why) => {
+                    eprintln!(
+                        "skipping {h}: {why}; run `agent-fleet self-update --host {h}` once it ends"
+                    );
+                    false
+                }
+                None => true,
+            });
+            if hosts.is_empty() {
+                bail!("every host is skipped; nothing was asked");
+            }
+            // One request for every host, unless only some are asked: then one each.
+            let asks: Vec<(Option<String>, Vec<String>)> = if only.is_none() && hosts.len() == up {
+                vec![(None, hosts)]
+            } else {
+                hosts
+                    .into_iter()
+                    .map(|h| (Some(h.clone()), vec![h]))
+                    .collect()
+            };
             // `update.requested` lists `host` as its writer; that is a schema rule, not access
             // control (one shared token, actors name themselves). The request makes every host
-            // rebuild and restart.
+            // it asks rebuild and restart.
             let by = Actor {
                 kind: ActorKind::Host,
                 id: format!("host:{}", ctx.host_name()),
             };
-            let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
-            let waited = update::wait(&ctx.client()?, &id, &hosts).await;
+            let mut written = Vec::new();
+            for (host, hosts) in asks {
+                let body = Known::UpdateRequested(UpdateRequested { host, target: None });
+                let envelope = Envelope::new(by.clone(), &ctx.cli.project, body);
+                written.push((ctx.write(envelope).await?, hosts));
+            }
+            let client = ctx.client()?;
+            let waited = futures_util::future::join_all(
+                written
+                    .iter()
+                    .map(|(id, hosts)| update::wait(&client, id, hosts)),
+            )
+            .await
+            .into_iter()
+            .collect::<Result<Vec<()>>>();
             // The build this host now runs must be the one this shell's PATH finds (#332): also
             // when another host refused, and best effort, so a hub hiccup changes no outcome.
             if let Ok(s) = ctx.client()?.state().await
@@ -697,12 +739,18 @@ async fn main() -> Result<()> {
             };
             let base = from.rsplit_once('/').map_or("", |(b, _)| b);
             let to = format!("{base}/{new_name}");
+            // A name an earlier session of the same job left is taken over, records and all.
+            let prev = state.takes_name_over(&from, &to);
+            let rule = match prev {
+                Some(_) => state::SUCCEED,
+                None => state::RENAME,
+            };
             let body = Known::AgentRenamed(event::AgentRenamed {
                 agent: to.clone(),
                 pane: pane.clone(),
                 from: Some(from.clone()),
-                rule: state::RENAME.into(),
-                prev: None,
+                rule: rule.into(),
+                prev,
             });
             client
                 .write_unspooled(&Envelope::new(ctx.me().await?, &ctx.cli.project, body))
@@ -763,6 +811,7 @@ async fn main() -> Result<()> {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                f.extend(doctor::idle_findings(&d));
                 f.extend(doctor::lead_findings(&state, &setup::leads(&d)?));
                 f.extend(doctor::tick_findings(
                     &state,

@@ -13,7 +13,8 @@ use super::{
 use crate::event::Envelope;
 
 /// The `merge.requested` ids this host should act on, each once: (to run, to answer
-/// `expired`). Its own and unanswered; one older than a spawn request may be is expired.
+/// `expired`). Its own and unanswered, also one a restart cut off or never saw (#1388); one
+/// whose asker has stopped waiting (`merge::WAIT`) is expired.
 pub fn due(
     state: &crate::state::State,
     host: &str,
@@ -24,7 +25,7 @@ pub fn due(
     let (mut run, mut expired) = (vec![], vec![]);
     for (id, m) in &state.merges {
         if m.request.host == host && m.result.is_none() && seen.insert(id.clone()) {
-            if now - m.since <= crate::spawn::REQUEST_MAX_AGE {
+            if (now - m.since).to_std().is_ok_and(|age| age <= super::WAIT) || now < m.since {
                 run.push(id.clone());
             } else {
                 expired.push(id.clone());
@@ -268,7 +269,7 @@ pub fn serve(
                     Some(queued) => (true, queued, None),
                     None => (
                         false,
-                        "expired: not picked up within 15 min, so not run here".to_string(),
+                        "expired: not run within 75 min, so not run here".to_string(),
                         None,
                     ),
                 },
@@ -438,7 +439,8 @@ mod tests {
         let mut state = State::default();
         for (id, host, age_min, answered) in [
             ("mine", "box", 1, false),
-            ("old", "box", 20, false),
+            ("cut-off", "box", 40, false),
+            ("old", "box", 80, false),
             ("answered", "box", 1, true),
             ("theirs", "mac", 1, false),
         ] {
@@ -466,9 +468,15 @@ mod tests {
         let mut seen = Default::default();
         assert_eq!(
             due(&state, "box", &mut seen, now),
-            (vec!["mine".to_string()], vec!["old".to_string()])
+            (
+                vec!["cut-off".to_string(), "mine".to_string()],
+                vec!["old".to_string()]
+            )
         );
         assert_eq!(due(&state, "box", &mut seen, now), (vec![], vec![]), "once");
+        // A restarted host has seen nothing: it takes the unanswered ones up again.
+        let (run, _) = due(&state, "box", &mut Default::default(), now);
+        assert_eq!(run, ["cut-off", "mine"]);
         assert_eq!(
             head_matches(H, "xyz"),
             Err("\"xyz\" is not a sha (7 to 40 hex digits)".into())

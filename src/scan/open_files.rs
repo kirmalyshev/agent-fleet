@@ -1,12 +1,12 @@
 //! What a process has open or stands in, as proof a directory is still in use: the open-file
 //! probe (`lsof`, or `/proc` on Linux), the wait for a tree to come free, and each process's cwd.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use super::inside;
-use super::{BLOCK_MAX, Procs};
+use super::{BLOCK_MAX, Deleted, Procs};
 
 /// `lsof` by absolute path: a supervisor's PATH (launchd's default) lacks `/usr/sbin`, where
 /// macOS keeps it.
@@ -311,6 +311,111 @@ fn parse_lsof_cwds(s: &str) -> BTreeMap<u32, String> {
     out
 }
 
+/// How long the deleted-file probe may take before the scan goes on without it.
+const DELETED_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The deleted files `pids` keep open: one bounded read for all of them. `None` when it did not
+/// answer, and then nothing is judged from it.
+pub async fn deleted_files(pids: &[u32]) -> Option<HashMap<u32, Vec<Deleted>>> {
+    if cfg!(target_os = "linux") {
+        let pids = pids.to_vec();
+        return tokio::time::timeout(
+            DELETED_MAX,
+            tokio::task::spawn_blocking(move || linux_deleted(&pids)),
+        )
+        .await
+        .ok()?
+        .ok();
+    }
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let mut cmd = tokio::process::Command::new(lsof_path());
+    // -n -P: no host or port name lookups, which can stall for minutes (#1367).
+    cmd.args([
+        "-n",
+        "-P",
+        "-w",
+        "-a",
+        "-p",
+        &list.join(","),
+        "+L1",
+        "-Fpfatsn",
+    ]);
+    let out = crate::kill::limited(cmd, DELETED_MAX).await.ok()?;
+    // lsof exits 1 when nothing matches.
+    matches!(out.status.code(), Some(0 | 1))
+        .then(|| parse_lsof_deleted(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The regular files in an `lsof +L1 -Fpfatsn` table.
+fn parse_lsof_deleted(s: &str) -> HashMap<u32, Vec<Deleted>> {
+    let mut out: HashMap<u32, Vec<Deleted>> = HashMap::new();
+    let mut pid = None;
+    let (mut regular, mut file) = (false, Deleted::default());
+    // A closing `p` flushes the last file.
+    for l in s.lines().chain(["p"]) {
+        let (field, value) = l.split_at(l.len().min(1));
+        if matches!(field, "p" | "f") {
+            let done = std::mem::take(&mut file);
+            if let Some(pid) = pid
+                && std::mem::take(&mut regular)
+            {
+                out.entry(pid).or_default().push(done);
+            }
+        }
+        match field {
+            "p" => pid = value.parse().ok(),
+            "a" => file.writes = matches!(value, "w" | "u"),
+            "t" => regular = value == "REG",
+            "s" => file.size = value.parse().unwrap_or(0),
+            "n" => file.path = value.to_string(),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The same from `/proc/<pid>/fd`; an unreadable process holds nothing that can be named.
+fn linux_deleted(pids: &[u32]) -> HashMap<u32, Vec<Deleted>> {
+    let mut out: HashMap<u32, Vec<Deleted>> = HashMap::new();
+    for &pid in pids {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(link) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let link = link.to_string_lossy();
+            let Some(path) = link.strip_suffix(" (deleted)") else {
+                continue;
+            };
+            // Shared memory is no disk.
+            if path.starts_with("/memfd:") || path.starts_with("/dev/") {
+                continue;
+            }
+            let Some(meta) = std::fs::metadata(fd.path()).ok().filter(|m| m.is_file()) else {
+                continue;
+            };
+            let writes = std::fs::read_to_string(format!(
+                "/proc/{pid}/fdinfo/{}",
+                fd.file_name().to_string_lossy()
+            ))
+            .ok()
+            .and_then(|info| {
+                let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
+                u32::from_str_radix(flags.trim(), 8).ok()
+            })
+            .is_some_and(|flags| flags & 0o3 != 0);
+            out.entry(pid).or_default().push(Deleted {
+                path: path.to_string(),
+                size: meta.len(),
+                writes,
+            });
+        }
+    }
+    out
+}
+
 /// `procs` with every cwd it can have: /proc gives them on Linux; elsewhere (macOS `ps` has
 /// none) `lsof`'s answer fills them in. `None` when no cwd can be read: then no worktree is
 /// known to be empty.
@@ -334,6 +439,19 @@ pub fn with_cwds(mut procs: Procs, lsof: impl FnOnce() -> Option<String>) -> Opt
 mod tests {
     use super::*;
     use crate::scan::tests::procs;
+
+    #[test]
+    fn lsofs_deleted_files_parse_by_process() {
+        let out = "p60\nf1\naw\ntREG\ns4096\nn/gone/log\nf2\nar\ntCHR\nn/dev/null\np61\nf3\nar\ntREG\ns10\nn/tmp/x\n";
+        let found = parse_lsof_deleted(out);
+        let file = |path: &str, size, writes| Deleted {
+            path: path.into(),
+            size,
+            writes,
+        };
+        assert_eq!(found[&60], vec![file("/gone/log", 4096, true)]);
+        assert_eq!(found[&61], vec![file("/tmp/x", 10, false)]);
+    }
 
     #[test]
     fn a_failed_cwd_read_makes_no_process_table() {
