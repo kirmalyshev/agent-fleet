@@ -155,6 +155,19 @@ agent-fleet hub --listen 127.0.0.1:7799 &       # later commands find this hub t
 An agent's CLI reads its pane shell's environment, not yours: export the same two variables in
 that shell before you start the agent, or its commands go to your other fleet.
 
+## Sessions you started yourself
+
+An agent you already run in your own terminal, your own tmux server included, is not a fleet
+agent, but the host sees it. `agent-fleet ps`, the Agents tab of `agent-fleet tui` and the Agents
+tab of `agent-fleet ui` list it under `Running outside the fleet`: program, folder, host and for
+how long. The fleet sees these, but cannot message, steer or retire them; new work started with
+`agent-fleet spawn` is managed.
+
+Detected: a `claude`, `devin`, `codex`, `agy` or `omp` process that no pane of the fleet's
+multiplexer holds (the folder is known on Linux only; macOS shows `?`). The host scans 10 s after
+it starts and then every 5 minutes, so a session can take a few minutes to appear, and as long to
+go once it exits.
+
 ## Connect a repository
 
 ```sh

@@ -13,6 +13,8 @@ export type Board = {
     blockers?: Record<string, {task?: string | null; what: string}>;
     gates?: Record<string, unknown>;
     agents: Record<string, unknown>;
+    /** Agent programs the fleet did not start, keyed `<host>:<pid>`; an older hub sends none when empty. */
+    unmanaged?: Record<string, {host: string; pid: number; program: string; cwd?: string | null; since: string; started?: string | null}>;
     tasks: Record<string, Task>;
     worktrees: Record<string, {state: {host: string; repo: string; branch?: string | null}}>;
     resources: Record<string, {holder?: unknown}>;

@@ -10543,7 +10543,7 @@
           "type": "object"
         },
         "Unmanaged": {
-          "description": "An agent program the host's scan saw outside every herdr pane tree.",
+          "description": "An agent program the host's scan saw outside every pane tree of the fleet's multiplexer.",
           "properties": {
             "cwd": {
               "type": [
@@ -11674,7 +11674,7 @@
             "$ref": "#/$defs/Unmanaged"
           },
           "default": {},
-          "description": "Agent programs outside herdr on each host, keyed `<host>:<pid>`.",
+          "description": "Agent programs outside the fleet on each host, keyed `<host>:<pid>`.",
           "type": "object"
         },
         "updates": {

@@ -72,6 +72,16 @@ export function agentRows({state: s, findings, worktree_of = {}}: Board, filter:
     });
 }
 
+export type OutsideRow = {id: string; program: string; folder: string; host: string; since: string};
+
+/** The sessions outside the fleet: by host, the longest running first. They are not fleet agents. */
+export function outsideRows({state: s}: Board, filter: string): OutsideRow[] {
+  return Object.entries(s.unmanaged ?? {})
+    .map(([id, u]) => ({id, program: u.program, folder: u.cwd ?? '?', host: u.host, since: u.started ?? u.since}))
+    .filter(u => matches(filter, u.program, u.folder, u.host))
+    .sort((a, b) => a.host.localeCompare(b.host) || Date.parse(a.since) - Date.parse(b.since) || a.id.localeCompare(b.id));
+}
+
 export type TaskRow = {id: string; state: string; owner: string; blockers: string[]; since: string; title: string; url?: string | null};
 
 /**

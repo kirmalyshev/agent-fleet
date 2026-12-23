@@ -197,7 +197,7 @@ pub struct State {
     /// The newest items disk sweeps kept (`sweep.kept`), oldest first, capped at `SWEEP_KEPT_CAP`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sweep_kept: Vec<sweeps::KeptItem>,
-    /// Agent programs outside herdr on each host, keyed `<host>:<pid>`.
+    /// Agent programs outside the fleet on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
     /// Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The
@@ -1021,7 +1021,7 @@ pub struct JobSession {
 pub(super) const TREE_CLAIM_KEPT: chrono::Duration = chrono::Duration::days(30);
 pub const DETACHED_KEPT: chrono::Duration = chrono::Duration::days(7);
 
-/// An agent program the host's scan saw outside every herdr pane tree.
+/// An agent program the host's scan saw outside every pane tree of the fleet's multiplexer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Unmanaged {
     pub host: String,
@@ -1039,6 +1039,14 @@ pub struct Unmanaged {
     /// nothing. Absent in records written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<DateTime<Utc>>,
+}
+
+impl Unmanaged {
+    /// Since when it has run: its process's start, else when a scan first saw it (`since`
+    /// restarts when the process changes its folder).
+    pub fn running_since(&self) -> DateTime<Utc> {
+        self.started.unwrap_or(self.since)
+    }
 }
 
 /// How long a dropped size's program session is refused: the host's 10 min snapshot freshness
@@ -1265,6 +1273,7 @@ impl State {
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
             worktrees: self.worktrees.clone(),
             worktree_procs: self.worktree_procs.clone(),
+            unmanaged: self.unmanaged.clone(),
             resources: self.resources.clone(),
             limits: self.limits.clone(),
             queued: cloned_entries(&self.queued, |_, q| q.phase.open()),
@@ -3829,6 +3838,26 @@ mod tests {
         // A legal one does walk, so the counter counts.
         s.apply(&down(None));
         assert!(walks() > before);
+    }
+
+    /// The board's Agents tab lists the sessions outside the fleet.
+    #[test]
+    fn the_board_projection_keeps_the_unmanaged_records() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.unmanaged.insert(
+            "h:42".into(),
+            Unmanaged {
+                host: "h".into(),
+                pid: 42,
+                program: "claude".into(),
+                cwd: None,
+                since: now,
+                started: None,
+                ts: None,
+            },
+        );
+        assert_eq!(s.board_projection(now, false).unmanaged, s.unmanaged);
     }
 
     #[test]
