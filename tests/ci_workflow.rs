@@ -253,10 +253,11 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 #[test]
 fn no_file_outside_the_macos_list_gains_a_delete_or_a_signal() {
     // Its own temporary directory; old pictures and part files; its own detached job; its own
-    // small files.
+    // small files; a test's own tmux socket file and its own fake agent's child.
     let known = [
         ("src/bench.rs", 1),
         ("src/hub.rs", 2),
+        ("src/hub/panes/tests/tmux.rs", 2),
         ("src/main.rs", 2),
         ("src/shown.rs", 2),
     ];
