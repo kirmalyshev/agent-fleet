@@ -1567,9 +1567,10 @@ requested or booting, or one the log knows nothing of, is still addressed. An ag
 it keeps it) and only after its pane sat quiet for 5 min (#1390): the host reads the screen each
 pass, the input box must be readable (claude, codex, devin, agy) and empty, and any change on the
 screen through the box's lower rule starts the 5 min over, as does a restart of the host. So a
-pane a person types in, or whose box holds an unsent prompt, is not taken; an unreadable box keeps
-it, and its lead is rung `IDLE` at `stale_min` as before. Text in the box holds a reviewer's
-retire too. A host asks at most one rule retire a pass, and none while one it asked is still open.
+pane a person types in, or whose box holds an unsent prompt, is not taken (codex's box has no
+lower rule: its whole screen counts). Text in the box holds a reviewer's retire too. Past
+`stale_min`, the lead of an agent these hold (text in the box, an unreadable box, a screen still
+changing) is rung `IDLE` as before. A host asks at most one rule retire a pass, and none while one it asked is still open.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
 does (#913) — the same locked retire, which stops on uncommitted work and rings the lead, and once it

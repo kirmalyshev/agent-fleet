@@ -59,30 +59,47 @@ struct Seen {
     stretch: DateTime<Utc>,
     screen: String,
     since: DateTime<Utc>,
+    /// When this stretch's first screen was seen: a changed screen keeps it.
+    first: DateTime<Utc>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Pane {
+    /// Quiet long enough to ask.
+    Ripe,
+    /// The clock runs.
+    Waiting,
+    /// Watched past `QUIET_BEFORE_RETIRE` and still changing: not about to be retired.
+    Restless,
 }
 
 impl Quiet {
-    /// Whether `id` has shown `screen` in this idle stretch for `QUIET_BEFORE_RETIRE`.
-    fn ripe(
+    /// What `id` showing `screen` in this idle stretch says about retiring it.
+    fn observe(
         &mut self,
         id: &str,
         stretch: DateTime<Utc>,
         screen: String,
         now: DateTime<Utc>,
-    ) -> bool {
-        match self.0.get(id) {
-            Some(q) if q.stretch == stretch && q.screen == screen => {
-                now - q.since >= QUIET_BEFORE_RETIRE
-            }
-            _ => {
-                let seen = Seen {
-                    stretch,
-                    screen,
-                    since: now,
-                };
-                self.0.insert(id.into(), seen);
-                false
-            }
+    ) -> Pane {
+        let seen = self.0.get(id).filter(|q| q.stretch == stretch);
+        let first = seen.map_or(now, |q| q.first);
+        let since = seen.filter(|q| q.screen == screen).map_or(now, |q| q.since);
+        self.0.insert(
+            id.into(),
+            Seen {
+                stretch,
+                screen,
+                since,
+                first,
+            },
+        );
+        if now - since >= QUIET_BEFORE_RETIRE {
+            Pane::Ripe
+        } else if now - first >= QUIET_BEFORE_RETIRE {
+            Pane::Restless
+        } else {
+            Pane::Waiting
         }
     }
 
@@ -90,6 +107,7 @@ impl Quiet {
     fn age(&mut self, by: Duration) {
         for q in self.0.values_mut() {
             q.since -= by;
+            q.first -= by;
         }
     }
 }
@@ -99,16 +117,32 @@ impl Quiet {
 fn typed(kind: &str, ansi: &str) -> Option<bool> {
     let plain = crate::restart::plain(ansi);
     match kind {
-        "devin" => crate::stuck::queued_text(&plain).map(|t| !t.is_empty()),
-        "agy" => (crate::stuck::agy_screen(&plain) == Some(AgentState::Idle)).then_some(false),
+        // Several queued messages read as an empty text: the hint says they are there.
+        "devin" => crate::stuck::queued_text(&plain)
+            .map(|t| !t.is_empty() || plain.contains("Press Enter to send queued")),
+        "agy" => agy_typed(&plain),
         _ => crate::restart::draft(kind, ansi),
     }
 }
 
+/// agy's box: `>` between two rules, empty or holding what was typed.
+fn agy_typed(plain: &str) -> Option<bool> {
+    let lines: Vec<&str> = plain.lines().collect();
+    let rule = |l: &str| l.starts_with(&"─".repeat(10));
+    let at = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
+        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
+    })?;
+    Some(lines[at].trim() != ">")
+}
+
 /// The screen as the quiet clock compares it: through the input box's lower rule, so a status
-/// line that ticks under the box is not input.
-fn through_box(ansi: &str) -> String {
+/// line that ticks under the box is not input. Codex's box has no rule under it, so all of its
+/// screen counts.
+fn through_box(kind: &str, ansi: &str) -> String {
     let plain = crate::restart::plain(ansi);
+    if !matches!(kind, "claude" | "devin" | "agy") {
+        return plain;
+    }
     let lines: Vec<&str> = plain.lines().collect();
     let rule = "─".repeat(10);
     let end = lines
@@ -268,9 +302,14 @@ pub fn due(
         // A pane with a prompt waiting (Blocked) or a screen the host could not read
         // (Unknown) is not the idle pane a retire rule may close (#903).
         let pane_idle = matches!(a.state, AgentState::Idle | AgentState::Done);
+        let idle = now - a.since;
+        // ponytail: 0 would ring every tick; 1 min is the floor.
+        let stale = Duration::minutes(c.stale_min.clamp(1, 1_000_000) as i64);
+        let mut review_due = false;
         // A host-spawned reviewer's job ends when its review is recorded. This is not the
         // idle policy and waits for no timer or `auto_retire`: ask once for the ordinary
-        // retire, and ring nobody while that ask is still open (#712). Work already waiting
+        // retire, and ring nobody while that ask is still open (#712). One the host has not
+        // asked by `stale_min` (text in its box) is rung as ever. Work already waiting
         // for the reviewer, however new, is the operator's or lead's call first.
         // A mismatch-stopped reviewer's job ended as surely as a posted one: its tree moved,
         // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
@@ -298,8 +337,9 @@ pub fn due(
                 });
             if !waiting && !open && !asked {
                 out.push((id.clone(), Act::RetireReviewed));
+                review_due = true;
             }
-            if open || (!waiting && !asked) {
+            if open || (!waiting && !asked && idle < stale) {
                 continue;
             }
         }
@@ -318,7 +358,6 @@ pub fn due(
                 },
             ));
         }
-        let idle = now - a.since;
         let level = s.roles.get(id).map(|r| r.level);
         let is_lead = matches!(level, Some(Level::DomainLead | Level::RootCoordinator));
         // A lead is not finished while anyone it leads is up; a standing lead never is (#201, #288).
@@ -340,8 +379,6 @@ pub fn due(
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
         let finished = !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
-        // ponytail: 0 would ring every tick; 1 min is the floor.
-        let stale = Duration::minutes(c.stale_min.clamp(1, 1_000_000) as i64);
         // #903: with `auto_retire` on, a task that ended is the retire ask, the way a
         // recorded review is for its reviewer above (#712) — once per idle stretch. Here it is
         // only a candidate: the host asks once the pane sat quiet (`Quiet`, #1390). The host's
@@ -350,6 +387,7 @@ pub fn due(
         // stretch — is the lead's or the operator's call first (#913: a tell stops counting
         // past STALE_TELL; the lead still gets the after-the-fact INFO).
         if finished
+            && !review_due
             && !is_lead
             && !leads_live
             && sp.is_some()
@@ -598,6 +636,8 @@ pub(crate) async fn idle(host: &Host, state: &State) {
             )
     });
     let mut candidates = Vec::new();
+    // Those the fleet is about to retire: their leads are not asked to.
+    let mut coming = Vec::new();
     for (agent, act) in crate::idle::due(state, &host.cfg.host, Utc::now(), &cfg) {
         if !agent.starts_with(&prefix) {
             continue;
@@ -643,16 +683,23 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                     continue;
                 };
                 candidates.push(agent.clone());
-                let ripe = host.quiet.lock().unwrap().ripe(
+                let kind = a.kind.as_deref().unwrap_or_default();
+                let pane = host.quiet.lock().unwrap().observe(
                     &agent,
                     a.stretch(),
-                    through_box(&screen),
+                    through_box(kind, &screen),
                     Utc::now(),
                 );
-                if !ripe {
-                    continue;
+                match pane {
+                    Pane::Ripe => {}
+                    Pane::Waiting => {
+                        coming.push(agent.clone());
+                        continue;
+                    }
+                    Pane::Restless => continue,
                 }
             }
+            coming.push(agent.clone());
             if retiring {
                 continue;
             }
@@ -674,8 +721,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
             crate::idle::Act::Ring { .. } => None,
         };
         // No "retire?" for one the fleet is about to retire itself.
-        if matches!(act, crate::idle::Act::Ring { kind: "IDLE", .. }) && candidates.contains(&agent)
-        {
+        if matches!(act, crate::idle::Act::Ring { kind: "IDLE", .. }) && coming.contains(&agent) {
             continue;
         }
         match act {
@@ -3255,6 +3301,112 @@ mod tests {
         host.quiet.lock().unwrap().age(QUIET_BEFORE_RETIRE);
         idle(&host, &s).await;
         assert_eq!(retire_asks(&host).len(), 1, "only the status line ticked");
+    }
+
+    /// `id` led by an agent that is up, idle past `stale_min`.
+    fn led_and_stale(s: &mut State, id: &str) {
+        let lead = "agent:h/s/lead";
+        s.agents.insert(lead.into(), live_agent());
+        s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(30);
+        s.roles.insert(
+            id.into(),
+            crate::state::Role {
+                level: Level::Implementer,
+                lead: Some(lead.into()),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+    }
+
+    fn idle_rings(host: &Host, about: &str) -> usize {
+        msgs(host)
+            .iter()
+            .filter(|m| m.kind == "IDLE" && m.reference == about)
+            .count()
+    }
+
+    /// A screen that never settles keeps the agent, and past `stale_min` its lead still hears.
+    #[tokio::test]
+    async fn a_finished_agent_whose_screen_keeps_changing_is_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (one, two) = (
+            box_screen("", ""),
+            pane_read("other\n──────────\n❯ \n──────────\n"),
+        );
+        // Each pass reads twice: the background-shell check, then the input box.
+        let screens = vec![one.clone(), one, two];
+        let (host, _stub) = run(dir.path(), &[("agent.read", screens)]).await;
+        let mut s = finished(&host, &["a"]);
+        let id = s.agents.keys().next().unwrap().clone();
+        led_and_stale(&mut s, &id);
+        idle(&host, &s).await;
+        assert_eq!(idle_rings(&host, &id), 0, "the clock runs");
+        host.quiet.lock().unwrap().age(QUIET_BEFORE_RETIRE);
+        idle(&host, &s).await;
+        assert_eq!(retire_asks(&host), Vec::<String>::new());
+        assert_eq!(idle_rings(&host, &id), 1);
+    }
+
+    /// Text in a reviewer's box holds its retire; past `stale_min` its lead is rung.
+    #[tokio::test]
+    async fn a_reviewer_with_text_in_its_box_is_kept_and_its_lead_rung() {
+        for (screen, held) in [(box_screen("wait", ""), true), (box_screen("", ""), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let _co = checkout(dir.path());
+            let (host, _stub) = run(dir.path(), &[("agent.read", vec![screen])]).await;
+            let (mut s, reviewer) = reviewed_reviewer();
+            on_screen(&mut s, &reviewer);
+            led_and_stale(&mut s, &reviewer);
+            idle(&host, &s).await;
+            assert_eq!(retire_asks(&host).is_empty(), held);
+            assert_eq!(idle_rings(&host, &reviewer), usize::from(held));
+        }
+    }
+
+    #[test]
+    fn typed_reads_each_programs_box() {
+        let rule = "─".repeat(40);
+        let claude = |line: &str| format!("out\n{rule}\n{line}\n{rule}\n  footer\n");
+        assert_eq!(typed("claude", &claude("❯ ")), Some(false));
+        assert_eq!(typed("claude", &claude("❯ half a thought")), Some(true));
+        assert_eq!(
+            typed("codex", "› \x1b[2mAsk anything\x1b[0m\n\n  x"),
+            Some(false)
+        );
+        assert_eq!(typed("codex", "› fix it\n\n  x"), Some(true));
+        let devin = |input: &str| {
+            format!("out\n{rule}\n❭ {input}\n{rule}\nSWE · bypass   Context: 1k / 2k tokens\n")
+        };
+        assert_eq!(typed("devin", &devin("")), Some(false));
+        assert_eq!(typed("devin", &devin("also this")), Some(true));
+        assert_eq!(
+            typed("devin", &devin("Press Enter to send queued")),
+            Some(true)
+        );
+        let agy = |line: &str| format!("out\n{rule}\n{line}\n{rule}\n  footer\n");
+        assert_eq!(typed("agy", &agy(">")), Some(false));
+        assert_eq!(typed("agy", &agy("> one more")), Some(true));
+        for kind in ["claude", "codex", "devin", "agy", "other"] {
+            assert_eq!(typed(kind, "no box here"), None, "{kind}");
+        }
+    }
+
+    /// Codex has no rule under its prompt: a rule in its transcript cuts nothing off.
+    #[test]
+    fn a_rule_in_a_codex_transcript_hides_nothing_below_it() {
+        let rule = "─".repeat(40);
+        let screen = |below: &str| format!("{rule}\n{below}\n› \n");
+        assert_ne!(
+            through_box("codex", &screen("a")),
+            through_box("codex", &screen("b"))
+        );
+        assert_eq!(
+            through_box("claude", &screen("a")),
+            through_box("claude", &screen("b"))
+        );
     }
 
     /// #1390: one rule retire at a time, however many are ready.
