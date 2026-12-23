@@ -1,0 +1,108 @@
+// Every key of the board, in one table (#1560): the handler, the `?` list, the command menu and the
+// hints are all drawn from it. No DOM here.
+import type {Tab} from './address.ts';
+
+/** Where a key counts. `question` is a focused Inbox card, `terminal` a pane's terminal. */
+export type Place = 'anywhere' | 'question' | 'terminal';
+export type Does = {kind: 'menu'} | {kind: 'help'} | {kind: 'filter'} | {kind: 'escape'} | {kind: 'leave'} | {kind: 'go'; tab: Tab};
+export type Key = {
+  place: Place;
+  /** What is pressed, one after the other, in the words of the library's `Kbd`. */
+  press: string[];
+  /** The last key of a row of keys that do the same, such as the digits. */
+  to?: string;
+  label: string;
+  group: string;
+  /** Left out where the place's own component handles the key. */
+  does?: Does;
+};
+
+const GO: [string, Tab, string][] = [
+  ['i', 'inbox', 'Inbox'],
+  ['p', 'panes', 'Panes'],
+  ['k', 'kanban', 'Kanban'],
+  ['r', 'tree', 'Tree'],
+  ['a', 'agents', 'Agents'],
+  ['w', 'worktrees', 'Worktrees'],
+  ['t', 'tasks', 'Tasks'],
+  ['s', 'resources', 'Resources'],
+  ['f', 'findings', 'Findings'],
+  ['l', 'flow', 'Flow'],
+  ['d', 'doorbells', 'Doorbells'],
+  ['h', 'hosts', 'Hosts'],
+];
+
+export const KEYS: Key[] = [
+  {place: 'anywhere', press: ['mod+k'], label: 'Command menu', group: 'Anywhere', does: {kind: 'menu'}},
+  {place: 'anywhere', press: ['?'], label: 'All keys', group: 'Anywhere', does: {kind: 'help'}},
+  {place: 'anywhere', press: ['/'], label: 'Filter this tab', group: 'Anywhere', does: {kind: 'filter'}},
+  {place: 'anywhere', press: ['escape'], label: 'Close, or leave the field', group: 'Anywhere', does: {kind: 'escape'}},
+  ...GO.map(([letter, tab, name]): Key => ({place: 'anywhere', press: ['g', letter], label: name, group: 'Go to', does: {kind: 'go', tab}})),
+  {place: 'question', press: ['1'], to: '9', label: 'Choose an option', group: 'On a question'},
+  {place: 'question', press: ['enter'], label: 'Write a note or an answer', group: 'On a question'},
+  {place: 'question', press: ['mod+enter'], label: 'Send', group: 'On a question'},
+  {place: 'terminal', press: ['ctrl+shift+.'], label: 'Leave the terminal', group: 'In a terminal', does: {kind: 'leave'}},
+];
+
+/** The key that does `kind`, or goes to `tab`. */
+export const keyFor = (kind: Does['kind'], tab?: Tab) => KEYS.find(k => k.does?.kind === kind && (tab === undefined || (k.does as {tab?: Tab}).tab === tab));
+
+/** As words, for a sentence: `ctrl+shift+.` is `Ctrl+Shift+.`. */
+export const spoken = (press: string) => press.split('+').map(part => part[0].toUpperCase() + part.slice(1)).join('+');
+
+/** What of a `keydown` is read. */
+export type Press = {key: string; code: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; repeat: boolean; isComposing: boolean};
+/** Where the focus is: a `dialog` is open, or it is in a `field`, a `terminal`, or elsewhere. */
+export type Focus = 'page' | 'field' | 'terminal' | 'dialog';
+
+/**
+ * The key as the table names it: the Latin letter typed, or with a layout that has none, the one
+ * printed where the key sits, so the same keys work without switching.
+ */
+export function named({key, code}: Pick<Press, 'key' | 'code'>): string {
+  if (key === 'Escape') return 'escape';
+  if (/^[a-z]$/i.test(key)) return key.toLowerCase();
+  if (/^\p{L}$/u.test(key)) return /^Key([A-Z])$/.exec(code)?.[1].toLowerCase() ?? key;
+  // Such a layout types a full stop or a comma where `/` and `?` sit.
+  if (code === 'Slash' && key === '.') return '/';
+  if (code === 'Slash' && key === ',') return '?';
+  return key;
+}
+
+/** `G` has been pressed, and until when the next letter still belongs to it. */
+export type Waiting = {first: string; until: number} | null;
+const WAIT_MS = 1500;
+
+/** What a press does, and what it leaves waiting. `null` for both: the key is not the board's. */
+export function read(press: Press, focus: Focus, waiting: Waiting, now: number, isMac: boolean): {does: Does | null; waiting: Waiting; isTaken: boolean} {
+  const nothing = {does: null, waiting: null, isTaken: false};
+  // A modifier on its own, on the way to the next key.
+  if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(press.key)) return {...nothing, waiting};
+  if (press.isComposing) return nothing;
+  const name = named(press);
+  const done = (does: Does) => ({does: press.repeat ? null : does, waiting: null, isTaken: true});
+
+  if (focus === 'terminal') {
+    const leaves = press.ctrlKey && press.shiftKey && !press.altKey && !press.metaKey && press.code === 'Period';
+    return leaves ? done({kind: 'leave'}) : nothing;
+  }
+  const mod = isMac ? press.metaKey && !press.ctrlKey : press.ctrlKey && !press.metaKey;
+  if (mod && name === 'k' && !press.altKey && !press.shiftKey) return done({kind: 'menu'});
+  if (press.ctrlKey || press.metaKey || press.altKey) return nothing;
+  if (name === 'escape') {
+    // A dialog closes itself; a waiting `G` is what is on top.
+    if (focus === 'dialog') return nothing;
+    return waiting ? {...nothing, isTaken: true} : done({kind: 'escape'});
+  }
+  if (focus !== 'page' || press.repeat) return nothing;
+  // Shift makes another key of a letter; `?` is typed with it.
+  if (press.shiftKey && /^[a-z]$/.test(name)) return nothing;
+  const sequence = waiting && now < waiting.until ? [waiting.first, name] : [name];
+  const anywhere = KEYS.filter(k => k.place === 'anywhere');
+  const hit = anywhere.find(k => k.press.join(' ') === sequence.join(' '));
+  if (hit) return done(hit.does!);
+  if (sequence.length === 1 && anywhere.some(k => k.press.length > 1 && k.press[0] === name)) {
+    return {does: null, waiting: {first: name, until: now + WAIT_MS}, isTaken: true};
+  }
+  return nothing;
+}
