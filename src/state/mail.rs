@@ -447,7 +447,37 @@ impl State {
     /// The one writer of a tell's state: `false` when there is no such tell or the table
     /// refuses the move.
     pub(super) fn move_mail(&mut self, id: &str, event: MailEvent) -> bool {
-        self.mail.get_mut(id).is_some_and(|m| m.apply(event))
+        let Some(m) = self.mail.get_mut(id) else {
+            return false;
+        };
+        let moved = m.apply(event);
+        if let (Some(at), Some((due, _))) = (m.ended(), &mut self.mail_due.0) {
+            *due = at.min(*due);
+        }
+        moved
+    }
+
+    /// Drops the tells that ended more than `READ_KEPT` before `now`, an event's `ts`. The map is
+    /// scanned only when one can be due (`MailDue`).
+    pub(super) fn prune_mail(&mut self, now: DateTime<Utc>) {
+        let cut = now - READ_KEPT;
+        let expired = |m: &Mail| m.ended().is_some_and(|at| at < cut);
+        if let Some((due, len)) = self.mail_due.0
+            && due >= cut
+            && len == self.mail.len()
+        {
+            debug_assert!(!self.mail.values().any(expired), "a tell is past due");
+            return;
+        }
+        let mut due = DateTime::<Utc>::MAX_UTC;
+        self.mail.retain(|_, m| {
+            let keep = !expired(m);
+            if keep && let Some(at) = m.ended() {
+                due = due.min(at);
+            }
+            keep
+        });
+        self.mail_due = MailDue(Some((due, self.mail.len())));
     }
 
     /// The tells the digest `digest` stands for.
@@ -4338,5 +4368,37 @@ mod tests {
             assert!(!msg(k, 23).expired(now), "{k} at 23h still rings");
             assert!(msg(k, 25).expired(now), "{k}");
         }
+    }
+
+    #[test]
+    fn a_read_tell_goes_a_day_after_its_read_however_the_reads_and_prunes_are_ordered() {
+        let t0 = Utc::now();
+        let h = |n: i64| t0 + chrono::Duration::hours(n);
+        let mut s = State::default();
+        for id in ["late", "early", "unread"] {
+            let tell = Msg {
+                from: "agent:h/s/a".into(),
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "x#1".into(),
+                text: "t".into(),
+                since: t0,
+            };
+            s.mail.insert(id.into(), crate::tell::Mail::sent(tell));
+            s.prune_mail(t0);
+        }
+        // The later end is folded first: the earlier one must move the due time back.
+        assert!(s.move_mail("late", MailEvent::Drop { at: h(5) }));
+        s.prune_mail(h(5));
+        assert!(s.move_mail("early", MailEvent::Drop { at: h(1) }));
+        let left = |s: &State| s.mail.keys().cloned().collect::<Vec<_>>();
+        s.prune_mail(h(25));
+        assert_eq!(left(&s), ["early", "late", "unread"], "24 h is still kept");
+        s.prune_mail(h(26));
+        assert_eq!(left(&s), ["late", "unread"]);
+        // An event with an older time brings nothing back and drops nothing.
+        s.prune_mail(h(3));
+        s.prune_mail(h(30));
+        assert_eq!(left(&s), ["unread"]);
     }
 }
