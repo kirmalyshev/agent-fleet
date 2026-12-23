@@ -156,15 +156,13 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
     }
 }
 
-/// Follows the hub until the request's `retire.result` arrives. A retire waits on locks (90 s)
-/// and the repository's hook, so the wait is longer than a spawn's poll interval suggests. With
-/// the agent's own session gone, only another session's `expired` answers, at twice
-/// `REQUEST_MAX_AGE` (see `due`): the wait outlasts it by a minute.
+/// How long `retire` waits for the answer of its own host before it leaves the retire queued.
+const RESULT_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Follows the hub until the request's `retire.result` arrives, for `RESULT_WAIT`: a retire
+/// waits on locks (90 s) and the repository's hook.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<RetireResult> {
-    let deadline = tokio::time::Instant::now()
-        + (crate::spawn::REQUEST_MAX_AGE * 2 + chrono::Duration::minutes(1))
-            .to_std()
-            .unwrap_or(Duration::from_secs(1860));
+    let deadline = tokio::time::Instant::now() + RESULT_WAIT;
     loop {
         match client.state().await {
             Ok(s) => {
@@ -182,7 +180,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<Ret
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "no retire.result for {id} within 31 min — the agent's host may be down, running no session that can answer, or too old an agent-fleet to answer retire requests, or this CLI and the hub run different versions (the host may have answered in a form this CLI does not read: check `agent-fleet doctor` and the hub's version)"
+                "no retire.result for {id} within 5 min; it stays queued: read it with `agent-fleet retire --result {id}`. If none ever comes, the agent's host may be down or too old: check `agent-fleet doctor`"
             );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -642,6 +640,26 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             }
         };
         let mut send = Vec::new();
+        // A caller on another host did not wait for the answer: it is told (#1390), unless
+        // the refusal below already goes to it.
+        let told = done.blocked.as_ref().is_some_and(|b| b.to == req.by);
+        if !told
+            && req.by.starts_with("agent:")
+            && crate::state::agent_host(&req.by) != Some(host.cfg.host.as_str())
+        {
+            send.push(Envelope::new(
+                host.actor(),
+                &project,
+                crate::event::Known::MsgSent(crate::event::MsgSent {
+                    to: req.by.clone(),
+                    kind: "INFO".into(),
+                    reference: req.request.agent.clone(),
+                    text: done.text.clone(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ));
+        }
         if let Some(body) = done.blocked {
             send.push(Envelope::new(
                 host.actor(),
@@ -1121,6 +1139,69 @@ mod tests {
         });
             assert!(told, "the lead was not told what the retire did");
         }
+    }
+
+    /// #1390: a caller on another host left the retire queued, so the host tells it the answer;
+    /// one on this host waited for it and is not told twice.
+    #[tokio::test]
+    async fn serve_tells_a_caller_on_another_host_what_its_retire_did() {
+        for (by, told) in [("agent:far/s/boss", true), ("agent:h/s/boss", false)] {
+            let f = fx();
+            configure(&f);
+            let (sock, _calls) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+            wrote_spawn(&store, &sp);
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: by.into(),
+            };
+            let ask = Envelope::new(actor, "p", asked(None)).into_event();
+            store.append(&ask).unwrap();
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+            let got = store.all().unwrap().iter().any(|e| {
+                matches!(
+                    &e.body,
+                    crate::event::Body::Known(crate::event::Known::MsgSent(m))
+                        if m.kind == "INFO" && m.to == by
+                )
+            });
+            assert_eq!(got, told, "{by}");
+        }
+    }
+
+    /// #1390: a refusal's `BLOCKED` already goes to a far caller who is the lead: no `INFO`
+    /// beside it.
+    #[tokio::test]
+    async fn serve_tells_a_far_lead_of_a_refusal_once() {
+        let boss = "agent:far/s/boss";
+        let f = fx();
+        configure(&f);
+        std::fs::write(f.wt.join("work-in-progress.rs"), "fn main() {}\n").unwrap();
+        let (sock, _calls) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, mut sp) = spawned_in(&f, "agent:h/s/t-1");
+        sp.request.lead = Some(boss.into());
+        wrote_spawn(&store, &sp);
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: boss.into(),
+        };
+        let ask = Envelope::new(actor, "p", asked(None)).into_event();
+        store.append(&ask).unwrap();
+        serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+        let kinds: Vec<_> = store
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                crate::event::Body::Known(crate::event::Known::MsgSent(m)) if m.to == boss => {
+                    Some(m.kind)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["BLOCKED"]);
     }
 
     #[tokio::test]
