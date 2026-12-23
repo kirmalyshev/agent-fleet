@@ -377,6 +377,9 @@ pub enum PrEvent {
         repo: Option<String>,
         lead: Option<String>,
         at: DateTime<Utc>,
+        /// The writers of the PR's posted reviews that are not up (#1386,
+        /// `State::gone_reviewers`).
+        gone: Vec<String>,
     },
     ImplementerReplaced {
         old: String,
@@ -384,6 +387,9 @@ pub enum PrEvent {
         profile: String,
         repo: String,
         lead: Option<String>,
+        /// The writers of the PR's posted reviews that are not up (#1386,
+        /// `State::gone_reviewers`).
+        gone: Vec<String>,
     },
     /// A lead or the root is this PR's author (#1265): it sent a READY tell on it or, with
     /// `replaces`, a handoff put it in the place of such an author.
@@ -858,7 +864,7 @@ fn same_sha_changes(
     open.other_changes = changes;
 }
 
-fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
+fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence, gone: &[String]) {
     let mut bound = false;
     if open.implementer.is_none() && evidence.implementer_candidate {
         open.implementer = Some(evidence.worker.clone());
@@ -876,9 +882,10 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
                 lead: evidence.lead.clone(),
                 at: evidence.at,
             });
-            // #1386: a sha with a posted independent review owes no other. Back from
-            // another sha, or after a later attempt that posted nothing, it stands again.
-            let post = posted_review(open, &sha, &evidence.worker);
+            // #1386: a sha with a posted independent review owes no other while its verdict
+            // stands or its writer is up to give one. Back from another sha, or after a
+            // later attempt that posted nothing, that review stands again.
+            let post = posted_review(open, &sha, &evidence.worker, gone);
             let settled = post.is_some();
             if let Some(post) = post {
                 let stands = review_matches(&open.review, &sha)
@@ -935,8 +942,13 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
     }
 }
 
-/// The newest independent review posted at `sha`.
-fn posted_review(open: &OpenPr, sha: &str, worker: &str) -> Option<ReviewPost> {
+/// The newest independent review posted at `sha` that settles it: any when an accepted verdict
+/// stands at `sha`, else one whose writer is not `gone`.
+fn posted_review(open: &OpenPr, sha: &str, worker: &str, gone: &[String]) -> Option<ReviewPost> {
+    let judged = open
+        .verdict
+        .accepted()
+        .is_some_and(|(at_sha, ..)| same_sha(at_sha, sha));
     let current = match &open.review {
         ReviewState::Reviewed {
             sha,
@@ -956,6 +968,7 @@ fn posted_review(open: &OpenPr, sha: &str, worker: &str) -> Option<ReviewPost> {
         .cloned()
         .chain(current)
         .filter(|p| same_sha(&p.sha, sha) && independent_reviewer(open, &p.by, worker))
+        .filter(|p| judged || !gone.contains(&p.by))
         .max_by_key(|p| p.at)
 }
 
@@ -1016,6 +1029,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             repo,
             lead,
             at,
+            gone,
         } => {
             let evidence = ReadyEvidence {
                 worker: worker.clone(),
@@ -1037,7 +1051,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             } else {
                 open.ready_evidence.push(evidence.clone());
             }
-            apply_ready(open.as_mut(), key, &evidence);
+            apply_ready(open.as_mut(), key, &evidence, gone);
         }
         PrEvent::ImplementerReplaced {
             old,
@@ -1045,6 +1059,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             profile,
             repo,
             lead,
+            gone,
         } => {
             let active_reviewer = open.review.active_reviewer().map(str::to_string);
             if open.implementer.as_deref() == Some(old.as_str())
@@ -1091,7 +1106,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                     if evidence.lead.is_none() {
                         evidence.lead = lead.clone();
                     }
-                    apply_ready(open.as_mut(), key, &evidence);
+                    apply_ready(open.as_mut(), key, &evidence, gone);
                 }
                 refuse_verdict(&mut open.verdict, new, implementer_refusal(key, new));
             }
@@ -1628,6 +1643,7 @@ mod tests {
             repo: Some("o/r".into()),
             lead: Some("agent:h/s/lead".into()),
             at: at(seconds),
+            gone: Vec::new(),
         }
     }
 
@@ -2651,6 +2667,7 @@ mod tests {
                 profile: "devin".into(),
                 repo: "o/r".into(),
                 lead: Some("agent:h/s/lead".into()),
+                gone: Vec::new(),
             },
         );
         let PrLifecycle::Open(open) = &s else {
@@ -2683,6 +2700,7 @@ mod tests {
                 profile: "devin".into(),
                 repo: "o/r".into(),
                 lead: Some("agent:h/s/lead".into()),
+                gone: Vec::new(),
             },
         );
         s = next(
@@ -2733,6 +2751,7 @@ mod tests {
                 profile: "devin".into(),
                 repo: "o/r".into(),
                 lead: Some("agent:h/s/lead".into()),
+                gone: Vec::new(),
             },
         );
         s = next(
@@ -3240,6 +3259,7 @@ mod tests {
                 profile: "codex".into(),
                 repo: "o/other".into(),
                 lead: Some("agent:h/s/new-lead".into()),
+                gone: Vec::new(),
             },
         );
         let PrLifecycle::Open(open) = &s else {
@@ -3347,7 +3367,11 @@ mod tests {
                 ),
             ]
         };
-        let after = |worker: &str, review: ReviewState, verdict: VerdictState, sha: &str| {
+        let after = |worker: &str,
+                     review: ReviewState,
+                     verdict: VerdictState,
+                     sha: &str,
+                     writer_up: bool| {
             let open = OpenPr {
                 implementer: Some(worker.into()),
                 implementer_predecessors: (worker == NEW)
@@ -3359,7 +3383,13 @@ mod tests {
                 ..OpenPr::default()
             };
             let state = PrLifecycle::Open(Box::new(open));
-            match next("o/r#7", &state, &ready(worker, sha, 9, true)) {
+            let mut event = ready(worker, sha, 9, true);
+            if let PrEvent::Ready { gone, .. } = &mut event
+                && !writer_up
+            {
+                gone.push(rv());
+            }
+            match next("o/r#7", &state, &event) {
                 PrLifecycle::Open(open) => *open,
                 PrLifecycle::Ended(_) => panic!("ended"),
             }
@@ -3367,21 +3397,29 @@ mod tests {
         for worker in [OLD, NEW] {
             for (name, review) in reviews(worker) {
                 for (judged, verdict) in verdicts() {
-                    let case = format!("{worker}, {name}, verdict {judged}");
-                    let open = after(worker, review.clone(), verdict.clone(), SHA);
-                    if name == "gone" {
-                        assert!(matches!(open.review, ReviewState::Due { .. }), "{case}");
-                    } else {
-                        assert_eq!(open.review, review, "{case}");
-                    }
-                    assert_eq!(open.verdict, verdict, "{case}");
+                    for writer_up in [true, false] {
+                        let case = format!("{worker}, {name}, verdict {judged}, up {writer_up}");
+                        let open = after(worker, review.clone(), verdict.clone(), SHA, writer_up);
+                        // A posted review settles with its verdict, or while its writer is up.
+                        let reopens = match name {
+                            "gone" => true,
+                            "reviewed" => !writer_up && !matches!(judged, "ready" | "changes"),
+                            _ => false,
+                        };
+                        if reopens {
+                            assert!(matches!(open.review, ReviewState::Due { .. }), "{case}");
+                        } else {
+                            assert_eq!(open.review, review, "{case}");
+                        }
+                        assert_eq!(open.verdict, verdict, "{case}");
 
-                    let open = after(worker, review.clone(), verdict, OTHER);
-                    assert!(
-                        matches!(&open.review, ReviewState::Due { sha, .. } if sha == OTHER),
-                        "{case}, new sha: {:?}",
-                        open.review
-                    );
+                        let open = after(worker, review.clone(), verdict.clone(), OTHER, writer_up);
+                        assert!(
+                            matches!(&open.review, ReviewState::Due { sha, .. } if sha == OTHER),
+                            "{case}, new sha: {:?}",
+                            open.review
+                        );
+                    }
                 }
             }
         }
