@@ -3321,8 +3321,8 @@ is known".
 
 A lean start's status line (#1502) is `agent-fleet hook statusline --line`, wrapping the
 `statusLine` command of the operator's settings as `-- /bin/sh -c '<command>'` when they have one
-of `type` `command`; a broken one is left out. Its `refreshInterval` is kept up to 60 s (the
-snapshot above must not go stale), 60 s without one. The wrapped command gets the same stdin, and
+of `type` `command`; a broken one is left out. Its `refreshInterval` is always 60 s, whatever
+theirs says: a few seconds across a fleet costs cores, and the snapshot above must not go stale. The wrapped command gets the same stdin, and
 its output shows when it exits 0 within 5 s, empty too. Otherwise, or with none, the fleet's own
 line shows: `ctx 42% · 5h 12% (resets 14:00) · week 63% (resets Fri 09:00)`, local time, what
 Claude did not send left out. A `hook statusline` the wrapped command runs in turn stores nothing

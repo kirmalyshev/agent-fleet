@@ -280,8 +280,10 @@ fn fleet_hooks(config_root: &Path) -> Value {
     })
 }
 
-/// The seconds between runs of a lean claude's status line: the context size the host reads off
-/// it goes stale (`rotate::running_session`), so never more, whatever the operator's says.
+/// The seconds between runs of a lean claude's status line, whatever the operator's says: theirs
+/// is set for a pane they watch, and a fleet of agents at a few seconds costs cores; claude runs
+/// the line after each message too. The host reads the context size off it
+/// (`rotate::running_session`), which goes stale past a few minutes.
 const STATUS_REFRESH: u64 = 60;
 
 /// A lean claude's `statusLine` (#1502): `hook statusline` around the command of the operator's
@@ -292,15 +294,11 @@ fn status_line(theirs: &Value) -> Value {
         .as_str()
         .filter(|c| theirs["type"] == "command" && !c.trim().is_empty() && !c.contains('\0'));
     let wrapped = own.map(|c| format!(" -- /bin/sh -c {}", crate::rotate::sh_quote(c)));
-    let every = own
-        .and(theirs["refreshInterval"].as_u64())
-        .filter(|n| *n > 0)
-        .map_or(STATUS_REFRESH, |n| n.min(STATUS_REFRESH));
     let command = format!(
         "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook statusline --line{}",
         wrapped.unwrap_or_default()
     );
-    json!({ "type": "command", "command": command, "refreshInterval": every })
+    json!({ "type": "command", "command": command, "refreshInterval": STATUS_REFRESH })
 }
 
 /// The operator's user settings under `config_root`: `.claude/settings.json` (home), else
@@ -1401,9 +1399,9 @@ mod tests {
         };
         let own = "x='a b'; printf '%s|' \"$x\" 'it'\\''s' \"$((1+1))\"\necho end | tr a-z A-Z";
         let line = got(
-            json!({ "statusLine": { "type": "command", "command": own, "refreshInterval": 5 } }),
+            json!({ "statusLine": { "type": "command", "command": own, "refreshInterval": 2 } }),
         );
-        assert_eq!(line["refreshInterval"], 5);
+        assert_eq!(line["refreshInterval"], 60, "never the operator's");
         assert_eq!(run(&line), "a b|it's|2|END\n");
         // One that already wraps `hook statusline` is carried as it is: the inner run stores
         // nothing (`quota::WRAPPED`).
@@ -1412,13 +1410,6 @@ mod tests {
         assert_eq!(
             line["command"].as_str().unwrap().matches(wrapping).count(),
             1
-        );
-        assert_eq!(line["refreshInterval"], 60);
-        let line = got(json!({ "statusLine": {
-            "type": "command", "command": "true", "refreshInterval": 600 } }));
-        assert_eq!(
-            line["refreshInterval"], 60,
-            "never slower than the host reads"
         );
         let plain = status_line(&Value::Null);
         assert!(

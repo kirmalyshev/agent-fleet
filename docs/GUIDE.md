@@ -567,7 +567,8 @@ show each tell twice.
   To keep your own status line, wrap it: `agent-fleet hook statusline -- <your command>`.
 - A spawned claude and the coordinator do not read your user settings, so the fleet gives them
   their status line: your `statusLine` command from `~/.claude/settings.json` (or
-  `$CLAUDE_CONFIG_DIR/settings.json`) run by `/bin/sh`, with your `refreshInterval` up to 60 s.
+  `$CLAUDE_CONFIG_DIR/settings.json`) run by `/bin/sh`. It runs every 60 s and after each message; your `refreshInterval` is not
+  carried.
   Without one, or when it fails or takes over 5 s, they show context used and the 5 hour and
   week limits with their reset times. It is read when the agent starts; for one already running,
   `agent-fleet restart` reads it again.
