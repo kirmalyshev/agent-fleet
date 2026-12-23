@@ -229,9 +229,22 @@ pub fn job_of(link: &str) -> Option<&str> {
     Some(job).filter(|j| !j.is_empty() && j.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) was cancelled before any step of its
-/// own finished: in the runner queue, or while the runner set up (#320). It proved nothing.
+/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) never ran, so it proved nothing:
+/// cancelled before any step of its own finished, in the runner queue or while the runner set
+/// up (#320), or refused (`refused`).
 pub fn never_ran(job: &Value) -> bool {
+    refused(job) || cancelled_unrun(job)
+}
+
+/// A job GitHub failed without giving it a runner or a step: what it does when the account's
+/// Actions billing refuses the job (#1433). A re-run is refused the same way.
+fn refused(job: &Value) -> bool {
+    job["conclusion"] == "failure"
+        && job["runner_name"] == ""
+        && job["steps"].as_array().is_some_and(Vec::is_empty)
+}
+
+pub(crate) fn cancelled_unrun(job: &Value) -> bool {
     job["conclusion"] == "cancelled"
         && job["steps"].as_array().into_iter().flatten().all(|st| {
             st["name"] == "Set up job"
@@ -1633,6 +1646,38 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
 /// How long a gate may run, and wait for another gate on this machine.
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
+/// While `base` is red only its fix merges (#1433); CI that cannot be read proves nothing.
+/// Asked only for a repository with a `[merge] gate`: there a merge goes ahead on the gate and
+/// CI it did not wait for runs on the base after.
+async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let n = a.pr;
+    let reds = crate::red_main::read(a.gh, a.repo, base)
+        .await
+        .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?
+        .red;
+    let Some(red) = reds.first() else {
+        return Ok(());
+    };
+    let pr = n.to_string();
+    let args = [
+        "pr", "view", &pr, "-R", a.repo, "--json", "body", "--jq", ".body",
+    ];
+    let body = gh(a.gh, &args, &[])
+        .await
+        .with_context(|| format!("#{n}: {base} is red and the PR body is unreadable"))?;
+    if crate::red_main::fix_named(&body, &reds) {
+        say(format!("#{n}: {base} is red; merging as its fix"));
+        return Ok(());
+    }
+    bail!(
+        "#{n}: {base} is red: {}; only its fix merges: add a line `Fixes-main: {}` to that PR's body, or, for a flake, `gh run rerun {} --failed -R {}`",
+        red.says(),
+        short(&red.failed[0]),
+        red.run,
+        a.repo
+    )
+}
+
 /// The required checks, waited on while they run.
 ///
 /// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
@@ -1965,6 +2010,10 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     let approved_sha = approved(a, a.hub, &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
+    let gated = cfg.merge.gate.is_some();
+    if gated {
+        main_gate(a, &pr.base, say).await?;
+    }
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
         if mergeable != "UNKNOWN" {
@@ -2027,6 +2076,9 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     };
     let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
+    if gated {
+        main_gate(a, &pr.base, say).await?;
+    }
     let nn = n.to_string();
     gh(
         a.gh,
@@ -2289,6 +2341,11 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
+  "api repos/o/r/branches/main") cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
+  "api repos/o/r/rules/branches/main") echo '[]' ;;
+  "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
+  "run list -R o/r --limit 50 --event pull_request "*) echo '[{{"workflowName":"ci"}}]' ;;
+  "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
   "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
   "api -X POST repos/o/r/issues/7/comments"*) echo "$*" >> $d/comment_posts; echo '{{}}' ;;
   "pr merge 7"*) touch $d/merged; echo merged ;;
@@ -2324,6 +2381,9 @@ esac
         }
         pub(super) fn put(&self, name: &str, body: &str) {
             std::fs::write(self.dir.path().join(name), body).unwrap();
+        }
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(name)).unwrap()
         }
         pub(super) fn calls(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
@@ -2766,6 +2826,63 @@ esac
         sh(co, &["add", "gate.sh"]);
         sh(co, &["commit", "-qm", "gate"]);
         sh(co, &["remote", "add", "origin", co.to_str().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn a_red_base_stops_every_merge_but_its_fix_where_a_gate_is_set() {
+        let run = |c: &str, sha: &str| {
+            format!(
+                r#"{{"workflowName":"ci","conclusion":"{c}","headSha":"{sha}","databaseId":9}}"#
+            )
+        };
+        let red = format!(
+            "[{},{}]",
+            run("failure", "cccccccccc"),
+            run("success", "aaaaaaaaaa")
+        );
+        // No gate: the merge waited for its checks, so the base's runs are not even read.
+        let f = Fake::new();
+        f.put("push_runs", &red);
+        let (out, _) = f.run(H, None).await;
+        out.unwrap();
+        assert!(!f.calls().contains("run list"), "{}", f.calls());
+
+        let f = Fake::new();
+        f.put(
+            "fleet.toml",
+            &format!("[merge]\ngate = \"gate.sh\"\n{}", f.read("fleet.toml")),
+        );
+        f.put("push_runs", &red);
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(
+            e.contains("main is red: ci failed at cccccccc, green last at aaaaaaaa"),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        // A branch that requires no check is judged by the gate alone, whatever its runs say.
+        f.put(
+            "branch",
+            r#"{"protection":{"required_status_checks":{"enforcement_level":"off","contexts":[]}}}"#,
+        );
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        std::fs::remove_file(f.dir.path().join("branch")).unwrap();
+        f.put("push_runs", "not json");
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(e.contains("cannot tell whether main is red"), "{e}");
+        // The fix gets past to the gate, which has no checkout here.
+        f.put("push_runs", &red);
+        f.put("body", "Fixes-main: cccccccc\n");
+        let (out, said) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        assert!(
+            said.iter().any(|l| l.contains("merging as its fix")),
+            "{said:?}"
+        );
     }
 
     #[tokio::test]
@@ -4158,7 +4275,28 @@ prefix = \"s-\"
             r#"[{"name":"test","conclusion":"failure"}]"#
         )));
         let failed: Value = serde_json::from_str(r#"{"conclusion":"failure","steps":[]}"#).unwrap();
-        assert!(!never_ran(&failed), "only a cancelled job");
+        assert!(
+            !never_ran(&failed),
+            "a failed job with no word on its runner ran"
+        );
+        // As the API gives a job that billing refused (#1433).
+        let billing = r#"{"status":"completed","conclusion":"failure",
+            "started_at":"2026-01-01T21:13:31Z","completed_at":"2026-01-01T21:13:39Z",
+            "steps":[],"runner_id":0,"runner_name":"","runner_group_name":""}"#;
+        let billing: Value = serde_json::from_str(billing).unwrap();
+        assert!(never_ran(&billing));
+        for (key, value) in [
+            ("runner_name", serde_json::json!("ubuntu-1")),
+            (
+                "steps",
+                serde_json::json!([{"name":"test","conclusion":"failure"}]),
+            ),
+            ("conclusion", serde_json::json!("timed_out")),
+        ] {
+            let mut ran = billing.clone();
+            ran[key] = value;
+            assert!(!never_ran(&ran), "{key}");
+        }
         assert_eq!(
             job_of("https://github.com/o/r/actions/runs/8/job/9"),
             Some("9")

@@ -6,6 +6,24 @@ use super::*;
 /// `agent.renamed`'s rule for `agent-fleet rename` (#711).
 pub const RENAME: &str = "rename";
 
+/// The state fields that hold what a session said, was told and left of its presence: all that a
+/// herdr pane renamed for a while leaves under the other name (#1533).
+const SESSION_RECORDS: [&str; 13] = [
+    "mail",
+    "recent_tells",
+    "escalated",
+    "reports",
+    "told",
+    "gone",
+    "left_pane",
+    "rotations",
+    "never_started",
+    "first_cwd",
+    "context",
+    "context_dropped",
+    "resets",
+];
+
 impl State {
     /// Why the hub refuses an `agent.renamed` of rule `rename` (#711): only a live agent, to a
     /// name herdr takes that nothing names, on its own host and session, in its own pane, on a
@@ -69,7 +87,7 @@ impl State {
         if self.agents.contains_key(to) {
             return Some(format!("{name} is already up"));
         }
-        if self.mentions(to) {
+        if self.mentions(to) && !self.own_records(to, pane) {
             return Some(format!(
                 "{name} still names an earlier agent's records (a role, tells, keeps): pick another name"
             ));
@@ -81,6 +99,45 @@ impl State {
             return Some(why);
         }
         None
+    }
+
+    /// Whether the records that name `id` are those of the agent now in `pane` (#1533): its herdr
+    /// pane alone was called so for a while. No agent was ever up as `id` in another pane or
+    /// spawned as `id`, and only what a session says and the traces of its presence name it. A
+    /// role, a task, a keep or any other record is somebody's decision about that name.
+    fn own_records(&self, id: &str, pane: &str) -> bool {
+        let here = self
+            .up_in
+            .get(id)
+            .is_none_or(|p| p.as_deref() == Some(pane));
+        here && !self.spawned.contains(id) && !self.named_outside(id, &SESSION_RECORDS)
+    }
+
+    /// Why the hub does not yet take a rename onto a name with records (#1533): a host on
+    /// another build than the hub's (`build`) may still fold it as refused, and keep two ids
+    /// until its next start. The hub's check only: the fold cannot know which build runs it.
+    pub fn takeover_unfollowed(&self, e: &Event, build: Option<&str>) -> Option<String> {
+        let Body::Known(Known::AgentRenamed(r)) = &e.body else {
+            return None;
+        };
+        if r.rule != RENAME || !self.mentions(&r.agent) {
+            return None;
+        }
+        let newest = self.hosts.values().map(|h| h.ts).max()?;
+        let recent = newest - chrono::Duration::days(7);
+        let old: Vec<&str> = self
+            .hosts
+            .iter()
+            .filter(|(_, h)| h.ts >= recent && (build.is_none() || h.commit.as_deref() != build))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        (!old.is_empty()).then(|| {
+            format!(
+                "{} has records of this session, and host {} does not run the hub's build: update both (`agent-fleet self-update`), then rename",
+                crate::agent_id::short(&r.agent),
+                old.join(", ")
+            )
+        })
     }
 
     /// Why the hub refuses a `task.renamed` (#711): the task must exist, the new id be free and
@@ -138,6 +195,11 @@ impl State {
     /// Whether any record but the rename aliases names `id`: a rename onto it would merge the
     /// earlier holder's records into the renamed one (#711).
     pub(super) fn mentions(&self, id: &str) -> bool {
+        self.named_outside(id, &[])
+    }
+
+    /// `mentions`, but for the state fields `except`.
+    fn named_outside(&self, id: &str, except: &[&str]) -> bool {
         fn names(v: &serde_json::Value, id: &str) -> bool {
             use serde_json::Value;
             match v {
@@ -150,7 +212,12 @@ impl State {
         let Ok(mut v) = serde_json::to_value(self) else {
             return true;
         };
-        v.as_object_mut().map(|m| m.remove("renamed"));
+        if let Some(m) = v.as_object_mut() {
+            // Where an id was up is history, not a record that still addresses it (#1533).
+            for field in ["renamed", "up_in"].iter().chain(except) {
+                m.remove(*field);
+            }
+        }
         // The name a lead is declared under is fleet.toml's, not a record of an agent (#1265).
         if let Some(leads) = v["standing_leads"].as_object_mut() {
             for l in leads.values_mut().filter_map(|l| l.as_object_mut()) {
@@ -1092,6 +1159,117 @@ mod tests {
         s.apply(&rename_by(new, new, old, "w1:p1"));
         assert_eq!(s.renamed_to(new).map(String::as_str), Some(old));
         assert_eq!(s.renamed_to(old), None, "{:?}", s.renamed);
+    }
+
+    fn tell(by: &str, to: &str, text: &str) -> Event {
+        let body = known(serde_json::json!({ "type": "msg.sent", "data": {
+            "to": to, "kind": "NOTE", "ref": "r", "text": text } }));
+        from(by, body).into_event()
+    }
+
+    fn down(agent: &str) -> Event {
+        let body = known(serde_json::json!({ "type": "agent.down", "data": { "agent": agent } }));
+        from("host:h", body).into_event()
+    }
+
+    /// #1533: `a` in `w1:p1`, `other` in `w2:p1`, and tells from and to `b`, the name the pane
+    /// of `a` had in herdr for a while.
+    fn misnamed() -> (State, [&'static str; 3]) {
+        let ids @ [a, b, other] = ["agent:h/s/a", "agent:h/s/b", "agent:h/s/other"];
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(a, "w1:p1"));
+        s.apply(&up_in(other, "w2:p1"));
+        s.apply(&tell(b, other, "from b"));
+        s.apply(&tell(other, b, "to b"));
+        (s, ids)
+    }
+
+    #[test]
+    fn a_rename_takes_over_what_its_own_session_left_under_the_name() {
+        let (s, [a, b, other]) = misnamed();
+        // The host may have had the pane up under that name meanwhile, or not.
+        let mut seen = s.clone();
+        for e in [down(a), up_in(b, "w1:p1"), down(b), up_in(a, "w1:p1")] {
+            seen.apply(&e);
+        }
+        assert!(seen.agents.remembers(b));
+        for mut s in [s, seen] {
+            let session = s.agents.get(a).unwrap().session.clone();
+            let e = rename_by(a, a, b, "w1:p1");
+            assert_eq!(s.refuses_rename(&e), None);
+            s.apply(&e);
+            assert_eq!(s.agents.get(b).unwrap().session, session);
+            assert!(!s.agents.contains_key(a));
+            let tells: Vec<_> = s
+                .mail
+                .values()
+                .map(|m| (m.msg.from.as_str(), m.msg.to.as_str()))
+                .collect();
+            assert_eq!(tells, [(b, other), (other, b)]);
+            assert_eq!(s.renamed_to(a).map(String::as_str), Some(b));
+            assert_eq!(s.up_in.get(b), Some(&Some("w1:p1".to_string())));
+            assert!(!s.up_in.contains_key(a), "the new id has the history");
+        }
+    }
+
+    #[test]
+    fn a_rename_onto_the_records_of_another_agent_stays_refused() {
+        let (clean, [a, b, other]) = misnamed();
+        let refused = |s: &State, what: &str| {
+            let why = s.refuses_rename(&rename_by(a, a, b, "w1:p1"));
+            let why = why.unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(why.contains("earlier agent's records"), "{what}: {why}");
+        };
+        // Another agent was up as `b`: in its own pane, or in both, in either order.
+        for panes in [&["w9:p1"][..], &["w9:p1", "w1:p1"], &["w1:p1", "w9:p1"]] {
+            let mut s = clean.clone();
+            for pane in panes {
+                s.apply(&up_in(b, pane));
+                s.apply(&down(b));
+            }
+            refused(&s, &format!("{panes:?}"));
+            // Presence forgets a day later; where it was up is kept.
+            let mut late = tell(other, a, "later");
+            late.ts += chrono::Duration::hours(30);
+            s.apply(&late);
+            assert!(!s.agents.remembers(b));
+            refused(&s, &format!("{panes:?}, a day later"));
+        }
+        // A role under the name, or a spawn that answered under it, is not the session's.
+        let mut s = clean.clone();
+        let role = AgentRole {
+            agent: b.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        };
+        s.apply(&from(other, Known::AgentRole(role)).into_event());
+        refused(&s, "a role");
+        let mut s = clean.clone();
+        s.spawned.insert(b.into());
+        refused(&s, "a spawn");
+    }
+
+    #[test]
+    fn a_takeover_waits_until_every_host_runs_the_hubs_build() {
+        let (mut s, [a, b, _]) = misnamed();
+        let onto = |new: &str| rename_by(a, a, new, "w1:p1");
+        let why = s.takeover_unfollowed(&onto(b), Some("new")).unwrap();
+        assert!(why.contains("host h does not run the hub's build"), "{why}");
+        assert_eq!(
+            s.takeover_unfollowed(&onto("agent:h/s/c"), Some("new")),
+            None
+        );
+        s.hosts.get_mut("h").unwrap().commit = Some("new".into());
+        assert_eq!(s.takeover_unfollowed(&onto(b), Some("new")), None);
+        assert!(s.takeover_unfollowed(&onto(b), None).is_some(), "unknown");
+        // A host silent for a week does not hold it back.
+        let mut old = s.hosts["h"].clone();
+        old.commit = Some("old".into());
+        old.ts -= chrono::Duration::days(8);
+        s.hosts.insert("h2".into(), old);
+        assert_eq!(s.takeover_unfollowed(&onto(b), Some("new")), None);
     }
 
     #[test]
