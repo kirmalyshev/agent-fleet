@@ -503,11 +503,13 @@ fn keep_prev(exe: &Path, prev: &Path, link: bool) -> Result<()> {
 
 /// The running binary's path. Linux names a binary replaced under it `<path> (deleted)`.
 pub(crate) fn this_exe() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    Ok(exe
-        .to_str()
+    Ok(not_deleted(std::env::current_exe()?))
+}
+
+fn not_deleted(exe: PathBuf) -> PathBuf {
+    exe.to_str()
         .and_then(|s| s.strip_suffix(" (deleted)"))
-        .map_or(exe.clone(), PathBuf::from))
+        .map_or(exe.clone(), PathBuf::from)
 }
 
 /// The requests that ask `me` (or every host) and it has not answered: still fresh enough to
@@ -1979,6 +1981,20 @@ chmod +x "$root/bin/agent-fleet"
         *io.merging.borrow_mut() = None;
         timer(&io, &c, &mut t).await;
         assert_eq!(*io.log.borrow(), ["ask"]);
+    }
+
+    /// The host spawns while a replaced binary waits for a gate (#1285): from the file now there.
+    #[test]
+    fn the_host_starts_itself_from_the_path_of_a_replaced_binary() {
+        let path = |p: &str| not_deleted(PathBuf::from(p));
+        assert_eq!(
+            path("/x/agent-fleet (deleted)"),
+            PathBuf::from("/x/agent-fleet")
+        );
+        assert_eq!(path("/x/agent-fleet"), PathBuf::from("/x/agent-fleet"));
+        for src in [include_str!("queued.rs"), include_str!("chores.rs")] {
+            assert!(!src.contains("env::current_exe"), "use update::this_exe");
+        }
     }
 
     #[test]
