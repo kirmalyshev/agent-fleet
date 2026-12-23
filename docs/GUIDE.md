@@ -825,6 +825,12 @@ fleet.toml it opens the page in that machine's browser. Add `[hub]` only after e
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
 
+The field above the questions, "What should the fleet do?", gives the fleet new work: what you
+send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides who
+does it. ⌘/Ctrl+Enter sends, Enter makes a new line. Under the field the last three show whether
+each was delivered and read; a day after it was read it leaves the list. One not delivered in 10
+minutes says so. With no coordinator up the field says so and keeps your text.
+
 ## Configuration
 
 Flags or environment:

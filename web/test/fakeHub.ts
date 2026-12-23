@@ -68,8 +68,11 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   let items = inbox();
   let version = 0;
   let isUnreachable = false;
+  let isReplyLost = false;
   const posts: Record<string, unknown>[] = [];
   const delivered: {ask: string; answer: string}[] = [];
+  const tasks: {press: string; text: string}[] = [];
+  const given: NonNullable<Board['given']> = {coordinator: 'agent:studio/acme/coordinator', sent: []};
   const timers = new Set<NodeJS.Timeout>();
   const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![1];
   const find = (id: unknown) => items.find(i => i.id === id)!;
@@ -93,7 +96,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     if (path === '/board') {
       const etag = `"${version}"`;
       if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
-      const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
+      const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, given, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
       return json(200, board, {etag});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();
@@ -101,6 +104,17 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     for await (const chunk of request) text += chunk;
     const body = JSON.parse(text);
     if (isUnreachable) return request.socket.destroy();
+    if (path === '/board/task') {
+      tasks.push(body);
+      if (!given.sent.some(g => g.press === body.press)) {
+        if (!given.coordinator) return json(409, {error: 'no coordinator is up'});
+        given.sent.unshift({id: `t${tasks.length}`, press: body.press, text: body.text, since: ago(0), state: 'sent'});
+        version += 1;
+      }
+      // Taken, and the reply lost on the way back.
+      if (isReplyLost) return request.socket.destroy();
+      return json(200, {id: given.sent[0].id, duplicate: false});
+    }
     const item = find(body.ask);
     if (path === '/board/undo') {
       if (item.pending?.held !== body.held) return json(409, {error: 'Already sent.', answer: item.answer?.answer});
@@ -127,6 +141,15 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     posts,
     delivered,
     item: find,
+    tasks,
+    /** A change to the task field's part of the board that the next poll sees. */
+    given(edit: (now: NonNullable<Board['given']>) => void) {
+      edit(given);
+      version += 1;
+    },
+    set replyLost(value: boolean) {
+      isReplyLost = value;
+    },
     /** A change the next poll sees. */
     change(edit: (items: Item[]) => Item[] | void) {
       items = edit(items) ?? items;
