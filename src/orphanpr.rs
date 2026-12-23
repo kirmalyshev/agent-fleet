@@ -1,6 +1,7 @@
 //! Pull requests no live agent owns: an open PR in a fleet repo whose head branch is no live
 //! agent's and that has sat untouched for `days`. `classify` is pure; `fetch` and `close` run `gh`.
 
+use crate::fleet_config::{Watch, WatchPrs};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -30,6 +31,9 @@ pub struct Config {
     /// the root coordinator of the rest). Off unless set.
     #[serde(default)]
     pub apply: bool,
+    /// The machine's `[watch_prs]`, filled in by `config_in`: no key of `[orphan_pr]`.
+    #[serde(skip)]
+    pub watch: WatchPrs,
 }
 
 fn default_days() -> u32 {
@@ -56,6 +60,7 @@ impl Default for Config {
             days: default_days(),
             guarded: default_guarded(),
             apply: false,
+            watch: WatchPrs::default(),
         }
     }
 }
@@ -224,25 +229,27 @@ fn closes(v: &Value, repo: &str) -> (Vec<u64>, bool) {
     (here, foreign)
 }
 
-/// What `repo` has open (at most `OPEN_LIMIT`, else an error), the last 100 merged and 300 issues,
-/// read with `gh`. A row missing a field is an error: a PR is never judged on a guess.
-pub async fn fetch(bin: &str, repo: &str) -> Result<Snapshot> {
-    let open = gh(
-        bin,
-        &[
-            "pr",
-            "list",
-            "-R",
-            repo,
-            "--state",
-            "open",
-            "--limit",
-            "100",
-            "--json",
-            "number,headRefName,headRefOid,isDraft,updatedAt,closingIssuesReferences,files",
-        ],
-    )
-    .await?;
+/// The watched open PRs of `repo` (under `OPEN_LIMIT` of them, else an error), the last 100
+/// merged and 300 issues, read with `gh`. A row missing a field is an error: a PR is never judged
+/// on a guess. Under `Watch::Ours` only the `gh` account's PRs are asked for: the rest of ours are
+/// on a live agent's branch, and such a PR is no orphan.
+pub async fn fetch(bin: &str, repo: &str, watch: Watch) -> Result<Snapshot> {
+    let mut args = vec![
+        "pr",
+        "list",
+        "-R",
+        repo,
+        "--state",
+        "open",
+        "--limit",
+        "100",
+        "--json",
+        "number,headRefName,headRefOid,isDraft,updatedAt,closingIssuesReferences,files",
+    ];
+    if watch == Watch::Ours {
+        args.extend(["--author", "@me"]);
+    }
+    let open = gh(bin, &args).await?;
     let merged = gh(
         bin,
         &[
@@ -434,9 +441,17 @@ where
 /// Head branches of the worktrees live agents work in, and whether some agent has none we can
 /// name (no cwd report, no worktree, detached HEAD): then any PR might be its.
 pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
+    live_branches_where(s, |_| true)
+}
+
+/// `live_branches` of the agents `counts` takes.
+pub fn live_branches_where(
+    s: &crate::state::State,
+    counts: impl Fn(&str) -> bool,
+) -> (BTreeSet<String>, bool) {
     let mut set = BTreeSet::new();
     let mut unknown = false;
-    for a in s.agents.values() {
+    for (_, a) in s.agents.iter().filter(|(id, _)| counts(id)) {
         match crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.clone()) {
             Some(b) => {
                 set.insert(b);
@@ -453,7 +468,7 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
         .values()
         .map(|sp| &sp.request.agent)
         .filter(|id| crate::spawn::landed_tree(s, id).is_some());
-    for id in s.agents.not_up_ids().chain(spawned) {
+    for id in s.agents.not_up_ids().chain(spawned).filter(|id| counts(id)) {
         use crate::presence::Life;
         if matches!(
             s.life(id, now),
@@ -492,7 +507,7 @@ pub async fn scan(
     let (live, unknown) = live_branches(s);
     let (mut found, mut errs) = (Vec::new(), Vec::new());
     for repo in cfg.repos() {
-        match fetch(bin, repo).await {
+        match fetch(bin, repo, cfg.watch.of(repo)).await {
             Ok(snap) => found.extend(classify(&snap, &live, cfg, now)),
             Err(e) => errs.push((repo.clone(), format!("{e:#}"))),
         }
@@ -535,6 +550,9 @@ pub fn config_in(
                     None => BTreeMap::new(),
                 };
                 c.orphan_pr.repos = Some(connected.into_keys().collect());
+            }
+            if let Some(m) = machine {
+                c.orphan_pr.watch = crate::setup::watch_prs(m)?;
             }
             Ok(Some(c.orphan_pr))
         }
@@ -1474,7 +1492,9 @@ esac
             &bad,
             "#!/bin/sh\ncase \"$6\" in open) echo '[{\"number\":1}]' ;; *) echo '[]' ;; esac\n",
         );
-        let e = fetch(bad.to_str().unwrap(), "o/r").await.unwrap_err();
+        let e = fetch(bad.to_str().unwrap(), "o/r", Watch::All)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("unreadable PR"), "{e:#}");
         assert!(
             close("/nonexistent/gh", "o/r", 1, Some(9), "sha1", || async {
@@ -1496,5 +1516,42 @@ esac
         for o in run(&snap(vec![d, g, p]), &[]) {
             assert!(matches!(o.action, OrphanPr::Reported(_)), "{o:?}");
         }
+    }
+
+    /// #1360: `doctor --apply` scans and closes only what is watched.
+    #[tokio::test]
+    async fn an_unwatched_pr_is_neither_found_nor_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = (dir.path().join("gh"), dir.path().join("log"));
+        let row = r#"{"number":2,"headRefName":"x","headRefOid":"s2","isDraft":false,"updatedAt":"2026-01-01T00:00:00Z","closingIssuesReferences":[{"number":7,"repository":{"name":"r","owner":{"login":"o"}}}],"files":[]}"#;
+        crate::write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$*\" in\n\
+                 *'--state open'*--author*) echo '[]';;\n*'--state open'*) echo '[{row}]';;\n\
+                 *'--state merged'*) echo '[]';;\n'issue list'*) echo '[{{\"number\":7,\"state\":\"CLOSED\"}}]';;\n\
+                 'pr view'*) echo '{{\"state\":\"OPEN\",\"headRefName\":\"x\",\"headRefOid\":\"s2\"}}';;\nesac\n",
+                log = log.display()
+            ),
+        );
+        let gh = gh.display().to_string();
+        let mut cfg = Config {
+            repos: Some(vec!["o/r".into()]),
+            ..Config::default()
+        };
+        let s = crate::state::State::default();
+        let (found, errs) = scan(&gh, &s, &cfg, now()).await;
+        assert!(found.is_empty() && errs.is_empty(), "{found:?} {errs:?}");
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("pr close"));
+
+        cfg.watch = toml::from_str("\"o/r\" = \"all\"").unwrap();
+        let (found, _) = scan(&gh, &s, &cfg, now()).await;
+        assert_eq!(found.len(), 1);
+        close_note(&gh, || async { Ok(s.clone()) }, &found[0]).await;
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("pr close 2")
+        );
     }
 }
