@@ -14,10 +14,11 @@ use crate::presence::{Agents, Presence};
 use crate::state::{HostUpdate, State};
 use crate::store::Store;
 
-/// A start that folded this many events saves the state for the next one.
-const SAVE_AFTER: usize = 10_000;
-/// Events read from the log at a time.
+/// Events read from the log at a time. A start that folded as many saves the state for the next.
 const PAGE: usize = 10_000;
+/// Pages between two saves of a long fold: a `hub --check` stopped by its time limit leaves its
+/// work to the next try.
+const SAVE_EVERY: usize = 25;
 
 /// What the saved state holds good for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,7 +72,7 @@ impl Rest {
 /// The state of the whole log in `store`: the saved one and the events after it, or a fold of
 /// every event. Says on stderr which it was and why.
 pub fn state_of(store: &Store) -> Result<State> {
-    restore(store, this_build, SAVE_AFTER)
+    restore(store, this_build, PAGE)
 }
 
 /// The content of this binary's file, hashed, and its commit. The commit is compiled in, so a
@@ -84,7 +85,7 @@ fn this_build() -> Result<String> {
     Ok(format!("{commit} {:016x}", std::hash::Hasher::finish(&h)))
 }
 
-fn restore(store: &Store, build: impl Fn() -> Result<String>, save_after: usize) -> Result<State> {
+fn restore(store: &Store, build: impl Fn() -> Result<String>, page: usize) -> Result<State> {
     let file = store.path().map(|p| p.with_extension("state.json"));
     let loaded = file.as_ref().map(|f| load(f, store, &build));
     let (mut state, mut last) = match loaded {
@@ -98,15 +99,26 @@ fn restore(store: &Store, build: impl Fn() -> Result<String>, save_after: usize)
         }
         None => (State::default(), None),
     };
-    let mut folded = 0;
+    let keep = |state: &State, id: &str, folded: usize| {
+        let Some(file) = &file else { return };
+        match save(file, store, &build, id.to_string(), state) {
+            Ok(()) => eprintln!("agent-fleet hub: folded {folded} events and saved the state"),
+            Err(e) => eprintln!("agent-fleet hub: folded {folded} events; not saved: {e:#}"),
+        }
+    };
+    let (mut folded, mut saved) = (0, 0);
     loop {
-        let page = store.after(last.as_deref(), PAGE)?;
-        let Some(end) = page.last() else { break };
-        last = Some(end.id.clone());
-        folded += page.len();
-        for e in &page {
+        let events = store.after(last.as_deref(), page)?;
+        let Some(end) = events.last() else { break };
+        for e in &events {
             state.apply(e);
         }
+        folded += events.len();
+        if folded - saved >= SAVE_EVERY * page && state.unknown == 0 {
+            keep(&state, &end.id, folded);
+            saved = folded;
+        }
+        last = Some(end.id.clone());
     }
     // The hub only ever appends events it validated: one it cannot fold now means the binary and
     // the log drifted apart, and a skipped `task.assigned` would let a task be granted twice.
@@ -116,13 +128,10 @@ fn restore(store: &Store, build: impl Fn() -> Result<String>, save_after: usize)
             state.unknown
         );
     }
-    if let (Some(file), Some(id)) = (file, last)
-        && folded >= save_after
+    if let Some(id) = last
+        && folded - saved >= page
     {
-        match save(&file, store, &build, id, &state) {
-            Ok(()) => eprintln!("agent-fleet hub: folded {folded} events and saved the state"),
-            Err(e) => eprintln!("agent-fleet hub: folded {folded} events; not saved: {e:#}"),
-        }
+        keep(&state, &id, folded);
     }
     Ok(state)
 }
@@ -277,7 +286,7 @@ mod tests {
         // Refused only by a state that still knows which session of the agent ended.
         store.append(&late).unwrap();
         store.append(&up(6, "agent:h/s/b")).unwrap();
-        let s = restore(&store, build("b"), usize::MAX).unwrap();
+        let s = restore(&store, build("b"), 100).unwrap();
         assert!(!s.agents.contains_key(GONE) && s.agents.contains_key("agent:h/s/b"));
         assert_eq!(s, whole(&store));
     }
@@ -306,6 +315,23 @@ mod tests {
         other.idle.clear();
         other.updates.clear();
         assert_eq!(differing(&other, &state), ["idle", "updates"]);
+    }
+
+    #[test]
+    fn a_fold_that_stops_midway_leaves_its_work_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let events: Vec<Event> = (0..SAVE_EVERY as u64 + 2)
+            .map(|n| up(n, &format!("agent:h/s/a{n}")))
+            .collect();
+        for e in &events {
+            store.append(e).unwrap();
+        }
+        store.append(&ev(99, "no.such", json!({}))).unwrap();
+        assert!(restore(&store, build("b"), 1).is_err());
+        let (saved, id) = load(&saved_file(dir.path()), &store, build("b")).unwrap();
+        assert_eq!(id, events[SAVE_EVERY - 1].id);
+        assert_eq!(saved, State::fold(&events[..SAVE_EVERY]));
     }
 
     #[test]

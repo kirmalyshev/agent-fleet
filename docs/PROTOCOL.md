@@ -3554,6 +3554,8 @@ replaced (a new device or inode at its path). The same new file must be seen on 
   listens that can stop it from starting and leave none (an event this binary cannot read, a
   table line it rejects). Neither is written, and a missing log is not created. The folded state
   is saved beside the log (`hub.state.json`), so the start that follows folds only newer events.
+  A long fold is also saved on the way, so a check stopped by its time limit leaves its work to
+  the next one.
 
 A hub start uses the saved state only when the same binary wrote it (its content and commit) and
 its last event stands in this log at the same place under the same id; otherwise, or when the file
