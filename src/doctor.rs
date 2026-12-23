@@ -664,8 +664,8 @@ pub const SCRATCHPAD_MIN: u64 = 100 * 1024 * 1024;
 
 /// `scratchpad` (#1179): each Claude scratchpad (`<root>/s/<id>/scratchpad`, `root` being
 /// `transcripts::scratch_root`) of at least `min` bytes, with its size and its owner: the
-/// processes holding it open (`probe`), else "owner gone". Only a listing: no sweep removes a
-/// scratchpad, since an owner gone is a proof by absence (#902).
+/// processes holding it open (`probe`), else "owner gone". Only a listing: the disk sweep
+/// decides what goes, with its own proofs (`sweep::sweep_scratchpads`).
 pub async fn scratchpad_findings(
     root: &std::path::Path,
     min: u64,
