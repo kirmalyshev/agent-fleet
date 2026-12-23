@@ -14,8 +14,9 @@ const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
 
 /// The temp dirs the pass looks in, canonical.
 pub fn tmp_roots() -> Vec<PathBuf> {
-    if cfg!(test) {
-        // A test's host sweep never reads, much less removes from, the real `/tmp`.
+    if cfg!(test) || crate::transcripts::scratch_root_moved() {
+        // A test's or a throwaway host's sweep never reads, much less removes from, the real
+        // `/tmp`.
         return Vec::new();
     }
     let mut out: Vec<PathBuf> = roots_in(cfg!(target_os = "macos"), &std::env::temp_dir())

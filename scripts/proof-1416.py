@@ -10,7 +10,7 @@ removed at the end.
 
 The throwaway host must not clean up this machine: it gets an empty environment but for what is
 set here (so HOME, caches, herdr and Claude paths are all the fake ones), its own scratch root
-in place of /tmp/claude-<uid>, and a herdr socket that does not exist. Every host scan asks
+in place of /tmp/claude-<uid> (which also keeps it off the rest of /tmp), and a herdr socket that does not exist. Every host scan asks
 herdr first and stops there, so no disk sweep, floor pass or process reaper can run. The sweep
 is marked as just run besides.
 
