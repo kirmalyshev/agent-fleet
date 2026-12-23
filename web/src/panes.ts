@@ -56,6 +56,17 @@ export function typed(data: string): Input {
   return arrow ? {type: 'key', key: ARROWS[arrow[1] as keyof typeof ARROWS]} : {type: 'text', text: data};
 }
 
+/** The keys a phone keyboard lacks, each sent as xterm says the key typed. */
+export const PHONE_KEYS: [name: string, input: Input][] = [
+  ['Esc', typed('\x1b')],
+  ['Ctrl+C', typed('\x03')],
+  ['Tab', typed('\t')],
+  ['Up', typed('\x1b[A')],
+  ['Down', typed('\x1b[B')],
+  ['Left', typed('\x1b[D')],
+  ['Right', typed('\x1b[C')],
+];
+
 /** A terminal sends a pasted line break as Enter's byte; herdr brackets the whole when asked to. */
 export const pasted = (text: string): Input => ({type: 'paste', text: text.replace(/\r\n|\n/g, '\r')});
 
