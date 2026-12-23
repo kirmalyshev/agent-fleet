@@ -3,6 +3,7 @@
 //! and `step` picks the single action a cause gets per episode — a `continue`, a key, a
 //! handoff or a word to the lead — logged as events.
 
+use crate::host::failures;
 use crate::mux::Mux;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -1248,8 +1249,10 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
         .ok()
         .and_then(|v| v["read"]["text"].as_str())
         .map(str::to_string);
-    if text.is_none() {
-        host.herdr_error();
+    if text.is_some() {
+        host.ended_well(failures::SCREEN, &host.subject_of(target));
+    } else {
+        host.failed(failures::SCREEN, &host.subject_of(target));
         if let Ok(v) = &got {
             static SHAPE: std::sync::Once = std::sync::Once::new();
             SHAPE.call_once(|| {

@@ -555,7 +555,7 @@ impl Host {
                             && !again
                             && self.queued_visible(&pane, id).await != Some(true) =>
                     {
-                        bump(&self.n.ring_failures);
+                        self.failed(failures::NOT_SEEN, crate::spawn::short(to));
                         eprintln!(
                             "agent-fleet host: ALERT {id} to {}: typed into a busy pane, not seen in its input after {}s (or its screen was unreadable); left pending, not typed again",
                             msg.to,
@@ -579,7 +579,7 @@ impl Host {
                             AgentState::Working
                         } else {
                             no_turn.insert(to.to_string());
-                            bump(&self.n.ring_failures);
+                            self.failed(failures::NO_TURN, crate::spawn::short(to));
                             eprintln!(
                                 "agent-fleet host: {id} to {}: `working` seen but no `prompt` from its program in {}s; recorded as done",
                                 msg.to,
@@ -587,6 +587,11 @@ impl Host {
                             );
                             AgentState::Done
                         };
+                        if observed == AgentState::Working {
+                            for what in failures::RINGS {
+                                self.ended_well(what, crate::spawn::short(to));
+                            }
+                        }
                         // Replaced while the ring was being confirmed: what was seen is
                         // the new program's, and it is rung itself.
                         if !self.still(&key) {
@@ -611,13 +616,13 @@ impl Host {
                         self.save_unseen(&rings, &mut saved);
                     }
                     Ok(_) => {
-                        bump(&self.n.ring_failures);
+                        self.failed(failures::NO_WORKING, crate::spawn::short(to));
                         eprintln!(
                             "agent-fleet host: {id}: prompted, but no `working` seen; will retry"
                         )
                     }
                     Err(err) => {
-                        bump(&self.n.ring_failures);
+                        self.failed(failures::NOT_TYPED, crate::spawn::short(to));
                         if queue && err.downcast_ref::<NotTaken>().is_none() {
                             eprintln!(
                                 "agent-fleet host: {id}: {err}; herdr may have it, not typed again"
@@ -2186,6 +2191,10 @@ mod tests {
         let (host, got) = ring_codex(dir.path(), false).await;
         assert_eq!(got, vec![AgentState::Done]);
         assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 1);
+        let recent = host.stats().recent;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].kind, "ring");
+        assert_eq!(recent[0].recovered_at, None);
         // Still an acked delivery: unread, retransmitted on the usual backoff.
         assert_eq!(host.view().unwrap().state.unread().len(), 1);
         let dir = tempfile::tempdir().unwrap();

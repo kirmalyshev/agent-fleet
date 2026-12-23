@@ -29,6 +29,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod delivery;
 mod disk;
+pub(crate) mod failures;
 mod presence;
 mod quota;
 mod restart;
@@ -236,6 +237,7 @@ struct Counters {
     herdr_errors: AtomicU64,
     write_failures: AtomicU64,
     spooled: AtomicU64,
+    recent: Mutex<failures::Recent>,
 }
 
 fn bump(c: &AtomicU64) {
@@ -536,9 +538,30 @@ impl Host {
         Some(Busy { run: &self.run, id })
     }
 
-    /// Counts a failed herdr call, reported in `host.health`.
-    pub(crate) fn herdr_error(&self) {
-        bump(&self.n.herdr_errors);
+    /// Counts a failure of `subject` (an agent, a pane or an event type) and lists it in
+    /// `host.health`.
+    pub(crate) fn failed(&self, what: failures::Failure, subject: &str) {
+        bump(match what.kind {
+            failures::Kind::Ring => &self.n.ring_failures,
+            failures::Kind::Herdr => &self.n.herdr_errors,
+            failures::Kind::Write => &self.n.write_failures,
+        });
+        let mut recent = self.n.recent.lock().unwrap();
+        recent.failed(Utc::now(), what, subject);
+    }
+
+    /// A later try of what `failed` listed ended well.
+    pub(crate) fn ended_well(&self, what: failures::Failure, subject: &str) {
+        let mut recent = self.n.recent.lock().unwrap();
+        recent.ended_well(Utc::now(), what, subject);
+    }
+
+    /// `pane`'s agent by the fleet's short name, else the pane id: who a listed failure is about.
+    pub(crate) fn subject_of(&self, pane: &str) -> String {
+        match self.panes.read().running(pane) {
+            Some(l) => crate::spawn::short(&l.agent).to_string(),
+            None => pane.to_string(),
+        }
     }
 
     /// Moves who goes first, a due update or a new merge gate (`run_mode::MergeOrder`), and the
@@ -723,7 +746,7 @@ impl Host {
             herdr_errors: get(&self.n.herdr_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
-            recent: Vec::new(),
+            recent: self.n.recent.lock().unwrap().list(),
         }
     }
 
@@ -787,8 +810,13 @@ impl Host {
             }
             Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
-                bump(&self.n.write_failures);
                 let refused = err.downcast_ref::<Refused>().is_some();
+                let what = if refused {
+                    failures::REFUSED
+                } else {
+                    failures::UNWRITTEN
+                };
+                self.failed(what, ty);
                 let text = format!("{err:#}");
                 eprintln!("agent-fleet host: {ty} NOT written: {text}");
                 return if refused {
@@ -847,9 +875,12 @@ impl Host {
             }
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
-                Ok(info) => info,
+                Ok(info) => {
+                    self.ended_well(failures::PROCESSES, crate::spawn::short(&agent));
+                    info
+                }
                 Err(err) => {
-                    bump(&self.n.herdr_errors);
+                    self.failed(failures::PROCESSES, crate::spawn::short(&agent));
                     eprintln!("agent-fleet host: watch: processes of {pane}: {err:#}");
                     continue;
                 }
@@ -1095,9 +1126,12 @@ impl Host {
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
                     }
-                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps).await {
-                        bump(&self.n.herdr_errors);
-                        eprintln!("agent-fleet host: scan: {err:#}");
+                    match self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps).await {
+                        Ok(_) => self.ended_well(failures::SCAN, "herdr"),
+                        Err(err) => {
+                            self.failed(failures::SCAN, "herdr");
+                            eprintln!("agent-fleet host: scan: {err:#}");
+                        }
                     }
                 }
                 _ = qt.tick() => {
@@ -1399,9 +1433,12 @@ impl Host {
                 .map(str::to_string);
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
-                Ok(info) => info,
+                Ok(info) => {
+                    self.ended_well(failures::PROCESSES, &self.subject_of(pane));
+                    info
+                }
                 Err(err) => {
-                    bump(&self.n.herdr_errors);
+                    self.failed(failures::PROCESSES, &self.subject_of(pane));
                     eprintln!("agent-fleet host: processes of {pane}: {err:#}");
                     listed = false;
                     continue;
