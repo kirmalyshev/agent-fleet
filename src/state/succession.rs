@@ -309,6 +309,7 @@ impl State {
             resets,
             context,
             context_dropped,
+            up_in,
         );
         for j in self.job_sessions.values_mut().filter(|j| j.agent == name) {
             j.agent = prev.into();
