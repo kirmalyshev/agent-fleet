@@ -198,6 +198,63 @@ impl<'de> Deserialize<'de> for WatchPrs {
     }
 }
 
+/// `[idle.repos]`: `owner/repo` or `owner/*` → `{ auto_retire = … }`, the machine's word on the
+/// `task.ended` retire of one repository (#1422). Read only from the machine's own fleet.toml
+/// (`setup::idle_repos`). Slugs compare without case.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IdleRepos(BTreeMap<String, bool>);
+
+impl IdleRepos {
+    /// The entry naming `repo`, else its owner's pattern, else none.
+    pub fn auto_retire(&self, repo: &str) -> Option<bool> {
+        let repo = repo.to_ascii_lowercase();
+        let found = self.0.get(&repo).or_else(|| {
+            let (owner, _) = repo.split_once('/')?;
+            self.0.get(&format!("{owner}/*"))
+        });
+        found.copied()
+    }
+}
+
+impl<'de> Deserialize<'de> for IdleRepos {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Entry {
+            auto_retire: bool,
+        }
+        let mut out = BTreeMap::new();
+        for (repo, value) in BTreeMap::<String, toml::Value>::deserialize(d)? {
+            // A key that can match no repository would leave the default, on, in force.
+            let slug = repo.split_once('/').is_some_and(|(owner, name)| {
+                !owner.is_empty()
+                    && !owner.contains('*')
+                    && !name.is_empty()
+                    && !name.contains('/')
+                    && (name == "*" || !name.contains('*'))
+            });
+            if !slug {
+                return Err(D::Error::custom(format!(
+                    "idle.repos.\"{repo}\" must be \"owner/repo\" or \"owner/*\""
+                )));
+            }
+            let entry: Entry = value.try_into().map_err(|e: toml::de::Error| {
+                D::Error::custom(format!("idle.repos.\"{repo}\": {}", e.message()))
+            })?;
+            if out
+                .insert(repo.to_ascii_lowercase(), entry.auto_retire)
+                .is_some()
+            {
+                return Err(D::Error::custom(format!(
+                    "idle.repos.\"{repo}\" is set twice: slugs compare without case"
+                )));
+            }
+        }
+        Ok(Self(out))
+    }
+}
+
 /// `[review]` in fleet.toml.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

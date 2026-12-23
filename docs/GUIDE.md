@@ -123,7 +123,14 @@ agent-fleet host --herdr-socket <socket> --session <name> &
 ```
 
 Inside a herdr pane, `HERDR_SOCKET_PATH` and `HERDR_SESSION` are set, so there `agent-fleet host`
-needs no flags. Now start an agent in a herdr pane (for example `claude`). The host reports it:
+needs no flags. Open the web board, where you answer agents' questions and talk to the
+coordinator (the TUI, `agent-fleet tui`, is the terminal view of the same fleet):
+
+```sh
+agent-fleet ui                         # signs you in; `agent-fleet ui --url` prints the address
+```
+
+Now start an agent in a herdr pane (for example `claude`). The host reports it:
 
 ```sh
 agent-fleet ps                         # agent:<host>/<session>/<agent name>  idle  claude …
@@ -137,7 +144,6 @@ export AGENT_FLEET_AGENT=agent:laptop/main/me
 agent-fleet task add build-cache --title "Cache the build"     # claim; 409 if someone holds it
 agent-fleet tell <agent> REVIEW task:default/build-cache "ready for a look"
 agent-fleet ui --text                  # agents, tasks, blockers, asks, undelivered doorbells, hosts
-agent-fleet ui                         # the same board in the browser, live
 ```
 
 `tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
@@ -194,6 +200,21 @@ compare without case. It covers `coordinator tick` and the `orphan-pr` check; `d
 own PRs and `dev agents` the PRs on your agents' branches whatever it says. A build from before the
 setting refuses a fleet.toml with this table: add it only after the hub and every host run one that
 knows it, and remove it before you roll a machine back.
+
+**Retiring finished agents** (`[idle] auto_retire`, on by default) can be set per repository in
+the machine's `fleet.toml`:
+
+```toml
+[idle.repos]
+"owner/repo" = { auto_retire = true }
+"owner/*" = { auto_retire = false }
+```
+
+An exact name wins over an owner pattern, and an entry wins over `[idle] auto_retire` and over the
+repository's own fleet.toml. A bad entry turns the retire off for every repository, and `doctor`
+names it; [the protocol](PROTOCOL.md) has the full order. A build from before this setting refuses
+a fleet.toml with this table: add the lines only once the hub and every host run a version that
+knows them, and remove them before you roll a machine back.
 
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](fleet.example.toml).
