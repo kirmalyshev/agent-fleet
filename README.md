@@ -33,7 +33,7 @@ its Inbox.
 The Talk tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
 into it.
 
-<img width="900" alt="The web board's Talk tab in a browser: the coordinator's terminal, with buttons for the two leads" src="docs/images/board-panes-wide.png">
+<img width="900" alt="The web board's Talk tab in a browser: the agents in a list, one lead's terminal and its question below it" src="docs/images/board-panes-wide.png">
 
 The same board works on a phone.
 
