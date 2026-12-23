@@ -1144,7 +1144,8 @@ The commands named here ship with the writers (see the end of this section).
 and session), `from` the live agent, `pane` its pane. `agent-fleet rename <agent> <new-name>`
 writes it. The hub refuses (`409`) an agent that is not up, a name herdr refuses
 (`[a-z][a-z0-9_-]{0,31}`), a name already up, a name any record still names (an earlier agent's
-role, tells or keeps would merge into the renamed one), a pane that is not the agent's, a rename
+role, tells or keeps would merge into the renamed one; the renamed session's own are taken
+over, see below), a pane that is not the agent's, a rename
 while the agent's host, or any host that reported in the week before the event, has not said
 `renames: true` in `host.health` (an older host would fold it the old way: neither rename the herdr
 pane nor ring the new id, and keep two ids), and a writer that is not the agent, its lead chain, its own
@@ -1155,6 +1156,15 @@ spawn records, idle episodes) to the new id, and records `renamed[old] = new`. I
 through the `/state` wire shape every reader round-trips, so a record added later moves too;
 presence, idle episodes and update requests, whose wire shape drops part of the record (an away
 agent's last session), are moved directly. Ids are matched whole, never inside text.
+
+A name that has records is taken all the same when they are the renamed session's own (#1533): its
+herdr pane alone was called so for a while, and the CLI derived the id from it. The proof is
+`up_in`, the one pane each id was ever up in (`null` once there were two, or an unknown one), kept
+for good: no agent was up under the name, or only in the renamed agent's pane, and none was spawned
+under it. Then tells, reports and the traces of presence may name it; a role, a task, a keep or
+any other record still refuses the rename. The records stay under the name, now the agent's. An
+older binary folds such a rename as refused, so the hub takes it only while every host that
+reported in the last week runs the hub's own commit (`host.health.commit`).
 
 `task.renamed` (see the table) moves a task the same way; `agent-fleet task rename <task>
 [<new-slug>] [--title <text>]` writes it.

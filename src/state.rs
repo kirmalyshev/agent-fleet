@@ -303,6 +303,10 @@ pub struct State {
     /// is known. An id that is spawned again leaves it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub successors: BTreeMap<String, String>,
+    /// The one pane each agent id was ever up in; `null` once it was up in two, or in none herdr
+    /// named. Kept for good: it proves whose the records under a name are (#1533).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub up_in: BTreeMap<String, Option<String>>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -1638,6 +1642,14 @@ impl State {
                 if !self.agents.apply(&d.agent, up) {
                     break 'up;
                 }
+                self.up_in
+                    .entry(d.agent.clone())
+                    .and_modify(|p| {
+                        if *p != d.pane {
+                            *p = None;
+                        }
+                    })
+                    .or_insert_with(|| d.pane.clone());
                 // A new incarnation is the rotation (or a start by hand) that worked. Even a
                 // re-up without a down is a new `agent.up` session for late-event purposes: a
                 // lost down must never wedge the rotation on the old session.
