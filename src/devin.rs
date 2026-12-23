@@ -220,6 +220,9 @@ mod tests {
             cli_dir_in(home, Some("/x".into())),
             Path::new("/x/devin/cli")
         );
+        // #1467: the logs are read from the same place.
+        let logs = cli_dir().map(|d| d.join("logs"));
+        assert_eq!(crate::quota::devin_logs(), logs);
     }
 
     #[test]
