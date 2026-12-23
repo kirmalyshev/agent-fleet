@@ -701,7 +701,7 @@ impl Io for HostIo {
     }
 
     fn busy(&self) -> bool {
-        !self.0.unparked_work().is_empty()
+        self.0.is_busy() && !self.0.unparked_work().is_empty()
     }
 
     fn busy_work(&self) -> Vec<String> {

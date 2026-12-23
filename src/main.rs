@@ -350,7 +350,7 @@ async fn main() -> Result<()> {
             };
             hostseal::install(user, file, hub, host_args)?;
         }
-        Cmd::JobRun { dir } => job::main(&dir).await?,
+        Cmd::JobRun { dir } => job::main(dir).await?,
         Cmd::HostLaunch {
             user,
             sealed,
