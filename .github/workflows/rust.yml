@@ -105,7 +105,7 @@ jobs:
   # self-update, so the same profile and features. No dependency cache and no third-party action:
   # these run with the agents' rights. Beside the tests, not after them, so they cost no time.
   binary:
-    if: github.event_name == 'push'
+    if: true # TEMP: measured on the PR, reverted before review
     strategy:
       matrix:
         include:
