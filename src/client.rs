@@ -1714,14 +1714,10 @@ mod tests {
     #[tokio::test]
     async fn a_hung_hub_costs_one_timeout_then_writes_spool_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Nothing accepts until the writes are done: the kernel completes each connection and
+        // queues it, so the hub never answers and the queue counts the client's attempts.
+        let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", hung.local_addr().unwrap());
-        let held = tokio::spawn(async move {
-            let mut conns = Vec::new();
-            while let Ok(c) = hung.accept().await {
-                conns.push(c);
-            }
-        });
         let mut c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
         c.post_timeout = Duration::from_millis(300);
         let events: Vec<_> = (1..5).map(block).collect();
@@ -1729,15 +1725,12 @@ mod tests {
             c.write(&events[0]).await.unwrap(),
             Sent::Spooled(_)
         ));
-        let quick = std::time::Instant::now();
         for e in &events[1..] {
             assert!(matches!(c.write(e).await.unwrap(), Sent::Spooled(_)));
         }
-        assert!(
-            quick.elapsed() < Duration::from_millis(250),
-            "no more timeouts"
-        );
-        held.abort();
+        hung.set_nonblocking(true).unwrap();
+        let connections = std::iter::from_fn(|| hung.accept().ok()).count();
+        assert_eq!(connections, 1, "no more timeouts");
         let ids: Vec<_> = c
             .spool_lines()
             .unwrap()
