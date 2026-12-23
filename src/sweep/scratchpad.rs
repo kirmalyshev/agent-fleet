@@ -12,7 +12,7 @@ use super::{Phrase, PrHead, Prober, Report};
 const LEFTOVER_IDLE: Duration = super::DAILY;
 
 /// A file or directory of this name at the top of a scratchpad holds it: a person keeps it.
-const KEEP: &str = "keep";
+pub(super) const KEEP: &str = "keep";
 
 /// Whether `path` is in a scratchpad a person keeps by name, or that cannot be said not to be.
 pub(crate) fn kept_by_name(path: &Path) -> bool {
@@ -24,19 +24,32 @@ pub(crate) fn kept_by_name(path: &Path) -> bool {
 /// What a walk of one scratchpad found. Symlinks are never followed: removing one takes the
 /// link, not what it names.
 #[derive(Default)]
-struct Found {
+pub(super) struct Found {
     /// Directories holding a `.git` directory.
-    clones: Vec<PathBuf>,
+    pub(super) clones: Vec<PathBuf>,
     /// Directories holding a `.git` file.
-    trees: Vec<PathBuf>,
-    newest: Option<SystemTime>,
+    pub(super) trees: Vec<PathBuf>,
+    pub(super) newest: Option<SystemTime>,
     entries: usize,
     /// Where the walk started.
     top: PathBuf,
+    /// The user whose files these should be.
+    uid: u32,
+    /// A socket, pipe or device, or another user's file, is inside (#1477).
+    pub(super) foreign: bool,
+}
+
+impl Found {
+    pub(super) fn new(uid: u32) -> Self {
+        Found {
+            uid,
+            ..Found::default()
+        }
+    }
 }
 
 /// `Err` is a keep: something in `dir` could not be read, or is a repository `judge` cannot see.
-fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
+pub(super) fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
     let unproven = |p: &Path, e: std::io::Error| (p.to_path_buf(), format!("unproven: {e}"));
     if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
         return Err((dir.to_path_buf(), "unproven: a bare repository".into()));
@@ -53,6 +66,9 @@ fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
         let meta = e.metadata().map_err(|e| unproven(&path, e))?;
         out.newest = out.newest.max(meta.modified().ok());
         out.entries += 1;
+        let kind = meta.file_type();
+        out.foreign |= std::os::unix::fs::MetadataExt::uid(&meta) != out.uid
+            || !(kind.is_dir() || kind.is_file() || kind.is_symlink());
         if e.file_name() == ".git" {
             if meta.is_dir() {
                 out.clones.push(dir.to_path_buf());
@@ -86,7 +102,7 @@ fn submodule_of_walked(dir: &Path, top: &Path) -> bool {
 }
 
 /// Whether a clone among `others` outside `pad` borrows objects from inside it.
-fn lends(pad: &Path, others: &[PathBuf]) -> bool {
+pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> bool {
     others.iter().filter(|c| !c.starts_with(pad)).any(|c| {
         let objects = c.join(".git/objects");
         std::fs::read_to_string(objects.join("info/alternates")).is_ok_and(|t| {
@@ -98,7 +114,11 @@ fn lends(pad: &Path, others: &[PathBuf]) -> bool {
 }
 
 /// Every repository of `found` proven to hold no unique work, or the first one that is not.
-async fn prove(pad: &Path, found: &Found, pr_head: PrHead) -> Result<(), (PathBuf, String)> {
+pub(super) async fn prove(
+    pad: &Path,
+    found: &Found,
+    pr_head: PrHead,
+) -> Result<(), (PathBuf, String)> {
     for c in &found.clones {
         super::judge_clone(c, Some(pad), pr_head)
             .await
@@ -151,6 +171,28 @@ async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, Stri
         return Ok(head);
     }
     super::vet(tree, pr_head).await
+}
+
+/// Remove each proven worktree of `trees` through git; the first that fails stops the rest.
+pub(super) async fn remove_trees(
+    trees: &[PathBuf],
+    pr_head: PrHead,
+    rep: &mut Report,
+) -> Result<(), (PathBuf, String)> {
+    for t in trees {
+        let size = super::measured_size(t).await;
+        let gone = match judge_scratch_tree(t, pr_head).await {
+            Ok(head) => super::remove_tree(t, &head).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = gone {
+            return Err((t.clone(), format!("remove failed: {e}")));
+        }
+        rep.freed += size;
+        rep.removed
+            .push(format!("{} ({:.1} GB)", t.display(), size as f64 / 1e9));
+    }
+    Ok(())
 }
 
 /// Remove the scratchpad of each ended session under `root` (Claude's per-uid scratch root).
@@ -256,22 +298,7 @@ pub async fn sweep_scratchpads(
             continue;
         }
         // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
-        let mut failed = None;
-        for t in &again.trees {
-            let size = super::measured_size(t).await;
-            let gone = match judge_scratch_tree(t, pr_head).await {
-                Ok(head) => super::remove_tree(t, &head).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = gone {
-                failed = Some((t.clone(), format!("remove failed: {e}")));
-                break;
-            }
-            rep.freed += size;
-            rep.removed
-                .push(format!("{} ({:.1} GB)", t.display(), size as f64 / 1e9));
-        }
-        if let Some((at, why)) = failed {
+        if let Err((at, why)) = remove_trees(&again.trees, pr_head, rep).await {
             keep(rep, &at, why);
             continue;
         }
