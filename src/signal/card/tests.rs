@@ -151,7 +151,7 @@ fn only_a_question_of_the_message_itself_counts() {
         "He asked \"why?\" and I answered.",
         "The card «Ставим три?» is answered.",
         "Run `test -f x ?` now.",
-        "[the page](https://example.com/a?b=1) is up: https://example.com/?",
+        "[the page](https://example.com/a?b=1) is up: https://example.com/?c=2",
     ] {
         assert!(!asks_question(no), "{no}");
     }

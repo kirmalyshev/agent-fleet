@@ -78,7 +78,7 @@ fn asks_question(message: &str) -> bool {
                     '`' | '"' => until = Some(c),
                     '«' => until = Some('»'),
                     '“' => until = Some('”'),
-                    // A `?` inside a URL or a link target is followed by none of these.
+                    // A `?` of a URL's query is followed by none of these.
                     '?' | '？'
                         if chars
                             .peek()
