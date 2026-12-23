@@ -61,11 +61,17 @@ impl Paths {
         if !valid_instance_name(instance) {
             bail!("instance names are letters, digits, - and _: {instance:?}");
         }
+        let paths = Self::resolve(instance)?;
+        std::fs::create_dir_all(&paths.dir)?;
+        Ok(paths)
+    }
+
+    /// `from_env` without creating the directory: for naming a file in it.
+    pub fn resolve(instance: &str) -> Result<Self> {
         let dir = match std::env::var_os("AGENT_FLEET_HOME") {
             Some(d) => PathBuf::from(d),
             None => instance_dir(&Self::base()?, instance),
         };
-        std::fs::create_dir_all(&dir)?;
         Ok(Self { dir })
     }
 

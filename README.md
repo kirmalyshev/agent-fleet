@@ -20,6 +20,18 @@ cargo install --locked --path .        # puts agent-fleet in ~/.cargo/bin
 agent-fleet init                       # this machine's fleet.toml, brief.md and coordinator.md
 ```
 
+## If an agent installs this for you
+
+For the agent: after [Install](#install), run the hub and the host from the quick start, then
+bring your person to the web board. Do not open the TUI unless they ask.
+
+- Start a coordinator, so there is someone to talk to:
+  `agent-fleet coordinator claude --pane <herdr pane at a shell prompt>`.
+- Give them the address `agent-fleet ui --url` prints, and the lines `agent-fleet init` ends with:
+  how to sign in, what Inbox and Panes are for, how to start an agent, where the guide is.
+- If the hub is on another machine than theirs, `init` also prints the two `ssh` commands they run
+  themselves. Never print the token into your chat.
+
 ## Quick start
 
 On one machine, with herdr running:
@@ -27,12 +39,13 @@ On one machine, with herdr running:
 ```sh
 agent-fleet hub &                      # the event log; first start writes a token file
 agent-fleet host &                     # in a herdr pane; elsewhere add --herdr-socket and --session
+agent-fleet ui                         # the web board, in your browser
 export AGENT_FLEET_AGENT=agent:laptop/main/me   # outside an agent pane: who you are
 cd <checkout of owner/repo>
 agent-fleet repo add owner/repo        # connect the repository
 agent-fleet spawn owner/repo#123       # an agent on issue 123, in its own worktree and pane
 agent-fleet ps                         # what every agent is doing
-agent-fleet tui                        # watch and steer the fleet
+agent-fleet tui                        # the same fleet in the terminal
 agent-fleet retire <agent>             # close the agent and remove its worktree
 ```
 
