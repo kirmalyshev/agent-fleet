@@ -1,6 +1,6 @@
 # agent-fleet
 
-Run a team of AI coding agents on your GitHub repositories.
+Run a team of AI agents. Get the most from your machines. Save your attention and tokens.
 
 ## The problem
 
@@ -105,6 +105,7 @@ agent-fleet retire <agent>             # close it and clean up
 - [Guide](docs/GUIDE.md): the manual and [every command](docs/GUIDE.md#commands)
 - [Protocol](docs/PROTOCOL.md): the spec
 - [Other documents](docs/README.md)
+- [The fleet in Russian camp slang](docs/README.blatnoy.ru.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md): trust model and reporting
 

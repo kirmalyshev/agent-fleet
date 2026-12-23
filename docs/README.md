@@ -6,6 +6,7 @@
   configuration, how the fleet works, roles, the glossary and every command.
 - [PROTOCOL.md](PROTOCOL.md): the fleet protocol, v1. The events, the rules the hub enforces,
   the HTTP API, and how presence, doorbells, spawning, self-update and `kill` work.
+- [README.blatnoy.ru.md](README.blatnoy.ru.md): what agent-fleet is, told in Russian camp slang.
 - [DEV.md](DEV.md): `agent-fleet dev` and the `.agent-fleet/dev.toml` reference.
 - [STATE-MACHINES.md](STATE-MACHINES.md): how to hold state that has three or more states.
 - [fleet.example.toml](fleet.example.toml) and [brief.example.md](brief.example.md): the
