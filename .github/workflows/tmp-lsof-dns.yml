@@ -1,0 +1,26 @@
+name: TEMP lsof dns (1367)
+on:
+  pull_request:
+    branches: [ "main" ]
+jobs:
+  measure:
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    steps:
+    - name: lsof with working and stalled DNS
+      run: |
+        for ip in 1.1.1.1 8.8.8.8 9.9.9.9 208.67.222.222 76.76.2.0 94.140.14.14; do (sleep 600 | nc $ip 443 >/dev/null 2>&1) & done
+        sleep 5
+        t() { label=$1; shift; perl -MTime::HiRes=time -e '$l=shift; $t=time; system("/usr/sbin/lsof @ARGV >/tmp/o 2>/dev/null"); printf "LSOF %s secs=%.2f rc=%d\n",$l,time-$t,$?>>8' "$label" "$@"; echo "  sockets: $(grep -- '->' /tmp/o | wc -l | tr -d ' ')"; grep -- '->' /tmp/o | head -8 | sed 's/^/  /'; }
+        flush() { sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder; sleep 3; }
+        flush; t ok-current -w -Fpn; flush; t ok-nP -n -P -w -Fpn
+        networksetup -listallnetworkservices | tail -n +2 | grep -v '^\*' > /tmp/svc
+        cat /tmp/svc; scutil --dns | grep nameserver | head
+        restore() { while read -r s; do sudo networksetup -setdnsservers "$s" Empty; done < /tmp/svc; }
+        trap restore EXIT
+        while read -r s; do sudo networksetup -setdnsservers "$s" 192.0.2.1; done < /tmp/svc
+        flush; scutil --dns | grep nameserver | head -3
+        ( sleep 8; p=$(pgrep -x lsof | head -1); [ -n "$p" ] && sudo sample $p 2 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -40 ) &
+        t stalled-current -w -Fpn
+        wait $! || true
+        flush; t stalled-nP -n -P -w -Fpn
