@@ -2370,7 +2370,14 @@ trees in its clones of the repository by the same rules, deciding no dirt (a dir
 and answers `trees.result` with its line; a clone git cannot list is named as not looked at and
 makes the answer `ok: false`. Two host agents on one machine serve a request once (a machine-wide
 lock, and an answered request is left alone). `agent-fleet retire` run on the agent's host waits up to
-30 s for the answers and prints each as `on <host>: …`. A host learns a second clone from an
+30 s for the answers and prints each as `on <host>: …`.
+
+`agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
+returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`
+prints its answer and the other hosts' tree lines, and fails while there is none; a request is
+kept for 24 h. The host also sends that answer as `INFO` to a caller that is an agent on another
+host. Run on the agent's own host, `retire` waits up to 5 min for the answer and then leaves it
+queued. A host learns a second clone from an
 agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
 `doctor` lists such a worktree on its host (not a spawn's own tree), as `forgotten` with its size,
 when its agent is down.

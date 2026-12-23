@@ -145,10 +145,14 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         decide,
         replace_lead,
         pane_only,
+        result,
     } = &ctx.cli.cmd
     else {
         unreachable!()
     };
+    if let Some(id) = result {
+        return retire_result(ctx, id).await;
+    }
     if let Some(wt) = worktree {
         let state = ctx.state().await?;
         let done = retire::run_path(&retire::PathArgs {
@@ -217,6 +221,14 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         format!("{ty} {id}: if the hub did take it, {target_host} still runs it")
     })?;
     println!("{ty} {id}");
+    // Another host's retire waits on its locks and hook, or on the host itself: queued, not
+    // waited for (#1390).
+    if target_host != host {
+        eprintln!(
+            "{agent}: queued for host {target_host}; read its answer with `agent-fleet retire --result {id}`"
+        );
+        return Ok(());
+    }
     eprintln!("{agent}: asked host {target_host} to retire it");
     let done = retire::wait_result(&ctx.client()?, &id).await?;
     if done.ok {
@@ -247,6 +259,32 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     } else {
         eprintln!("{}", done.text);
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `retire --result`: what a queued retire came to, and what the other hosts did with the
+/// trees its agent left there. Fails while there is no answer.
+async fn retire_result(ctx: &Ctx, id: &str) -> Result<()> {
+    let state = ctx.state().await?;
+    let Some(r) = state.retire(id) else {
+        bail!("no retire.requested {id} here: one is kept for 24 h");
+    };
+    let (agent, host) = (&r.request.agent, &r.request.host);
+    let Some((outcome, text)) = r.closed() else {
+        bail!("{agent}: no answer from host {host} yet");
+    };
+    let done = crate::event::RetireResult::new(agent.clone(), outcome, text.to_string());
+    if !done.ok {
+        eprintln!("{}", done.text);
+        std::process::exit(1);
+    }
+    println!("{}", done.text);
+    for w in state.sweeps.values() {
+        if w.retire.as_deref() == Some(id) {
+            let answer = w.result().map_or("no answer yet", |r| r.text.as_str());
+            println!("on {}: {answer}", w.request.host);
+        }
     }
     Ok(())
 }
