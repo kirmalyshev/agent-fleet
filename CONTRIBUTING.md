@@ -243,11 +243,13 @@ clippy and tests on the Intel macOS runner image, with each of those steps bound
 minutes and the whole job bounded at twenty-five. The macOS leg has no separate build step because
 `cargo test` already compiles the crate; leaving one in would consume scarce macOS runner-minutes
 without adding coverage. A newer run for
-the same PR cancels the superseded one so stale runs do not compete for macOS runners; runs of
-`main` are not cancelled, so a newer main push never erases the proof of an older one. The `web`
+the same PR cancels the superseded one so stale runs do not compete for macOS runners; a
+run of `main` that has started is not cancelled, but one still waiting for it is dropped when a
+newer push comes, so a commit overtaken like that has no run of its own. The `web`
 job builds the page from `web/`, fails if the committed file differs, and runs its tests.
 CI must be green before a PR merges.
 
 On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
 arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
+A commit whose run was dropped or not green has no build; a later one holds its changes.

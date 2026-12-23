@@ -13,6 +13,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Every job but `publish` only reads, whatever the repository's default is.
+permissions:
+  contents: read
+
 jobs:
   build:
 
@@ -155,6 +159,10 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    defaults:
+      run:
+        # With `pipefail`: a failed list must not pass as an empty one.
+        shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -168,10 +176,13 @@ jobs:
         subject-path: agent-fleet-*
     - name: Publish
       run: |
-        gh release view "build-$GITHUB_SHA" >/dev/null 2>&1 ||
-          gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
-            --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
-            --notes "Made by CI for self-update, not a product release. Check one with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
+        # A run cut off during the upload leaves a draft, maybe with a file missing: made anew.
+        draft=$(gh release view "build-$GITHUB_SHA" --json isDraft --jq .isDraft 2>/dev/null || true)
+        if [ "$draft" = false ]; then exit 0; fi
+        if [ "$draft" = true ]; then gh release delete "build-$GITHUB_SHA" --yes; fi
+        gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
+          --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
+          --notes "Made by CI for self-update, not a product release. Check one with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
     - name: Keep the newest 20
       run: |
         gh release list --limit 200 --json tagName,createdAt --jq '[.[]

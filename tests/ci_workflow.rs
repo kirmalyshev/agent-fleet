@@ -112,6 +112,11 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     ] {
         assert!(publish.lines().any(|l| l == line), "publish lacks {line:?}");
     }
+    let (top, _) = text.split_once("\njobs:\n").expect("jobs");
+    assert!(
+        top.contains("\npermissions:\n  contents: read\n"),
+        "without it the jobs take the repository's default rights"
+    );
     assert_eq!(
         text.matches(": write").count(),
         publish.matches(": write").count(),
@@ -122,7 +127,19 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
         "built as a host builds it (src/update.rs)"
     );
-    // A moved tag must not reach a binary the machines run, nor a poisoned cache.
+    let code = |job: &str| -> String {
+        let lines = job.lines().filter(|l| !l.trim_start().starts_with('#'));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    assert!(!code(binary).contains("cache"), "a cache can be poisoned");
+    for own in ["checkout", "cargo", "rustup"] {
+        assert!(
+            !code(publish).contains(own),
+            "the job that can write must run no code of the crate: {own}"
+        );
+    }
+    assert!(!text.contains("write-all"));
+    // A moved tag must not reach a binary the machines run.
     for j in [binary, publish] {
         for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
