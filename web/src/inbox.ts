@@ -106,6 +106,9 @@ export function currentIndex(options: string[], answer?: string): number {
 
 const TRAIL = /[.,;:!?\]}]+$/;
 const URLS = /https?:\/\/(?:[^\s<>"'()]|\([^\s<>"'()]*\))+/g;
+// `owner/repo#n` as written, when it is no part of a path or a longer word.
+const REF = /(?<![\w./:#@-])[A-Za-z0-9][A-Za-z0-9-]*\/[\w.-]+#\d+(?![\w-])/g;
+const LINKS = new RegExp(`${URLS.source}|${REF.source}`, 'g');
 const LABELLED = /^([^:\n]{1,60}?):\s*(https?:\/\/(?:[^\s<>"'()]|\([^\s<>"'()]*\))+)$/;
 
 /** Only http(s) becomes a link, so a `javascript:` or `data:` URL stays text. */
@@ -121,8 +124,64 @@ export function hostOf(url: string): string {
 export type Part = {text: string; url?: string};
 const openLabel = (l: string) => (/^[A-Z][a-z]/.test(l) ? l[0].toLowerCase() + l.slice(1) : l);
 
+/** The repository and number of a GitHub pull request's or issue's address. */
+function githubRef(url: URL): {repo: string; n: string} | null {
+  const found = url.host === 'github.com' ? /^\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)(?=\/|$)/.exec(url.pathname) : null;
+  return found && {repo: found[1], n: found[2]};
+}
+
+/** The longest address shown as host and whole path, and the longest last part of a cut one. */
+const SHORT_URL = 40;
+const SHORT_TAIL = 24;
+
+/**
+ * An address as read (#1498): a GitHub pull request or issue as `#n`, with its repository when
+ * `many` are named; any other as its host and a short path. What opens is the address itself.
+ */
+export function shortUrl(address: string, many = false): string {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return address;
+  }
+  const ref = githubRef(url);
+  if (ref) return `${many ? ref.repo : ''}#${ref.n}`;
+  const path = url.pathname.replace(/\/+$/, '');
+  if (url.host.length + path.length <= SHORT_URL) return url.host + path;
+  const parts = path.split('/').slice(1);
+  const last = parts.at(-1)!;
+  return `${url.host}/${parts.length > 1 ? '…/' : ''}${last.length > SHORT_TAIL ? `${last.slice(0, SHORT_TAIL - 1)}…` : last}`;
+}
+
+/** Whether the texts of one card name more than one repository, by address or `owner/repo#n`. */
+export function namesManyRepos(texts: (string | null | undefined)[]): boolean {
+  const repos = new Set<string>();
+  for (const found of texts.join('\n').matchAll(LINKS)) {
+    const link = found[0];
+    // The address as `linkify` cuts it: the cut can leave one that no longer parses.
+    const url = link.replace(TRAIL, '');
+    const repo = link.startsWith('http') ? (URL.canParse(url) ? githubRef(new URL(url))?.repo : undefined) : link.split('#')[0];
+    if (repo) repos.add(repo.toLowerCase());
+  }
+  return repos.size > 1;
+}
+
+/** Text that holds no link of its own, its addresses short. */
+export const shortText = (text: string, many = false) =>
+  text.replace(URLS, found => {
+    const url = found.replace(TRAIL, '');
+    return shortUrl(url, many) + found.slice(url.length);
+  });
+
+/** The links of a text, each address once. */
+export function linksIn(text: string, many = false): {text: string; url: string}[] {
+  const links = text.split('\n').flatMap(line => linkify(line, many)).filter((part): part is Required<Part> => part.url !== undefined);
+  return [...new Map(links.map(link => [link.url, link])).values()];
+}
+
 /** One line of an asker's text as text and links; a `Label: <url>` line is one "Open label" link. */
-export function linkify(line: string): Part[] {
+export function linkify(line: string, many = false): Part[] {
   const labelled = LABELLED.exec(line.trim());
   if (labelled) {
     const url = labelled[2].replace(TRAIL, '');
@@ -131,11 +190,13 @@ export function linkify(line: string): Part[] {
   }
   const parts: Part[] = [];
   let last = 0;
-  for (const found of line.matchAll(URLS)) {
-    const url = found[0].replace(TRAIL, '');
+  for (const found of line.matchAll(LINKS)) {
+    const isUrl = found[0].startsWith('http');
+    const link = isUrl ? found[0].replace(TRAIL, '') : found[0];
     if (found.index > last) parts.push({text: line.slice(last, found.index)});
-    parts.push({text: url, url});
-    last = found.index + url.length;
+    // GitHub sends an issue address on to the pull request of that number.
+    parts.push(isUrl ? {text: shortUrl(link, many), url: link} : {text: link, url: `https://github.com/${link.replace('#', '/issues/')}`});
+    last = found.index + link.length;
   }
   if (last < line.length) parts.push({text: line.slice(last)});
   return parts;
@@ -177,8 +238,8 @@ export function isShort(question: string): boolean {
 }
 
 /** A card's heading: a short question itself, else its task's title, else the task's or its own id. */
-export function headingOf(id: string, ask: Pick<Ask, 'question' | 'task'>, tasks?: Record<string, unknown>): string {
-  if (isShort(ask.question)) return ask.question;
+export function headingOf(id: string, ask: Pick<Ask, 'question' | 'task'>, tasks?: Record<string, unknown>, many = false): string {
+  if (isShort(ask.question)) return shortText(ask.question, many);
   const title = ask.task ? (tasks?.[ask.task] as {title?: string} | undefined)?.title : undefined;
   return title || ask.task?.replace(/^task:/, '') || id;
 }
@@ -230,7 +291,9 @@ export function breakLists(text: string): string {
   }, text);
 }
 
-const LIST_ITEM = /^(\(\d{1,2}\)|[A-ZА-Я]\))\s+(.*)$/;
+const LIST_ITEM = /^(\(\d{1,2}\)|[A-ZА-Я]\)|[-•])\s+(.*)$/;
+// The marks `breakLists` knows: only after such a list is the advice set apart.
+const NUMBERED = /^(?:\(\d{1,2}\)|[A-ZА-Я]\))\s/;
 export function listItem(line: string): {mark: string; text: string} | null {
   const found = LIST_ITEM.exec(line.trim());
   return found && {mark: found[1], text: found[2]};
@@ -241,7 +304,7 @@ const ADVICE = /(?<=[.!?;]) +(?=(?:I recommend|We recommend|I suggest|Recommende
 
 /** Gives a list air: a gap before it and its `Options:`, and one before the advice after its last item. */
 function spaced(lines: string[]): string[][] {
-  const last = lines.findLastIndex(line => listItem(line));
+  const last = lines.findLastIndex(line => NUMBERED.test(line.trim()));
   const out: string[][] = [[]];
   const gap = () => out.at(-1)!.length && out.push([]);
   lines.forEach((line, i) => {
@@ -271,7 +334,7 @@ export function layout(question: string): {body: string[][]; asks: string | null
     const at = ends.at(-1) ?? 0;
     const last = text.slice(at).trim();
     // Nothing to stand out from, or the last item of a list: it stays where it is.
-    if (at && !/^(?:\(\d{1,2}\)|[A-ZА-Я]\))\s/.test(last)) {
+    if (at && !listItem(last)) {
       asks = last;
       rest = text.slice(0, at);
     }

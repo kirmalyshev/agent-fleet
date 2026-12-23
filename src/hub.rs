@@ -88,6 +88,18 @@ const STATS_FRESH: Duration = Duration::from_secs(25);
 /// `--option`. Only the CLI refuses; the hub and the reducer take what an older host sends.
 pub const MAX_ASK_QUESTION: usize = 300;
 
+/// The longest line of `--context` `agent-fleet ask` raises, a link's own length not counted, and
+/// the most links one line holds (#1498). Only the CLI refuses, as with the question.
+pub const MAX_ASK_CONTEXT_LINE: usize = 280;
+pub const MAX_ASK_LINE_LINKS: usize = 1;
+
+/// The shape a `--context` takes, shown when one is refused. The help of `--context`, the brief
+/// and the coordinator text carry the same lines (a test holds them to it).
+pub const ASK_CONTEXT_EXAMPLE: &str = "\
+- owner/repo#101 developer tool: also deletes old test databases
+- owner/repo#102 two-way sync: users edit fields, the other side gets the change
+All are green and need one approval. This only asks for reviews; nothing merges.";
+
 /// The most pictures one ask carries, and the largest picture the hub keeps (#761).
 pub const MAX_ASK_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 5 << 20;

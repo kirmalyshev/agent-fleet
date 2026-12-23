@@ -406,7 +406,7 @@ test('line 9: context keeps its paragraphs; a picture is as wide as the card and
 test('what an asker writes stays text, its links open safely, and one option is marked', () =>
   open(async (page, hub) => {
     hub.change(() => {
-      hub.item('first')!.ask.context = 'A <img src=x onerror=alert(1)> tag, javascript:alert(1), and https://example.com/a';
+      hub.item('first')!.ask.context = 'A <img src=x onerror=alert(1)> tag, javascript:alert(1), http://[::1] and https://example.com/a';
     });
     const first = card(page, 'first');
     await first.getByText(/<img src=x onerror=alert\(1\)>/).waitFor();
@@ -620,3 +620,43 @@ test('#1496: a click on an answer while the empty field has the focus answers wh
     // Tall, so nothing scrolls: scroll anchoring would hide a moving card.
     {width: 390, height: 2400},
   ));
+
+// Like the card that asked for it (#1498): a list, a written reference and long addresses.
+const WALL = {
+  question: 'Ask for reviews of these pull requests?',
+  context: [
+    '- acme/storefront-and-checkout#101 developer tool: also deletes old test databases',
+    '- https://github.com/acme/storefront-and-checkout/pull/102 two-way sync: users edit fields, the other side gets the change',
+    '- Build log: https://example.com/builds/storefront-and-checkout/2026/12/23/run-000000000001',
+    'All are green and need one approval. This only asks for reviews; nothing merges.',
+  ].join('\n'),
+  options: ['Ask — both https://github.com/acme/storefront-and-checkout/pull/101', 'Wait'],
+};
+
+for (const width of [390, 1280]) {
+  test(`a card's links read short, its list stands under its marks, nothing over the edge at ${width} px (#1498)`, () =>
+    open(
+      async (page, hub) => {
+        hub.change(() => void Object.assign(hub.item('first')!.ask, WALL));
+        const first = card(page, 'first');
+        const link = (name: string) => first.getByRole('link', {name: new RegExp(`^${name} ?\\(opens`)});
+        // One repository on the card: its number is enough.
+        await link('#102').waitFor();
+        assert.equal(await link('#102').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/102');
+        assert.equal(await link('acme/storefront-and-checkout#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/101');
+        assert.equal(await link('Open build log').count(), 1);
+        assert.equal(await link('#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/101');
+        assert.doesNotMatch(await first.innerText(), /https:/);
+        await link('#102').hover();
+        await page.getByRole('tooltip').getByText('https://github.com/acme/storefront-and-checkout/pull/102').waitFor();
+        const marks = await first.getByText('-', {exact: true}).evaluateAll(all => all.map(mark => mark.getBoundingClientRect().x));
+        assert.equal(marks.length, 3);
+        assert.equal(new Set(marks).size, 1);
+        assert.ok(await first.evaluate(c => c.scrollWidth <= c.clientWidth && c.getBoundingClientRect().right <= innerWidth));
+        // A second repository: each number says which.
+        hub.change(() => void (hub.item('first')!.ask.context += '\nThe other side is acme/data#7.'));
+        await link('acme/storefront-and-checkout#102').waitFor();
+      },
+      {width},
+    ));
+}
