@@ -546,6 +546,10 @@ impl Hub {
         if let Some(why) = self
             .state
             .refuses_rename(&raw_event)
+            .or_else(|| {
+                self.state
+                    .takeover_unfollowed(&raw_event, crate::update::COMMIT)
+            })
             .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
             .or_else(|| self.state.refuses_adoption(&raw_event))
