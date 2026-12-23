@@ -260,7 +260,8 @@ command is one deduplicated BLOCKED tell, not retried inside the sweep.
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
 long and not come back, with no commit on no remote — or its tip the head of a merged or
-closed PR — and nothing rooted in it but the idle login shell of a pane no agent runs in.
+closed PR — and nothing rooted in it but the idle shell of a pane no agent runs in. A tree a
+spawn's unanswered `worktree.create` left behind counts as that agent's for a day.
 The pane is closed, uncommitted changes are stashed as a patch under the data dir
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
 `retire --worktree`, and a stale spawn record of the gone agent is resolved failed so it no
@@ -723,6 +724,31 @@ the command line from the selected row, for you to finish and run.
 
 ![The help screen](images/tui-help.png)
 
+The board's **Panes** tab (#1397) shows the root coordinator's and the domain leads' panes as
+real terminals: give the coordinator a task there and it spreads it across the leads. One pane at
+a time has the whole width; the others are a row to pick from, with each agent's name and state.
+Click the terminal to type into it.
+
+Opening the view resizes nothing and takes nothing over: the hub reads the pane with `herdr
+terminal session observe` at the pane's own size and types through herdr's socket. A wide pane
+gets a small font. **Fit to this screen**, off until you press it, gives the pane the size that
+reads well here, through `herdr terminal session control`: **the pane has that size in herdr's own
+window too** until you press `Release size`, pick another pane, leave the tab or lose the
+connection. It never takes over a pane another client controls.
+
+![The Panes tab: the coordinator's terminal over the whole width, the leads in a row above it](images/board-panes.png)
+
+What differs from the terminal:
+
+- Only panes on the hub's own machine, and only herdr. A lead on another host, or on tmux or
+  Orca, is listed with the reason and no terminal.
+- No mouse.
+- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through.
+- The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
+
+The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
+run as the user whose herdr holds the panes.
+
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question, its
 context with its links, the options (each its own button, `label — detail` with the detail under
@@ -1155,7 +1181,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
-| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's |
+| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it) |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |

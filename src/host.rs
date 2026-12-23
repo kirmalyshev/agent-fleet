@@ -3558,6 +3558,23 @@ pub(crate) mod tests {
                                 .await
                                 .unwrap();
                         }
+                        "workspace.list" => {
+                            let all: Vec<Value> = fake
+                                .workspaces
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(id, (label, _))| {
+                                    json!({ "workspace_id": id, "label": label })
+                                })
+                                .collect();
+                            wr.write_all(
+                                reply(json!({ "type": "workspace_list", "workspaces": all }))
+                                    .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
                         "worktree.list" => {
                             let wts = fake.worktrees.lock().unwrap().clone();
                             wr.write_all(

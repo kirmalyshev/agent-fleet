@@ -1,0 +1,486 @@
+//! The pane view against a fake `herdr` binary and a fake herdr socket.
+
+use super::*;
+use crate::event::{Actor, ActorKind, AgentRole, AgentState, AgentUp, Envelope, Known};
+use crate::hub::{Hub, Scope, Tokens};
+use crate::store::Store;
+use std::path::Path;
+use std::sync::Mutex;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as Ws};
+
+const COORD: &str = "agent:h/s/coord";
+const LEAD: &str = "agent:h/s/pay";
+const WORKER: &str = "agent:h/s/worker";
+const FAR: &str = "agent:elsewhere/s/far";
+
+/// What the fake herdr says and was asked.
+#[derive(Default)]
+struct Mux {
+    /// The pane's shell pid, which the test's `size` reads back as the column count.
+    cols: u64,
+    /// The agent in the pane: none, or one herdr may name.
+    agent: Option<Option<String>>,
+    calls: Vec<(String, Value)>,
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    mux: Arc<Mutex<Mux>>,
+    hub: Shared,
+    addr: std::net::SocketAddr,
+}
+
+fn post(hub: &Shared, actor: &str, kind: ActorKind, body: Known) {
+    let actor = Actor {
+        kind,
+        id: actor.into(),
+    };
+    let raw = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+    let scope = Scope::Shared(Arc::default());
+    hub.lock().unwrap().submit_as(&raw, &scope).unwrap();
+}
+
+fn up(hub: &Shared, agent: &str, host: &str, pane: &str) {
+    let body = Known::AgentUp(AgentUp {
+        agent: agent.into(),
+        host: host.into(),
+        kind: Some("claude".into()),
+        state: AgentState::Idle,
+        pane: Some(pane.into()),
+    });
+    post(hub, &format!("host:{host}"), ActorKind::Host, body);
+}
+
+fn role(hub: &Shared, agent: &str, level: Level, domain: Option<&str>) {
+    let body = Known::AgentRole(AgentRole {
+        agent: agent.into(),
+        level: Some(level),
+        lead: None,
+        domain: domain.map(Into::into),
+    });
+    post(hub, agent, ActorKind::Agent, body);
+}
+
+/// herdr's socket: one request a connection.
+fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
+    let listener = UnixListener::bind(sock).unwrap();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            let (rd, mut wr) = conn.into_split();
+            let Ok(Some(line)) = BufReader::new(rd).lines().next_line().await else {
+                continue;
+            };
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let method = req["method"].as_str().unwrap().to_string();
+            let reply = {
+                let mut mux = mux.lock().unwrap();
+                match method.as_str() {
+                    "pane.process_info" => {
+                        json!({ "result": { "process_info": { "shell_pid": mux.cols } } })
+                    }
+                    "agent.get" => match &mux.agent {
+                        Some(name) => {
+                            json!({ "result": { "agent": { "agent": "claude", "name": name } } })
+                        }
+                        None => json!({ "error": { "code": "agent_not_found" } }),
+                    },
+                    _ => {
+                        mux.calls.push((method.clone(), req["params"].clone()));
+                        json!({ "result": { "read": { "text": "older\nlines" } } })
+                    }
+                }
+            };
+            let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+        }
+    });
+}
+
+async fn rig() -> Rig {
+    rig_pinging(Duration::from_secs(600)).await
+}
+
+async fn rig_pinging(ping: Duration) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().display().to_string();
+    let sock = dir.path().join("h.sock");
+    let herdr = dir.path().join("herdr");
+    crate::write_script(
+        &herdr,
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+*"session control"*)
+  echo $$ >>{at}/controls
+  echo "$*" >>{at}/args
+  if [ -f {at}/busy ]; then echo '{{"type":"terminal.closed","reason":"already has an attached client"}}'
+  else cat >/dev/null; fi ;;
+*"session list"*)
+  echo '{{"sessions":[{{"name":"s","running":true,"socket_path":"{at}/h.sock"}}]}}' ;;
+*observe*)
+  echo $$ >>{at}/pids
+  echo "$*" >>{at}/args
+  echo '{{"type":"terminal.frame","seq":1,"full":true,"width":80,"height":24,"bytes":"aGk="}}'
+  while [ ! -f {at}/close ]; do sleep 0.05; done
+  echo '{{"type":"terminal.closed","reason":"terminal exited"}}' ;;
+esac
+"#
+        ),
+    );
+    let mux = Arc::new(Mutex::new(Mux {
+        cols: 80,
+        agent: Some(None),
+        calls: Vec::new(),
+    }));
+    serve_mux(&sock, mux.clone());
+    let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
+    hub.local = Local {
+        host: "h".into(),
+        herdr: herdr.display().to_string(),
+        size: |cols| Some((u16::try_from(cols).ok()?, 24)),
+        ping,
+    };
+    let table = dir.path().join("tokens");
+    std::fs::write(&table, "host:h scoped\n").unwrap();
+    let tokens = Tokens::load("shared".into(), &table).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub = Arc::new(Mutex::new(hub));
+    let app = crate::hub::router_shared(hub.clone(), tokens);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (agent, host, pane) in [
+        (COORD, "h", "w1:p1"),
+        (LEAD, "h", "w1:p2"),
+        (WORKER, "h", "w1:p3"),
+        (FAR, "elsewhere", "w1:p1"),
+    ] {
+        up(&hub, agent, host, pane);
+    }
+    role(&hub, COORD, Level::RootCoordinator, None);
+    role(&hub, LEAD, Level::DomainLead, Some("payments"));
+    role(&hub, FAR, Level::DomainLead, Some("search"));
+    role(&hub, WORKER, Level::Implementer, None);
+    Rig {
+        dir,
+        mux,
+        hub,
+        addr,
+    }
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+impl Rig {
+    fn hex(token: &str) -> String {
+        token.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// `origin`: `None` is the hub's own. The status of a refused upgrade, or the socket.
+    async fn open(
+        &self,
+        agent: &str,
+        token: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<Socket, u16> {
+        let url = format!("ws://{}/board/pane?agent={agent}", self.addr);
+        let mut req = url.into_client_request().unwrap();
+        let own = format!("http://{}", self.addr);
+        let origin = origin.unwrap_or(&own);
+        if !origin.is_empty() {
+            req.headers_mut().insert("origin", origin.parse().unwrap());
+        }
+        let mut offered = PROTOCOL.to_string();
+        if let Some(t) = token {
+            offered = format!("{offered}, token.{}", Self::hex(t));
+        }
+        req.headers_mut()
+            .insert("sec-websocket-protocol", offered.parse().unwrap());
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((socket, reply)) => {
+                assert_eq!(reply.headers()["sec-websocket-protocol"], PROTOCOL);
+                Ok(socket)
+            }
+            Err(WsError::Http(r)) => Err(r.status().as_u16()),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    async fn pane(&self, agent: &str) -> Socket {
+        let mut socket = self.open(agent, Some("shared"), None).await.unwrap();
+        assert_eq!(next(&mut socket).await["type"], "terminal.frame");
+        socket
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
+    }
+
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.mux.lock().unwrap().calls.clone()
+    }
+}
+
+/// The next message; `Null` once the hub closed the socket.
+async fn next(socket: &mut Socket) -> Value {
+    loop {
+        let wait = tokio::time::timeout(Duration::from_secs(20), socket.next());
+        match wait.await.expect("the hub said nothing") {
+            Some(Ok(Ws::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(Ws::Ping(_) | Ws::Pong(_))) => {}
+            _ => return Value::Null,
+        }
+    }
+}
+
+async fn say(socket: &mut Socket, input: Value) {
+    socket
+        .send(Ws::Text(input.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never: {what}");
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", pid])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[tokio::test]
+async fn only_the_boards_own_page_with_the_shared_token_opens_a_lead() {
+    let rig = rig().await;
+    let status = async |agent, token, origin| rig.open(agent, token, origin).await.err();
+    let shared = Some("shared");
+    assert_eq!(status(COORD, shared, Some("")).await, Some(403));
+    let foreign = Some("http://evil.example");
+    assert_eq!(status(COORD, shared, foreign).await, Some(403));
+    assert_eq!(status(COORD, None, None).await, Some(401));
+    assert_eq!(status(COORD, Some("wrong"), None).await, Some(401));
+    assert_eq!(status(COORD, Some("scoped"), None).await, Some(403));
+    assert_eq!(status(WORKER, shared, None).await, Some(403));
+    assert_eq!(status("agent:h/s/nobody", shared, None).await, Some(403));
+    assert_eq!(status(FAR, shared, None).await, Some(409));
+    assert!(rig.open(LEAD, shared, None).await.is_ok());
+
+    let list = format!("http://{}/board/panes", rig.addr);
+    let client = reqwest::Client::new();
+    let get = |token: &str| client.get(&list).bearer_auth(token).send();
+    assert_eq!(get("scoped").await.unwrap().status(), 403);
+    assert_eq!(get("wrong").await.unwrap().status(), 401);
+    let body: Value = get("shared").await.unwrap().json().await.unwrap();
+    let panes = body["panes"].as_array().unwrap();
+    let shown: Vec<&str> = panes.iter().map(|p| p["agent"].as_str().unwrap()).collect();
+    assert_eq!(shown, [COORD, FAR, LEAD], "the coordinator, then the leads");
+    assert!(panes[0]["reason"].is_null());
+    assert!(panes[1]["reason"].as_str().unwrap().contains("elsewhere"));
+    assert!(panes[0].get("pane").is_none(), "no pane id leaves the hub");
+}
+
+#[tokio::test]
+async fn input_reaches_the_agents_pane_in_the_order_typed_and_is_not_logged() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    let logged = rig.hub.lock().unwrap().store.len().unwrap();
+    for i in 0..20 {
+        say(&mut socket, json!({"type": "text", "text": i.to_string()})).await;
+    }
+    for text in ["\r", "\u{3}", "after"] {
+        say(&mut socket, json!({"type": "text", "text": text})).await;
+    }
+    say(&mut socket, json!({"type": "paste", "text": "a\rb"})).await;
+    say(&mut socket, json!({"type": "key", "key": "up"})).await;
+    // Neither a pane id nor a command can be named.
+    say(&mut socket, json!({"type": "key", "key": "ctrl+c"})).await;
+    say(&mut socket, json!({"type": "run", "text": "rm"})).await;
+    say(&mut socket, json!({"type": "history"})).await;
+    assert_eq!(
+        next(&mut socket).await,
+        json!({"type": "history", "text": "older\nlines"})
+    );
+    let calls = rig.calls();
+    let written: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.0 == "pane.send_text")
+        .map(|c| {
+            assert_eq!(c.1["pane_id"], "w1:p2");
+            c.1["text"].as_str().unwrap()
+        })
+        .collect();
+    // Printable runs may arrive joined; a control key never is.
+    let typed: String = (0..20).map(|i| i.to_string()).collect();
+    assert_eq!(written.concat(), format!("{typed}\r\u{3}after"));
+    assert_eq!(written[written.len() - 3..], ["\r", "\u{3}", "after"]);
+    let rest: Vec<&str> = calls[written.len()..]
+        .iter()
+        .map(|c| c.0.as_str())
+        .collect();
+    assert_eq!(rest, ["pane.send_input", "pane.send_keys", "pane.read"]);
+    assert_eq!(calls[written.len() + 1].1["keys"], json!(["up"]));
+    assert_eq!(rig.hub.lock().unwrap().store.len().unwrap(), logged);
+    assert!(
+        rig.read("args")
+            .contains("--session s terminal session observe w1:p2")
+    );
+    assert!(!rig.read("args").contains("control"));
+}
+
+#[tokio::test]
+async fn the_observer_ends_when_the_socket_closes() {
+    let rig = rig().await;
+    let mut socket = rig.pane(COORD).await;
+    let pid = rig.read("pids").trim().to_string();
+    assert!(alive(&pid));
+    socket.close(None).await.unwrap();
+    until("the observer ended", || !alive(&pid)).await;
+}
+
+#[tokio::test]
+async fn a_closed_pane_is_reported() {
+    let rig = rig().await;
+    let mut socket = rig.pane(COORD).await;
+    std::fs::write(rig.dir.path().join("close"), "").unwrap();
+    assert_eq!(
+        next(&mut socket).await,
+        json!({"type": "gone", "reason": "terminal exited"})
+    );
+    assert_eq!(next(&mut socket).await, Value::Null);
+}
+
+#[tokio::test]
+async fn nothing_is_typed_at_a_shell_or_at_another_agent() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    for agent in [None, Some(Some("someone-else".to_string()))] {
+        rig.mux.lock().unwrap().agent = agent;
+        say(&mut socket, json!({"type": "text", "text": "x"})).await;
+        assert_eq!(next(&mut socket).await["type"], "refused");
+    }
+    assert!(rig.calls().is_empty());
+    rig.mux.lock().unwrap().agent = Some(Some("pay".into()));
+    say(&mut socket, json!({"type": "text", "text": "x"})).await;
+    until("its own agent is typed at", || rig.calls().len() == 1).await;
+}
+
+#[tokio::test]
+async fn a_replaced_agent_is_reported_and_its_observer_ends() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    let pid = rig.read("pids").trim().to_string();
+    up(&rig.hub, LEAD, "h", "w1:p9");
+    assert_eq!(
+        next(&mut socket).await,
+        json!({"type": "gone", "reason": "the agent was replaced"})
+    );
+    until("the observer ended", || !alive(&pid)).await;
+}
+
+#[tokio::test]
+async fn the_view_follows_the_panes_size() {
+    let rig = rig().await;
+    let mut socket = rig.pane(COORD).await;
+    rig.mux.lock().unwrap().cols = 132;
+    assert_eq!(next(&mut socket).await["type"], "terminal.frame");
+    let args = rig.read("args");
+    let sizes: Vec<&str> = args
+        .lines()
+        .map(|l| &l[l.find("--cols").unwrap()..])
+        .collect();
+    assert_eq!(sizes, ["--cols 80 --rows 24", "--cols 132 --rows 24"]);
+    let first = rig.read("pids").lines().next().unwrap().to_string();
+    until("the old observer ended", || !alive(&first)).await;
+}
+
+#[tokio::test]
+async fn nothing_the_hub_starts_for_a_socket_stays_its_child() {
+    let rig = rig().await;
+    let mut socket = rig.pane(COORD).await;
+    let observer = rig.read("pids").trim().to_string();
+    let parent = ppid(&observer);
+    // Neither it nor its shell: after an exec there is nothing left for the hub to reap.
+    let me = std::process::id().to_string();
+    assert_ne!(parent, me);
+    assert_ne!(ppid(&parent), me);
+    socket.close(None).await.unwrap();
+    until("the observer and its shell ended", || {
+        !alive(&observer) && !alive(&parent)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_pane_is_resized_only_on_a_press_and_until_released() {
+    let rig = rig().await;
+    let mut socket = rig.pane(COORD).await;
+    assert!(rig.read("controls").is_empty(), "opening resizes nothing");
+    let on = json!({"type": "fit", "on": true});
+    let off = json!({"type": "fit", "on": false});
+    say(
+        &mut socket,
+        json!({"type": "fit", "cols": 90, "rows": 9000}),
+    )
+    .await;
+    assert_eq!(next(&mut socket).await, on);
+    until("control runs", || !rig.read("controls").is_empty()).await;
+    assert!(
+        rig.read("args")
+            .contains("control w1:p1 --cols 90 --rows 200")
+    );
+    assert!(!rig.read("args").contains("takeover"));
+    let first = rig.read("controls").trim().to_string();
+    say(&mut socket, json!({"type": "release"})).await;
+    assert_eq!(next(&mut socket).await, off);
+    until("released", || !alive(&first)).await;
+    // A closed socket releases it too.
+    say(&mut socket, json!({"type": "fit", "cols": 90, "rows": 30})).await;
+    assert_eq!(next(&mut socket).await, on);
+    until("control runs", || rig.read("controls").lines().count() == 2).await;
+    let second = rig.read("controls").lines().nth(1).unwrap().to_string();
+    socket.close(None).await.unwrap();
+    until("released by the close", || !alive(&second)).await;
+}
+
+#[tokio::test]
+async fn a_size_herdr_will_not_give_is_said() {
+    let rig = rig().await;
+    std::fs::write(rig.dir.path().join("busy"), "").unwrap();
+    let mut socket = rig.pane(COORD).await;
+    say(&mut socket, json!({"type": "fit", "cols": 90, "rows": 30})).await;
+    assert_eq!(next(&mut socket).await["on"], true);
+    assert_eq!(next(&mut socket).await["on"], false);
+    assert_eq!(
+        next(&mut socket).await["reason"],
+        "already has an attached client"
+    );
+}
+
+#[tokio::test]
+async fn a_browser_that_answers_no_ping_is_let_go() {
+    let rig = rig_pinging(Duration::from_millis(100)).await;
+    // Never read again, so no pong goes back, and no close either.
+    let _socket = rig.pane(COORD).await;
+    let observer = rig.read("pids").trim().to_string();
+    until("the observer ended", || !alive(&observer)).await;
+}
+
+fn ppid(pid: &str) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", pid])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
