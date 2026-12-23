@@ -1120,7 +1120,7 @@ host that reported in the last week, has not sent `succeeds: true` in `host.heal
 names the host to update.
 
 Two writers use it. A handoff of a domain lead sends `takes_name: true` and starts the successor as
-`<name>-next`; while a host does not follow successions it names the successor as any other
+`<name>-next`, at the level the lead's role declares; while a host does not follow successions it names the successor as any other
 handoff does. `agent-fleet rename` writes the rule instead of `rename` when the new name has only
 the records of earlier incarnations of the same job. A binary older than the readers (the release
 before) refuses all three fields, `prev` with them, so the readers run on the hub and on every

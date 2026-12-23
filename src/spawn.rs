@@ -60,7 +60,9 @@ pub(crate) use crate::handoff::{
     Tree, canonicalize_worktree_at_writer, hand_off, handed_tree_problem, handoff_moves,
     handoff_request, handoff_tree, host_handoff_request, lead_name,
 };
-use crate::handoff::{fresh_handoff_path, handoff_attempts, handoff_tell_result, scanned_tree};
+use crate::handoff::{
+    fresh_handoff_path, handoff_attempts, handoff_tell_result, name_pending_tell, scanned_tree,
+};
 
 // ---------- the brief ----------
 
@@ -2448,7 +2450,19 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 r.agent
             );
         }
-        if let Some(mut m) = lead.as_deref().and_then(|l| {
+        // The name is not taken yet (#1381): what is said of `old_agent` below would be about the
+        // successor a moment later.
+        let prev = view
+            .as_ref()
+            .filter(|_| {
+                r.takes_name == Some(true) && !crate::state::is_prev_of(old_agent, &r.agent)
+            })
+            .and_then(|v| v.state.prev_id(old_agent));
+        if let (Some(l), Some(prev)) = (lead.as_deref(), prev) {
+            let moved = landed && tasks_known && untransferred.is_empty();
+            let m = name_pending_tell(r, l, old_agent, &prev, left_open || !moved);
+            host.publish(host.presence(Known::MsgSent(m))).await;
+        } else if let Some(mut m) = lead.as_deref().and_then(|l| {
             handoff_tell_result(
                 r,
                 l,

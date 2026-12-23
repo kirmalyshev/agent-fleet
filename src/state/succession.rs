@@ -901,15 +901,37 @@ profile = "one"
             let r = ask(&f.s, NAME, to);
             assert_eq!((r.agent.as_str(), r.takes_name), (NEXT, Some(true)));
             assert!(r.brief.contains("You are ui-lead."), "{}", r.brief);
+            let level = r.level.unwrap();
             let asked = f.fold(HOST, Known::SpawnRequested(Box::new(r)), None).id;
             let old = f.s.agents[NAME].session.clone();
             f.up(NEXT, &pane);
             f.answer(NEXT, &asked, &pane);
+            f.role(NEXT, level, "agent:h/s/boss");
             let e = f.take(&pane);
             assert_eq!(f.s.refuses_succession(&e), None, "handoff {n}");
             f.s.apply(&e);
             f.down(NAME, &old);
             assert_eq!(f.s.agents[NAME].pane.as_deref(), Some(pane.as_str()));
+        }
+        // Spawned an implementer and made a lead later (`agent-fleet role`): the same, twice.
+        for sp in f.s.spawns.values_mut() {
+            sp.request.level = Some(Level::Implementer);
+        }
+        for pane in ["w6", "w7"] {
+            let r = ask(&f.s, NAME, "two");
+            assert_eq!(r.takes_name, Some(true), "{pane}");
+            let level = r.level.unwrap();
+            let asked = f.fold(HOST, Known::SpawnRequested(Box::new(r)), None).id;
+            let old = f.s.agents[NAME].session.clone();
+            f.up(NEXT, pane);
+            f.answer(NEXT, &asked, pane);
+            f.role(NEXT, level, "agent:h/s/boss");
+            let e = f.take(pane);
+            assert_eq!(f.s.refuses_succession(&e), None, "{pane}");
+            f.s.apply(&e);
+            f.down(NAME, &old);
+            assert_eq!(f.s.agents[NAME].pane.as_deref(), Some(pane));
+            assert_eq!(f.s.roles[NAME].level, Level::DomainLead, "{pane}");
         }
         // An implementer's successor keeps a name of its own.
         let mut other = f.s.clone();
