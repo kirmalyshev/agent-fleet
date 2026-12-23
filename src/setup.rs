@@ -1895,6 +1895,19 @@ digest_sec = 0
         );
     }
 
+    /// #1538: the coordinator, a lead and `init`'s own files state the card rule in the same words.
+    #[test]
+    fn the_coordinator_and_the_brief_state_the_card_rule_in_the_same_words() {
+        let rule = |text: &str| {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let text = words.join(" ");
+            let from = text.find("A question to the operator is a card").unwrap();
+            let to = text.find("gives the sentence to paste.").unwrap();
+            text[from..to].to_string()
+        };
+        assert_eq!(rule(COORDINATOR), rule(BRIEF));
+    }
+
     #[test]
     fn init_writes_the_generic_coordinator_and_it_names_no_project() {
         let d = tempfile::tempdir().unwrap();

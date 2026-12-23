@@ -565,7 +565,9 @@ show each tell twice.
   `hook mail`; Codex and Antigravity (`agy`) have no tool-call hook that adds context for the
   agent, so theirs arrive as before.
 - `hook signal` reports rate limits, permission prompts, questions and turn ends as
-  `agent.signal`, so `ps` and `doctor` can say why an agent is stuck.
+  `agent.signal`, so `ps` and `doctor` can say why an agent is stuck. On `Stop` it also keeps a
+  coordinator's or a lead's turn going, once, when its last message asks a question and the turn
+  raised or named no open ask of its own (see `docs/PROTOCOL.md`).
 - Devin CLI's compactions are counted only when they complete: add
   `"PostCompaction": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ]`
   to the `hooks` of `~/.config/devin/config.json`. Without it a Devin agent is never handed off

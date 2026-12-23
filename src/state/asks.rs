@@ -231,7 +231,6 @@ impl AskState {
     }
 
     /// The ask itself, however far it got.
-    #[cfg(test)]
     pub fn ask(&self) -> &Ask {
         match self {
             AskState::Open(a) => a,
