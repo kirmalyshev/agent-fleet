@@ -828,6 +828,17 @@ pub fn lead_findings(
         .collect()
 }
 
+/// `watch`: the machine's `[idle]` in `dir` does not load, so this host retires no agent for
+/// an ended task (#1422).
+pub fn idle_findings(dir: &std::path::Path) -> Option<Finding> {
+    let e = crate::setup::idle_repos(dir).err()?;
+    Some(finding(
+        "watch",
+        dir.join("fleet.toml").display().to_string(),
+        format!("{e:#}; no agent is retired for an ended task until this is fixed"),
+    ))
+}
+
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
 pub const TARGET_MAX: u64 = 5 << 30;
 
