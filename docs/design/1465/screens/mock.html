@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#1465 screens (mock)</title>
+<!--
+  Static drawings for docs/design/1465-web-panes.md. Not product code. All data is invented.
+  ?screen=<id>&theme=light|dark   1440x900: talk-ask talk-split talk-blocked talk-readback talk-lost talk-empty inbox
+                                  390x844:  phone-list phone-read phone-screen phone-blocked phone-inbox
+  State marks follow Orca's AgentStateDot, (c) 2026 Lovecast Inc., MIT (../LICENSE-orca).
+-->
+<style>
+/* tokens: web/src/theme/fleet.css */
+:root{color-scheme:light;
+  --surface:light-dark(#faf8fd,#191622);--body:light-dark(#eeebf3,#110f18);--card:light-dark(#fdfcff,#1f1b2a);
+  --muted:light-dark(#e0dce8,#322c40);--text:light-dark(#110f18,#ece8f4);--text2:light-dark(#5d566d,#a69fb8);
+  --disabled:light-dark(#c5c0d0,#5a5468);--accent:light-dark(#110f18,#ece8f4);--on-accent:light-dark(#ffffff,#110f18);
+  --accent-muted:light-dark(#110f1814,#ece8f424);--neutral:light-dark(#110f180f,#ece8f41a);
+  --border:light-dark(#d9d4e3,#ece8f41f);--border2:light-dark(#7f788f,#6f6880);
+  --ok:light-dark(#0a7a5c,#3fdcae);--ok-bg:light-dark(#d2f3e8,#0f4a3c);--err:light-dark(#c21f4c,#ff7d9a);--err-bg:light-dark(#fbdbe3,#5a1a2c);
+  --warn:light-dark(#7a5d0a,#f5d878);--warn-bg:light-dark(#f8ecc4,#4a3d10);
+  /* state colours, from Orca */
+  --working:light-dark(#b45309,#facc15);--asking:light-dark(#ea580c,#f97316);--done:light-dark(#147638,#86efac);--unread:light-dark(#3b82f6,#60a5fa);
+  --term:#16161a;--body-font:Figtree,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --mono:"JetBrains Mono","SF Mono",Menlo,Monaco,Consolas,monospace}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden}
+body{font:14px/1.43 var(--body-font);color:var(--text);background:var(--surface)}
+svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.app{display:flex;height:100%}
+.col{display:flex;flex-direction:column;min-width:0;min-height:0}
+.row{display:flex;align-items:center;gap:8px;min-width:0}
+.grow{flex:1;min-width:0;min-height:0}
+.dim{color:var(--text2)}.small{font-size:12px}.mono{font-family:var(--mono)}
+.cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* nav */
+.rail{width:48px;flex:none;background:var(--body);border-right:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:8px 0;gap:4px}
+.rail i{width:32px;height:32px;display:flex;align-items:center;justify-content:center;border-radius:3px;color:var(--text2);position:relative}
+.rail i.on{background:var(--accent-muted);color:var(--text)}
+.rail i b{position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:9px;background:var(--warn)}
+.nav{width:240px;flex:none;background:var(--body);padding:12px 8px;display:flex;flex-direction:column;gap:2px}
+.nav .brand{font:700 18px var(--mono);padding:0 8px 16px;display:flex;gap:8px;align-items:center}
+.nav .brand svg{width:22px;height:22px}
+.nav span{display:flex;gap:8px;align-items:center;height:32px;padding:0 8px;border-radius:2px}
+.nav span.on{background:var(--accent-muted)}
+.nav em{margin-left:auto;font:normal 11px var(--body-font);background:var(--neutral);border-radius:9px;padding:0 7px}
+.nav em.w{background:var(--warn-bg);color:var(--warn)}
+
+/* agents */
+.side{width:264px;flex:none;background:var(--body);border-right:1px solid var(--border)}
+.side h1{font:600 14px var(--mono);height:40px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-bottom:1px solid var(--border);flex:none}
+kbd{font:11px var(--body-font);color:var(--text2);background:var(--neutral);border-bottom:2px solid var(--border2);border-radius:2px;padding:0 5px;min-width:20px;text-align:center;display:inline-block}
+.agent{display:flex;gap:10px;height:52px;padding:8px 12px 0;flex:none}
+.agent.sel{background:var(--accent-muted);box-shadow:inset 0 0 0 1px var(--border2)}
+.agent .l1{display:flex;justify-content:space-between;gap:8px;font-size:13px;line-height:18px}
+.agent .l1 time{font-size:11px;color:var(--text2);flex:none}
+.agent .l2{font-size:11px;line-height:16px;color:var(--text2)}
+.agent.unread .name{font-weight:600}
+.agent.unread .l2{color:var(--text)}
+
+/* state marks */
+.mark{position:relative;width:12px;height:12px;flex:none;margin-top:3px;display:inline-block}
+.mark svg{width:12px;height:12px;display:block}
+.mark.working{border-radius:9px;border:2px solid color-mix(in srgb,var(--working) 25%,transparent);border-top-color:var(--working);transform:rotate(35deg)}
+.mark.asking{color:var(--asking)}
+.mark.done{color:var(--done)}
+.mark.read{color:var(--text2)}
+.mark.idle{border-radius:9px;border:1.5px solid var(--border2)}
+.mark.none{color:var(--text2)}
+.mark .u{position:absolute;right:-3px;bottom:-3px;width:6px;height:6px;border-radius:9px;background:var(--unread)}
+
+/* pane */
+.head{height:36px;flex:none;border-bottom:1px solid var(--border);padding:0 12px;gap:8px}
+.head .mark{margin-top:0}
+.head strong{font:600 13px var(--mono);white-space:nowrap}
+.word{font-size:12px;font-weight:600}
+.word.asking{color:var(--asking)}.word.working{color:var(--working)}.word.lost{color:var(--err)}
+.btn{font:500 12px var(--body-font);height:26px;display:inline-flex;align-items:center;gap:6px;padding:0 10px;border:1px solid var(--border2);border-radius:2px;background:none;color:var(--text);white-space:nowrap}
+.btn.ghost{border-color:transparent}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.off{border-color:var(--border);background:var(--neutral);color:var(--disabled)}
+.term{background:var(--term);color:#e6e6ea;font:13px/18px var(--mono);padding:10px 12px;overflow:hidden;flex:1;min-height:0;position:relative}
+.term pre{font:inherit;white-space:pre}
+.term .c{color:#22b8b8}.term .g{color:#6cc04a}.term .y{color:#d7b01f}.term .f{color:#6d6d75}.term .b{color:#9aa5ff}.term .s{background:#3a3a44}
+.term .hit{background:#6e5b18;color:#fff}.term .now{background:#f0c850;color:#110f18}
+
+/* question card */
+.card{background:var(--card);border:1px solid var(--border);border-radius:3px}
+.ask{margin:8px 12px 0;padding:10px 14px;flex:none;max-height:40%;overflow:hidden;border-color:color-mix(in srgb,var(--asking) 55%,var(--border))}
+h2{font:600 15px/1.35 var(--mono)}
+.tag{font-size:11px;padding:1px 7px;border-radius:2px;white-space:nowrap;background:var(--neutral)}
+.tag.red{background:var(--err-bg);color:var(--err)}.tag.green{background:var(--ok-bg);color:var(--ok)}
+.opt{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);line-height:18px}
+.opt .grow small{color:var(--text2);font-size:12px}
+.field{border:1px solid var(--border2);border-radius:2px;padding:0 10px;height:30px;display:flex;align-items:center;color:var(--text2);font-size:13px;background:var(--surface)}
+
+/* composer */
+.composer{margin:8px 12px 12px;flex:none;border:1px solid var(--border2);border-radius:6px;background:var(--card);padding:8px}
+.composer .in{display:flex;align-items:flex-end;gap:8px;min-height:40px}
+.composer .text{flex:1;min-width:0;align-self:center;font-size:14px}
+.composer .hint{font-size:11px;color:var(--text2);padding:2px 0 0 36px}
+.icon{width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:4px;color:var(--text2);flex:none}
+.caret{display:inline-block;width:1px;height:16px;background:var(--text);vertical-align:-3px;margin-left:1px}
+.keys{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.keys .btn{min-width:34px;justify-content:center;font-family:var(--mono)}
+.warnline{color:var(--warn);font-size:12px;font-weight:600;padding-bottom:6px}
+
+.split{border:1px solid var(--border);display:flex;flex-direction:column;min-height:0;flex:1}
+.split.focus{border-color:var(--accent)}
+.divider{height:3px;background:var(--border2);flex:none}
+.bar{flex:none;padding:6px 12px;border-bottom:1px solid var(--border);background:var(--card)}
+.banner{flex:none;padding:8px 12px;background:var(--err-bg);color:var(--err);font-weight:600;font-size:13px}
+.progress{height:2px;background:linear-gradient(90deg,transparent 20%,var(--err) 20% 55%,transparent 55%);flex:none}
+.pill{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);background:var(--unread);color:#fff;font:600 12px var(--body-font);padding:5px 12px;border-radius:99px;display:flex;gap:6px;align-items:center}
+.empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:24px}
+.cmd{font:13px var(--mono);background:var(--body);border:1px solid var(--border);border-radius:3px;padding:8px 14px}
+
+/* inbox */
+.page{flex:1;min-width:0;overflow:hidden;padding:24px 0}
+.wrap{width:728px;margin:0 auto}
+.title{font:600 27px/1.33 var(--mono)}
+
+/* phone */
+.phone{display:flex;flex-direction:column;height:100%}
+.top{height:52px;flex:none;display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--body);border-bottom:1px solid var(--border)}
+.top strong{font:600 15px var(--mono)}
+.top .mark{margin-top:0}
+.back{display:flex;align-items:center;gap:2px;height:44px;min-width:36px}
+.back svg{width:22px;height:22px}
+.count{background:var(--asking);color:#fff;font:600 11px var(--body-font);border-radius:99px;padding:0 6px}
+.phone .section{font:600 12px var(--mono);color:var(--text2);padding:12px 12px 6px;text-transform:uppercase}
+.phone .agent{height:60px;padding-top:11px;border-bottom:1px solid var(--border)}
+.phone .agent .l1{font-size:14px}.phone .agent .l2{font-size:12px}
+.phone .ask{max-height:none}
+.phone .opt{min-height:44px}
+.phone .btn{height:36px}
+.seg{display:flex;margin:8px 12px;border:1px solid var(--border2);border-radius:4px;overflow:hidden;flex:none}
+.seg span{flex:1;text-align:center;padding:7px;font-size:13px;font-weight:500}
+.seg span.on{background:var(--accent);color:var(--on-accent)}
+.phone .term.read pre{white-space:pre-wrap;word-break:break-word}
+.phone .term.screen{font-size:11px;line-height:15px}
+.phone .term.screen pre{margin-left:-58px}
+.thumb{position:absolute;bottom:4px;left:60px;width:150px;height:3px;border-radius:9px;background:#6d6d75}
+.phone .composer{margin:8px 8px 10px}
+.phone .composer .in{align-items:center}
+.phone .send{width:36px;height:36px;border-radius:99px;padding:0;justify-content:center}
+.phone .keys{flex-wrap:nowrap;justify-content:space-between;padding:6px 8px;background:var(--body);border-top:1px solid var(--border);flex:none}
+.phone .keys .btn{flex:1;padding:0 4px;background:var(--card)}
+</style>
+</head>
+<body>
+<script>
+const q = new URLSearchParams(location.search);
+const screen = q.get('screen') || 'talk-ask';
+document.documentElement.dataset.theme = q.get('theme') === 'dark' ? 'dark' : 'light';
+
+const svg = d => `<svg viewBox="0 0 24 24">${d}</svg>`;
+const I = {
+  inbox: svg('<path d="M3 12h5l2 3h4l2-3h5M5 5h14l2 7v7H3v-7z"/>'),
+  talk: svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>'),
+  kanban: svg('<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 7v9M12 7v5M16 7v7"/>'),
+  tree: svg('<path d="M4 4v14h6M4 10h6M13 10h7M13 18h7"/>'),
+  agents: svg('<rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 4v4M9 13v2M15 13v2"/>'),
+  tasks: svg('<path d="m4 7 2 2 3-4M4 16l2 2 3-4M13 7h7M13 17h7"/>'),
+  res: svg('<circle cx="12" cy="7" r="3"/><circle cx="7" cy="16" r="3"/><circle cx="17" cy="16" r="3"/>'),
+  alert: svg('<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/>'),
+  flow: svg('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
+  bell: svg('<path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4zM10 21h4"/>'),
+  host: svg('<rect x="3" y="4" width="18" height="7" rx="1"/><rect x="3" y="13" width="18" height="7" rx="1"/>'),
+  ship: svg('<path d="M4 18c2 2 4 2 6 0 2 2 4 2 6 0 1 1 3 2 4 1M5 15l-2-4 9-3 9 3-2 4M7 10V6h10v4M12 3v3"/>'),
+  clip: svg('<path d="m20 11-8 8a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8"/>'),
+  back: svg('<path d="m15 5-7 7 7 7"/>'),
+  more: svg('<path d="M5 12h.01M12 12h.01M19 12h.01"/>'),
+  up: svg('<path d="M12 19V5M6 11l6-6 6 6"/>'),
+  down: svg('<path d="M12 5v14M6 13l6 6 6-6"/>'),
+  menu: svg('<path d="M4 6h16M4 12h16M4 18h16"/>'),
+  close: svg('<path d="m6 6 12 12M18 6 6 18"/>'),
+};
+
+const mark = (s, unread) => `<span class="mark ${s}">${
+  s === 'asking' ? svg('<path fill="currentColor" stroke="none" d="M12 1C5.5 1 1 5.3 1 11c0 2.3.8 4.4 2.2 6L2 23l6-2.4c1.2.3 2.6.4 4 .4 6.5 0 11-4.3 11-10S18.500 1 12 1z"/><path stroke="var(--surface)" stroke-width="2.6" d="M9 8.5a3 3 0 1 1 4 2.8c-.7.3-1 .8-1 1.7M12 16.500h.01"/>')
+  : s === 'done' || s === 'read' ? svg('<circle cx="12" cy="12" r="10" stroke-width="2.4"/><path stroke-width="2.4" d="m7.5 12.5 3 3 6-6.5"/>')
+  : s === 'none' ? svg('<path stroke-width="3" d="M5 12h14"/>') : ''
+}${unread ? '<span class="u"></span>' : ''}</span>`;
+
+const QUESTION = 'Which plan should the pricing page show first?';
+const AGENTS = [
+  ['Coordinator', 'working', false, 'studio', ''],
+  ['pricing-lead', 'asking', true, QUESTION, '4m'],
+  ['release-lead', 'done', true, 'acme · studio', '12m'],
+  ['storage-lead', 'working', false, 'data · studio', '1m'],
+  ['docs-lead', 'idle', false, 'docs · studio', '2h'],
+  ['search-lead', 'none', false, 'runs on another host', ''],
+];
+/* The agent on show has been seen, so it has no unread mark. */
+const row = ([name, state, unread, line, time], sel) => {
+  const u = unread && sel !== name;
+  if (state === 'done' && !u) state = 'read';
+  return `<div class="agent ${u ? 'unread' : ''} ${sel === name ? 'sel' : ''}">${mark(state, u)}<div class="grow"><div class="l1"><span class="name cut">${name}</span><time>${time}</time></div><div class="l2 cut">${line}</div></div></div>`;
+};
+
+const rail = () => `<nav class="rail">${['inbox','talk','kanban','tree','agents','tasks','res','alert','flow','bell','host'].map(k =>
+  `<i class="${k === 'talk' ? 'on' : ''}">${I[k]}${k === 'inbox' ? '<b></b>' : ''}</i>`).join('')}</nav>`;
+const side = (sel, agents = AGENTS) => `<aside class="col side"><h1>Agents <kbd>Ctrl/Cmd K</kbd></h1>${agents.map(a => row(a, sel)).join('')}</aside>`;
+const frame = (sel, main, agents) => `<div class="app">${rail()}${side(sel, agents)}<main class="col grow">${main}</main></div>`;
+
+const head = (name, state, domain, word, cls = state, extra = '') => `<header class="row head">${mark(state)}<strong>${name}</strong><span class="dim small cut">${domain}</span><span class="word ${cls}">${word}</span><span class="grow"></span>${extra}<button class="btn ghost">Read back</button><button class="btn ghost">Split</button><button class="btn" title="Also changes the pane's size in herdr">Fit to this screen</button></header>`;
+
+const COORD = `<span class="f">&gt; Take the three open pricing and storage issues and give each to a lead.</span>
+
+<span class="c">●</span> Read the three open issues.
+  <span class="f">⎿ acme/storefront#88  Pricing page: monthly and yearly plans</span>
+  <span class="f">⎿ acme/storefront#91  Show the yearly saving at checkout</span>
+  <span class="f">⎿ acme/data#31        Old export files are never removed</span>
+
+<span class="g">●</span> Spawned pricing-lead on acme/storefront#88
+<span class="g">●</span> Sent acme/storefront#91 to pricing-lead, same page, one owner
+<span class="g">●</span> Spawned storage-lead on acme/data#31
+  <span class="f">⎿ each reports back when its PR is ready</span>
+
+<span class="c">●</span> pricing-lead asks which plan to show first.
+  It is in your Inbox. Both versions are built:
+    1. Yearly first, saving shown next to the price
+    2. Monthly first, as today
+
+<span class="y">✻ Waiting on 2 agents…</span> <span class="f">(esc to interrupt)</span>`;
+
+const PRICING = `<span class="c">●</span> Built both versions of the pricing page.
+  <span class="f">⎿ storefront/pricing/PlanTable.tsx   +64 −12</span>
+  <span class="f">⎿ storefront/pricing/plans.ts        +18 −3</span>
+
+<span class="g">●</span> Bash(npm test -- pricing)
+  <span class="f">⎿ 41 passed</span>
+
+<span class="c">●</span> Yearly first shows the lower price. Monthly first is what
+  visitors see today. Nothing is public until you choose.
+
+<span class="c">●</span> I asked you which plan the page shows first.`;
+
+const PERMIT = `<span class="c">●</span> Both versions are built. To compare them I need a preview.
+
+<span class="y">╭──────────────────────────────────────────────────────────────╮</span>
+<span class="y">│</span> Bash command                                                 <span class="y">│</span>
+<span class="y">│</span>   npm run preview -- --port 4173                             <span class="y">│</span>
+<span class="y">│</span>   Serve the built pricing page on this machine               <span class="y">│</span>
+<span class="y">│</span>                                                              <span class="y">│</span>
+<span class="y">│</span> Do you want to proceed?                                      <span class="y">│</span>
+<span class="y">│</span> <span class="b">❯ 1. Yes</span>                                                     <span class="y">│</span>
+<span class="y">│</span>   2. Yes, and don't ask again for npm run preview            <span class="y">│</span>
+<span class="y">│</span>   3. No, and tell Claude what to do differently (esc)        <span class="y">│</span>
+<span class="y">╰──────────────────────────────────────────────────────────────╯</span>`;
+
+const STORAGE = `<span class="g">●</span> Bash(cargo test export::)
+  <span class="f">⎿ test export::keeps_the_newest_three ... ok</span>
+  <span class="f">⎿ test export::removes_older_files ... ok</span>
+
+<span class="c">●</span> Old export files are now removed after a new one is written.
+  Opening the pull request on acme/data.
+
+<span class="y">✻ Writing the description…</span> <span class="f">(esc to interrupt)</span>`;
+
+const term = (text, cls = '', extra = '') => `<div class="term ${cls}"><pre>${text}</pre>${extra}</div>`;
+
+const OPTIONS = [
+  ['Yearly first', 'the saving is shown next to the price', '<span class="tag green">Recommended</span>'],
+  ['Monthly first', 'keep it as today', ''],
+  ['Something else', 'say what to change', '<span class="tag">Write a note</span>'],
+];
+const options = () => OPTIONS.map(([l, d, t], i) => `<div class="opt"><kbd>${i + 1}</kbd><div class="grow">${l} <small>— ${d}</small></div>${t}</div>`).join('');
+const reply = () => `<div class="row" style="padding-top:8px"><div class="field grow cut">A note with your pick, or a free answer</div><button class="btn off">Send</button><button class="btn ghost">Approve as written…</button></div>`;
+const who = extra => `<div class="row small dim" style="margin:2px 0 4px">${mark('asking')}<span>Lead</span><span class="mono">pricing-lead</span><span>· 4m ago</span><span class="tag red">Blocks work</span>${extra || ''}</div>`;
+const ask = () => `<section class="card ask"><h2>${QUESTION}</h2>${who('<span class="cut">acme/storefront#88</span>')}${options()}${reply()}</section>`;
+
+const HINT = 'Enter sends, Shift+Enter new line';
+const composer = (text, {hint = HINT, off = !text} = {}) => `<div class="composer"><div class="in"><span class="icon">${I.clip}</span><div class="text ${text ? '' : 'dim'}">${text ? text + '<span class="caret"></span>' : 'Message pricing-lead'}</div><button class="btn ${off ? 'off' : 'primary'}">Send</button></div><div class="hint">${hint}</div></div>`;
+const to = (c, name) => c.replace('Message pricing-lead', 'Message ' + name);
+
+const D = {
+  'talk-ask': () => frame('pricing-lead', head('pricing-lead', 'asking', 'storefront', 'blocked') + term(PRICING) + ask() + composer('')),
+
+  'talk-split': () => {
+    const sub = (name, state, domain, word) => `<header class="row head" style="height:28px">${mark(state)}<strong>${name}</strong><span class="dim small">${domain}</span><span class="word ${state}">${word}</span><span class="grow"></span><span class="icon">${I.close}</span></header>`;
+    return frame('Coordinator', head('Coordinator', 'working', 'studio', 'working') +
+      `<div class="split focus">${sub('Coordinator', 'working', 'studio', 'working')}${term(COORD)}${to(composer('Ask storage-lead to keep the newest three exports'), 'Coordinator')}</div><div class="divider"></div>` +
+      `<div class="split" style="flex:.62">${sub('storage-lead', 'working', 'data', 'working')}${term(STORAGE)}</div>`);
+  },
+
+  'talk-blocked': () => frame('pricing-lead', head('pricing-lead', 'asking', 'storefront', 'blocked') + term(PERMIT) + ask() +
+    `<div class="composer"><div class="warnline">This pane asks on screen. Answer there, or use these keys</div>
+     <div class="keys">${['1','2','3','↑','↓','Enter','Esc'].map(k => `<button class="btn">${k}</button>`).join('')}</div>
+     <div class="in" style="margin-top:6px"><span class="icon">${I.clip}</span><div class="text">Use port 4180 instead</div><button class="btn">Send text anyway</button></div>
+     <div class="hint">Enter does not send while the pane asks</div></div>`),
+
+  'talk-readback': () => frame('release-lead', head('release-lead', 'read', 'acme', 'done', 'dim') +
+    `<div class="row bar"><strong class="small">Reading back</strong><span class="dim small">herdr's last 2000 lines</span><span class="grow"></span>
+     <div class="field" style="width:260px;color:var(--text)">changelog<span class="caret"></span></div><span class="dim small">2 of 3</span><span class="icon">${I.up}</span><span class="icon">${I.down}</span><span class="icon">${I.close}</span><button class="btn primary">Jump to live</button></div>` +
+    term(`<span class="c">●</span> Read the merged pull requests since the last tag.
+  <span class="f">⎿ acme/storefront#80  Keep the cart after sign-in</span>
+  <span class="f">⎿ acme/storefront#83  Round prices the same way everywhere</span>
+  <span class="f">⎿ acme/storefront#85  Show tax before the last step</span>
+  <span class="f">⎿ acme/data#27        Export in the shop's time zone</span>
+
+<span class="c">●</span> Wrote the <span class="hit">changelog</span> entry from those four.
+
+<span class="g">●</span> Update(CHANGELOG.md)
+  <span class="f">⎿ 12 lines added</span>
+<span class="g">     + ## 2.8.0</span>
+<span class="g">     + - The cart stays after you sign in.</span>
+<span class="g">     + - Prices round the same way on every page.</span>
+<span class="g">     + - Tax is shown before the last step.</span>
+<span class="g">     + - Exports use the shop's time zone.</span>
+
+<span class="g">●</span> Bash(npm run <span class="now">changelog</span>:check)
+  <span class="f">⎿ every merged pull request is listed</span>
+
+<span class="c">●</span> The <span class="hit">changelog</span> and the version number are in acme/storefront#94.
+  I wait for the checks before I tag.`, '', `<span class="pill">${I.down}New output</span>`) + to(composer(''), 'release-lead')),
+
+  'talk-lost': () => frame('pricing-lead', head('pricing-lead', 'asking', 'storefront', 'not connected', 'lost') +
+    `<div class="banner">Reconnecting… the screen below is the last one received. Your draft is kept.</div><div class="progress"></div>` +
+    `<div class="col grow" style="opacity:.4">${term(PRICING)}</div>` + composer('Yearly first, and show the saving in the currency of the shop', {off: true, hint: 'Send is off until the hub is back'})),
+
+  'talk-empty': () => frame('', `<header class="row head"><strong>Talk</strong></header><div class="empty">${mark('idle')}<h2>Nobody to show</h2><p class="dim">No coordinator or lead is up. Start a coordinator:</p><div class="cmd">agent-fleet coordinator claude</div></div>`, []),
+
+  'inbox': () => `<div class="app"><nav class="nav"><div class="brand">${I.ship}agent-fleet</div>${
+    [['inbox','Inbox','<em class="w">1</em>'],['talk','Talk'],['kanban','Kanban'],['tree','Tree'],['agents','Agents'],['tasks','Worktrees'],['tasks','Tasks'],['res','Resources'],['alert','Findings'],['flow','Flow'],['bell','Doorbells'],['host','Hosts']]
+    .map(([k, l, n]) => `<span class="${l === 'Inbox' ? 'on' : ''}">${I[k]}${l}${n || ''}</span>`).join('')}</nav>
+    <main class="page"><div class="wrap"><div class="title">Inbox</div><p class="dim" style="margin:4px 0 20px">1 question waits for your answer. What blocks work comes first.</p>
+    <section class="card" style="padding:20px"><div class="row"><h2 class="grow" style="font-size:20px">${QUESTION}</h2><button class="btn">${I.talk}Open pane <kbd>Alt+O</kbd></button></div>${who()}
+    <div class="small dim">Pricing page: monthly and yearly plans · acme/storefront#88</div>
+    <p style="margin:14px 0">Both versions are built. Yearly first shows the lower price; monthly first is what visitors see today.<br>Nothing is public until you choose.</p>${options()}${reply()}</section></div></main></div>`,
+};
+
+/* phone */
+const ptop = (name, state, word, cls, others) => `<div class="top"><span class="back">${I.back}${others ? `<span class="count">${others}</span>` : ''}</span>${mark(state)}<strong>${name}</strong><span class="word ${cls}">${word}</span><span class="grow"></span>${I.more}</div>`;
+const seg = on => `<div class="seg"><span class="${on === 'Read' ? 'on' : ''}">Read</span><span class="${on === 'Screen' ? 'on' : ''}">Screen</span></div>`;
+const pcomposer = name => `<div class="composer"><div class="in"><span class="icon">${I.clip}</span><div class="text dim">Message ${name}</div><button class="btn off send">${I.up}</button></div></div>`;
+const pask = (head = true) => `<section class="card ask">${head ? `<h2>${QUESTION}</h2>` : ''}${who()}${options()}<div class="row" style="padding-top:8px;justify-content:flex-end"><button class="btn ghost">Approve as written…</button></div></section>`;
+const WRAPPED = `<span class="c">●</span> Built both versions of the pricing page.
+<span class="f">⎿ PlanTable.tsx +64 −12, plans.ts +18 −3</span>
+
+<span class="g">●</span> Bash(npm test -- pricing)
+<span class="f">⎿ 41 passed</span>
+
+<span class="c">●</span> Yearly first shows the lower price. Monthly first is what visitors see today. Nothing is public until you choose.
+
+<span class="c">●</span> I asked you which plan the page shows first.`;
+const PHONE_PERMIT = `<span class="c">●</span> Both versions are built. To compare them I need a preview.
+
+<span class="y">Bash command</span>
+  npm run preview -- --port 4173
+  Serve the built pricing page on this machine
+
+Do you want to proceed?
+<span class="b">❯ 1. Yes</span>
+  2. Yes, and don't ask again for npm run preview
+  3. No, and tell Claude what to do differently (esc)`;
+
+const P = {
+  'phone-list': () => `<div class="phone"><div class="top">${I.ship}<strong>Talk</strong><span class="grow"></span>${I.menu}</div>
+    <div class="section">Needs you · 1</div>${pask()}
+    <div class="section">Agents</div>${AGENTS.filter(a => a[0] !== 'pricing-lead').map(a => row(a, '')).join('')}</div>`,
+
+  'phone-read': () => `<div class="phone">${ptop('pricing-lead', 'asking', 'blocked', 'asking')}${seg('Read')}${term(WRAPPED, 'read')}${pask()}${pcomposer('pricing-lead')}</div>`,
+
+  'phone-screen': () => `<div class="phone">${ptop('Coordinator', 'working', 'working', 'working', 1)}${seg('Screen')}${term(COORD, 'screen', '<span class="thumb"></span>')}${pcomposer('Coordinator')}</div>`,
+
+  'phone-blocked': () => `<div class="phone">${ptop('pricing-lead', 'asking', 'blocked', 'asking')}${seg('Read')}${term(PHONE_PERMIT, 'read')}
+    <div class="composer"><div class="warnline">This pane asks on screen. Answer there, or use these keys</div><div class="in"><div class="text dim">Message pricing-lead</div><button class="btn">Send text anyway</button></div></div>
+    <div class="keys">${['Esc','Tab','↑','↓','Enter','Ctrl+C'].map(k => `<button class="btn">${k}</button>`).join('')}</div></div>`,
+
+  'phone-inbox': () => `<div class="phone"><div class="top">${I.ship}<strong>Inbox</strong><span class="grow"></span>${I.menu}</div>
+    <p class="dim small" style="padding:12px 12px 0">1 question waits for your answer.</p>
+    <section class="card ask"><h2>${QUESTION}</h2>${who()}<div class="small dim">Pricing page: monthly and yearly plans · acme/storefront#88</div>
+    <p style="margin:10px 0">Both versions are built. Yearly first shows the lower price; monthly first is what visitors see today. Nothing is public until you choose.</p>
+    ${options()}<div class="field" style="margin-top:10px;height:44px">A note with your pick, or a free answer</div>
+    <div class="row" style="padding-top:8px"><button class="btn off">Send</button><button class="btn ghost">Approve as written…</button></div>
+    <button class="btn" style="width:100%;justify-content:center;margin-top:8px">${I.talk}Open pane</button></section></div>`,
+};
+
+document.body.innerHTML = (D[screen] || P[screen])();
+</script>
+</body>
+</html>
