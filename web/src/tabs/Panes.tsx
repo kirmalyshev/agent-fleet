@@ -36,6 +36,7 @@ export function PanesTab({title, token}: TabProps) {
   const answer = useAsked<{panes: Seat[]}>('/board/panes', token, 3000);
   const [slots, setSlots] = useState<Slot[]>([]);
   const [asked, setAsked] = useState<string | null>(null);
+  const [isLimitsOpen, setLimitsOpen] = useState(false);
   useEffect(() => {
     if (answer) setSlots(before => fill(before, answer.panes));
   }, [answer]);
@@ -46,9 +47,15 @@ export function PanesTab({title, token}: TabProps) {
       <VStack gap={1}>
         <Heading level={1}>{title}</Heading>
         {!isNarrow && (
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <Text color="secondary">Only panes on the hub’s machine.</Text>
+            <Button size="sm" variant="ghost" label="Limits" aria-expanded={isLimitsOpen} onClick={() => setLimitsOpen(!isLimitsOpen)} />
+          </HStack>
+        )}
+        {!isNarrow && isLimitsOpen && (
           <Text color="secondary">
-            Only herdr panes on the hub’s machine. No mouse. History is herdr’s recent output, read when you ask. The browser keeps some shortcuts,
-            such as Ctrl+W.
+            herdr and tmux panes; an Orca pane has no terminal yet. No mouse. History is the recent output, read when you ask. The browser keeps some
+            shortcuts, such as Ctrl+W.
           </Text>
         )}
       </VStack>

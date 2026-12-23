@@ -1,0 +1,132 @@
+// The Panes tab on tmux, end to end: the built hub, a tmux server of the test's own (`-L`, never the
+// default one), and a real browser. Skipped without `AGENT_FLEET_BIN`, a built `agent-fleet`.
+import assert from 'node:assert/strict';
+import {execFileSync, spawn} from 'node:child_process';
+import {chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {createServer} from 'node:net';
+import type {AddressInfo} from 'node:net';
+import {hostname, tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {test} from 'node:test';
+import {chromium} from 'playwright';
+
+const bin = process.env.AGENT_FLEET_BIN;
+const instance = `web${process.pid}`;
+const socket = `agent-fleet-${instance}`;
+const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, '-f', '/dev/null', ...args], {encoding: 'utf8'}).trim();
+
+/** A `bash` named `claude`, so the process tree shows an agent. At its start, and again when `$2` appears,
+ * it asks its terminal what a real program may ask, and for mouse and focus reports. It writes what it
+ * reads to `$1` and to the screen. */
+const AGENT = `stty raw -echo
+ask() { printf '\\033[c\\033[>c\\033]11;?\\007\\033[?2004$p\\033[?1000h\\033[?1004h\\033[?1006h'; }
+ask
+printf 'ready\\r\\n'
+(while [ ! -f "$2" ]; do sleep 0.05; done; ask; printf 'asked\\r\\n') &
+tee -a "$1"
+:
+`;
+
+const freePort = () =>
+  new Promise<number>(done => {
+    const server = createServer().listen(0, '127.0.0.1', () => {
+      const {port} = server.address() as AddressInfo;
+      server.close(() => done(port));
+    });
+  });
+
+async function until(what: string, done: () => boolean | Promise<boolean>) {
+  for (const end = Date.now() + 15000; Date.now() < end; await new Promise(next => setTimeout(next, 50))) if (await done()) return;
+  assert.fail(`never: ${what}`);
+}
+
+test('on tmux the coordinator’s pane is shown, typed into, read back and fitted', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panes-tmux-'));
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const got = join(dir, 'got');
+  copyFileSync(execFileSync('sh', ['-c', 'command -v bash'], {encoding: 'utf8'}).trim(), join(dir, 'claude'));
+  chmodSync(join(dir, 'claude'), 0o755);
+  writeFileSync(join(dir, 'agent.sh'), AGENT);
+  writeFileSync(join(dir, 'token'), 'good\n', {mode: 0o600});
+  let hub: ReturnType<typeof spawn> | undefined;
+  const browser = await chromium.launch();
+  try {
+    tmux('new-session', '-d', '-s', 's', '-x', '100', '-y', '30', 'sleep 600');
+    const pane = tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=s:', `${dir}/claude ${dir}/agent.sh ${got} ${dir}/go`);
+    tmux('set-option', '-w', '-t', pane, '@fleet', '1');
+    tmux('set-option', '-p', '-t', pane, '@fleet_name', 'coordinator');
+    const read = () => (existsSync(got) ? readFileSync(got, 'utf8') : '');
+    // What tmux itself answers, with no browser there.
+    await until('tmux answered', () => read().includes('$y'));
+    const answers = read();
+    const size = () => tmux('display-message', '-p', '-t', pane, '#{window_width}x#{window_height}');
+
+    hub = spawn(bin!, ['--instance', instance, '--token-file', join(dir, 'token'), 'hub', '--listen', `127.0.0.1:${port}`], {
+      env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet')},
+      stdio: 'ignore',
+    });
+    await until('the hub answers', () => fetch(`${base}/board`, {headers: {authorization: 'Bearer good'}}).then(r => r.ok, () => false));
+    const host = hostname();
+    const agent = `agent:${host}/s/coordinator`;
+    const post = async (n: number, kind: string, id: string, type: string, data: object) => {
+      const event = {id: `01ARZ3NDEKTSV4RRFFQ69G5FA${n}`, v: 1, ts: new Date().toISOString(), actor: {kind, id}, project: 'p', type, data};
+      const reply = await fetch(`${base}/events`, {method: 'POST', headers: {authorization: 'Bearer good', 'content-type': 'application/json'}, body: JSON.stringify(event)});
+      assert.ok(reply.ok, `${type}: ${reply.status} ${await reply.text()}`);
+    };
+    await post(0, 'host', `host:${host}`, 'agent.up', {agent, host, kind: 'claude', state: 'idle', pane});
+    await post(1, 'agent', agent, 'agent.role', {agent, level: 'root-coordinator'});
+
+    const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
+    const problems: string[] = [];
+    page.on('pageerror', error => problems.push(error.message));
+    await page.goto(`${base}/#tab=panes&token=good`);
+    const screen = page.locator('[data-pane] .xterm-rows');
+    await screen.getByText('ready').waitFor();
+
+    await page.locator('[data-pane]').click();
+    // Asked again while the browser watches: tmux answers, and only tmux.
+    writeFileSync(join(dir, 'go'), '');
+    await screen.getByText('asked').waitFor();
+    await new Promise(next => setTimeout(next, 1000));
+    // Attached, tmux also answers the colour query, with its own black.
+    const said = () => read().replaceAll('\x1b]11;rgb:0000/0000/0000\x07', '');
+    assert.equal(said(), answers + answers);
+    await page.keyboard.type('hello');
+    await page.keyboard.press('Enter');
+    await screen.getByText('hello').waitFor();
+    // A click on the screen, with the program asking for mouse reports, types nothing.
+    await page.locator('[data-pane]').click({position: {x: 40, y: 40}});
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Control+c');
+    await page.keyboard.press('ArrowUp');
+    await until('the keys arrived', () => read().endsWith('\x1b[A'));
+    // Nothing else: the browser answered no query and reported no mouse or focus.
+    assert.equal(said().slice(answers.length * 2), 'hello\r\x1b\x03\x1b[A');
+
+    await page.getByRole('button', {name: 'History'}).click();
+    await page.getByRole('button', {name: 'Back to live'}).waitFor();
+    await page.getByText('ready').last().waitFor();
+    await page.getByRole('button', {name: 'Back to live'}).click();
+
+    assert.equal(size(), '100x30', 'watching resized nothing');
+    await page.getByRole('button', {name: 'Fit to this screen'}).click();
+    await until('fitted', () => size() !== '100x30');
+    await page.getByRole('button', {name: 'Release size'}).click();
+    await until('given back', () => size() === '100x30');
+    assert.deepEqual(problems, []);
+    // Leaving the page leaves no client on the server.
+    await page.close();
+    await until('no client is left', () => tmux('list-clients') === '');
+  } finally {
+    await browser.close();
+    hub?.kill();
+    try {
+      tmux('kill-server');
+    } catch {
+      // It never started.
+    }
+    rmSync(join(process.env.TMUX_TMPDIR ?? '/tmp', `tmux-${process.getuid!()}`, socket), {force: true});
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
