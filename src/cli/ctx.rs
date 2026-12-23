@@ -4,6 +4,9 @@
 pub(crate) use crate::agent_id::short;
 use crate::*;
 
+/// How long a command waits for the state of a hub that took its connection.
+const SLOW_HUB: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl tui::Fleet for Ctx {
     async fn snapshot(&self) -> Result<(State, Option<String>)> {
         self.snapshot_state().await
@@ -258,12 +261,26 @@ impl Ctx {
 
     /// The hub's state, or the local replica's with a note saying so when the hub is unreachable.
     pub(crate) async fn snapshot_state(&self) -> Result<(State, Option<String>)> {
-        let unreachable = |err: &anyhow::Error| {
-            err.downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_connect() || e.is_timeout())
+        self.snapshot_state_within(SLOW_HUB).await
+    }
+
+    async fn snapshot_state_within(
+        &self,
+        limit: std::time::Duration,
+    ) -> Result<(State, Option<String>)> {
+        let failed = |err: &anyhow::Error, how: fn(&reqwest::Error) -> bool| {
+            err.downcast_ref::<reqwest::Error>().is_some_and(how)
         };
-        match self.client()?.state().await {
+        let unreachable = |err: &anyhow::Error| failed(err, reqwest::Error::is_connect);
+        match self.client()?.state_within(limit).await {
             Ok(s) => Ok((s, None)),
+            // It took the connection, so it is up: busy, or folding its log after a restart. A
+            // fold of the replica here costs minutes of a core and slows it further (#1374).
+            Err(err) if !unreachable(&err) && failed(&err, reqwest::Error::is_timeout) => Err(err
+                .context(format!(
+                    "the hub is up but did not answer within {} s; try again",
+                    limit.as_secs()
+                ))),
             // Only an unreachable hub falls back; a 401 or a 500 is a problem to see, not hide.
             Err(err) if unreachable(&err) && self.paths.replica().exists() => {
                 let s = State::fold(&self.replica_events()?);
@@ -557,6 +574,37 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not spooled"), "{err:#}");
         assert!(!data.join("spool.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn only_a_hub_that_takes_no_connection_makes_a_command_fold_the_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        // Takes connections (the backlog does) and never answers.
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = |hub: String| Ctx {
+            cli: Cli::try_parse_from([
+                "agent-fleet",
+                "--hub",
+                &hub,
+                "--token-file",
+                &token.to_string_lossy(),
+                "ps",
+            ])
+            .unwrap(),
+            paths: Paths {
+                dir: dir.path().to_path_buf(),
+            },
+        };
+        let limit = std::time::Duration::from_millis(300);
+        let up = ctx(format!("http://{}", slow.local_addr().unwrap()));
+        Store::open(&up.paths.replica()).unwrap();
+        let err = up.snapshot_state_within(limit).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the hub is up"), "{err:#}");
+        let down = ctx("http://127.0.0.1:1".into());
+        let (_, note) = down.snapshot_state_within(limit).await.unwrap();
+        assert!(note.unwrap().starts_with("hub unreachable"));
     }
 
     #[tokio::test]
