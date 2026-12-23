@@ -2698,13 +2698,21 @@ pub(crate) async fn stuck(
                     let name = state
                         .spawn_of(&agent)
                         .map_or(agent.clone(), |sp| sp.request.name.clone());
+                    // The host never hands an adopted lead over itself (#1382).
+                    let else_host = if state.adopted(&agent) {
+                        String::new()
+                    } else {
+                        format!(
+                            ". Idle at {}, or idle 4 h past {threshold}, your host hands you over itself",
+                            2 * threshold
+                        )
+                    };
                     let m = MsgSent {
                         to: agent,
                         kind: "ROTATE".into(),
                         reference: crate::rotate::lead_rotate_ref(&session),
                         text: format!(
-                            "your context is at {tokens} tokens, past rotate_at_tokens {threshold}. At your next turn boundary write your handover (open work, decisions, who waits on you) and run `agent-fleet handoff {name} --note '<handover>'`. Idle at {}, or idle 4 h past {threshold}, your host hands you over itself",
-                            2 * threshold
+                            "your context is at {tokens} tokens, past rotate_at_tokens {threshold}. At your next turn boundary write your handover (open work, decisions, who waits on you) and run `agent-fleet handoff {name} --note '<handover>'`{else_host}"
                         ),
                         closes: Vec::new(),
                         group: None,

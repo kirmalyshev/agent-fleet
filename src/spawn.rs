@@ -11107,11 +11107,13 @@ profile = "devin"
         (host, got)
     }
 
-    /// What `agent_at` sets beside the screen: no `on_quota` fallback, a `quota` signal detail.
+    /// What `agent_at` sets beside the screen: no `on_quota` fallback, a `quota` signal detail,
+    /// an adopted agent.
     #[derive(Default)]
     struct At {
         no_fallback: bool,
         quota_signal: Option<&'static str>,
+        adopted: bool,
     }
 
     /// As `done_agent`, in herdr state `state`, checked twice with the same episodes; also the
@@ -11156,6 +11158,9 @@ profile = "devin"
         r.issue = None;
         r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        for sp in s.spawns.values_mut() {
+            sp.adopted = at.adopted;
+        }
         if let Some(d) = at.quota_signal {
             s.apply(
                 &Envelope::new(
@@ -11286,6 +11291,27 @@ profile = "devin"
                 assert_eq!(calls, ["agent.read", "agent.read"], "{why}");
             }
         }
+    }
+
+    /// #1382: a handoff would close the pane a person opened; its lead is told instead.
+    #[tokio::test]
+    async fn an_adopted_codex_out_of_quota_is_not_handed_off() {
+        let (host, got, _) = agent_at(
+            "codex",
+            AgentState::Done,
+            true,
+            SWITCH_PICKER,
+            Utc::now() - chrono::Duration::minutes(1),
+            &At {
+                adopted: true,
+                ..At::default()
+            },
+        )
+        .await;
+        let (cause, _) = got.expect("a stuck record");
+        assert_eq!(cause.kind, StuckCause::Quota);
+        assert_eq!(handoffs_to_cl(&host), 0);
+        assert_eq!(quota_tells(&host).len(), 1);
     }
 
     #[tokio::test]

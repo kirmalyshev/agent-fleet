@@ -974,6 +974,22 @@ mod tests {
         assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
     }
 
+    /// #1382: nor does the end of a review it wrote.
+    #[test]
+    fn an_adopted_reviewer_whose_review_is_recorded_is_not_retired() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let retires = |s: &State| {
+            due(s, "h", Utc::now(), &|_| Config::default())
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed)
+        };
+        assert!(retires(&s));
+        for sp in s.spawns.values_mut() {
+            sp.adopted = sp.request.agent == reviewer;
+        }
+        assert!(!retires(&s));
+    }
+
     /// #712: the review's end is the reviewer agent's end. One scan asks for its retire, and
     /// folding that ask makes the next scan ask nothing again.
     #[tokio::test]

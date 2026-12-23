@@ -270,6 +270,8 @@ fn fixes(
         if repo.cfg.review.release != Release::Ready
             || prof.review.is_empty()
             || sp.request.in_place
+            // Never handed off by the fleet: its worktree is a person's (#1382).
+            || sp.adopted
         {
             continue;
         }

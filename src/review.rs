@@ -4110,6 +4110,11 @@ mod tests {
             ("agent:h/s/dv-7", Some("w:7"), 12, sha.as_str())
         );
         assert_eq!(d.tree, t);
+        let mut adopted = s.clone();
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = sp.request.agent == "agent:h/s/dv-7";
+        }
+        assert!(release::due(&adopted, "h", "s", &r).is_empty(), "adopted");
         // `keep` (the default) changes nothing; another host's tick owes nothing.
         let (keep, kr) = running_review(&t, &sha, TOML);
         assert!(release::due(&keep, "h", "s", &kr).is_empty(), "keep");
@@ -4327,6 +4332,14 @@ mod tests {
         assert_eq!(release::fix_due(&s, "h", "s", &r).len(), 1);
         let keep = repos(TOML, None);
         assert!(release::fix_due(&s, "h", "s", &keep).is_empty(), "keep");
+        let mut adopted = s.clone();
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = true;
+        }
+        assert!(
+            release::fix_due(&adopted, "h", "s", &r).is_empty(),
+            "adopted"
+        );
         let mut up = s.clone();
         apply(
             &mut up,

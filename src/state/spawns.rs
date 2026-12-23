@@ -1609,6 +1609,44 @@ mod tests {
             s.apply(&e);
             assert!(s.spawns.is_empty(), "{want}");
         }
+        // Its worktree is the main checkout.
+        let mut main = s.clone();
+        let tree = ev(
+            ActorKind::Host,
+            Known::WorktreeState(WorktreeState {
+                host: "h".into(),
+                path: "/w/dv-7".into(),
+                repo: "/w/dv-7".into(),
+                branch: None,
+                head: "abc".into(),
+                unpushed: 0,
+                dirty: 0,
+                dirty_submodules: 0,
+                files: vec![],
+                last_commit: Utc::now(),
+                in_main: false,
+                herdr: false,
+            }),
+        );
+        main.apply(&tree.into_event());
+        let why = main.refuses_adoption(&adoption(HAND, |_| {})).unwrap();
+        assert!(why.contains("main checkout"), "{why}");
+        // Its role names another lead, itself a lead.
+        let mut led = s.clone();
+        for (agent, level, lead) in [
+            (other, Level::DomainLead, None),
+            (HAND, Level::Implementer, Some(other.to_string())),
+        ] {
+            let role = AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead,
+                domain: None,
+            };
+            led.apply(&from(other, Known::AgentRole(role)).into_event());
+        }
+        let why = led.refuses_adoption(&adoption(HAND, |_| {})).unwrap();
+        assert!(why.contains("reports to other already"), "{why}");
         for by in [LEAD, "host:h"] {
             assert_eq!(s.refuses_adoption(&adoption(by, |_| {})), None, "{by}");
         }
