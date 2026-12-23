@@ -3492,7 +3492,7 @@ mod tests {
             state: &state,
             sp: &sp,
             host: "h",
-            decide: Some(Decide::Discard),
+            decide: Some(Decide::Delete),
             replace_lead: None,
             machine: None,
             cwd_checkout: None,
