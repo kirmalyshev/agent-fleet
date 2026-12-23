@@ -226,8 +226,9 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
   Never merge that file by hand: on a conflict take either side and build again (`agent-fleet
   merge` does this itself for an approved PR whose only conflicts are the files
   `.agent-fleet/rebuild.sh --list` names). `npm run dev`
-  serves the page against the hub in `AGENT_FLEET_HUB`. Use Astryx components and theme tokens, no
-  CSS of our own; `npx astryx component <Name>` prints a component's props.
+  serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
+  components and theme tokens, no CSS of our own; `npx astryx component <Name>` prints a
+  component's props.
 - **This repo is public.** No hostnames, user names, home paths, tokens, or private project names
   in code, docs, tests, commit messages or PR text. Use `owner/repo`, `/path/to/checkout`,
   `laptop`, `/Users/you`.

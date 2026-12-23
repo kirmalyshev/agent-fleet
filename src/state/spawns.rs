@@ -970,8 +970,6 @@ impl State {
         }
     }
 
-    /// The `spawn.requested` half of the fold arm, shared by the live path and the replay of
-    /// one that folded before its `spawn.queued` did.
     /// Whether `agent` is one somebody started by hand and the fleet adopted (#1382).
     pub fn adopted(&self, agent: &str) -> bool {
         self.spawn_of(agent).is_some_and(|sp| sp.adopted)
@@ -1042,7 +1040,7 @@ impl State {
         let may = self.may_restart(e.actor.kind, by, &d.agent) || d.lead.as_deref() == Some(by);
         (!may).then(|| {
             format!(
-                "{by} may not adopt {name}: only itself, its lead, the root coordinator or a person"
+                "{by} may not adopt {name}: only itself, its lead, the root coordinator or a host (a shell outside any agent writes as one)"
             )
         })
     }
@@ -1118,6 +1116,8 @@ impl State {
         }
     }
 
+    /// The `spawn.requested` half of the fold arm, shared by the live path and the replay of
+    /// one that folded before its `spawn.queued` did.
     pub(super) fn insert_spawn(
         &mut self,
         id: &str,
@@ -1318,7 +1318,10 @@ impl State {
                 continue;
             }
             let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
-                out.entry(agent).or_insert((s.since, None, false, false));
+                // An adoption that names no worktree says nothing of one: `first_cwd` stands.
+                if !s.adopted {
+                    out.entry(agent).or_insert((s.since, None, false, false));
+                }
                 continue;
             };
             let slot = out.entry(agent).or_insert((s.since, None, false, false));
@@ -1465,10 +1468,10 @@ impl State {
                     }
                 }
             }
+            Known::AgentAdopted(d) => self.adopt(e, d),
             // Only the host it names may answer, for the agent it asked for, and only where the
             // spawn table lists the move (#503). When the answer folds first, keep it: the
             // request's own fold applies the valid ones in order.
-            Known::AgentAdopted(d) => self.adopt(e, d),
             Known::SpawnResult(d) => {
                 if let Some(re) = &e.re {
                     if self.spawns.contains_key(re) {
@@ -1594,6 +1597,18 @@ mod tests {
         assert!(s.board_projection(Utc::now(), false).adopted(HAND));
         let kept: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert!(kept.adopted(HAND));
+    }
+
+    /// #1430: adopted without a worktree, it keeps the root its first cwd gave it.
+    #[test]
+    fn an_adoption_without_a_worktree_keeps_the_agents_first_cwd() {
+        let mut s = started_by_hand();
+        s.first_cwd.insert(HAND.into(), "/w/dv-7".into());
+        let want = vec![(HAND.to_string(), Some("/w/dv-7".to_string()))];
+        assert_eq!(s.assigned_worktrees("h"), want);
+        s.apply(&adoption(LEAD, |d| d.worktree = None));
+        assert!(s.adopted(HAND));
+        assert_eq!(s.assigned_worktrees("h"), want);
     }
 
     #[test]
