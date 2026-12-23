@@ -1,6 +1,6 @@
 //! #1477: what ended agents left directly under `/tmp` and `$TMPDIR`. On Linux `/tmp` is often
-//! a tmpfs, so these sit in memory. An entry of this user's goes once nothing in it was written
-//! for `IDLE` and no process holds it; a git repository in it is judged as a scratchpad's is
+//! a tmpfs, so these sit in memory. An entry of this user's that is plainly an agent's goes once
+//! nothing in it was written for `IDLE` and no process holds it; a git repository in it is judged as a scratchpad's is
 //! (#1402), so unique work keeps it at any age.
 
 use std::os::unix::fs::MetadataExt;
@@ -18,13 +18,52 @@ pub fn tmp_roots() -> Vec<PathBuf> {
         // A test's host sweep never reads, much less removes from, the real `/tmp`.
         return Vec::new();
     }
-    let mut out: Vec<PathBuf> = [PathBuf::from("/tmp"), std::env::temp_dir()]
+    let mut out: Vec<PathBuf> = roots_in(cfg!(target_os = "macos"), &std::env::temp_dir())
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
     out.sort();
     out.dedup();
     out
+}
+
+/// `/tmp`, and `$TMPDIR` unless it is the system's per-user dir: on macOS `/var/folders/.../T`
+/// is where other apps keep files they leave untouched for days and still need.
+fn roots_in(macos: bool, tmpdir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("/tmp")];
+    let system = ["/var/folders", "/private/var/folders"];
+    if !macos && !system.iter().any(|d| tmpdir.starts_with(d)) {
+        out.push(tmpdir.to_path_buf());
+    }
+    out
+}
+
+/// Whether an entry is plainly an agent's: it holds a git clone or worktree, its name carries
+/// an issue or PR number or the fleet's mark, or a file of the fleet's is in it.
+fn agent_work(path: &Path, found: &Found) -> bool {
+    let marked = |p: &Path| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().contains(crate::scan::SPAWN_MARK))
+    };
+    let numbered = path.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy().to_ascii_lowercase();
+        n.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| {
+            let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+            ["pr", "rv", "issue"]
+                .iter()
+                .any(|p| t.strip_prefix(p).is_some_and(digits))
+                || (digits(t) && (3..=5).contains(&t.len()))
+        })
+    });
+    !found.clones.is_empty()
+        || !found.trees.is_empty()
+        || marked(path)
+        || numbered
+        || std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| marked(&e.path()))
 }
 
 /// Whether a filesystem holding one of `roots` is in memory and over half full: disk pressure,
@@ -155,6 +194,9 @@ async fn judge(
     if !old(found) {
         return Some("written in the last 4 days".into());
     }
+    if !agent_work(path, found) {
+        return Some("nothing marks it as an agent's work".into());
+    }
     match probe(path).await {
         Err(e) => return Some(format!("unproven: {e}")),
         Ok(p) if !p.holders.is_empty() => return Some("in use".into()),
@@ -284,17 +326,19 @@ mod tests {
             &root.join("unpushed"),
             &["commit", "-q", "--allow-empty", "-m", "local"],
         );
-        std::fs::create_dir(root.join("logs")).unwrap();
-        std::fs::write(root.join("logs/a"), "x").unwrap();
-        std::fs::write(root.join("tool.tgz"), "x").unwrap();
+        std::fs::create_dir(root.join("logs-1477")).unwrap();
+        std::fs::write(root.join("logs-1477/a"), "x").unwrap();
+        std::fs::write(root.join("pr12.diff"), "x").unwrap();
+        std::fs::create_dir_all(root.join("out/.agent-fleet")).unwrap();
+        std::fs::write(root.join("unknown"), "x").unwrap();
         age(&root);
         std::fs::write(root.join("new"), "x").unwrap();
 
         let rep = run(&root, uid, &[], idle()).await;
-        for gone in ["clean", "logs", "tool.tgz"] {
+        for gone in ["clean", "logs-1477", "pr12.diff", "out"] {
             assert!(!root.join(gone).exists(), "{gone}: {rep:?}");
         }
-        for stays in ["dirty", "unpushed", "new"] {
+        for stays in ["dirty", "unpushed", "unknown", "new"] {
             assert!(root.join(stays).exists(), "{stays}: {rep:?}");
         }
         let why = |name: &str| {
@@ -304,20 +348,21 @@ mod tests {
         assert_eq!(why("dirty"), Phrase::Dirty.text());
         assert_eq!(why("unpushed"), Phrase::Unpushed.text());
         assert_eq!(why("new"), "written in the last 4 days");
+        assert_eq!(why("unknown"), "nothing marks it as an agent's work");
     }
 
     #[tokio::test]
     async fn what_a_process_holds_or_a_person_keeps_stays() {
         let (_tmp, root, uid) = root();
-        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::create_dir(root.join("a-1477")).unwrap();
         age(&root);
         let rep = run(&root, uid, &[], held()).await;
-        assert!(root.join("a").exists(), "{rep:?}");
+        assert!(root.join("a-1477").exists(), "{rep:?}");
         assert_eq!(rep.kept[0].2, "in use");
-        std::fs::write(root.join("a").join(KEEP), "").unwrap();
+        std::fs::write(root.join("a-1477").join(KEEP), "").unwrap();
         age(&root);
         run(&root, uid, &[], idle()).await;
-        assert!(root.join("a").exists());
+        assert!(root.join("a-1477").exists());
     }
 
     #[tokio::test]
@@ -327,7 +372,7 @@ mod tests {
         let _a = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
         let _b = std::os::unix::net::UnixListener::bind(root.join("s/sock")).unwrap();
         std::fs::create_dir_all(root.join("fleet/data")).unwrap();
-        std::fs::write(root.join("file"), "x").unwrap();
+        std::fs::write(root.join("pr1"), "x").unwrap();
         age(&root);
         let protected = [root.join("fleet/data")];
         let rep = run(&root, uid + 1, &protected, idle()).await;
@@ -336,7 +381,18 @@ mod tests {
         for stays in ["sock", "s/sock", "fleet/data"] {
             assert!(root.join(stays).exists(), "{stays}: {rep:?}");
         }
-        assert!(!root.join("file").exists(), "{rep:?}");
+        assert!(!root.join("pr1").exists(), "{rep:?}");
+    }
+
+    /// Other apps' files in macOS's `$TMPDIR` are never looked at.
+    #[test]
+    fn the_system_temp_dir_is_not_a_root() {
+        let system = Path::new("/var/folders/ab/cd/T");
+        assert_eq!(roots_in(true, system), [PathBuf::from("/tmp")]);
+        assert_eq!(roots_in(true, Path::new("/x")), [PathBuf::from("/tmp")]);
+        assert_eq!(roots_in(false, system), [PathBuf::from("/tmp")]);
+        let mine = [PathBuf::from("/tmp"), PathBuf::from("/x")];
+        assert_eq!(roots_in(false, Path::new("/x")), mine);
     }
 
     #[test]

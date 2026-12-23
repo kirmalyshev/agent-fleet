@@ -1829,10 +1829,12 @@ the host re-reads it each minute.
   `owner gone` or the pids holding it.
   Before the scratchpads, when a filesystem is under the disk floor or a temp dir in memory
   (tmpfs) is over half full, which is disk pressure too, the sweep takes what ended agents left
-  directly under `/tmp` and `$TMPDIR` (#1477). Only the host user's files and folders: never a
+  directly under `/tmp`, and on Linux `$TMPDIR` unless that is under `/var/folders` (#1477). Only the host user's files and folders: never a
   socket, pipe, device or link, a folder holding one or another user's file, Claude's scratch
   root, or a folder that is or holds the home, a connected checkout, a spawn's tree, herdr's
-  worktree dir or a dir of the fleet. One goes once nothing in it was written for 4 days and no
+  worktree dir or a dir of the fleet. Only what is plainly an agent's goes: it holds a git
+  clone or worktree, its name carries an issue or PR number or `agent-fleet`, or an
+  `agent-fleet` file is in it. One goes once nothing in it was written for 4 days and no
   process holds it; its git repositories must hold no unique work, as in a scratchpad, or it
   stays at any age. A file named `keep` at its top holds it. Each kept one is reported with why.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
