@@ -797,6 +797,8 @@ impl Host {
         if closed
             && !respawning
             && let Some(d) = crate::tmpdir::dir(&l.agent)
+            // A retire closed this pane and has not removed its tree (#1444).
+            && !crate::tmpdir::held(&d)
         {
             // What it left running in there is found first (#1440); the stop takes its grace
             // beside this report, not inside it.
@@ -2536,5 +2538,12 @@ mod tests {
         host.agent_up("w:1", &info).await;
         host.agent_down("w:1", "pane closed").await;
         assert!(!scratch.exists());
+        // #1444: a retire holds it until it removes its tree.
+        std::fs::create_dir_all(&scratch).unwrap();
+        crate::tmpdir::hold("agent:h/s/a", dir.path().to_str().unwrap());
+        host.agent_up("w:1", &info).await;
+        host.agent_down("w:1", "pane closed").await;
+        assert!(scratch.exists(), "a retire that has not removed its tree");
+        crate::tmpdir::remove(&scratch).unwrap();
     }
 }
