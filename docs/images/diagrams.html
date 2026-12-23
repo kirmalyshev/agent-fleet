@@ -470,7 +470,7 @@ function bottleneck(fig, t) {
   }
 
   // With: a lead answers most, the coordinator some, and one per cycle reaches You.
-  var TO = ['lead', 'lead', 'coord', 'lead', 'lead', 'you', 'lead', 'coord', 'lead', 'lead', 'coord', 'lead'];
+  var TO = ['lead', 'lead', 'coord', 'lead', 'lead', 'lead', 'lead', 'coord', 'lead', 'you', 'coord', 'lead'];
   TO.forEach(function (to, i) {
     var right = i % 2, lx = right ? 359 : 117;
     // Routes pass beside the labels, never across them.
@@ -483,7 +483,7 @@ function bottleneck(fig, t) {
       else { pts.push([318, 490], [318, 456], [296, 405]); T = 2.3; }
     }
     var s = age(i * C / TO.length - 1.1), end = pts[pts.length - 1];
-    var hold = to === 'you' ? 3.6 : 0, done = s - T - hold;  // You take a while
+    var hold = to === 'you' ? 1.4 : 0, done = s - T - hold;
     if (s < T) mark(g, '?', along(pts, ease(s / T)), Math.min(1, 0.4 + s * 3), s * 6);
     else if (done < 0) mark(g, '?', end, 1 + 0.25 * Math.max(0, Math.sin(Math.PI * (s - T) / 0.5)), 1);
     else if (done < 1.1) mark(g, 'ok', end, 1 + 0.3 * Math.max(0, Math.sin(Math.PI * done / 0.4)), (1.1 - done) / 0.35);
