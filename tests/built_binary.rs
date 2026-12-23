@@ -239,6 +239,33 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
 
+/// #1419: `init` ends at the web board, and names the token file without creating a data dir.
+#[test]
+fn init_brings_the_person_to_the_web_board() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .arg("init")
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
+        .env("AGENT_FLEET_HOME", &data)
+        .env_remove("AGENT_FLEET_TOKEN_FILE")
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Panes"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let token = data.join("token");
+    assert!(
+        text.contains(&format!("\"cat '{}'\"", token.display())),
+        "{text}"
+    );
+    assert!(!data.exists(), "init made a data dir");
+}
+
 #[test]
 fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_flags() {
     let home = tempfile::tempdir().unwrap();
