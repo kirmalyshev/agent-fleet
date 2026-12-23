@@ -4780,6 +4780,7 @@ console.log("ok");
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: true,
+                succeeds: true,
                 scanned_at: None,
                 ts: now,
                 started: Some(now),
