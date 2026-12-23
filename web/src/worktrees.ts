@@ -30,7 +30,11 @@ export function worktreeRows(fleet: Fleet, filter: string): Group[] {
     const worktree = state.worktrees[key]?.state;
     const running = procs[key]?.procs;
     const agents = ix.inWorktree.get(key) ?? [];
-    const tasks = agents.flatMap(id => ix.tasksOf.get(id) ?? []).map(([id, task]) => taskRef(id, task));
+    // Newest first across the agents, not agent by agent: a row shows only the first of them.
+    const tasks = agents
+      .flatMap(id => ix.tasksOf.get(id) ?? [])
+      .sort(([, a], [, b]) => Date.parse(b.since ?? '') - Date.parse(a.since ?? ''))
+      .map(([id, task]) => taskRef(id, task));
     const repo = worktree?.repo.split('/').pop() ?? '';
     if (!matches(filter, key, repo, worktree?.branch, agents.join(' '), tasks.map(t => `${t.name} ${t.title}`).join(' '))) continue;
     const row: Row = {

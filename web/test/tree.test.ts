@@ -42,6 +42,15 @@ test('the worktrees: grouped by repository, quiet ones fold, processes of a dele
   assert.deepEqual(worktreeRows(fleet(), 'basket when the payment').map(g => g.shown.map(r => r.key)), [['w1']]);
 });
 
+test('the worktrees: the tasks of two agents in one worktree are newest first', () => {
+  const data = fleet();
+  const [first, second] = Object.keys(data.worktree_of!);
+  const task = (owner: string, minute: number) => ({phase: {kind: 'owned', sub: 'working', owner} as never, title: `t${minute}`, since: `2026-01-01T00:0${minute}:00Z`});
+  data.state.tasks = {'task:r/1': task(first, 1), 'task:r/4': task(first, 4), 'task:r/2': task(second, 2), 'task:r/3': task(second, 3)};
+  const [repo] = worktreeRows(data, '');
+  assert.deepEqual(repo.shown[0].tasks.map(t => t.name), ['r/4', 'r/3', 'r/2', 'r/1']);
+});
+
 test('paths show ~/, only http(s) is a link, an empty filter matches all', () => {
   assert.equal(home('/Users/dev/code/x + /home/ci/y'), '~/code/x + ~/y');
   assert.equal(webUrl('javascript:alert(1)'), false);
