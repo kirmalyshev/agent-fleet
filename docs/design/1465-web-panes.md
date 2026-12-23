@@ -182,7 +182,7 @@ seat.
 |---|---|
 | Loading | Skeleton rows; the frame does not jump |
 | No coordinator or lead up | "Nobody to show", and the command that starts a coordinator |
-| Connecting | The last screen dimmed, a thin progress line |
+| Connecting | The last screen dimmed over the terminal's own background, faint grey lines still readable (less dim than drawn), a thin progress line |
 | Connection lost | A banner "Reconnecting"; composer keeps the draft, Send is off |
 | Pane closed or agent left | The reason, and the next occupant when there is one |
 | No terminal (other host, not herdr) | The reason; its question is still answerable here |
