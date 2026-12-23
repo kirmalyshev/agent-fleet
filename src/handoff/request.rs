@@ -279,6 +279,18 @@ pub fn handoff_request(
         }
     }
     let level = old.level.unwrap_or(Level::Implementer);
+    // A domain lead has one name for as long as its job exists (#1356): its successor works
+    // under `<name>-next` and takes the name once it is up. Its brief names it by that name.
+    let role = state.roles.get(&old.agent).map(|r| r.level);
+    let mut called = name.clone();
+    let mut takes_name = None;
+    if role.unwrap_or(level) == Level::DomainLead
+        && let Some(next) = state.next_id(&old.agent, &old.host, Utc::now(), taken)
+    {
+        called = crate::agent_id::short(&old.agent).to_string();
+        name = crate::agent_id::short(&next).to_string();
+        takes_name = Some(true);
+    }
     // The lead it reports to now: a handoff of its own lead repoints its role (#743).
     let lead = state
         .roles
@@ -316,7 +328,7 @@ pub fn handoff_request(
         _ => extra.to_string(),
     };
     for (k, v) in [
-        ("NAME", name.as_str()),
+        ("NAME", called.as_str()),
         ("KIND", to),
         ("PROGRAM", p.kind.as_str()),
         ("SLUG", old.repo.as_str()),
@@ -369,7 +381,7 @@ pub fn handoff_request(
         // the new `handoff` field; the next release writes both.
         replaces: Some(old.agent.clone()),
         handoff: None,
-        takes_name: None,
+        takes_name,
         in_place: old.in_place,
         // The work still needs them; another program cannot take them by name.
         mcp: match p.kind.as_str() {

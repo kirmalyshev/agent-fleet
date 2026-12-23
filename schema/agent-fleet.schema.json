@@ -130,7 +130,7 @@
               "type": "string"
             },
             "prev": {
-              "description": "Rule `succeed` (#1356): the id an earlier incarnation of `agent` keeps its own session and\nspawn records under. No other rule has it; no writer sends it yet (wire phase 1).",
+              "description": "Rule `succeed` (#1356): the id an earlier incarnation of `agent` keeps its own session and\nspawn records under. No other rule has it.",
               "type": [
                 "string",
                 "null"
@@ -1098,7 +1098,7 @@
               ]
             },
             "succeeds": {
-              "description": "The host follows `agent.renamed` of rule `succeed` (#1356). Absent from an older host,\nwhose replica would keep two ids; no writer sends it yet (wire phase 1).",
+              "description": "The host follows `agent.renamed` of rule `succeed` (#1356). Absent from an older host,\nwhose replica would keep two ids.",
               "type": [
                 "boolean",
                 "null"
@@ -2735,7 +2735,7 @@
               "type": "string"
             },
             "takes_name": {
-              "description": "`Some(true)`: once it runs, the new agent takes the name of the one it `replaces`\n(#1356); until then it works under `agent`. No writer sends it yet (wire phase 1).",
+              "description": "`Some(true)`: once it runs, the new agent takes the name of the one it `replaces`\n(#1356); until then it works under `agent`.",
               "type": [
                 "boolean",
                 "null"
@@ -9783,7 +9783,7 @@
               "type": "string"
             },
             "takes_name": {
-              "description": "`Some(true)`: once it runs, the new agent takes the name of the one it `replaces`\n(#1356); until then it works under `agent`. No writer sends it yet (wire phase 1).",
+              "description": "`Some(true)`: once it runs, the new agent takes the name of the one it `replaces`\n(#1356); until then it works under `agent`.",
               "type": [
                 "boolean",
                 "null"
