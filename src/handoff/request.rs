@@ -165,6 +165,39 @@ pub(crate) fn handoff_tell_result(
     })
 }
 
+/// The tell to `lead` about a successor that is up and has still to take the name `name`: it is
+/// addressed by that name all along, and the old session is `prev` from then on.
+/// `left` says the old session still runs.
+pub(crate) fn name_pending_tell(
+    r: &SpawnRequested,
+    lead: &str,
+    name: &str,
+    prev: &str,
+    left: bool,
+) -> MsgSent {
+    let how = r.why.strip_prefix("handoff: ").unwrap_or(&r.why);
+    let mut text = format!(
+        "{} goes on in a fresh session ({how}), which is up as {} and takes the name within minutes. Address it as {} all along.",
+        short(name),
+        r.name,
+        short(name)
+    );
+    if left {
+        text.push_str(&format!(
+            " Its old session still runs. Once `agent-fleet ps` shows that one as {}, `agent-fleet retire {prev} --pane-only` closes its pane without its worktree.",
+            short(prev)
+        ));
+    }
+    MsgSent {
+        to: lead.to_string(),
+        kind: "HANDOFF".into(),
+        reference: short(name).to_string(),
+        text,
+        closes: Vec::new(),
+        group: None,
+    }
+}
+
 /// The HANDOFF paragraph a takeover brief opens with.
 pub fn handoff_note(old: &str, extra: &str) -> String {
     let mut s = format!(
@@ -278,7 +311,22 @@ pub fn handoff_request(
             bail!("handoff of {}: {why}", old.name);
         }
     }
-    let level = old.level.unwrap_or(Level::Implementer);
+    let mut level = old.level.unwrap_or(Level::Implementer);
+    // A domain lead has one name for as long as its job exists (#1356): its successor works
+    // under `<name>-next` and takes the name once it is up. Its brief names it by that name.
+    let role = state.roles.get(&old.agent).map(|r| r.level);
+    let mut called = name.clone();
+    let mut takes_name = None;
+    if role.unwrap_or(level) == Level::DomainLead
+        && let Some(next) = state.next_id(&old.agent, &old.host, Utc::now(), taken)
+    {
+        called = crate::agent_id::short(&old.agent).to_string();
+        name = crate::agent_id::short(&next).to_string();
+        takes_name = Some(true);
+        // The role stays with the name, also one declared after the spawn: the successor's own
+        // would replace it there.
+        level = Level::DomainLead;
+    }
     // The lead it reports to now: a handoff of its own lead repoints its role (#743).
     let lead = state
         .roles
@@ -316,7 +364,7 @@ pub fn handoff_request(
         _ => extra.to_string(),
     };
     for (k, v) in [
-        ("NAME", name.as_str()),
+        ("NAME", called.as_str()),
         ("KIND", to),
         ("PROGRAM", p.kind.as_str()),
         ("SLUG", old.repo.as_str()),
@@ -369,7 +417,7 @@ pub fn handoff_request(
         // the new `handoff` field; the next release writes both.
         replaces: Some(old.agent.clone()),
         handoff: None,
-        takes_name: None,
+        takes_name,
         in_place: old.in_place,
         // The work still needs them; another program cannot take them by name.
         mcp: match p.kind.as_str() {
@@ -1216,6 +1264,22 @@ mod tests {
             m.text,
             "ui-lead runs in a fresh session (ui-lead → claude). Its name, tasks, tells and agents are the same; address it as before."
         );
+    }
+
+    /// #1381: the retire it advises names the old session's id to come, never the lead's.
+    #[test]
+    fn a_lead_whose_name_is_still_moving_is_never_advised_to_be_retired() {
+        let mut r = req(None);
+        r.name = "ui-lead-next".into();
+        r.why = "handoff: ui-lead → claude".into();
+        let (name, prev) = ("agent:h/s/ui-lead", "agent:h/s/ui-lead-prev");
+        let m = name_pending_tell(&r, "agent:h/s/me", name, prev, true);
+        assert!(m.text.contains("Address it as ui-lead all along"));
+        let retire = "`agent-fleet retire agent:h/s/ui-lead-prev --pane-only`";
+        assert!(m.text.contains(retire), "{}", m.text);
+        assert_eq!(m.text.matches("retire").count(), 1, "{}", m.text);
+        let m = name_pending_tell(&r, "agent:h/s/me", name, prev, false);
+        assert!(!m.text.contains("retire"), "{}", m.text);
     }
 
     #[test]

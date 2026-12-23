@@ -148,8 +148,13 @@ pub(crate) enum Cmd {
     Top,
     /// Every host that is up pulls `main` in the clone its binary was built from, rebuilds and
     /// restarts when the pulled commits change the binary, and prints the commit each one then
-    /// runs. A dirty clone or one not on `main` refuses.
-    SelfUpdate,
+    /// runs. A dirty clone or one not on `main` refuses. A host with a merge under way is
+    /// skipped, and named.
+    SelfUpdate {
+        /// Only this host.
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
     /// its own, past its timers and pressure triggers (stale target caches go even with room;
     /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
@@ -333,6 +338,7 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
         task: Option<String>,
+        /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
@@ -493,11 +499,16 @@ pub(crate) enum Cmd {
     /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
     /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
     /// `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover
-    /// the handoff could not close; the worktree is the replacement's.
+    /// the handoff could not close; the worktree is the replacement's. For an agent on another
+    /// host the retire is queued and the command returns at once: read the answer with
+    /// `--result <event id>` (an agent that asked is also sent it).
     Retire {
         /// The agent: a name or full id.
-        #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
+        #[arg(required_unless_present_any = ["worktree", "result"], conflicts_with = "worktree")]
         agent: Option<String>,
+        /// Print the answer to an earlier retire, named by the `retire.requested` id it printed.
+        #[arg(long, value_name = "EVENT_ID", conflicts_with_all = ["agent", "worktree", "decide", "replace_lead", "pane_only"])]
+        result: Option<String>,
         /// A worktree to retire by path instead, locally and with no agent lifecycle record.
         /// The tree still has to prove the fleet made it: a spawn's record, the marker a
         /// spawn left in its git admin dir, or a `worktree.state` record headed at a sha a
@@ -557,7 +568,8 @@ pub(crate) enum Cmd {
     /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
     /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
     /// domain's lead or the root coordinator may; a name already up or still named by a record,
-    /// one herdr refuses, or an agent on a host too old to follow renames is refused.
+    /// one herdr refuses, or an agent on a host too old to follow renames is refused. A name only
+    /// earlier sessions of the same job left is taken over with its records.
     Rename {
         /// The agent: its short name or full id, old or new.
         agent: String,

@@ -522,9 +522,14 @@ struct DeadScan<'a> {
     shells: HashMap<u32, ShellPane>,
     names: HashMap<String, String>,
     wtl: HashMap<String, Vec<Value>>,
+    /// `window_labels`.
+    windows: HashMap<String, String>,
     procs: scan::Procs,
     prs: HashMap<String, Result<Vec<crate::worktree::Pr>, String>>,
 }
+
+/// How long after a `worktree.create` went unanswered the mux may still make its tree.
+const LATE_CREATE: chrono::Duration = chrono::Duration::minutes(10);
 
 /// How one tree is claimed for a guarded retire (`retire_dead`'s own trees, `reap_extras`'s
 /// attributed ones, #442): the agents owning it, the marker's name when there is one, how long
@@ -896,10 +901,16 @@ impl Host {
     /// pane. A failure means none are proved: every tree a holder sits in is kept.
     async fn shell_panes(&self) -> HashMap<u32, ShellPane> {
         let mut out = HashMap::new();
-        let Ok(list) = herdr_call(&self.cfg.mux, "agent.list", json!({})).await else {
-            return out;
+        // herdr's `agent.list` names only panes an agent runs in; the bare ones are in
+        // `pane.list`. A mux with no `pane.list` lists them in `agent.list`.
+        let (list, key) = match herdr_call(&self.cfg.mux, "pane.list", json!({})).await {
+            Ok(l) => (l, "panes"),
+            Err(_) => match herdr_call(&self.cfg.mux, "agent.list", json!({})).await {
+                Ok(l) => (l, "agents"),
+                Err(_) => return out,
+            },
         };
-        for a in list["agents"].as_array().into_iter().flatten() {
+        for a in list[key].as_array().into_iter().flatten() {
             if !a["agent"].is_null() {
                 continue;
             }
@@ -928,6 +939,39 @@ impl Host {
         out
     }
 
+    /// Workspace id → its label. Empty where the mux lists no workspaces.
+    async fn window_labels(&self) -> HashMap<String, String> {
+        let list = herdr_call(&self.cfg.mux, "workspace.list", json!({})).await;
+        list.ok()
+            .and_then(|l| l["workspaces"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                Some((
+                    w["workspace_id"].as_str()?.to_string(),
+                    w["label"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    /// The mux's `worktree.list` of `repo`, read once a pass.
+    async fn mux_trees<'c>(
+        &self,
+        wtl: &'c mut HashMap<String, Vec<Value>>,
+        repo: &str,
+    ) -> &'c [Value] {
+        if !wtl.contains_key(repo) {
+            let v = herdr_call(&self.cfg.mux, "worktree.list", json!({ "cwd": repo }))
+                .await
+                .ok()
+                .and_then(|w| w["worktrees"].as_array().cloned())
+                .unwrap_or_default();
+            wtl.insert(repo.to_string(), v);
+        }
+        &wtl[repo]
+    }
+
     /// The shared read a guarded dead-tree retire takes once for all candidates (#438, #442).
     async fn dead_scan<'a>(&self, state: &'a crate::state::State) -> DeadScan<'a> {
         let names = self.panes.read().names();
@@ -937,6 +981,7 @@ impl Host {
             shells: self.shell_panes().await,
             names,
             wtl: HashMap::new(),
+            windows: self.window_labels().await,
             procs: tokio::task::spawn_blocking(scan::Procs::read)
                 .await
                 .unwrap_or_default(),
@@ -985,6 +1030,12 @@ impl Host {
         repo: &str,
         claim: &Candidacy,
     ) {
+        // Every pass that takes a tree ends here: a person's `keep` holds it (#1402).
+        if crate::sweep::kept_by_name(tree) {
+            let why = crate::sweep::Phrase::KeptByName.to_string();
+            rep.kept.push((t.to_string(), 0, why));
+            return;
+        }
         // A kept extra tree's work leaves as patches before its reason lands (#442): every
         // refusal goes through `keep_retired_tree`, so the tree is never the only copy.
         let tip = crate::worktree::git(tree, &["rev-parse", "HEAD"]);
@@ -1067,14 +1118,7 @@ impl Host {
         };
         // `unseen` counts only same-uid processes the probe could not read — other
         // uids' hardened daemons never land in it, as the orphan `judge` ignores.
-        if !cx.wtl.contains_key(repo) {
-            let v = herdr_call(&self.cfg.mux, "worktree.list", json!({ "cwd": repo }))
-                .await
-                .ok()
-                .and_then(|w| w["worktrees"].as_array().cloned())
-                .unwrap_or_default();
-            cx.wtl.insert(repo.to_string(), v);
-        }
+        self.mux_trees(&mut cx.wtl, repo).await;
         // The label an owner's spawn wrote on this worktree at `worktree.create`.
         let wants: HashSet<String> = cx
             .state
@@ -1089,15 +1133,24 @@ impl Host {
                         .is_some_and(|w| scan::real(w) == t)
                         || s.result()
                             .and_then(|r| r.worktree.as_deref())
-                            .is_some_and(|w| scan::real(w) == t))
+                            .is_some_and(|w| scan::real(w) == t)
+                        || branch.as_deref().is_some_and(|b| s.lost_tree(b)))
             })
             .map(|s| crate::spawn::label_of(&s.request))
             .collect();
+        // herdr's `worktree.list` may label a tree with its repo's name, so the label of the
+        // window it is open in counts too.
         let owned_ws = cx.wtl[repo]
             .iter()
             .find(|w| w["path"].as_str().is_some_and(|p| scan::real(p) == t))
-            .filter(|w| w["label"].as_str().is_some_and(|l| wants.contains(l)))
-            .and_then(|w| w["open_workspace_id"].as_str());
+            .and_then(|w| {
+                let ws = w["open_workspace_id"].as_str()?;
+                [w["label"].as_str(), cx.windows.get(ws).map(String::as_str)]
+                    .into_iter()
+                    .flatten()
+                    .any(|l| wants.contains(l))
+                    .then_some(ws)
+            });
         let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::spawn::short(o)).collect();
         // An idle shell counts only in a pane tied to a dead owner — the pane-name
         // memory, or the worktree's label on the workspace it sits in. A shell in any
@@ -1512,6 +1565,15 @@ impl Host {
         }
         let mut cx = self.dead_scan(&state).await;
         let now = cx.now;
+        let lost: Vec<&crate::state::Spawn> = state
+            .spawns
+            .values()
+            .filter(|s| {
+                s.request.host == self.cfg.host
+                    && s.request.session == self.cfg.session
+                    && s.lost_tree(&s.request.branch)
+            })
+            .collect();
         let mut seen = HashSet::new();
         for (tree, repo) in made {
             let t = scan::real(&tree.to_string_lossy());
@@ -1531,7 +1593,44 @@ impl Host {
             }) {
                 continue;
             }
-            let (spawned, mut os) = owned.get(&t).cloned().unwrap_or_default();
+            let (mut spawned, mut os) = owned.get(&t).cloned().unwrap_or_default();
+            // A tree an unanswered create left (#1390): of the spawn's repo, on its branch,
+            // made after it asked, open in a window of its label. No record or marker names
+            // it, so all must agree.
+            let branch = crate::retire::branch_of(tree);
+            let mut asked: Vec<_> = lost.iter().filter(|s| s.lost_tree(&branch)).collect();
+            if !asked.is_empty() {
+                let slug = crate::spawn::slug_of(Path::new(repo));
+                let made_at = scan::worktree_gitdir(&t)
+                    .and_then(|g| std::fs::metadata(g.join("commondir")).ok())
+                    .and_then(|m| m.modified().ok())
+                    .map(chrono::DateTime::<chrono::Utc>::from);
+                asked.retain(|s| {
+                    slug.as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&s.request.repo))
+                        && made_at.is_some_and(|at| {
+                            at >= s.since && at <= s.answered().unwrap_or(s.since) + LATE_CREATE
+                        })
+                });
+            }
+            if !asked.is_empty() {
+                let ws = self
+                    .mux_trees(&mut cx.wtl, repo)
+                    .await
+                    .iter()
+                    .find(|w| w["path"].as_str().is_some_and(|p| scan::real(p) == t))
+                    .and_then(|w| w["open_workspace_id"].as_str())
+                    .map(str::to_string);
+                let label = ws.and_then(|ws| cx.windows.get(&ws));
+                for s in asked {
+                    if label.is_some_and(|l| *l == crate::spawn::label_of(&s.request)) {
+                        spawned = true;
+                        if !os.contains(&s.request.agent) {
+                            os.push(s.request.agent.clone());
+                        }
+                    }
+                }
+            }
             if let Some(a) = &marked
                 && !os.contains(a)
             {
@@ -1598,9 +1697,17 @@ impl Host {
                             .is_some_and(|w| scan::real(w) == t)
                             || s.result()
                                 .and_then(|r| r.worktree.as_deref())
-                                .is_some_and(|w| scan::real(w) == t))
+                                .is_some_and(|w| scan::real(w) == t)
+                            || s.lost_tree(&branch))
                 })
-                .map(|s| s.answered().unwrap_or(s.since))
+                // A failed spawn's tree may have landed any time after the request.
+                .map(|s| {
+                    if s.lost_tree(&branch) {
+                        s.since
+                    } else {
+                        s.answered().unwrap_or(s.since)
+                    }
+                })
                 .min()
                 .or_else(|| {
                     scan::worktree_gitdir(&t)
@@ -1783,7 +1890,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::tests::{a_listed, host_on_fake, logged, put, put_at, repo_tree, role_of};
+    use crate::host::tests::{host_on_fake, logged, put, put_at, repo_tree, role_of};
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.
     fn stale_state(after: Vec<Known>) -> (State, DateTime<Utc>) {
@@ -3126,6 +3233,159 @@ mod tests {
         assert!(told.contains(&"kept /w/big dirty".to_string()));
     }
 
+    /// #1390: herdr finished a `worktree.create` it never answered, so no record names the
+    /// tree and its pane's shell is bare. Repo, branch, time made and window label tie it to
+    /// that spawn. A tree stays when the window has another label, the create was refused, the
+    /// tree is older than the request, or the spawn is of another repo.
+    #[tokio::test]
+    async fn the_sweep_removes_the_tree_a_failed_spawn_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        let old = chrono::Utc::now() - chrono::Duration::hours(8);
+        let failed = |name: &str, repo: &str, error: &str| {
+            let agent = format!("agent:h/s/{name}");
+            let req: SpawnRequested = serde_json::from_value(json!({
+                "name": name, "agent": agent, "host": "h", "session": "s", "repo": repo,
+                "branch": "feat", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            let lead = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            let by = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut ask = Envelope::new(lead, "p", Known::SpawnRequested(Box::new(req)));
+            ask.ts = old;
+            let mut res = Envelope::new(
+                by,
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    branch: None,
+                    agent,
+                    ok: false,
+                    pane: None,
+                    worktree: None,
+                    error: Some(format!("worktree.create: {error}")),
+                }),
+            )
+            .re(&ask.id);
+            res.ts = old;
+            for ev in [ask.into_event(), res.into_event()] {
+                host.replica.lock().unwrap().append(&ev).unwrap();
+            }
+        };
+        // A tree of `o/r`, made a minute after the spawns asked unless `made` says else.
+        let tree = |name: &str, made: chrono::TimeDelta| {
+            let (co, wt) = repo_tree(&root, name);
+            let ok = std::process::Command::new("git")
+                .args(["remote", "add", "origin", "https://github.com/o/r.git"])
+                .current_dir(&co)
+                .status();
+            assert!(ok.unwrap().success());
+            let gitdir = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(gitdir.join("commondir"))
+                .unwrap()
+                .set_modified((old + made).into())
+                .unwrap();
+            (wt, co.to_string_lossy().into_owned())
+        };
+        let soon = chrono::TimeDelta::minutes(1);
+        let (wt1, co1) = tree("lost", soon);
+        let (wt2, co2) = tree("other", soon);
+        let (wt3, co3) = tree("refused", soon);
+        let (wt4, co4) = tree("early", -soon);
+        let (wt5, co5) = tree("elsewhere", soon);
+        let silent = "herdr did not reply to worktree.create within 30s";
+        failed("rv", "o/r", silent);
+        failed("refused", "o/r", "branch feat is already checked out");
+        failed("early", "o/r", silent);
+        failed("elsewhere", "o/other", silent);
+        // A pane shell as herdr starts it on Linux: no login dash, no argument. It reads a
+        // pipe nobody writes, so it has no child, and it is reparented like a pane's.
+        let shell = |wt: &Path, fifo: PathBuf| -> u32 {
+            let ok = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(ok.unwrap().success());
+            let out = std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    "bash -c 'exec -a /usr/bin/zsh bash <>\"$0\"' \"$0\" >/dev/null 2>&1 & echo -n $!",
+                ])
+                .arg(&fifo)
+                .current_dir(wt)
+                .output()
+                .unwrap();
+            let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            for _ in 0..500 {
+                let argv = scan::args_of(pid).ok().flatten().unwrap_or_default();
+                if argv.trim() == "/usr/bin/zsh" {
+                    return pid;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the fake pane shell {pid} never became zsh");
+        };
+        let sh1 = shell(&wt1, root.join("in1"));
+        let pane = json!({ "pane_id": "w9", "workspace_id": "ws9", "agent": null,
+            "agent_status": "unknown" });
+        *fake.bare.lock().unwrap() = vec![pane];
+        *fake.shell_pids.lock().unwrap() = HashMap::from([("w9".into(), sh1 as u64)]);
+        // herdr labels every tree with the repo's name; the window carries the spawn's label.
+        let windows = [
+            (&wt1, "ws9", "rv"),
+            (&wt2, "ws10", "mine"),
+            (&wt3, "ws11", "refused"),
+            (&wt4, "ws12", "early"),
+            (&wt5, "ws13", "elsewhere"),
+        ];
+        *fake.worktrees.lock().unwrap() = windows
+            .map(|(wt, ws, _)| json!({ "path": wt, "label": "repo", "open_workspace_id": ws }))
+            .into();
+        *fake.workspaces.lock().unwrap() = windows
+            .map(|(_, ws, label)| (ws.to_string(), (label.to_string(), 1)))
+            .into();
+        let made: Vec<(PathBuf, String)> = [
+            (&wt1, co1),
+            (&wt2, co2),
+            (&wt3, co3),
+            (&wt4, co4),
+            (&wt5, co5),
+        ]
+        .map(|(w, c)| (w.clone(), c))
+        .into();
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(
+            &mut by_lead,
+            &made,
+            Duration::from_secs(3600),
+            false,
+            |_: &str| vec![],
+        )
+        .await;
+        unsafe {
+            libc::kill(sh1 as i32, libc::SIGKILL);
+        }
+        // As in the dead-tree test above: a same-uid process nothing could be read of keeps
+        // the tree only when it started after the spawn asked.
+        let procs = scan::Procs::read();
+        let ambient = scan::open_in(&root)
+            .await
+            .map(|p| p.unseen)
+            .unwrap_or_default();
+        for wt in [&wt2, &wt3, &wt4, &wt5] {
+            assert!(wt.exists(), "{}: {by_lead:?}", wt.display());
+        }
+        if crate::sweep::unseen_after(&procs, &ambient, old) == 0 {
+            assert!(!wt1.exists(), "{by_lead:?}");
+            assert_eq!(*fake.closed.lock().unwrap(), ["w9"]);
+        }
+    }
+
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
     /// removed; a lead's, an in-place spawn's, a stranger's-shell and a live owner's stay.
     #[tokio::test]
@@ -3258,8 +3518,7 @@ mod tests {
         };
         let sh1 = shell(&wt1);
         let sh4 = shell(&wt4);
-        *fake.list.lock().unwrap() = vec![
-            a_listed(),
+        *fake.bare.lock().unwrap() = vec![
             json!({ "pane_id": "w9", "workspace_id": "w9ws", "agent": null,
                 "agent_status": "unknown" }),
             json!({ "pane_id": "w10", "workspace_id": "w10ws", "agent": null,
@@ -4227,6 +4486,55 @@ mod tests {
             "the uncommitted work as a patch: {names:?}"
         );
         assert!(kept.2.contains("its work is in"), "{:?}", kept.2);
+    }
+
+    /// `retire_tree`'s other caller, `reap_extras`, is the next test.
+    #[tokio::test]
+    async fn a_dead_agents_tree_in_a_kept_scratchpad_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("scratchpad");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("keep"), "").unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (co, wt) = repo_tree(&root, "dead");
+        // This session's agent, forgotten by the log: nothing but `keep` holds the tree.
+        crate::sweep::mark(&wt.to_string_lossy(), "agent:h/s/old-1");
+        let made = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, |_: &str| vec![])
+            .await;
+        assert!(wt.exists(), "{by_lead:?}");
+        let why = crate::sweep::Phrase::KeptByName.to_string();
+        assert!(
+            by_lead
+                .values()
+                .flat_map(|r| r.kept.iter())
+                .any(|(_, _, w)| *w == why),
+            "{by_lead:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extra_tree_in_a_kept_scratchpad_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("scratchpad");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("keep"), "").unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let dv = "agent:h/s/dv";
+        let (_co, wt) = repo_tree(&root, "kept");
+        crate::sweep::mark(&wt.to_string_lossy(), dv);
+        let mut attr: crate::sweep::Attribution = BTreeMap::new();
+        attr.entry(dv.into())
+            .or_default()
+            .insert(wt.to_string_lossy().into_owned());
+        let mut rep = crate::sweep::Report::default();
+        host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
+            .await;
+        assert!(wt.exists(), "{rep:?}");
+        assert!(rep.removed.is_empty(), "{rep:?}");
+        let why = crate::sweep::Phrase::KeptByName.to_string();
+        assert!(rep.kept.iter().any(|(_, _, w)| *w == why), "{rep:?}");
     }
 
     #[tokio::test]

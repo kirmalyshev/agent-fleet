@@ -114,6 +114,34 @@ impl State {
             .find(|id| self.prev_problem(id, name).is_none())
     }
 
+    /// The id a successor of the lead `name` on `host` works under until it takes the name: the
+    /// first `<name>-next` that `taken` does not know. `None` while a host does not follow
+    /// successions: the hub would refuse the name, so the handoff keeps to names of its own.
+    pub fn next_id(
+        &self,
+        name: &str,
+        host: &str,
+        now: DateTime<Utc>,
+        taken: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        if self.succession_unfollowed(now, host).is_some() {
+            return None;
+        }
+        let (base, short) = name.rsplit_once('/')?;
+        std::iter::once("-next".to_string())
+            .chain((2..100).map(|n| format!("-next-{n}")))
+            .map(|suffix| format!("{base}/{}", suffixed(short, &suffix)))
+            .find(|id| !taken(id))
+    }
+
+    /// The `prev` with which a rename of `from` to `to` is a succession: nobody is up under
+    /// `to`, and the records it still has are those of an earlier incarnation of `from`'s job.
+    pub fn takes_name_over(&self, from: &str, to: &str) -> Option<String> {
+        (!self.agents.contains_key(to) && self.mentions(to) && self.same_job(from, to))
+            .then(|| self.prev_id(to))
+            .flatten()
+    }
+
     fn prev_problem(&self, prev: &str, name: &str) -> Option<String> {
         if !is_prev_of(prev, name) {
             return Some(format!("{prev} is no name of an earlier session of {name}"));
@@ -839,5 +867,113 @@ pub(crate) mod tests {
         assert!(is_prev_of(&prev, id));
         assert!(!is_prev_of("agent:h2/s/ui-lead-prev", NAME));
         assert!(!is_prev_of("agent:h/s/ui-lead-2", NAME));
+    }
+
+    const FLEET: &str = r#"
+session = "s"
+brief = "b.md"
+[profiles.one]
+kind = "claude"
+prefix = "c-"
+[profiles.two]
+kind = "claude"
+prefix = "o-"
+[[rules]]
+profile = "one"
+"#;
+
+    /// "Done when" of #1356 from the writer's side: each request is what `handoff` writes, to
+    /// another profile and to its own, and the name is the same after each.
+    #[test]
+    fn a_handoff_of_a_lead_asks_for_its_name_each_time() {
+        let cfg = crate::spawn::tests::cfg(FLEET).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "You are @@NAME@@.").unwrap();
+        let ask = |s: &State, agent: &str, to: &str| {
+            let mut sp = s.spawn_of(agent).unwrap().clone();
+            sp.request.worktree = Some("/w".into());
+            sp.request.profile = "one".into();
+            crate::handoff::handoff_request(s, &cfg, dir.path(), &sp, to, "", "", None).unwrap()
+        };
+        let (mut f, _) = Fleet::lead();
+        for (n, to) in ["two", "one", "one", "two", "one"].into_iter().enumerate() {
+            let pane = format!("w{}", n + 1);
+            let r = ask(&f.s, NAME, to);
+            assert_eq!((r.agent.as_str(), r.takes_name), (NEXT, Some(true)));
+            assert!(r.brief.contains("You are ui-lead."), "{}", r.brief);
+            let level = r.level.unwrap();
+            let asked = f.fold(HOST, Known::SpawnRequested(Box::new(r)), None).id;
+            let old = f.s.agents[NAME].session.clone();
+            f.up(NEXT, &pane);
+            f.answer(NEXT, &asked, &pane);
+            f.role(NEXT, level, "agent:h/s/boss");
+            let e = f.take(&pane);
+            assert_eq!(f.s.refuses_succession(&e), None, "handoff {n}");
+            f.s.apply(&e);
+            f.down(NAME, &old);
+            assert_eq!(f.s.agents[NAME].pane.as_deref(), Some(pane.as_str()));
+        }
+        // Spawned an implementer and made a lead later (`agent-fleet role`): the same, twice.
+        for sp in f.s.spawns.values_mut() {
+            sp.request.level = Some(Level::Implementer);
+        }
+        for pane in ["w6", "w7"] {
+            let r = ask(&f.s, NAME, "two");
+            assert_eq!(r.takes_name, Some(true), "{pane}");
+            let level = r.level.unwrap();
+            let asked = f.fold(HOST, Known::SpawnRequested(Box::new(r)), None).id;
+            let old = f.s.agents[NAME].session.clone();
+            f.up(NEXT, pane);
+            f.answer(NEXT, &asked, pane);
+            f.role(NEXT, level, "agent:h/s/boss");
+            let e = f.take(pane);
+            assert_eq!(f.s.refuses_succession(&e), None, "{pane}");
+            f.s.apply(&e);
+            f.down(NAME, &old);
+            assert_eq!(f.s.agents[NAME].pane.as_deref(), Some(pane));
+            assert_eq!(f.s.roles[NAME].level, Level::DomainLead, "{pane}");
+        }
+        // An implementer's successor keeps a name of its own.
+        let mut other = f.s.clone();
+        other.roles.remove(NAME);
+        for sp in other.spawns.values_mut() {
+            sp.request.level = Some(Level::Implementer);
+        }
+        assert_eq!(ask(&other, NAME, "one").takes_name, None);
+        // While one host does not follow, the handoff names its successor as before.
+        f.s.follows_successions("h2", false);
+        let r = ask(&f.s, NAME, "one");
+        assert_eq!(r.takes_name, None);
+        assert!(!r.agent.contains("-next"), "{}", r.agent);
+    }
+
+    #[test]
+    fn a_working_id_in_use_is_skipped_and_an_unknown_host_gives_none() {
+        let (f, _) = Fleet::lead();
+        let taken = |id: &str| id == NEXT;
+        assert_eq!(
+            f.s.next_id(NAME, "h", f.at, taken).as_deref(),
+            Some("agent:h/s/ui-lead-next-2")
+        );
+        assert_eq!(f.s.next_id(NAME, "unknown", f.at, taken), None);
+    }
+
+    /// `rename` onto a name: a succession only when the records on it are the same job's.
+    #[test]
+    fn a_rename_takes_over_only_a_name_of_its_own_job() {
+        let (mut f, session) = Fleet::lead();
+        let new = "agent:h/s/ui-lead-2";
+        let asked = f.ask(new, Some(NAME), false);
+        f.up(new, "w1");
+        f.answer(new, &asked, "w1");
+        assert_eq!(
+            f.s.takes_name_over(new, NAME),
+            None,
+            "its holder is still up"
+        );
+        f.down(NAME, &session);
+        assert_eq!(f.s.takes_name_over(new, NAME).as_deref(), Some(PREV));
+        assert_eq!(f.s.takes_name_over("agent:h/s/worker", NAME), None);
+        assert_eq!(f.s.takes_name_over(new, "agent:h/s/fresh"), None);
     }
 }

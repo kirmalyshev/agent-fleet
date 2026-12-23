@@ -50,8 +50,14 @@ test('agents: blocked first, with their open task, role, lead and branch', () =>
   assert.deepEqual(rows.map(r => r.id), ['agent:h/r/stopped', 'agent:h/r/busy', 'agent:h/r/idle']);
   assert.deepEqual(rows[0].stuck, {cause: 'question', detail: 'y/n'});
   const busy = rows[1];
-  assert.deepEqual([busy.task, busy.role, busy.lead, busy.branch], ['task:r/1', 'implementer · web', 'agent:h/r/idle', 'fix-cart']);
+  assert.deepEqual([busy.tasks, busy.role, busy.lead, busy.branch], [[{name: 'r/1', title: 'Open and old', state: 'working', url: undefined}], 'implementer · web', 'agent:h/r/idle', 'fix-cart']);
   assert.deepEqual(agentRows(board, 'WEB').map(r => r.id), ['agent:h/r/busy']);
+});
+
+test('an agent started by hand and adopted is marked beside its role', () => {
+  const spawns = {a: {adopted: true, request: {agent: 'agent:h/r/busy'}}, b: {adopted: true, request: {agent: 'agent:h/r/idle'}}};
+  const rows = agentRows({...board, state: {...board.state, spawns}}, '');
+  assert.deepEqual(rows.map(r => r.role), ['', 'implementer · web · adopted', 'adopted']);
 });
 
 test('tasks: open first, then ended; a week of ended ones unless all are shown', () => {

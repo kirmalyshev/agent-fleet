@@ -145,10 +145,12 @@ fn state_name<T: serde::Serialize>(v: T) -> String {
 
 /// `kind` for views: `kind·profile` when the fleet spawned the agent.
 pub fn kind_profile(s: &State, id: &str, kind: Option<&str>) -> String {
+    // Marked, so a reader sees why the fleet does not retire it (#1382).
+    let adopted = if s.adopted(id) { " adopted" } else { "" };
     match (kind, s.profile_of(id)) {
-        (Some(k), Some(p)) => format!("{k}·{p}"),
+        (Some(k), Some(p)) => format!("{k}·{p}{adopted}"),
         (Some(k), None) => k.to_string(),
-        (None, Some(p)) => format!("?·{p}"),
+        (None, Some(p)) => format!("?·{p}{adopted}"),
         (None, None) => "-".into(),
     }
 }
@@ -736,13 +738,14 @@ pub fn stats(v: &serde_json::Value) -> anyhow::Result<String> {
     let _ = writeln!(o, "== doorbells (last {})", dur(log.window_s as u64 * 1000));
     let _ = writeln!(
         o,
-        "sent {}  delivered {}  read unrung {}  pending {}  lost {} (>{}m)  retried {}",
+        "sent {}  delivered {}  read unrung {}  pending {}  lost {} (>{}m)  recipient closed {}  retried {}",
         d.sent,
         d.delivered,
         d.read_unrung,
         d.pending,
         d.lost,
         crate::stats::LOST_AFTER_S / 60,
+        d.closed,
         d.retried
     );
     o += &dist("total", &d.total_ms, dur);

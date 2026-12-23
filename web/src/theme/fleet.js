@@ -306,6 +306,9 @@ export const fleetTheme = {
         "fontSize": "var(--text-display-3-size)",
         "lineHeight": "var(--text-display-3-leading)"
       },
+      "base": {
+        "overflowWrap": "anywhere"
+      },
       "type:wordmark": {
         "fontFamily": "var(--font-family-code)",
         "letterSpacing": "-0.04em",
@@ -599,6 +602,12 @@ export const fleetTheme = {
         "fontFamily": "var(--font-family-code)",
         "letterSpacing": "-0.04em",
         "textShadow": "-0.035em -0.014000000000000002em 0 light-dark(#3fc8e6cc, #ff4f78), 0.035em -0.014000000000000002em 0 light-dark(#e85ad4cc, #6a78ff), 0 0.0245em 0 light-dark(#f0c850cc, #3fdcae)"
+      }
+    },
+    "link": {
+      "base": {
+        "display": "inline",
+        "overflowWrap": "anywhere"
       }
     }
   },

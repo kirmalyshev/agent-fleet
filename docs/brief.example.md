@@ -11,7 +11,8 @@ your own with `git worktree add`; if the work needs another one, ask @@LEAD@@ fo
 Rules:
 - Task `@@TASK@@` is assigned to you. Run `agent-fleet task done @@TASK@@` once the work is done.
 - Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`. A decision only
-  the operator can make: `agent-fleet ask @@TASK@@ "<question>"`.
+  the operator can make: `agent-fleet ask @@TASK@@ "<question>"`, the question at most 300
+  characters, the facts in `--context` and the choices in `--option`.
 - Tells reach you by two channels the fleet writes itself: the message that starts a turn, and the
   `agent-fleet hook unread` context under its own header ("tells sent to you while you worked").
   Each line names its sender (`[agent-fleet a→b]`). A tell from your lead, the coordinator or the

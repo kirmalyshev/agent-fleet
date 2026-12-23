@@ -96,7 +96,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
 | `src/state/retire.rs` | The reducer's worktrees: who works in a tree (`workers`), who holds it (`held_by_another`, `TreeHolder`), and which tree a closed pane retires (`retire_target`, `retire_block`). |
 | `src/state/restarts.rs` | The reducer's restarts: each `restart.requested`, who may ask it, and its one result. |
-| `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns. |
+| `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns, an agent started by hand and adopted. |
 | `src/state/succession.rs` | A successor takes its predecessor's name (`agent.renamed` rule `succeed`): the hub's check, the fold, and the one place that says which agent an id or a short name means now (`State::current`, `State::agents_named`). |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
@@ -104,6 +104,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/store.rs` | The append-only SQLite log. |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
+| `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, the `herdr terminal session observe` process of each socket (the one herdr-only read) and, only on a press, its `session control`; neither stays the hub's child, and input over the mux port, refused once the agent left its pane. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
 | `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
@@ -123,6 +124,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/restart.rs` | A restart's parts with no I/O: its phases and transition table, the arguments a session is resumed with, the unsent draft on a prompt line. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
+| `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |
 | `src/scan/locks.rs` | Lock directories (`host --lock`): holder and waiter seats, their diff, a dead owner's orphans. |
 | `src/held.rs` | A run held by host load (#246): the `held` scope marker on a lock seat, the 5 min threshold, and the coordinator tell text naming the busiest worktrees. |
@@ -146,6 +148,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/top.rs` | `top`: this host's process table by owner and kind (agent CLI, MCP server by name, browser, dev server, tests, build, other), resident memory summed; unowned processes last. Read locally, nothing on the wire (#245). |
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
+| `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). |
@@ -183,7 +186,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/update.rs` | `self-update`: the host pulls its clone, installs a new build and restarts. |
 | `src/published.rs` | The builds CI publishes: which one a self-update takes, its download and the proof of its origin. |
 | `src/ui.rs` | Text views. |
-| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. |
+| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. The Panes: `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket. |
 | `src/tui.rs` | The operator's screen. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
@@ -240,15 +243,18 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
-clippy and tests on the Intel macOS runner image, with each of those steps bounded at fifteen
-minutes and the whole job bounded at twenty-five. The macOS leg has no separate build step because
-`cargo test` already compiles the crate; leaving one in would consume scarce macOS runner-minutes
-without adding coverage. A newer run for
-the same PR cancels the superseded one so stale runs do not compete for macOS runners; runs of
-`main` are not cancelled, so a newer main push never erases the proof of an older one. The `web`
+clippy and tests on the Intel macOS runner image, with the whole job bounded at thirty-five
+minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold build,
+not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
+the crate. A PR whose diff touches only paths that `scripts/ci-macos-needed.sh` lists (docs,
+`web/` and the built page) skips `build-macos`, which counts as success; a push to `main` always
+runs it. A newer run for the same PR cancels the superseded one so stale runs do not compete for
+macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
+newer push. The `web`
 job builds the page from `web/`, fails if the committed file differs, and runs its tests.
 CI must be green before a PR merges.
 
 On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
 arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
+A commit whose run was dropped or not green has no build; a later one holds its changes.

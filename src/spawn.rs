@@ -60,7 +60,9 @@ pub(crate) use crate::handoff::{
     Tree, canonicalize_worktree_at_writer, hand_off, handed_tree_problem, handoff_moves,
     handoff_request, handoff_tree, host_handoff_request, lead_name,
 };
-use crate::handoff::{fresh_handoff_path, handoff_attempts, handoff_tell_result, scanned_tree};
+use crate::handoff::{
+    fresh_handoff_path, handoff_attempts, handoff_tell_result, name_pending_tell, scanned_tree,
+};
 
 // ---------- the brief ----------
 
@@ -2218,7 +2220,9 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
     };
     for sp in state.spawns.values() {
         let r = &sp.request;
-        let lost = sp.result().is_some_and(|res| res.ok)
+        // An adoption has no start to finish.
+        let lost = !sp.adopted
+            && sp.result().is_some_and(|res| res.ok)
             && r.host == host.cfg.host
             && r.session == host.cfg.session
             && sp
@@ -2448,7 +2452,19 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 r.agent
             );
         }
-        if let Some(mut m) = lead.as_deref().and_then(|l| {
+        // The name is not taken yet (#1381): what is said of `old_agent` below would be about the
+        // successor a moment later.
+        let prev = view
+            .as_ref()
+            .filter(|_| {
+                r.takes_name == Some(true) && !crate::state::is_prev_of(old_agent, &r.agent)
+            })
+            .and_then(|v| v.state.prev_id(old_agent));
+        if let (Some(l), Some(prev)) = (lead.as_deref(), prev) {
+            let moved = landed && tasks_known && untransferred.is_empty();
+            let m = name_pending_tell(r, l, old_agent, &prev, left_open || !moved);
+            host.publish(host.presence(Known::MsgSent(m))).await;
+        } else if let Some(mut m) = lead.as_deref().and_then(|l| {
             handoff_tell_result(
                 r,
                 l,
@@ -11091,11 +11107,13 @@ profile = "devin"
         (host, got)
     }
 
-    /// What `agent_at` sets beside the screen: no `on_quota` fallback, a `quota` signal detail.
+    /// What `agent_at` sets beside the screen: no `on_quota` fallback, a `quota` signal detail,
+    /// an adopted agent.
     #[derive(Default)]
     struct At {
         no_fallback: bool,
         quota_signal: Option<&'static str>,
+        adopted: bool,
     }
 
     /// As `done_agent`, in herdr state `state`, checked twice with the same episodes; also the
@@ -11140,6 +11158,9 @@ profile = "devin"
         r.issue = None;
         r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        for sp in s.spawns.values_mut() {
+            sp.adopted = at.adopted;
+        }
         if let Some(d) = at.quota_signal {
             s.apply(
                 &Envelope::new(
@@ -11270,6 +11291,27 @@ profile = "devin"
                 assert_eq!(calls, ["agent.read", "agent.read"], "{why}");
             }
         }
+    }
+
+    /// #1382: a handoff would close the pane a person opened; its lead is told instead.
+    #[tokio::test]
+    async fn an_adopted_codex_out_of_quota_is_not_handed_off() {
+        let (host, got, _) = agent_at(
+            "codex",
+            AgentState::Done,
+            true,
+            SWITCH_PICKER,
+            Utc::now() - chrono::Duration::minutes(1),
+            &At {
+                adopted: true,
+                ..At::default()
+            },
+        )
+        .await;
+        let (cause, _) = got.expect("a stuck record");
+        assert_eq!(cause.kind, StuckCause::Quota);
+        assert_eq!(handoffs_to_cl(&host), 0);
+        assert_eq!(quota_tells(&host).len(), 1);
     }
 
     #[tokio::test]

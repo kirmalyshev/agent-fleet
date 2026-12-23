@@ -399,7 +399,7 @@ async fn tell(host: &Host, s: &State, id: &str, q: &Queued, text: String) -> boo
 /// first. It stops trying at the first start, so the next sees the load that one adds, and at
 /// the first refusal for the limits, so nothing younger jumps the queue.
 pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
-    match std::env::current_exe() {
+    match crate::update::this_exe() {
         Ok(exe) => serve_with(host, s, seen, &exe).await,
         Err(e) => eprintln!("agent-fleet host: queued spawn: no own binary: {e}"),
     }

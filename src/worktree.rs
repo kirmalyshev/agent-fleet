@@ -383,6 +383,48 @@ fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<Pr>>
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+/// An open or draft PR of a repository, by its head branch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenHead {
+    pub number: u64,
+    #[serde(rename = "headRefName")]
+    pub branch: String,
+    #[serde(rename = "isCrossRepository")]
+    pub fork: bool,
+}
+
+/// More open PRs than this and the list may be cut short, which proves no branch has none.
+const OPEN_HEADS_LIMIT: usize = 1000;
+
+/// How long the retire's PR lookup may run.
+const OPEN_HEADS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Every open PR of `slug`, anyone's, drafts included: one `gh pr list`. An Err is no answer.
+pub fn open_heads(slug: &str) -> Result<Vec<OpenHead>> {
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    open_heads_with(&gh, slug, OPEN_HEADS_WAIT)
+}
+
+fn open_heads_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<OpenHead>> {
+    let max = OPEN_HEADS_LIMIT.to_string();
+    let mut c = std::process::Command::new(gh);
+    c.args(["pr", "list", "-R", slug, "--state", "open", "--limit", &max])
+        .args(["--json", "number,headRefName,isCrossRepository"]);
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!(
+            "gh pr list: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let heads: Vec<OpenHead> =
+        serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")?;
+    if heads.len() >= OPEN_HEADS_LIMIT {
+        bail!("{slug} has {OPEN_HEADS_LIMIT} or more open PRs: the list may be cut short");
+    }
+    Ok(heads)
+}
+
 /// How long a tree nobody owns must have been idle before it goes (#1229).
 pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
 
@@ -1219,6 +1261,27 @@ mod tests {
     use crate::state::{Agent, Usage, Worktree};
     use chrono::Utc;
     use std::future::Future;
+
+    #[test]
+    fn open_heads_is_no_answer_when_gh_fails_or_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let bin = gh.to_str().unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        crate::write_script(
+            &gh,
+            "#!/bin/sh\necho '[{\"number\":7,\"headRefName\":\"b\",\"isCrossRepository\":false}]'\n",
+        );
+        let got = open_heads_with(bin, "o/r", limit).unwrap();
+        assert_eq!((got[0].number, got[0].branch.as_str()), (7, "b"));
+        let fails = dir.path().join("fails");
+        crate::write_script(&fails, "#!/bin/sh\nexit 1\n");
+        assert!(open_heads_with(fails.to_str().unwrap(), "o/r", limit).is_err());
+        let hangs = dir.path().join("hangs");
+        crate::write_script(&hangs, "#!/bin/sh\nsleep 60\n");
+        let short = std::time::Duration::from_millis(200);
+        assert!(open_heads_with(hangs.to_str().unwrap(), "o/r", short).is_err());
+    }
 
     #[test]
     fn a_hung_gh_is_killed_at_the_limit() {

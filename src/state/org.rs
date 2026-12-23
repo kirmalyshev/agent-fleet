@@ -222,6 +222,12 @@ impl State {
                 }
             }
             Known::AgentUsage(d) => swap(&mut d.agent),
+            Known::AgentAdopted(d) => {
+                swap(&mut d.agent);
+                if let Some(l) = d.lead.as_mut() {
+                    swap(l);
+                }
+            }
             Known::AgentUp(u)
                 if session_of(&u.agent)
                     .is_some_and(|a| a.host == u.host && a.pane.is_some() && a.pane == u.pane) =>

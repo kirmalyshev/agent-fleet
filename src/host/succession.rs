@@ -270,6 +270,7 @@ mod tests {
             .unwrap();
             r.replaces = replaces.map(Into::into);
             r.takes_name = replaces.map(|_| true);
+            r.lead = replaces.map(|_| "agent:h/s/lead".into());
             let asked = write(Known::SpawnRequested(Box::new(r)), None).await;
             if next_up || agent == NAME {
                 let up = AgentUp {
@@ -359,6 +360,11 @@ mod tests {
         let hub = host.client.state().await.unwrap();
         assert_eq!(hub.current(NEXT), NEXT, "not taken yet");
         assert!(!hub.agents.contains_key(NAME), "the old session is down");
+        // #1381: the lead goes on with the name, and nothing tells it to retire that.
+        let told: Vec<&str> = hub.mail.values().map(|m| m.msg.text.as_str()).collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("Address it as a all along"), "{told:?}");
+        assert!(!told[0].contains("retire"), "{told:?}");
         host.successions(&hub, &mut HashMap::new()).await;
         let hub = host.client.state().await.unwrap();
         assert_eq!(hub.agents[NAME].pane.as_deref(), Some("w:2"));

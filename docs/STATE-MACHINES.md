@@ -53,6 +53,7 @@ The reference example is not product code. These are:
 | One restart of an agent's program | `Phase` in `src/restart.rs`: `Waiting`, `Exiting`, `AtShell`, `Starting`, `Proving`, `Restarted`, `Refused`, `Failed` | `Phase::next`, called by `Host::restart_move` | `the_restart_table_lists_every_legal_move_and_no_other` |
 | Whose name a handoff's successor runs under (#1356) | `NameMove` in `src/handoff.rs`: `Own`, `Due`, `Taken`, on `Handoff::Replaced` | `handoff::next`, with the rest of the handoff | `the_table_lists_every_legal_move_and_refuses_the_rest`; a take of another successor is refused by its id |
 | A standing lead (#1265) | `LeadPhase` in `src/state/leads.rs`: `Missing`, `Starting`, `Up`, `HandingOver`, `Retiring`, `Stopped` | `LeadPhase::next`, called by `LeadSlot::step` | `the_lead_table_lists_every_legal_move_and_no_other` |
+| A detached job (#1412) | `JobPhase` in `src/state/jobs.rs`: `Running`, `Ended`, `Lost` | `JobPhase::next`, called by `State::fold_jobs` | `the_job_table_lists_every_legal_move_and_no_other` |
 
 The attempt is the sha. A READY at a new sha starts the next attempt from any state (`Due`), and
 `OpenPr.rounds` counts them. A late event of an older attempt does not move the state: a spawn,
@@ -60,8 +61,12 @@ a spawn result, a post or a verdict names its sha (or spawn id), and the table c
 the state's. The reducer only counts; asks and tells that follow from the count or the state
 (the ask after round 3, the host's CHANGES tell) are written by the host after the fold.
 
-The kept verdict (`VerdictState`, table `verdict_replaces`) has one more move. A CHANGES at a sha
-falls to a READY at the same sha from its own writer, or from the root or a reviewer made for
-that PR (`State::lifts_veto` decides, the table only reads it). It is for a fix outside the
-code, such as the PR body, where the head never moves. A READY from another agent, or one older
-than the CHANGES, leaves it. Both verdicts stay in the log.
+The kept verdict (`VerdictState`, table `verdict_replaces`) has one more move. Each writer's
+CHANGES at a sha stays open (`same_sha_changes`): the newest is the kept verdict, the others are
+`OpenPr.other_changes`. A READY at that sha removes its own writer's and, from the root or a
+reviewer made or named for the PR (`State::lifts_veto` decides, the table only reads it), every
+one that is not a hold. A CHANGES by a lead of the task, or by the root, is a hold
+(`State::holds`, #1377): only its writer or the root removes it. The verdict turns READY once
+none is left. It is for a fix outside the code, such as the PR body, where the head never moves.
+A READY older than a CHANGES leaves it, and a new head clears them all. The events stay in the
+log.

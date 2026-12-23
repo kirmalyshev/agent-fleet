@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
@@ -21,7 +21,7 @@ libc = "0.2"
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-rustix = { version = "1", features = ["fs", "system"] }
+rustix = { version = "1", features = ["fs", "system", "termios"] }
 schemars = { version = "1", features = ["chrono04"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,5 +32,7 @@ tempfile = "3"
 ulid = "1"
 
 [dev-dependencies]
+# The pane view's WebSocket client (#1397): the one axum's `ws` already builds.
+tokio-tungstenite = "0.29"
 # Paused-clock tests (`start_paused`, `time::advance`): exact on a loaded machine (#1246).
 tokio = { version = "1", features = ["test-util"] }

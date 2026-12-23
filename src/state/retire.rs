@@ -125,8 +125,9 @@ pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
 pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
 
 /// `retire.requested.rule` of the retire a host asks for an implementer once its task ended
-/// (#903): no opt-in and no timer — the task's end is the ask, and the host's own retire
-/// decides on the tree's live state and refuses on work left behind.
+/// (#903): asked once its pane sat quiet (`idle::QUIET_BEFORE_RETIRE`), unless `[idle]
+/// auto_retire = false`; the host's own retire decides on the tree's live state and refuses on
+/// work left behind.
 pub const TASK_ENDED_RULE: &str = "idle.task_ended";
 
 impl State {

@@ -290,6 +290,51 @@ impl State {
             || self.named_reviewer_before(repo, pr, writer, at)
     }
 
+    /// Whether a CHANGES by `by` is a hold on `open` (#1377): the root's, or one by a lead of
+    /// its task — the lead its READY recorded, or one above its implementer or author.
+    pub fn holds(&self, open: &crate::pr_lifecycle::OpenPr, by: &str) -> bool {
+        self.is_root(by)
+            || open.ready.as_ref().and_then(|r| r.lead.as_deref()) == Some(by)
+            || open
+                .implementer
+                .iter()
+                .chain(&open.lead_authors)
+                .any(|author| self.chain(author).contains(&by))
+    }
+
+    /// The writers of `<repo>#<pr>`'s open CHANGES that are holds (`holds`) against `writer`:
+    /// a hold is lifted only by its own writer or the root (#1377).
+    fn held_against(&self, repo: &str, pr: u64, writer: &str) -> Vec<String> {
+        let Some(open) = self.open_pr(repo, pr) else {
+            return Vec::new();
+        };
+        open.open_changes()
+            .into_iter()
+            .map(|(by, _)| by)
+            .filter(|by| *by != writer && !self.is_root(writer) && self.holds(open, by))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The writers of `<repo>#<pr>`'s posted reviews that are not up (#1386).
+    fn gone_reviewers(&self, repo: &str, pr: u64) -> Vec<String> {
+        use crate::pr_lifecycle::ReviewState;
+        let Some(open) = self.open_pr(repo, pr) else {
+            return Vec::new();
+        };
+        let current = match &open.review {
+            ReviewState::Reviewed { by, .. } => Some(by),
+            _ => None,
+        };
+        open.recorded_reviews
+            .iter()
+            .map(|post| &post.by)
+            .chain(current)
+            .filter(|by| !self.agents.contains_key(by))
+            .cloned()
+            .collect()
+    }
+
     /// Whether `agent` is the PR's named reviewer (#1265), at any head after its naming, and still
     /// independent of the PR's author.
     fn named_reviewer_before(&self, repo: &str, pr: u64, agent: &str, at: DateTime<Utc>) -> bool {
@@ -510,6 +555,7 @@ impl State {
                             repo,
                             lead,
                             at: ts,
+                            gone: self.gone_reviewers(&slug, pr),
                         },
                     ));
                     // A lead or the root never binds as implementer; its tell makes it the author
@@ -667,6 +713,7 @@ impl State {
                         by: e.actor.id.clone(),
                         refused: self.verdict_refused(&e.actor.id, d, ts),
                         lifts_veto: self.lifts_veto(&e.actor.id, &d.repo, d.pr, ts),
+                        held: self.held_against(&d.repo, d.pr, &e.actor.id),
                         at: ts,
                         at_head: d.at_head,
                     },
@@ -855,6 +902,12 @@ impl State {
                         repo: enriched.repo.clone(),
                         lead: enriched.lead.clone(),
                         at: enriched.at,
+                        gone: key
+                            .rsplit_once('#')
+                            .and_then(|(repo, pr)| {
+                                Some(self.gone_reviewers(repo, pr.parse().ok()?))
+                            })
+                            .unwrap_or_default(),
                     },
                 );
                 if after != before {
@@ -936,6 +989,12 @@ impl State {
                             profile,
                             repo,
                             lead,
+                            gone: key
+                                .rsplit_once('#')
+                                .and_then(|(repo, pr)| {
+                                    Some(self.gone_reviewers(repo, pr.parse().ok()?))
+                                })
+                                .unwrap_or_default(),
                         },
                     );
                     if after != before {
@@ -1097,6 +1156,7 @@ impl State {
                         by: by.clone(),
                         refused,
                         lifts_veto: self.lifts_veto(by, repo, pr, *at),
+                        held: self.held_against(repo, pr, by),
                         at: *at,
                         at_head: *at_head,
                     },
@@ -1184,6 +1244,7 @@ mod tests {
     use crate::state::tests::{
         agent_ev, ev, from, prior_spawn_req_ev, ready_by, role, role_led, spawn_req_ev,
     };
+    use std::collections::BTreeMap;
 
     fn pr_state_at(pr: u64, state: PrPhase, seconds: i64) -> Event {
         let mut e = ev(
@@ -2747,6 +2808,201 @@ mod tests {
         assert!(!ready(&after));
         s.apply(&named_at(5));
         assert!(ready(&s));
+    }
+
+    /// #1377: every order of two writers' CHANGES and a third's READY at one sha, and a new head.
+    #[test]
+    fn a_leads_changes_falls_only_to_that_lead_or_the_root() {
+        use crate::event::Verdict::{self, Changes, Ready};
+        const ROOT: &str = "agent:h/s/root";
+        const UPPER: &str = "agent:h/s/upper";
+        const LEAD: &str = "agent:h/s/lead";
+        const READER: &str = "agent:h/s/reader";
+        const AUTHOR: &str = "agent:h/s/x";
+        const OTHER: &str = "agent:h/s/other";
+        const ALL: [&str; 6] = [ROOT, UPPER, LEAD, READER, AUTHOR, OTHER];
+        // Whose CHANGES, and whose READY removes it. The author's and the other agent's own
+        // READY is refused, so it removes nothing.
+        let lifts: BTreeMap<&str, [&str; 2]> = [
+            (ROOT, [ROOT, ROOT]),
+            (UPPER, [ROOT, UPPER]),
+            (LEAD, [ROOT, LEAD]),
+            (READER, [ROOT, READER]),
+            (AUTHOR, [ROOT, READER]),
+            (OTHER, [ROOT, READER]),
+        ]
+        .into();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let later = "89abcdef0123456789abcdef0123456789abcdef";
+        let t0 = Utc::now();
+        let at = |mut e: Event, secs: i64| {
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e
+        };
+        let folded = |verdicts: &[(&str, Verdict)]| {
+            let mut s = State::default();
+            s.apply(&at(role(ROOT, Level::RootCoordinator), 0));
+            s.apply(&at(role_led(UPPER, Level::DomainLead, Some(ROOT)), 0));
+            s.apply(&at(
+                role_led(LEAD, Level::ImplementationLead, Some(UPPER)),
+                0,
+            ));
+            s.apply(&at(role_led(AUTHOR, Level::Implementer, Some(LEAD)), 0));
+            s.apply(&at(ready_by(AUTHOR, "o/r", 7, sha), 1));
+            let mut named = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: READER.into(),
+                }),
+            );
+            named.actor.id = ROOT.into();
+            s.apply(&at(named.into_event(), 2));
+            for (i, (by, v)) in verdicts.iter().enumerate() {
+                s.apply(&at(verdict_by(by, *v, sha), 10 + i as i64));
+            }
+            s
+        };
+        let open_changes = |s: &State| -> std::collections::BTreeSet<String> {
+            let open = s.open_pr("o/r", 7).expect("open");
+            open.open_changes()
+                .into_iter()
+                .map(|(by, _)| by.to_string())
+                .collect()
+        };
+        for first in ALL {
+            for second in ALL {
+                for reader in ALL {
+                    let s = folded(&[(first, Changes), (second, Changes), (reader, Ready)]);
+                    let left: std::collections::BTreeSet<String> = [first, second]
+                        .into_iter()
+                        .filter(|c| !lifts[c].contains(&reader))
+                        .map(str::to_string)
+                        .collect();
+                    let order = format!("{first} CHANGES, {second} CHANGES, {reader} READY");
+                    assert_eq!(open_changes(&s), left, "{order}");
+                    let kept = kept_verdict(&s);
+                    if left.is_empty() {
+                        assert_eq!((kept.verdict, kept.by.as_str()), (Ready, reader), "{order}");
+                    } else {
+                        assert_eq!(kept.verdict, Changes, "{order}");
+                    }
+                }
+            }
+            // A new head clears them all.
+            let mut s = folded(&[(first, Changes), (LEAD, Changes)]);
+            s.apply(&at(ready_by(AUTHOR, "o/r", 7, later), 20));
+            s.apply(&at(verdict_by(READER, Ready, later), 21));
+            assert_eq!(kept_verdict(&s).verdict, Ready, "{first}, new head");
+            assert!(open_changes(&s).is_empty(), "{first}, new head");
+        }
+        let kept = |verdicts: &[(&str, Verdict)]| {
+            let v = kept_verdict(&folded(verdicts));
+            (v.verdict, v.by)
+        };
+        // The issue's three cases.
+        assert_eq!(
+            kept(&[(LEAD, Changes), (READER, Ready)]),
+            (Changes, LEAD.to_string())
+        );
+        assert_eq!(
+            kept(&[(LEAD, Changes), (LEAD, Ready), (READER, Ready)]),
+            (Ready, READER.to_string())
+        );
+        assert_eq!(
+            kept(&[(READER, Changes), (READER, Ready)]),
+            (Ready, READER.to_string())
+        );
+        // The review's two: the lead's READY leaves the reader's CHANGES, and a lead above
+        // does not lift the lead's.
+        assert_eq!(
+            kept(&[(LEAD, Changes), (READER, Changes), (LEAD, Ready)]),
+            (Changes, READER.to_string())
+        );
+        assert_eq!(
+            kept(&[(LEAD, Changes), (UPPER, Changes), (UPPER, Ready)]),
+            (Changes, LEAD.to_string())
+        );
+    }
+
+    /// A state from before `other_changes` loads, and one with it keeps it.
+    #[test]
+    fn an_open_pr_from_before_the_other_changes_loads() {
+        let mut s = leads();
+        for by in ["agent:h/s/a", "agent:h/s/b"] {
+            s.apply(&verdict_by(by, crate::event::Verdict::Changes, PR_SHA));
+        }
+        let mut v = serde_json::to_value(&s).unwrap();
+        let again: State = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(again.prs, s.prs);
+        let open = v["prs"]["o/r#7"]["open"]
+            .as_object_mut()
+            .expect("the open PR");
+        assert!(open.remove("other_changes").is_some(), "{open:?}");
+        let old: State = serde_json::from_value(v).unwrap();
+        assert!(
+            old.open_pr("o/r", 7)
+                .is_some_and(|o| o.other_changes.is_empty())
+        );
+    }
+
+    /// #1386: a posted review settles its sha while its writer is up or its verdict stands.
+    #[test]
+    fn a_posted_review_settles_while_its_writer_is_up_or_has_judged() {
+        use crate::pr_lifecycle::ReviewState;
+        const V: &str = "agent:h/s/v";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let after = |up: bool, judged: bool| {
+            let mut s = State::default();
+            s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+            s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+            if up {
+                let v = AgentUp {
+                    agent: V.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: None,
+                };
+                s.apply(&ev(ActorKind::Host, Known::AgentUp(v)).into_event());
+            }
+            let mut named = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: V.into(),
+                }),
+            );
+            named.actor.id = "agent:h/s/root".into();
+            s.apply(&named.into_event());
+            let mut post = ev(
+                ActorKind::Agent,
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            );
+            post.actor.id = V.into();
+            s.apply(&post.into_event());
+            if judged {
+                s.apply(&verdict_by(V, crate::event::Verdict::Ready, sha));
+            }
+            s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+            s.open_pr("o/r", 7).expect("open").review.clone()
+        };
+        for (up, judged) in [(true, false), (true, true), (false, true)] {
+            let review = after(up, judged);
+            assert!(
+                matches!(review, ReviewState::Reviewed { .. }),
+                "up {up}, judged {judged}: {review:?}"
+            );
+        }
+        let review = after(false, false);
+        assert!(matches!(review, ReviewState::Due { .. }), "{review:?}");
     }
 
     #[test]

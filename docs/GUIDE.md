@@ -123,7 +123,14 @@ agent-fleet host --herdr-socket <socket> --session <name> &
 ```
 
 Inside a herdr pane, `HERDR_SOCKET_PATH` and `HERDR_SESSION` are set, so there `agent-fleet host`
-needs no flags. Now start an agent in a herdr pane (for example `claude`). The host reports it:
+needs no flags. Open the web board, where you answer agents' questions and talk to the
+coordinator (the TUI, `agent-fleet tui`, is the terminal view of the same fleet):
+
+```sh
+agent-fleet ui                         # signs you in; `agent-fleet ui --url` prints the address
+```
+
+Now start an agent in a herdr pane (for example `claude`). The host reports it:
 
 ```sh
 agent-fleet ps                         # agent:<host>/<session>/<agent name>  idle  claude …
@@ -137,7 +144,6 @@ export AGENT_FLEET_AGENT=agent:laptop/main/me
 agent-fleet task add build-cache --title "Cache the build"     # claim; 409 if someone holds it
 agent-fleet tell <agent> REVIEW task:default/build-cache "ready for a look"
 agent-fleet ui --text                  # agents, tasks, blockers, asks, undelivered doorbells, hosts
-agent-fleet ui                         # the same board in the browser, live
 ```
 
 `tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
@@ -194,6 +200,21 @@ compare without case. It covers `coordinator tick` and the `orphan-pr` check; `d
 own PRs and `dev agents` the PRs on your agents' branches whatever it says. A build from before the
 setting refuses a fleet.toml with this table: add it only after the hub and every host run one that
 knows it, and remove it before you roll a machine back.
+
+**Retiring finished agents** (`[idle] auto_retire`, on by default) can be set per repository in
+the machine's `fleet.toml`:
+
+```toml
+[idle.repos]
+"owner/repo" = { auto_retire = true }
+"owner/*" = { auto_retire = false }
+```
+
+An exact name wins over an owner pattern, and an entry wins over `[idle] auto_retire` and over the
+repository's own fleet.toml. A bad entry turns the retire off for every repository, and `doctor`
+names it; [the protocol](PROTOCOL.md) has the full order. A build from before this setting refuses
+a fleet.toml with this table: add the lines only once the hub and every host run a version that
+knows them, and remove them before you roll a machine back.
 
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](fleet.example.toml).
@@ -260,7 +281,8 @@ command is one deduplicated BLOCKED tell, not retried inside the sweep.
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
 long and not come back, with no commit on no remote — or its tip the head of a merged or
-closed PR — and nothing rooted in it but the idle login shell of a pane no agent runs in.
+closed PR — and nothing rooted in it but the idle shell of a pane no agent runs in. A tree a
+spawn's unanswered `worktree.create` left behind counts as that agent's for a day.
 The pane is closed, uncommitted changes are stashed as a patch under the data dir
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
 `retire --worktree`, and a stale spawn record of the gone agent is resolved failed so it no
@@ -272,7 +294,9 @@ news; uncommitted or unpushed work, a stopped rebase and commits no branch or re
 protects are news whatever their size. A tree kept
 because a live agent holds it, or only because its dead-tree dwell has not passed yet, is
 never in it. A broken sweep configuration, a failed repo clean or cache prune is one
-BLOCKED tell per episode; an unreadable path inside a tree instead raises one ask naming
+BLOCKED tell per episode, and so is a uv cache that another process holds: it is not pruned,
+the tell names the holders (pid, agent when known, since when) and the next sweep tries again.
+An unreadable path inside a tree instead raises one ask naming
 the path, its owner uid when proven and the repo retire hook that can make it removable.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
@@ -721,14 +745,44 @@ the command line from the selected row, for you to finish and run.
 
 ![The help screen](images/tui-help.png)
 
+The board's **Panes** tab (#1397) shows the root coordinator's and the domain leads' panes as
+real terminals: give the coordinator a task there and it spreads it across the leads. One pane at
+a time has the whole width; the others are a row to pick from, with each agent's name and state.
+Click the terminal to type into it.
+
+Opening the view resizes nothing and takes nothing over: the hub reads the pane with `herdr
+terminal session observe` at the pane's own size and types through herdr's socket. A wide pane
+gets a small font. **Fit to this screen**, off until you press it, gives the pane the size that
+reads well here, through `herdr terminal session control`: **the pane has that size in herdr's own
+window too** until you press `Release size`, pick another pane, leave the tab or lose the
+connection. It never takes over a pane another client controls.
+
+![The Panes tab: the coordinator's terminal over the whole width, the leads in a row above it](images/board-panes.png)
+
+What differs from the terminal:
+
+- Only panes on the hub's own machine, and only herdr. A lead on another host, or on tmux or
+  Orca, is listed with the reason and no terminal.
+- No mouse.
+- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through.
+- The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
+
+The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
+run as the user whose herdr holds the panes.
+
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents
-and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question, its
+and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question
+(a long one under its task's title, with its lists on their own lines and the closing question set
+apart), its
 context with its links, the options (each its own button, `label — detail` with the detail under
 the label, the recommended one highlighted), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
-`Approve…` signs off on the exact question text, never an option. The
+`Approve…` signs off on the exact question text, never an option. A question whose asker is down,
+with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
+is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
+most 300 characters: put the facts in `--context` and the choices in `--option`. The
 hub prints the Inbox address for each new ask, and with `[hub] open_asks = true` in its machine's
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
@@ -889,8 +943,16 @@ ios = true
 `ios` adds the iOS caches (`~/.maestro`, `~/Library/Caches/ms-playwright`,
 `~/Library/Developer/Xcode/DerivedData`, `~/Library/Developer/CoreSimulator/Devices`, headless
 Chrome profiles) to the disk breakdown, and makes `xcodebuild`, `maestro`, `simctl`, `idb`,
-`xctest`, the WebDriverAgent runner, `log stream` and Maestro's `java` device tools: working while
-they run, and orphans once their session or device is gone.
+`xctest`, `ios-deploy`, the libimobiledevice `idevice*` tools, the WebDriverAgent runner,
+`log stream` and Maestro's `java` device tools: working while they run, and orphans once their
+session or device is gone. `ios-deploy` and `idevice*` are the exception to the second: a person
+runs them too, so one is reported or stopped only as a gone agent's (below).
+
+A process an agent started and left behind is reported whatever it runs: it has no parent, is 10
+minutes old and its agent is gone. `doctor` shows its command, CPU, age and the deleted files it
+holds. The host stops it itself only when it is known by more than `AGENT_FLEET_AGENT` and its
+cwd or the folder of a file it writes is gone; otherwise the line gives the `kill <pid>` a person
+runs. `keep` silences it.
 
 ## How it works
 
@@ -986,10 +1048,12 @@ branch, so a PR cannot change the rules that route it).
    A lead or the root can name the reviewer itself with `agent-fleet reviewer
    <owner/repo>#<pr> <agent>`: logged, never the PR's author or the one naming, and it holds
    for every later head of that PR. That agent's `review-posted` settles the review owed and
-   its verdict counts. A `CHANGES` from anyone blocks the merge at that sha. The `READY` of the
-   root, or of a reviewer spawned or named for the PR, replaces every `CHANGES` written before it
-   at the same sha, also one by somebody else (another lead's veto, for example). A `CHANGES`
-   written after that `READY` blocks again.
+   its verdict counts. A `CHANGES` from anyone blocks the merge at that sha, and every writer's
+   stays open until it is lifted or the head moves. A `READY` lifts its writer's own. That of
+   the root, or of a reviewer spawned or named for the PR, also lifts the others written before
+   it, except a hold (#1377): a `CHANGES` by a lead of the task or by the root, which only its
+   writer or the root lifts. The author and the reviewer are told of a hold, and `merge` names
+   each open `CHANGES`.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
    its worker's `READY` on still can. When nobody sent a `READY` tell on a PR (a person's or a
@@ -1120,7 +1184,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
 | `top` | What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last. The host line shows free disk; an agent with cached disk use (its worktree or an attributed cache) shows it and its share of the disk |
-| `self-update` | Every host that is up pulls `main` in the clone its binary was built from, rebuilds and restarts when the pulled commits change the binary, and prints the commit each one then runs. A dirty clone or one not on `main` refuses |
+| `self-update` | Every host that is up pulls `main` in the clone its binary was built from, rebuilds and restarts when the pulled commits change the binary, and prints the commit each one then runs. A dirty clone or one not on `main` refuses. A host with a merge under way is skipped, and named |
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
@@ -1143,11 +1207,11 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
-| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's |
+| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it) |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |
-| `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused |
+| `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused. A name only earlier sessions of the same job left is taken over with its records |
 | `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root when a `READY` tell names the PR's author, the reviewer `agent-fleet reviewer` named, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the author's own is refused, naming its writer (the implementer's or, when no worker announced the PR, that of the lead that did), while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |

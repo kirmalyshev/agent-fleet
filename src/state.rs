@@ -21,6 +21,7 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
 pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
@@ -29,6 +30,7 @@ pub use restarts::Restart;
 mod asks;
 mod episodes;
 mod gates;
+mod jobs;
 mod leads;
 mod mail;
 mod org;
@@ -80,6 +82,9 @@ pub struct State {
     /// Undelivered doorbells by the id of their `msg.sent`.
     /// Required: an older hub's `/state` must fail to parse, not read as an empty inbox.
     pub mail: BTreeMap<String, Mail>,
+    /// Spares the reducer a scan of `mail` after every event; no part of the state.
+    #[serde(skip)]
+    pub(crate) mail_due: MailDue,
     /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
     #[serde(default)]
     pub waiting: BTreeMap<String, Waiting>,
@@ -236,6 +241,10 @@ pub struct State {
     /// `MAX_GATES`, oldest first out.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, GateRun>,
+    /// Work a host detached from itself (#1412), keyed by the `job.started` event id;
+    /// `JobPhase::next` is the only transition table. At most `jobs::MAX_JOBS`, oldest first out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub jobs: BTreeMap<String, Job>,
     /// `restart.requested` and its answer, keyed by the request's event id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restarts: BTreeMap<String, Restart>,
@@ -297,6 +306,19 @@ pub struct State {
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
+}
+
+/// The earliest end among the ended tells in `State::mail` and how many tells the map held when
+/// that was read: until that end is `READ_KEPT` old, none is due to go. `None`: not read yet.
+/// `State::move_mail`, the one writer of a tell's state, moves it back.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct MailDue(pub(crate) Option<(DateTime<Utc>, usize)>);
+
+/// Two states with the same tells are equal, whenever each of them last looked.
+impl PartialEq for MailDue {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 fn cloned_entries<K, V>(
@@ -1242,6 +1264,10 @@ impl State {
             hosts: self.hosts.clone(),
             agents,
             roles: cloned_entries(&self.roles, |id, _| visible_roles.contains(id)),
+            // Only to mark an adopted agent (#1382).
+            spawns: cloned_entries(&self.spawns, |_, sp| {
+                sp.adopted && up.contains(&sp.request.agent)
+            }),
             quotas: self.quotas.clone(),
             tasks,
             blockers: self.blockers.clone(),
@@ -2048,6 +2074,7 @@ impl State {
             Known::GateStarted(_) | Known::GateLane(_) | Known::GateFinished(_) => {
                 self.fold_gates(e, k)
             }
+            Known::JobStarted(_) | Known::JobEnded(_) => self.fold_jobs(e, k),
             Known::RestartRequested(_) | Known::RestartResult(_) => self.fold_restarts(e, k),
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
@@ -2446,7 +2473,8 @@ impl State {
             | Known::SpawnUnqueued(_)
             | Known::SpawnRetry(_)
             | Known::SpawnStarted(_)
-            | Known::SpawnResult(_) => self.fold_spawns(e, k),
+            | Known::SpawnResult(_)
+            | Known::AgentAdopted(_) => self.fold_spawns(e, k),
             // Only its own host may report or clear these: they are kill proof (#506).
             Known::AgentUnmanaged(crate::event::AgentUnmanaged { host, .. })
             | Known::ProcessOrphaned(crate::event::ProcessOrphaned { host, .. })
@@ -2871,8 +2899,7 @@ impl State {
             AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
         });
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
-        self.mail
-            .retain(|_, m| m.ended().is_none_or(|at| e.ts - at <= READ_KEPT));
+        self.prune_mail(e.ts);
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));
@@ -2944,10 +2971,12 @@ impl State {
             !answers.is_empty()
         });
         let agents = &self.agents;
+        // The age first: it spares most records the two lookups.
+        let cut = e.ts - SPAWN_KEPT;
         self.spawns.retain(|_, s| {
-            agents.contains_key(&s.request.agent)
+            s.answered().unwrap_or(s.since) >= cut
+                || agents.contains_key(&s.request.agent)
                 || agents.returning(&s.request.agent)
-                || e.ts - s.answered().unwrap_or(s.since) <= SPAWN_KEPT
         });
         // A successor whose spawn is answered may not be up yet: its record counts too.
         // ponytail: runs on every event and scans the spawns for a successor that is not up.
@@ -7495,6 +7524,7 @@ mod tests {
             include_str!("state/asks.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
+            include_str!("state/jobs.rs"),
             include_str!("state/leads.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),

@@ -1,0 +1,147 @@
+// One pane as a terminal: xterm.js over the hub's WebSocket (#1397).
+import '@xterm/xterm/css/xterm.css';
+import {Terminal} from '@xterm/xterm';
+import {useEffect, useRef, useState} from 'react';
+import {Button} from '@astryxdesign/core/Button';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Text} from '@astryxdesign/core/Text';
+import {closed, fontFor, heard, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
+
+const RETRY_MS = 2000;
+const LOOK = {fontFamily: "'JetBrains Mono Variable', monospace", theme: {background: '#16161a'}};
+
+const said = (link: Link) =>
+  link.state === 'gone' ? `${link.why[0]?.toUpperCase()}${link.why.slice(1)}. Reconnecting.` : link.state === 'lost' ? 'Connection lost. Reconnecting.' : link.state === 'connecting' ? 'Connecting.' : null;
+
+/** herdr's recent output, read once and scrolled here; the live screen has no scrollback of its own. */
+function History({text, cols, rows, fontSize}: {text: string; cols: number; rows: number; fontSize: number}) {
+  const host = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const term = new Terminal({...LOOK, cols, rows, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
+    term.open(host.current!);
+    term.write(text);
+    return () => term.dispose();
+  }, [text, cols, rows, fontSize]);
+  return <div ref={host} />;
+}
+
+export function PaneTerm({agent, token}: {agent: string; token: string}) {
+  const box = useRef<HTMLDivElement>(null);
+  const host = useRef<HTMLDivElement>(null);
+  const send = useRef<(input: Input) => void>(() => {});
+  const [link, setLink] = useState<Link>({state: 'connecting'});
+  const [refused, setRefused] = useState<string | null>(null);
+  const [history, setHistory] = useState<string | null>(null);
+  const [size, setSize] = useState({cols: 80, rows: 24, fontSize: 12});
+  const [isFocused, setFocused] = useState(false);
+  const [isFitted, setFitted] = useState(false);
+
+  useEffect(() => {
+    const term = new Terminal({...LOOK, cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
+    term.open(host.current!);
+    let socket: WebSocket;
+    let retry: ReturnType<typeof setTimeout>;
+    let isOver = false;
+    let now: Link = {state: 'connecting'};
+    const move = (next: Link) => setLink((now = next));
+    const fit = () => {
+      const {clientWidth: width, clientHeight: height} = box.current!;
+      const fontSize = fontFor({width, height}, term.cols, term.rows);
+      term.options.fontSize = fontSize;
+      setSize({cols: term.cols, rows: term.rows, fontSize});
+    };
+    const connect = () => {
+      socket = new WebSocket(paneUrl(location, agent), protocols(token));
+      socket.onmessage = event => {
+        const message = heard(event.data);
+        if (!message) return;
+        if (message.type === 'frame') {
+          if (now.state !== 'live') move({state: 'live'});
+          if (message.cols !== term.cols || message.rows !== term.rows) {
+            term.resize(message.cols, message.rows);
+            fit();
+          }
+          term.write(message.bytes);
+        } else if (message.type === 'history') setHistory(message.text);
+        else if (message.type === 'fit') setFitted(message.on);
+        else if (message.type === 'refused') setRefused(message.why);
+        else move({state: 'gone', why: message.why});
+      };
+      socket.onclose = () => {
+        if (isOver) return;
+        // The hub releases a held size with its socket.
+        setFitted(false);
+        move(closed(now));
+        retry = setTimeout(() => {
+          move({state: 'connecting'});
+          connect();
+        }, RETRY_MS);
+      };
+    };
+    // Nothing is kept to send later: what is typed at a pane that is not live goes nowhere.
+    send.current = input => {
+      if (now.state !== 'live') return;
+      setRefused(null);
+      socket.send(JSON.stringify(input));
+    };
+    term.onData(data => send.current(typed(data)));
+    term.attachCustomKeyEventHandler(event => {
+      const key = event.key.toLowerCase();
+      // Left to the browser: its paste, and copying a selection.
+      if (event.ctrlKey && key === 'v') return false;
+      return !(event.ctrlKey && key === 'c' && term.hasSelection());
+    });
+    const paste = (event: ClipboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const text = event.clipboardData?.getData('text/plain');
+      if (text) send.current(pasted(text));
+    };
+    const element = host.current!;
+    element.addEventListener('paste', paste, true);
+    const watch = new ResizeObserver(fit);
+    watch.observe(box.current!);
+    connect();
+    return () => {
+      isOver = true;
+      clearTimeout(retry);
+      watch.disconnect();
+      element.removeEventListener('paste', paste, true);
+      socket.close();
+      term.dispose();
+    };
+  }, [agent, token]);
+
+  const note = said(link);
+  const fit = () => {
+    const {clientWidth: width, clientHeight: height} = box.current!;
+    // Less the box's padding, on both sides.
+    send.current(isFitted ? {type: 'release'} : {type: 'fit', ...sizeFor({width: width - 8, height: height - 8})});
+  };
+  return (
+    <VStack gap={1} height="100%">
+      <HStack gap={2} vAlign="center" wrap="wrap">
+        {/* First: the words change as focus leaves the terminal, and a button after them would move from under the pointer. */}
+        {history === null ? (
+          <Button size="sm" variant="ghost" label="History" isDisabled={link.state !== 'live'} onClick={() => send.current({type: 'history'})} />
+        ) : (
+          <Button size="sm" variant="secondary" label="Back to live" onClick={() => setHistory(null)} />
+        )}
+        <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />
+        <Text type="supporting" color="secondary">
+          {isFitted ? 'The pane has this size in herdr too, until you release it. ' : 'Fitting also changes the pane’s size in herdr. '}
+          {note ?? (isFocused ? 'Typing goes to this pane.' : 'Watching. Click the terminal to type.')}
+        </Text>
+      </HStack>
+      {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
+      <div
+        ref={box}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOK.theme.background, padding: 4, borderRadius: 6, outline: isFocused ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
+        <div ref={host} data-pane={agent} style={{display: history === null ? 'block' : 'none'}} />
+        {history !== null && <History text={history} {...size} />}
+      </div>
+    </VStack>
+  );
+}

@@ -16,8 +16,10 @@ export type Pending = {answer: string; approve: boolean; held: string; until: st
 /** The agent running the work the question is about, and that work (#1252). */
 export type Lead = {agent: string; title?: string | null; url?: string | null; reference?: string | null};
 export type Answered = {answer: string; approve?: boolean; acked?: string | null; at?: string; hold?: {until: string} | null};
+/** The asker is down with nobody in its place (#1415): `to` gets the answer, `finished` its task. */
+export type Gone = {to?: string | null; finished?: boolean};
 /** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
-export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null};
+export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null};
 
 /** The hub's Undo time, for an answer it sent without holding it. */
 const UNDO_MS = 5000;
@@ -41,10 +43,15 @@ export function inboxItems(inbox: Item[], filter: string, now: number, busy: (id
   };
 }
 
-/** The order a person answers in (#1239): what blocks work, then oldest; "not urgent" apart. */
-export function inboxOrder(live: Item[]): {now: Item[]; later: Item[]} {
+/**
+ * The order a person answers in (#1239): what blocks work, then oldest; "not urgent" apart, and
+ * apart from both what nothing waits on and whose asker is gone (#1415).
+ */
+export function inboxOrder(live: Item[]): {now: Item[]; later: Item[]; gone: Item[]} {
   const by = (x: Item, y: Item) => Number(y.blocks === true) - Number(x.blocks === true) || Date.parse(x.ask.since) - Date.parse(y.ask.since);
-  return {now: live.filter(i => !i.ask.not_urgent).sort(by), later: live.filter(i => i.ask.not_urgent).sort(by)};
+  const isGone = (i: Item) => !!i.gone && !i.blocks;
+  const here = live.filter(i => !isGone(i)).sort(by);
+  return {now: here.filter(i => !i.ask.not_urgent), later: here.filter(i => i.ask.not_urgent), gone: live.filter(isGone).sort(by)};
 }
 
 /** After an answer: the next open card below the answered one, else the first open one above. */
@@ -156,4 +163,118 @@ export function deurl(text: string): string {
 export function refLabel(url: string): string {
   const found = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)/.exec(url);
   return found ? `${found[1]}#${found[2]}` : hostOf(url);
+}
+
+/** The longest question that is its card's heading (#1415). */
+export const SHORT_QUESTION = 160;
+
+// A sentence ends at its mark and the space after it; "e.g. " and the like do not.
+const SENTENCE_END = /(?<!(?<!\p{L})(?:e\.g|i\.e|vs|cf|approx|т\.е|т\.к|см))[.!?…]["'”’»)\]]*[ \t]+|\n/gu;
+
+export function isShort(question: string): boolean {
+  const text = question.trim();
+  return text.length <= SHORT_QUESTION && !text.includes('\n') && [...text.matchAll(SENTENCE_END)].length < 2;
+}
+
+/** A card's heading: a short question itself, else its task's title, else the task's or its own id. */
+export function headingOf(id: string, ask: Pick<Ask, 'question' | 'task'>, tasks?: Record<string, unknown>): string {
+  if (isShort(ask.question)) return ask.question;
+  const title = ask.task ? (tasks?.[ask.task] as {title?: string} | undefined)?.title : undefined;
+  return title || ask.task?.replace(/^task:/, '') || id;
+}
+
+// `(1)` or `A)` with space around it, so `f(1)` is none; and every parenthesis, to know which are open.
+const MARKS = /(?<![^\s])(?:\((\d{1,2})\)|([A-ZА-Я])\))(?=\s)|[()]|\n[ \t]*\n/g;
+const LETTERS = ['ABCDEFGHIJ', 'АБВГДЕЖЗИК'];
+
+/** Where the lists written in one line start their items: `(1) (2)`, `A) B)`, at least two in turn. */
+function listStarts(text: string): number[] {
+  type Mark = {at: number; end: number};
+  const runs: Mark[][] = [];
+  const open = new Map<number, {next: number; run: Mark[]}>();
+  let depth = 0;
+  for (const found of text.matchAll(MARKS)) {
+    const [mark, digits, letter] = found;
+    if (mark.startsWith('\n')) depth = 0;
+    else if (mark === '(') depth++;
+    else if (mark === ')') depth = Math.max(0, depth - 1);
+    // "(see A)" closes a parenthesis: no mark.
+    else if (letter && depth > 0) depth--;
+    else {
+      const family = digits ? 0 : LETTERS.findIndex(l => l.includes(letter)) + 1;
+      const value = digits ? Number(digits) : LETTERS[family - 1]?.indexOf(letter) + 1;
+      if (!value) continue;
+      const item = {at: found.index, end: found.index + mark.length};
+      const list = open.get(family);
+      if (value === 1) {
+        const run = [item];
+        runs.push(run);
+        open.set(family, {next: 2, run});
+      } else if (list?.next === value) {
+        list.run.push(item);
+        list.next++;
+      }
+    }
+  }
+  // "(1) and (2)" names the items: it does not list them.
+  const isList = (run: Mark[]) => run.length > 1 && !/^\s*(?:,|and|or|и|или)?\s*$/.test(text.slice(run[0].end, run[1].at));
+  return runs.filter(isList).flat().map(m => m.at);
+}
+
+/** Starts a new line before a list's items and `Options:`, where the asker wrote none. */
+export function breakLists(text: string): string {
+  const starts = [...listStarts(text), ...[...text.matchAll(/(?<=\s)Options:/g)].map(m => m.index)].sort((a, b) => b - a);
+  return starts.reduce((out, at) => {
+    const before = out.slice(0, at).replace(/[ \t]+$/, '');
+    return before && !before.endsWith('\n') ? `${before}\n${out.slice(at)}` : out;
+  }, text);
+}
+
+const LIST_ITEM = /^(\(\d{1,2}\)|[A-ZА-Я]\))\s+(.*)$/;
+export function listItem(line: string): {mark: string; text: string} | null {
+  const found = LIST_ITEM.exec(line.trim());
+  return found && {mark: found[1], text: found[2]};
+}
+
+// How an asker starts what it advises, after the last item of a list.
+const ADVICE = /(?<=[.!?;]) +(?=(?:I recommend|We recommend|I suggest|Recommended:|Recommendation:|My recommendation|Рекомендую|Я рекомендую|Предлагаю) )/;
+
+/** Gives a list air: a gap before it and its `Options:`, and one before the advice after its last item. */
+function spaced(lines: string[]): string[][] {
+  const last = lines.findLastIndex(line => listItem(line));
+  const out: string[][] = [[]];
+  const gap = () => out.at(-1)!.length && out.push([]);
+  lines.forEach((line, i) => {
+    const item = listItem(line);
+    const opens = /^Options:/.test(line.trim()) || (item && /^\(1\)$|^[AА]\)$/.test(item.mark) && !/^Options:\s*$/.test(lines[i - 1]?.trim() ?? ''));
+    if (opens) gap();
+    const [own, ...advice] = i === last ? line.split(ADVICE) : [line];
+    out.at(-1)!.push(own);
+    if (advice.length) {
+      gap();
+      out.at(-1)!.push(advice.join(' '));
+    }
+  });
+  return out;
+}
+
+/**
+ * A long question as body text (#1415): its paragraphs, and apart from them `asks`, the last
+ * sentence when it ends in a question mark: what the operator answers.
+ */
+export function layout(question: string): {body: string[][]; asks: string | null} {
+  const text = breakLists(question.replace(/\r\n?/g, '\n').trim());
+  let asks: string | null = null;
+  let rest = text;
+  if (/\?["'”’»)\]]*$/.test(text)) {
+    const ends = [...text.matchAll(SENTENCE_END)].map(m => m.index + m[0].length).filter(at => at < text.length);
+    const at = ends.at(-1) ?? 0;
+    const last = text.slice(at).trim();
+    // Nothing to stand out from, or the last item of a list: it stays where it is.
+    if (at && !/^(?:\(\d{1,2}\)|[A-ZА-Я]\))\s/.test(last)) {
+      asks = last;
+      rest = text.slice(0, at);
+    }
+  }
+  return {body: paragraphs(rest).flatMap(spaced), asks};
 }

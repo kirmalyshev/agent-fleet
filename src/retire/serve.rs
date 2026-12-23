@@ -156,15 +156,13 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
     }
 }
 
-/// Follows the hub until the request's `retire.result` arrives. A retire waits on locks (90 s)
-/// and the repository's hook, so the wait is longer than a spawn's poll interval suggests. With
-/// the agent's own session gone, only another session's `expired` answers, at twice
-/// `REQUEST_MAX_AGE` (see `due`): the wait outlasts it by a minute.
+/// How long `retire` waits for the answer of its own host before it leaves the retire queued.
+const RESULT_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Follows the hub until the request's `retire.result` arrives, for `RESULT_WAIT`: a retire
+/// waits on locks (90 s) and the repository's hook.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<RetireResult> {
-    let deadline = tokio::time::Instant::now()
-        + (crate::spawn::REQUEST_MAX_AGE * 2 + chrono::Duration::minutes(1))
-            .to_std()
-            .unwrap_or(Duration::from_secs(1860));
+    let deadline = tokio::time::Instant::now() + RESULT_WAIT;
     loop {
         match client.state().await {
             Ok(s) => {
@@ -182,7 +180,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<Ret
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "no retire.result for {id} within 31 min — the agent's host may be down, running no session that can answer, or too old an agent-fleet to answer retire requests, or this CLI and the hub run different versions (the host may have answered in a form this CLI does not read: check `agent-fleet doctor` and the hub's version)"
+                "no retire.result for {id} within 5 min; it stays queued: read it with `agent-fleet retire --result {id}`. If none ever comes, the agent's host may be down or too old: check `agent-fleet doctor`"
             );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -245,6 +243,38 @@ fn void(state: &crate::state::State, id: &str) -> Option<String> {
         Some(r) => stale(state, r),
         None => Some("this retire was answered elsewhere".into()),
     }
+}
+
+/// The host's last question before a pane closes: `void`, and for a retire an idle rule asked,
+/// whether an open PR keeps the agent (#1444). The review rule's reviewer ends with its PR open.
+fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
+    let view = match host.view() {
+        Ok(v) => v,
+        Err(e) => return Some(format!("the fleet state cannot be read: {e:#}")),
+    };
+    let open = host.open_heads.lock().unwrap().clone();
+    if let Some(why) = kept_by_pr(&view.state, id, open.as_ref()) {
+        return Some(why);
+    }
+    // The lookup can take 15 s: what arrived meanwhile is read after it.
+    match host.view() {
+        Ok(v) => void(&v.state, id),
+        Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
+    }
+}
+
+/// `open_pr_keeps` for the retire `id`, when an idle rule asked for it.
+fn kept_by_pr(
+    state: &crate::state::State,
+    id: &str,
+    open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
+) -> Option<String> {
+    let r = &state.retire(id)?.request;
+    matches!(
+        r.rule.as_deref(),
+        Some(crate::state::TASK_ENDED_RULE | crate::idle::AUTO_RETIRE_RULE)
+    )
+    .then(|| super::open_pr_keeps(state, &r.agent, open))?
 }
 
 fn expired(r: &crate::retire_state::Retire, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -554,10 +584,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .and_then(|d| d.parse::<Decide>().ok());
                 match unrecorded(state, &req.request.agent, &host.cfg.host) {
                     Ok(Some(u)) => {
-                        let recheck = || match host.view() {
-                            Ok(v) => void(&v.state, &id),
-                            Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
-                        };
+                        let recheck = || before_close(host, &id);
                         let args = PathArgs {
                             state,
                             wt: u.tree.as_deref().unwrap_or_default(),
@@ -616,10 +643,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .decide
                     .as_deref()
                     .and_then(|d| d.parse::<Decide>().ok());
-                let recheck = || match host.view() {
-                    Ok(v) => void(&v.state, &id),
-                    Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
-                };
+                let recheck = || before_close(host, &id);
                 let here = Here {
                     recheck: Some(&recheck),
                     state,
@@ -642,6 +666,26 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             }
         };
         let mut send = Vec::new();
+        // A caller on another host did not wait for the answer: it is told (#1390), unless
+        // the refusal below already goes to it.
+        let told = done.blocked.as_ref().is_some_and(|b| b.to == req.by);
+        if !told
+            && req.by.starts_with("agent:")
+            && crate::state::agent_host(&req.by) != Some(host.cfg.host.as_str())
+        {
+            send.push(Envelope::new(
+                host.actor(),
+                &project,
+                crate::event::Known::MsgSent(crate::event::MsgSent {
+                    to: req.by.clone(),
+                    kind: "INFO".into(),
+                    reference: req.request.agent.clone(),
+                    text: done.text.clone(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ));
+        }
         if let Some(body) = done.blocked {
             send.push(Envelope::new(
                 host.actor(),
@@ -665,9 +709,12 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 );
             }
         }
-        // A task-ended retire was the host's own call: the lead hears what it did (#903).
+        // A rule's retire was the host's own call: the lead hears what it did (#903, #1390).
         if done.outcome.removed()
-            && req.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE)
+            && matches!(
+                req.request.rule.as_deref(),
+                Some(crate::state::TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+            )
             && let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent)
         {
             send.push(Envelope::new(
@@ -971,6 +1018,76 @@ mod tests {
         assert!(stale(&s, &review_rule_ask(id, now, Some("up-1"))).is_some());
     }
 
+    /// #1444: the host asks GitHub again before a pane closes for a retire a task-ended rule
+    /// asked; a review rule's reviewer ends with the PR open, and a person's ask is theirs.
+    #[test]
+    fn an_open_pr_is_looked_up_again_before_a_task_ended_close() {
+        let down = |_: &str| anyhow::bail!("gh is down");
+        for (rule, refused) in [
+            (Some(crate::state::TASK_ENDED_RULE), true),
+            (Some(crate::review::RECORDED_RETIRE_RULE), false),
+            (None, false),
+        ] {
+            let mut s = crate::state::State::default();
+            let spawn: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "p", "brief": "", "why": "t"
+            }))
+            .unwrap();
+            let now = chrono::Utc::now();
+            let spawn = crate::state::Spawn::requested(spawn, "x".into(), "p".into(), now);
+            s.spawns.insert("sp".into(), spawn);
+            let req: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
+                "agent": "agent:h/s/a", "host": "h", "rule": rule
+            }))
+            .unwrap();
+            let ask =
+                crate::retire_state::Retire::requested(req, "x".into(), "p".into(), now, None);
+            s.retires.insert("e".into(), ask);
+            let why = kept_by_pr(&s, "e", &down);
+            assert_eq!(why.is_some(), refused, "{rule:?}: {why:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn work_that_arrives_during_the_pr_lookup_refuses_the_retire() {
+        let f = fx();
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let up = crate::event::AgentUp {
+            agent: "agent:h/s/t-1".into(),
+            host: "h".into(),
+            kind: None,
+            state: crate::event::AgentState::Idle,
+            pane: Some("p1".into()),
+        };
+        wrote(&store, crate::event::Known::AgentUp(up), 2);
+        let ask: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
+            "agent": "agent:h/s/t-1", "host": "h", "rule": crate::state::TASK_ENDED_RULE
+        }))
+        .unwrap();
+        let id = wrote(&store, crate::event::Known::RetireRequested(ask), 1);
+        assert_eq!(
+            before_close(&host, &id),
+            None,
+            "nothing stands against it yet"
+        );
+        let store = std::sync::Mutex::new(store);
+        *host.open_heads.lock().unwrap() = std::sync::Arc::new(move |_: &str| {
+            let working = serde_json::from_value(serde_json::json!({
+                "agent": "agent:h/s/t-1", "state": "working"
+            }))
+            .unwrap();
+            let working = crate::event::Known::AgentState(working);
+            wrote(&store.lock().unwrap(), working, 0);
+            Ok(Vec::new())
+        });
+        let why = before_close(&host, &id).expect("refused");
+        assert!(why.contains("new work"), "{why}");
+    }
+
     /// #903: the task.ended rule voids its own ask on work since it was written, and on a
     /// tell or open task still waiting on the pane — the review rule's judgment (#712).
     #[test]
@@ -1062,57 +1179,125 @@ mod tests {
     /// #903: a task-ended retire is the host's own call — once it removed the agent the lead
     /// hears what it did.
     #[tokio::test]
-    async fn serve_tells_the_lead_what_a_task_ended_retire_did() {
-        let f = fx();
-        configure(&f);
-        let (sock, _calls) = herdr(f.co.parent().unwrap());
-        let (host, store) = serving_host(&f, sock);
-        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
-        wrote_spawn(&store, &sp);
-        let mut up = Envelope::new(
-            crate::event::Actor {
-                kind: crate::event::ActorKind::Host,
-                id: "host:h".into(),
-            },
-            "s",
-            crate::event::Known::AgentUp(crate::event::AgentUp {
-                agent: "agent:h/s/t-1".into(),
-                host: "h".into(),
-                kind: None,
-                state: crate::event::AgentState::Idle,
-                pane: Some("p1".into()),
-            }),
-        )
-        .into_event();
-        up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
-        store.append(&up).unwrap();
-        let rid = wrote(
-            &store,
-            crate::event::Known::RetireRequested(crate::event::RetireRequested {
-                agent: "agent:h/s/t-1".into(),
-                host: "h".into(),
-                decide: None,
-                rule: Some(crate::state::TASK_ENDED_RULE.into()),
-                replace_lead: None,
-            }),
-            1,
-        );
-        serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
-        let view = host.view().unwrap();
-        assert_eq!(
-            view.state.retires[&rid].closed().map(|c| c.0),
-            Some(RetireOutcome::Retired),
-            "{:?}",
-            view.state.retires[&rid].closed()
-        );
-        let told = host.replica.lock().unwrap().all().unwrap().iter().any(|e| {
+    async fn serve_tells_the_lead_what_a_rules_retire_did() {
+        for rule in [
+            crate::state::TASK_ENDED_RULE,
+            crate::review::RECORDED_RETIRE_RULE,
+        ] {
+            let f = fx();
+            configure(&f);
+            let (sock, _calls) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+            wrote_spawn(&store, &sp);
+            let mut up = Envelope::new(
+                crate::event::Actor {
+                    kind: crate::event::ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "s",
+                crate::event::Known::AgentUp(crate::event::AgentUp {
+                    agent: "agent:h/s/t-1".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: Some("p1".into()),
+                }),
+            )
+            .into_event();
+            up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
+            store.append(&up).unwrap();
+            let rid = wrote(
+                &store,
+                crate::event::Known::RetireRequested(crate::event::RetireRequested {
+                    agent: "agent:h/s/t-1".into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(rule.into()),
+                    replace_lead: None,
+                }),
+                1,
+            );
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+            let view = host.view().unwrap();
+            assert_eq!(
+                view.state.retires[&rid].closed().map(|c| c.0),
+                Some(RetireOutcome::Retired),
+                "{:?}",
+                view.state.retires[&rid].closed()
+            );
+            let told = host.replica.lock().unwrap().all().unwrap().iter().any(|e| {
             matches!(
                 &e.body,
                 crate::event::Body::Known(crate::event::Known::MsgSent(m))
                     if m.kind == "INFO" && m.to == "agent:h/s/me" && m.reference == "agent:h/s/t-1"
             )
         });
-        assert!(told, "the lead was not told what the retire did");
+            assert!(told, "the lead was not told what the retire did");
+        }
+    }
+
+    /// #1390: a caller on another host left the retire queued, so the host tells it the answer;
+    /// one on this host waited for it and is not told twice.
+    #[tokio::test]
+    async fn serve_tells_a_caller_on_another_host_what_its_retire_did() {
+        for (by, told) in [("agent:far/s/boss", true), ("agent:h/s/boss", false)] {
+            let f = fx();
+            configure(&f);
+            let (sock, _calls) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+            wrote_spawn(&store, &sp);
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: by.into(),
+            };
+            let ask = Envelope::new(actor, "p", asked(None)).into_event();
+            store.append(&ask).unwrap();
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+            let got = store.all().unwrap().iter().any(|e| {
+                matches!(
+                    &e.body,
+                    crate::event::Body::Known(crate::event::Known::MsgSent(m))
+                        if m.kind == "INFO" && m.to == by
+                )
+            });
+            assert_eq!(got, told, "{by}");
+        }
+    }
+
+    /// #1390: a refusal's `BLOCKED` already goes to a far caller who is the lead: no `INFO`
+    /// beside it.
+    #[tokio::test]
+    async fn serve_tells_a_far_lead_of_a_refusal_once() {
+        let boss = "agent:far/s/boss";
+        let f = fx();
+        configure(&f);
+        std::fs::write(f.wt.join("work-in-progress.rs"), "fn main() {}\n").unwrap();
+        let (sock, _calls) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, mut sp) = spawned_in(&f, "agent:h/s/t-1");
+        sp.request.lead = Some(boss.into());
+        wrote_spawn(&store, &sp);
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: boss.into(),
+        };
+        let ask = Envelope::new(actor, "p", asked(None)).into_event();
+        store.append(&ask).unwrap();
+        serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+        let kinds: Vec<_> = store
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                crate::event::Body::Known(crate::event::Known::MsgSent(m)) if m.to == boss => {
+                    Some(m.kind)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["BLOCKED"]);
     }
 
     #[tokio::test]
