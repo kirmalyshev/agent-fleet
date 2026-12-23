@@ -41,11 +41,6 @@ pub fn scratch_root() -> PathBuf {
     scratch_root_from(std::env::var_os("AGENT_FLEET_SCRATCH_ROOT"))
 }
 
-/// Whether `scratch_root` was moved: a throwaway host, which sweeps no real `/tmp` either.
-pub fn scratch_root_moved() -> bool {
-    std::env::var_os("AGENT_FLEET_SCRATCH_ROOT").is_some_and(|r| !r.is_empty())
-}
-
 fn scratch_root_from(env: Option<std::ffi::OsString>) -> PathBuf {
     if let Some(r) = env.filter(|r| !r.is_empty()) {
         return PathBuf::from(r);

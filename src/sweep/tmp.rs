@@ -14,9 +14,17 @@ const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
 
 /// The temp dirs the pass looks in, canonical.
 pub fn tmp_roots() -> Vec<PathBuf> {
-    if cfg!(test) || crate::transcripts::scratch_root_moved() {
-        // A test's or a throwaway host's sweep never reads, much less removes from, the real
-        // `/tmp`.
+    if cfg!(test) {
+        // A test's host sweep never reads, much less removes from, the real `/tmp`.
+        return Vec::new();
+    }
+    roots_unless_moved(std::env::var_os("AGENT_FLEET_SCRATCH_ROOT"))
+}
+
+/// None for a host whose scratch root is moved (`transcripts::scratch_root`): a throwaway host
+/// sweeps no real `/tmp` either.
+fn roots_unless_moved(scratch: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    if scratch.is_some_and(|r| !r.is_empty()) {
         return Vec::new();
     }
     let mut out: Vec<PathBuf> = roots_in(cfg!(target_os = "macos"), &std::env::temp_dir())
@@ -260,6 +268,15 @@ async fn remove(
 mod tests {
     use super::*;
     use crate::scan::Probe;
+
+    #[test]
+    fn a_host_with_a_moved_scratch_root_sweeps_no_real_tmp() {
+        // Names the roots only: nothing in them is read.
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        assert!(roots_unless_moved(Some("/elsewhere".into())).is_empty());
+        assert!(roots_unless_moved(None).contains(&tmp));
+        assert!(roots_unless_moved(Some("".into())).contains(&tmp));
+    }
 
     fn sh(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
