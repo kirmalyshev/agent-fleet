@@ -923,6 +923,11 @@ export const fleetTheme = {
                 "height": "1.75rem"
               }
             },
+            "text-area-control": {
+              "base": {
+                "minHeight": "44px"
+              }
+            },
             "tab": {
               "base": {
                 "flexDirection": "column",

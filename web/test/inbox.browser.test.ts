@@ -1,7 +1,7 @@
 // The Inbox in a real browser, one test or more for each line of the acceptance list (#1253).
 import assert from 'node:assert/strict';
 import {after, before, test} from 'node:test';
-import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
+import {chromium, type Browser, type BrowserContext, type Locator, type Page} from 'playwright';
 import {fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
@@ -472,6 +472,15 @@ test('line 12: one highlighted number, and it counts what waits; a phone counts 
       // A tag is read, not tapped: small, not as high as a control.
       const tag = (await card(page, 'first').getByText('Blocks work').locator('xpath=ancestor-or-self::*[contains(@class, "astryx-token")][1]').boundingBox())!;
       assert.equal(tag.height, 20);
+      // The task field and its button are a finger high, under the light or dark button, and
+      // the first question is still on the first screen.
+      const box = async (l: Locator) => (await l.boundingBox())!;
+      const toggle = await box(page.getByRole('button', {name: /^Switch to/}));
+      for (const part of [await box(page.locator('[data-give-task] .astryx-text-area-control')), await box(sendTask(page))]) {
+        assert.ok(part.height >= 44, `${part.height} px to tap`);
+        assert.ok(part.y >= toggle.y + toggle.height, `${part.y} is under the button`);
+      }
+      assert.ok((await box(card(page, 'first').getByRole('heading').first())).y < 844 / 2);
       const rows = await card(page, 'first').evaluate(c => {
         const boxes = ['Lead', 'son-lead'].map(t => [...c.querySelectorAll('span')].find(s => s.textContent === t)!.getBoundingClientRect());
         const age = [...c.querySelectorAll('span')].find(s => /^· .* ago$/.test(s.textContent!))!.getBoundingClientRect();

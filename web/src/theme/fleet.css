@@ -958,6 +958,10 @@
     height: 1.75rem;
   }
 
+    .astryx-text-area-control {
+    min-height: 44px;
+  }
+
     .astryx-tab {
     flex-direction: column;
     justify-content: center;
