@@ -1,6 +1,7 @@
 # Design: talking with agents in the web UI, in Orca's language (#1465, step 1)
 
-Status: **proposal, nothing is built.** The operator says yes or changes it first.
+Status: **approved by the operator on 2026-12-23, with one change: in the light theme the
+terminal is light.** Built in the order below, one PR per step.
 
 How it was looked at: Orca's source at commit `446c7c3f` (MIT) and the pictures its repository
 publishes. **Orca itself was not run yet**: computer-use access to the app was not approved. So
@@ -129,6 +130,18 @@ uses `Alt` (Option), read by physical key. These chords no longer reach the prog
 The measure of done, by keyboard: Alt+1, type the task, Enter; Alt+J to the lead that waits;
 press its option's number, or type and Enter; Alt+Backquote back.
 
+## Terminal colours
+
+The terminal follows the board's theme (decided by the operator, 2026-12-23). In the light theme:
+
+- The 16 ANSI colours are a light palette of our own.
+- 256-colour and truecolor values that programs send are mapped for a light background: the hue
+  stays, the lightness turns over. A program's dark coloured background becomes a light tint.
+- Text meets WCAG AA (4.5:1) against what is behind it, bold, dim, inverse and coloured
+  backgrounds included.
+
+The dark theme shows colours as sent.
+
 ## The composer
 
 - A box under the terminal that grows to 8 lines. It sends the text as one bracketed paste, then
@@ -209,11 +222,10 @@ visible delay; whether a program takes Enter right after a paste.
 4. The same parts in the Inbox.
 5. Pictures and files (hub endpoint).
 
-## Questions for the operator
+## Decided
 
-2. The terminal stays dark in the light theme too, since agents' colours are made for dark. A
-   light terminal instead?
-3. Alt chords are taken from the pane. Is one of them needed by a program you use?
+On 2026-12-23: the terminal is light in the light theme; pictures and files are built as
+described above; the Alt chords in the table are the board's, and the pane gets the rest.
 
 ## Screens
 
