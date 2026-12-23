@@ -170,7 +170,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
 asker's doorbell, so an answer is never recorded without its message. `msg` names that send, and
-the host's `msg.delivered` for it is the ack: the Inbox item reads *sent*, then *acked*. `approve`
+the host's `msg.delivered` for it, or the asker's `msg.read` when it reads it before any ring, is
+the ack (#1350): the Inbox item reads *sent*, then *acked*. The Inbox folds answered cards into one
+line with their count. `approve`
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
 question text it applies to. Every ask from an agent with a declared role is in the Inbox and
 answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
@@ -196,7 +198,7 @@ take it back. An ask is one `AskState`; `AskState::next` is its only transition 
 | pending | `ask.withdrawn` | withdrawn; nothing is sent at the deadline |
 | pending (a change) | `msg.delivered` of the earlier answer's tell | pending, the earlier answer acked |
 | answered | `answer.held` whose `replaces` names the answer | pending |
-| answered | `ask.answered`, or `msg.delivered` of its tell | answered |
+| answered | `ask.answered`, or `msg.delivered` / `msg.read` of its tell | answered |
 
 Everything else is refused: another press while one is pending (the first device wins), a late
 Undo, an Undo of another press. The asker is told only at the send; until then the ask counts as
@@ -802,7 +804,7 @@ with kind `UNREAD`, `re` = the tell, the tell's ref, and the text `[unread <age>
 Several such tells from one sender to one recipient go back as ONE letter, `re` = the oldest and
 `closes` = the others, with one line per tell in the text. A letter takes the oldest tells that fit one event; the rest go back on a later pass. The tell stays queued; that one event
 only marks every tell it names (state `escalated`, dropped with the tell), and its id is derived
-from the tells' ids and `UNREAD`, so a retry of the same set is the same event, and a letter for tells already handed back is dropped. Status reports, informational tells (`ACK`, `INFO`, `FYI`) and the
+from the tells' ids and `UNREAD`, so a retry of the same set is the same event, and a letter for tells already handed back is dropped. The operator's answer (from `human:board`) has no sender to go back to (#1350): its letter goes to the nearest lead above the recipient that is up, else to the coordinator, and names the question; an answer to the coordinator itself has no one above and waits for its rings and its dead letter. Status reports, informational tells (`ACK`, `INFO`, `FYI`) and the
 fleet's own `DEADLETTER` and `UNREAD` never go back. A `DONE`, `MERGED`, `READY` or `REPORT`
 sent while its sender still has unread tells is refused:
 `tell` prints those tells to stderr and exits 1, nothing is written, so the agent reads and acts

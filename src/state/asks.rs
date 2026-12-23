@@ -1209,6 +1209,51 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_read_before_any_ring_is_acked() {
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/dl", Level::DomainLead));
+        let ask = ask_by("agent:h/s/dl", "ship it?");
+        let aid = ask.id.clone();
+        s.apply(&ask);
+        let mut msg = ev(
+            ActorKind::Human,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/dl".into(),
+                kind: "ANSWER".into(),
+                reference: aid.clone(),
+                text: "b".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        msg.actor.id = crate::event::BOARD_ACTOR.into();
+        let mid = msg.id.clone();
+        s.apply(&msg.into_event());
+        let mut ans = ev(
+            ActorKind::Human,
+            Known::AskAnswered(AskAnswered {
+                answer: "b".into(),
+                approve: false,
+                approves: None,
+                msg: mid.clone(),
+            }),
+        )
+        .re(&aid);
+        ans.actor.id = crate::event::BOARD_ACTOR.into();
+        s.apply(&ans.into_event());
+        let read = |by: &str| {
+            let mut e = ev(ActorKind::Agent, Known::MsgRead(MsgRead {})).re(&mid);
+            e.actor.id = by.into();
+            e.into_event()
+        };
+        s.apply(&read("agent:h/s/other"));
+        let acked = |s: &State| s.asks[&aid].answered().unwrap().acked;
+        assert_eq!(acked(&s), None, "only the asker's read counts");
+        s.apply(&read("agent:h/s/dl"));
+        assert!(acked(&s).is_some());
+    }
+
+    #[test]
     fn the_ask_table_replaces_an_answer_and_refuses_late_moves() {
         let mut s = State::default();
         let ask = ask_by("agent:h/s/dl", "ship it?");

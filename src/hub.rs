@@ -968,7 +968,7 @@ fn board_event(
 ) -> event::Envelope<Known> {
     let operator = event::Actor {
         kind: ActorKind::Human,
-        id: "human:board".into(),
+        id: event::BOARD_ACTOR.into(),
     };
     let mut e = event::Envelope::new(operator, open.project.clone(), body);
     e.ts = now;

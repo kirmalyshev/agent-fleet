@@ -17,17 +17,15 @@ export type Pending = {answer: string; approve: boolean; held: string; until: st
 export type Lead = {agent: string; title?: string | null; url?: string | null; reference?: string | null};
 export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: {answer: string; approve?: boolean; acked?: string | null} | null; pending?: Pending | null};
 
-/** An answered card stays listed until this long after the asker took the answer. */
-const OPEN_ACKED_MS = 10 * 60 * 1000;
-
-/** The cards the filter leaves: the open ones, and the answered ones still shown. */
-export function inboxItems(inbox: Item[], filter: string, now: number): {live: Item[]; sent: Item[]} {
+/**
+ * The cards the filter leaves. `live`: open, or with an answer still on its way (held for Undo, or
+ * `busy` on this page). `done`: answered and sent, whether or not the asker has read it (#1350).
+ */
+export function inboxItems(inbox: Item[], filter: string, busy: (id: string) => boolean = () => false): {live: Item[]; done: Item[]} {
   const wanted = filter.trim().toLowerCase();
   const items = inbox.filter(i => !wanted || [i.ask.by, i.ask.question, i.ask.task].join(' ').toLowerCase().includes(wanted));
-  return {
-    live: items.filter(i => !i.answer),
-    sent: items.filter(i => i.answer && (!i.answer.acked || now - Date.parse(i.answer.acked) < OPEN_ACKED_MS)),
-  };
+  const isDone = (i: Item) => !!i.answer && !i.pending && !busy(i.id);
+  return {live: items.filter(i => !isDone(i)), done: items.filter(isDone)};
 }
 
 /** The order a person answers in (#1239): what blocks work, then oldest; "not urgent" apart. */

@@ -2418,6 +2418,12 @@ impl State {
                         at: ts,
                     };
                     if self.move_mail(re, read) {
+                        // An answer read before any ring is picked up all the same (#1350).
+                        for a in self.asks.values_mut() {
+                            if let Some(next) = a.next(&AskMove::Delivered { msg: re, at: ts }) {
+                                *a = next;
+                            }
+                        }
                         if digest {
                             for id in self.batched(re) {
                                 self.move_mail(&id, read);

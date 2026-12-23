@@ -116,7 +116,9 @@ test('line 5: the focus goes to the next open card, and stays after the deadline
       await inView(page, 'second');
       await page.waitForTimeout(15_000);
       assert.equal(hub.delivered.length, 1);
-      // The answered card has moved to "Answered": the page did not follow it.
+      // The answered card has left for the answered line: the page did not follow it.
+      await page.getByRole('button', {name: '1 answered'}).waitFor();
+      assert.equal(await card(page, 'first').count(), 0);
       await inView(page, 'second');
       assert.equal(await focused(page), 'second');
       hub.change(items => {
@@ -128,6 +130,9 @@ test('line 5: the focus goes to the next open card, and stays after the deadline
     },
     {holdMs: 10_000, height: 500},
   ));
+
+/** Opens the folded line the answered cards are under. */
+const showAnswered = (page: Page) => page.getByRole('button', {name: /^\d+ answered$/}).click({timeout: 15_000});
 
 /** The Undo button is on screen and nothing, the phone's header included, lies over it. */
 const reachable = async (page: Page, id: string) => {
@@ -171,6 +176,7 @@ test('line 7: a failed Undo does not leave the card on its way for good', () =>
       hub.unreachable = true;
       await undo.click();
       await card(page, 'first').getByText(/Undo did not reach the hub/).waitFor();
+      await showAnswered(page);
       await card(page, 'first').getByText(/^Answered: Yearly first/).waitFor({timeout: 15_000});
     },
     {holdMs: 6000},
@@ -283,6 +289,7 @@ test('line 7: a press that cannot reach the hub says so, keeps the choice over a
 test('line 7: a changed answer names the one it replaces; Keep it changes nothing', () =>
   open(async (page, hub) => {
     hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
+    await showAnswered(page);
     await card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click();
     await card(page, 'first').getByRole('button', {name: 'Keep it', exact: true}).click();
     await card(page, 'first').getByRole('button', {name: 'Change', exact: true}).click();
@@ -296,6 +303,7 @@ test('line 7: a changed answer stays folded once the hub sends it; Undo of a cha
     async (page, hub) => {
       hub.change(items => void (items[0].answer = {answer: 'Monthly first — keep it as it is today', acked: null}));
       const change = card(page, 'first').getByRole('button', {name: 'Change', exact: true});
+      await showAnswered(page);
       await change.click();
       await option(page, 'first', 'Yearly first').click();
       await card(page, 'first').getByRole('button', {name: 'Undo'}).click();
