@@ -435,11 +435,12 @@ async fn the_pane_is_resized_only_on_a_press_and_until_released() {
     )
     .await;
     assert_eq!(next(&mut socket).await, on);
-    until("control runs", || !rig.read("controls").is_empty()).await;
-    assert!(
+    // The fake writes `args` after `controls`.
+    until("control runs", || {
         rig.read("args")
             .contains("control w1:p1 --cols 90 --rows 200")
-    );
+    })
+    .await;
     assert!(!rig.read("args").contains("takeover"));
     let first = rig.read("controls").trim().to_string();
     say(&mut socket, json!({"type": "release"})).await;
