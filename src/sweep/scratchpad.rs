@@ -807,10 +807,8 @@ mod tests {
         let mut rep = Report::default();
         super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
         assert!(clone.exists(), "{rep:?}");
-        assert_eq!(
-            rep.kept[0].2, "submodule s: has linked worktrees",
-            "{rep:?}"
-        );
+        let why = "submodule s: keeps its git dir in its checkout";
+        assert_eq!(rep.kept[0].2, why, "{rep:?}");
     }
 
     /// A nested submodule deinited inside an embedded one: its only copy is under that one's
@@ -851,5 +849,73 @@ mod tests {
         assert!(clone.exists(), "{rep:?}");
         let rep = run(&r, idle()).await;
         assert!(clone.exists(), "{rep:?}");
+        // A forced worktree removal asks the same of its tree.
+        assert!(crate::retire::repos_pushed(&clone, false).is_err());
+    }
+
+    /// Only the standard layout goes: each other one keeps the clone and says why.
+    #[tokio::test]
+    async fn every_other_submodule_layout_keeps_the_clone() {
+        type Change = fn(&Rig, &Path);
+        let layouts: [(Change, &str); 6] = [
+            (
+                |_, c| sh(c, &["submodule", "deinit", "-q", "-f", "s"]),
+                "submodule s: not checked out",
+            ),
+            (
+                |_, c| {
+                    sh(c, &["rm", "-q", "s"]);
+                    sh(c, &["commit", "-qam", "rm"]);
+                    sh(c, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+                },
+                "module s is not checked out",
+            ),
+            (
+                |_, c| {
+                    std::fs::remove_file(c.join("s/.git")).unwrap();
+                    std::fs::rename(c.join(".git/modules/s"), c.join("s/.git")).unwrap();
+                    let at = "s/.git/config";
+                    sh(c, &["config", "--file", at, "--unset", "core.worktree"]);
+                },
+                "submodule s: keeps its git dir in its checkout",
+            ),
+            (
+                |r, c| {
+                    let away = r.root.parent().unwrap().join("away");
+                    std::fs::rename(c.join(".git/modules/s"), &away).unwrap();
+                    let at = away.join("config");
+                    let at = at.to_str().unwrap();
+                    sh(c, &["config", "--file", at, "--unset", "core.worktree"]);
+                    let pointer = format!("gitdir: {}\n", away.display());
+                    std::fs::write(c.join("s/.git"), pointer).unwrap();
+                },
+                "submodule s: its git dir is not under the clone's modules",
+            ),
+            (
+                |_, c| {
+                    std::fs::write(c.join("s/f"), "x").unwrap();
+                    sh(&c.join("s"), &["stash", "push", "-q", "-u"]);
+                },
+                "submodule s: has a stash",
+            ),
+            (
+                |_, c| {
+                    let inner = c.join("s");
+                    sh(&inner, &["commit", "-q", "--allow-empty", "-m", "l"]);
+                    sh(&inner, &["reset", "-q", "--hard", "HEAD~1"]);
+                },
+                "submodule s: only a reflog holds",
+            ),
+        ];
+        for (change, why) in layouts {
+            let r = rig();
+            let clone = with_submodule(&r);
+            change(&r, &clone);
+            age(&r.pad);
+            let mut rep = Report::default();
+            super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+            assert!(clone.exists(), "{why}: {rep:?}");
+            assert_eq!(rep.kept[0].2, why, "{rep:?}");
+        }
     }
 }
