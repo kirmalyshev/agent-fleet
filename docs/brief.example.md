@@ -11,7 +11,8 @@ your own with `git worktree add`; if the work needs another one, ask @@LEAD@@ fo
 Rules:
 - Task `@@TASK@@` is assigned to you. Run `agent-fleet task done @@TASK@@` once the work is done.
 - Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`. A decision only
-  the operator can make: `agent-fleet ask @@TASK@@ "<question>"`.
+  the operator can make: `agent-fleet ask @@TASK@@ "<question>"`, the question at most 300
+  characters, the facts in `--context` and the choices in `--option`.
 - Every question to the operator, small, follow-up and repeated ones and approvals to merge,
   close or deploy included, gets a card with `agent-fleet ask` in the same turn. You may also ask
   it in chat. Before you end the turn, check `agent-fleet ask ls`. An answer in chat: withdraw the

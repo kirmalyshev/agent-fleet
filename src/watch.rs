@@ -2181,11 +2181,18 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
                 .collect::<Vec<_>>()
                 .join("-")
         );
-        let question = format!(
-            "Worktree {key} (branch {branch}) has {} commits on no remote and no agent for {}. What do we do with them?",
-            st.unpushed,
-            crate::ui::ago(now, w.agentless_since())
-        );
+        let asked = |tree: &str| {
+            format!(
+                "{tree} has {} commits on no remote and no agent for {}. What do we do with them?",
+                st.unpushed,
+                crate::ui::ago(now, w.agentless_since())
+            )
+        };
+        let mut question = asked(&format!("Worktree {key} (branch {branch})"));
+        // `ask` refuses a long question (#1415), and `--context` names the tree anyway.
+        if question.chars().count() > crate::hub::MAX_ASK_QUESTION {
+            question = asked("A worktree");
+        }
         let q = crate::rotate::sh_quote;
         let text = format!(
             "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --option push --option 'remove the worktree' --option keep --context {}",
@@ -2357,6 +2364,14 @@ mod tests {
         let text = &orphan_tells(&odd, &[], "h", now)[0].text;
         assert!(text.contains(r"(branch fix-don'\''t)"), "{text}");
         assert!(text.contains("--context 'h:/w/a b'"), "{text}");
+        // #1415: a long path would make a question `ask` refuses; `--context` still names it.
+        let mut deep = odd.worktrees.remove("h:/w/a b").unwrap();
+        deep.state.path = format!("/w/{}", "deep/".repeat(60));
+        let key = format!("h:{}", deep.state.path);
+        odd.worktrees.insert(key.clone(), deep);
+        let text = &orphan_tells(&odd, &[], "h", now)[0].text;
+        assert!(text.contains("'A worktree has 3 commits"), "{text}");
+        assert!(text.contains(&format!("--context {key}")), "{text}");
         assert!(m.text.contains("nothing is pushed"), "{}", m.text);
         let sent = Envelope::new(
             Actor {
