@@ -2021,10 +2021,12 @@ async fn judge_submodules(dir: &Path) -> Result<(), String> {
             if !checked_out.contains(&module) {
                 return Err(format!("module {name} is not checked out"));
             }
-            match std::fs::read_dir(module.join("worktrees")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(mut r) if r.next().is_none() => {}
-                _ => return Err(format!("submodule {name}: has linked worktrees")),
+            let none = match std::fs::read_dir(module.join("worktrees")) {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(list) => list.count() == 0,
+            };
+            if !none {
+                return Err(format!("submodule {name}: has linked worktrees"));
             }
         }
     }
