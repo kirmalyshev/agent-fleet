@@ -34,7 +34,7 @@ const COLUMNS: Column<Row>[] = [
       <Value standsOut={h.isLate}>{`reported ${ago(h.ts)} ago`}</Value>
     </VStack>
   )},
-  {key: 'agents', header: 'Agents', width: 70, end: true, cell: h => <Plain>{h.agents}</Plain>},
+  {key: 'agents', header: 'Agents', width: 70, phoneWidth: 90, end: true, cell: h => <Plain>{h.agents}</Plain>},
   {key: 'load', header: 'Load 1/5/15', width: 190, end: true, isWideOnly: true, cell: h => <Value standsOut={h.isLoaded}>{h.load}</Value>},
   {key: 'memory', header: 'Memory', width: 110, end: true, cell: h => <Plain>{h.memory}</Plain>},
   {key: 'disk', header: 'Disk free', width: 220, end: true, isWideOnly: true, cell: h => (
@@ -44,7 +44,7 @@ const COLUMNS: Column<Row>[] = [
     </VStack>
   )},
   {key: 'report', header: 'Last report', width: 100, end: true, isWideOnly: true, cell: h => <Value standsOut={h.isLate}>{`${ago(h.ts)} ago`}</Value>},
-  {key: 'process', header: 'Up, memory', width: 110, end: true, cell: h => (
+  {key: 'process', header: 'Up, memory', width: 110, phoneWidth: 140, end: true, cell: h => (
     <VStack gap={0.5} hAlign="end">
       <Plain>{h.up}</Plain>
       <Plain>{h.ownMemory}</Plain>
