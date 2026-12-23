@@ -18,7 +18,7 @@ while IFS= read -r path || [ -n "$path" ]; do
     src/heavy.rs | src/dev.rs | src/update.rs | src/hostseal.rs | src/merge.rs | src/rotate.rs) needed=true ;;
     src/host/retire.rs | src/host/disk.rs | src/host/delivery.rs) needed=true ;;
     src/host/presence.rs | src/host/restart.rs | src/host/quota.rs) needed=true ;;
-    src/cli/kill.rs | src/cli/teardown.rs | src/tui.rs) needed=true ;;
+    src/cli/kill.rs | src/cli/teardown.rs | src/tui.rs | src/job.rs) needed=true ;;
     .github/workflows/rust.yml | scripts/ci-macos-needed.sh) needed=true ;;
     *.rs)
       # A `cfg` attribute Linux does not compile; a `cfg!` branch compiles everywhere.
