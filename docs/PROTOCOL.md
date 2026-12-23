@@ -1537,7 +1537,7 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 ## Idle agents
 
 What keeps an agent from being retired is one list (`recommend::keeps`, #1221): it works; an
-open task or an open PR it implements; a background job its screen shows; unpushed or
+open task or an open PR it implements (or, with no `READY` sent, an open or draft PR of its repository at its tree's head, as `pr.state` last saw it; not for a reviewer, #1444); a background job its screen shows; unpushed or
 uncommitted work in its tree; a lead's tell it has not answered; a message it has not read; an open ask, a kept process or a
 held resource of its; or it is a lead. `doctor`'s `stale` recommendation reads the whole list, and
 so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
@@ -1592,6 +1592,12 @@ pane a person types in, or whose box holds an unsent prompt, is not taken (codex
 lower rule: its whole screen counts). Text in the box holds a reviewer's retire too. Past
 `stale_min`, the lead of an agent these hold (text in the box, an unreadable box, a screen still
 changing) is rung `IDLE` as before. A host asks at most one rule retire a pass, and none while one it asked is still open.
+Before an `idle.task_ended` ask, the host also lists the repository's open PRs (`gh pr list`, one
+candidate a pass, the longest-unasked first, and one a lookup kept not again for 10 min, #1444): a PR, draft included, on the tree's branch or on any branch
+its HEAD reflog names keeps the agent, and so does a list, branch or reflog that cannot be read
+(15 s limit, 1000 PRs at most). The lead of an agent kept this way is rung `IDLE` as before. The same
+lookup runs again right before the retire closes a pane. A person's `retire` and the
+`review.recorded` rule do not ask it.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
 does (#913) — the same locked retire, which stops on uncommitted work and rings the lead, and once it
