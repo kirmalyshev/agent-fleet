@@ -15,20 +15,29 @@ const SETTLED: Duration = Duration::from_secs(3600);
 
 /// Devin's `cli` data dir.
 pub fn cli_dir() -> Option<PathBuf> {
-    if cfg!(test) {
-        // A test never reads, much less deletes from, a real Devin.
-        return crate::tmpdir::base().map(|t| t.join("devin-cli"));
-    }
-    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
-    Some(cli_dir_in(&home, std::env::var_os("XDG_DATA_HOME")))
+    xdg("XDG_DATA_HOME", ".local/share", "devin-cli")
 }
 
-/// Devin follows the XDG layout on macOS too, never `~/Library/Application Support`.
-fn cli_dir_in(home: &Path, xdg_data: Option<std::ffi::OsString>) -> PathBuf {
-    xdg_data
-        .map(PathBuf::from)
+/// Devin's `cli` cache dir.
+pub fn cache_dir() -> Option<PathBuf> {
+    xdg("XDG_CACHE_HOME", ".cache", "devin-cache")
+}
+
+fn xdg(var: &str, default: &str, test: &str) -> Option<PathBuf> {
+    if cfg!(test) {
+        // A test never reads, much less deletes from, a real Devin.
+        return crate::tmpdir::base().map(|t| t.join(test));
+    }
+    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+    Some(cli_under(&home, std::env::var_os(var), default))
+}
+
+/// Devin follows the XDG layout on macOS too, never `~/Library`: `$<var>`, else
+/// `~/<default>`, then `devin/cli`.
+fn cli_under(home: &Path, var: Option<std::ffi::OsString>, default: &str) -> PathBuf {
+    var.map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join(".local/share"))
+        .unwrap_or_else(|| home.join(default))
         .join("devin/cli")
 }
 
@@ -211,15 +220,26 @@ mod tests {
     }
 
     #[test]
-    fn devins_data_is_under_the_xdg_data_dir_on_every_system() {
+    fn devins_dirs_follow_xdg_on_every_system() {
         let home = Path::new("/h");
-        let default = Path::new("/h/.local/share/devin/cli");
-        assert_eq!(cli_dir_in(home, None), default);
-        assert_eq!(cli_dir_in(home, Some("rel".into())), default);
-        assert_eq!(
-            cli_dir_in(home, Some("/x".into())),
-            Path::new("/x/devin/cli")
-        );
+        for (default, want) in [
+            (".local/share", "/h/.local/share/devin/cli"),
+            (".cache", "/h/.cache/devin/cli"),
+        ] {
+            assert_eq!(cli_under(home, None, default), Path::new(want));
+            assert_eq!(
+                cli_under(home, Some("rel".into()), default),
+                Path::new(want)
+            );
+            assert_eq!(
+                cli_under(home, Some("/x".into()), default),
+                Path::new("/x/devin/cli")
+            );
+        }
+        // #1467: the logs and the quota cache are read from there.
+        let logs = cli_dir().map(|d| d.join("logs"));
+        assert_eq!(crate::quota::devin_logs(), logs);
+        assert_eq!(crate::quota::devin_cache(), cache_dir());
     }
 
     #[test]
