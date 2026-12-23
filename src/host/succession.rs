@@ -390,29 +390,30 @@ mod tests {
     }
 
     /// A tell sent while the successor has the name to take waits: the old session, idle in its
-    /// pane, is not rung for it.
+    /// pane, is not rung for it. With no successor up the same tell is typed there.
     #[tokio::test]
     async fn no_pane_is_rung_for_a_name_that_is_about_to_move() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, state) = due(dir.path(), true, true).await;
+        let tell_it = async |dir: &Path, next_up: bool| {
+            let (host, fake, state) = due(dir, true, next_up).await;
+            for e in &host.client.events_after(None).await.unwrap() {
+                host.replica.lock().unwrap().append(e).unwrap();
+            }
+            let tell = super::super::tests::tell("GO").into_event();
+            host.replica.lock().unwrap().append(&tell).unwrap();
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            (fake, state)
+        };
+        let (held, rung) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (quiet, state) = tell_it(held.path(), true).await;
         let now = state.spawn_of(NEXT).unwrap().answered().unwrap();
         assert!(state.rings_held(NAME, now));
-        assert!(
-            !state.rings_held(NAME, now + chrono::Duration::hours(1)),
-            "not for ever"
-        );
-        let hub = host.client.events_after(None).await.unwrap();
-        for e in &hub {
-            host.replica.lock().unwrap().append(e).unwrap();
-        }
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&super::super::tests::tell("GO").into_event())
-            .unwrap();
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
+        let later = now + chrono::Duration::hours(1);
+        assert!(!state.rings_held(NAME, later), "not for ever");
+
+        let (rings, _) = tell_it(rung.path(), false).await;
+        let typed = || !rings.prompts.lock().unwrap().is_empty();
+        assert!(super::super::tests::until(typed).await, "the control rings");
+        assert!(quiet.prompts.lock().unwrap().is_empty());
     }
 }
