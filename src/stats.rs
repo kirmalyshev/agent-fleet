@@ -258,7 +258,11 @@ pub fn compute(
         }
     }
     for (id, (e, m)) in &sent {
-        if state.recipient(&m.to).is_some_and(|to| down.contains(to)) {
+        // The fold refuses a late `agent.down` of an older session, so an agent it holds is up.
+        if state
+            .recipient(&m.to)
+            .is_some_and(|to| down.contains(to) && state.agents.get(to).is_none())
+        {
             s.doorbells.closed += 1;
         } else if now - e.ts <= Duration::seconds(LOST_AFTER_S) {
             s.doorbells.pending += 1;
@@ -783,6 +787,49 @@ mod tests {
             (d.lost_tells[0].id.as_str(), d.lost_tells[0].to.as_str()),
             (lost.id.as_str(), c)
         );
+    }
+
+    #[test]
+    fn a_late_down_of_an_older_session_does_not_close_the_recipient() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let up = host(Known::AgentUp(crate::event::AgentUp {
+            agent: b.into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: None,
+        }));
+        let down = host(Known::AgentDown(crate::event::AgentDown {
+            agent: b.into(),
+            reason: None,
+            session: Some("older".into()),
+        }));
+        let start = Utc::now() - Duration::minutes(40);
+        let d = count(vec![
+            at(up, start),
+            tell(a, b, "GO", &[], 0),
+            at(down, Utc::now()),
+        ]);
+        assert_eq!((d.closed, d.lost), (0, 1));
+    }
+
+    #[test]
+    fn a_digest_read_before_its_ring_reads_its_tells() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let (t1, t2) = (tell(a, b, "REPORT", &[], 0), tell(a, b, "DONE", &[], 1));
+        let g = tell("host:h", b, TELL_DIGEST, &[&t1, &t2], 2);
+        let read = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: b.into(),
+            },
+            "p",
+            Known::MsgRead(MsgRead {}),
+        )
+        .re(&g.id);
+        let read = at(read, g.ts + Duration::seconds(5));
+        let d = count(vec![t1, t2, g, read]);
+        assert_eq!((d.sent, d.read_unrung, d.lost), (3, 3, 0));
     }
 
     #[test]
