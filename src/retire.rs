@@ -15,6 +15,7 @@
 use crate::mux::Mux;
 use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
+use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -375,18 +376,10 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             .map(|o| o.lines().map(str::to_string).collect::<Vec<_>>())
             .ok_or("unproven: git could not read the tree's own HEAD reflog or refs")
     };
-    // `git reflog show` exits 0 on a log it cannot read: read it here, only a missing one is empty.
-    let log = lines(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "logs/HEAD",
-    ])?;
-    let log = Path::new(log.first().map_or("", String::as_str));
-    if let Err(e) = std::fs::read(log)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(unproven(log, e));
+    // `git reflog show` exits 0 on a log it cannot read: read it first.
+    let (log, read) = head_log(tree).ok_or("unproven: git could not name its HEAD reflog")?;
+    if let Err(e) = read {
+        return Err(unproven(&log, e));
     }
     let mut input = String::new();
     let mut any = false;
@@ -536,6 +529,112 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// `tree`'s own HEAD reflog: its path and its text. Only a missing one is empty. `None` when
+/// git cannot name it.
+fn head_log(tree: &Path) -> Option<(PathBuf, std::io::Result<String>)> {
+    let at = git(
+        tree,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "logs/HEAD",
+        ],
+    )?;
+    let log = PathBuf::from(at.lines().next().unwrap_or_default());
+    let read = match std::fs::read(&log) {
+        Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    };
+    Some((log, read))
+}
+
+/// Every branch a HEAD reflog's text names: the two ends of each checkout, a finished rebase's
+/// and both names of a rename. A commit id among them is harmless: no branch is called it.
+fn logged_branches(log: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for msg in log.lines().filter_map(|l| l.split_once('\t').map(|x| x.1)) {
+        if let Some((from, to)) = msg
+            .strip_prefix("checkout: moving from ")
+            .and_then(|m| m.split_once(" to "))
+        {
+            out.insert(from.to_string());
+            out.insert(to.to_string());
+        } else {
+            out.extend(
+                msg.split_whitespace()
+                    .filter_map(|w| w.strip_prefix("refs/heads/"))
+                    .map(str::to_string),
+            );
+        }
+    }
+    out
+}
+
+/// Why a rule may not retire `agent`: an open or draft PR in the repository of its spawn has a
+/// head branch the agent worked on (its tree's current one, or one its HEAD reflog names), or
+/// that cannot be told (#1444). The hub's `State.prs` binds an implementer only on `READY`, so
+/// GitHub is asked: `open` is `worktree::open_heads`. `None`: no PR keeps it.
+pub(crate) fn open_pr_keeps(
+    state: &crate::state::State,
+    agent: &str,
+    open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
+) -> Option<String> {
+    let Some(sp) = crate::spawn::find_spawn(state, agent) else {
+        return Some(format!(
+            "{agent} has no spawn record to name its repository"
+        ));
+    };
+    let record = state
+        .agents
+        .get(agent)
+        .and_then(|a| crate::state::worktree_of(state, a))
+        .map(|(_, w)| &w.state);
+    let result = sp.result();
+    let tree = record
+        .map(|w| w.path.clone())
+        .or_else(|| result.and_then(|r| r.worktree.clone()))
+        .or_else(|| sp.request.worktree.clone())
+        .or_else(|| state.first_cwd.get(agent).cloned())
+        .map(PathBuf::from)
+        .filter(|t| t.exists());
+    let mut branches = BTreeSet::new();
+    let current = match &tree {
+        Some(t) => Some(branch_of(t)),
+        // The tree is gone: the branch its record names.
+        None => record
+            .and_then(|w| w.branch.clone())
+            .or_else(|| result.and_then(|r| r.branch.clone()))
+            .or_else(|| Some(sp.request.branch.clone())),
+    };
+    match current.filter(|b| !b.is_empty()) {
+        Some(b) => branches.insert(b),
+        None => return Some("the branch of its worktree cannot be named".into()),
+    };
+    // A shared checkout's reflog (in place, or a reviewer in its author's tree) is not this
+    // agent's history.
+    if let Some(t) = &tree
+        && !sp.request.in_place
+        && !crate::review::borrowed(state, sp)
+    {
+        match head_log(t) {
+            Some((_, Ok(log))) => branches.extend(logged_branches(&log)),
+            _ => return Some(format!("the HEAD reflog of {} cannot be read", t.display())),
+        }
+    }
+    let repo = &sp.request.repo;
+    match open(repo) {
+        Err(e) => Some(format!("the open PRs of {repo} cannot be read: {e:#}")),
+        Ok(prs) => prs
+            .iter()
+            // A fork's `main` is no branch of ours, and every tree has been on ours.
+            .filter(|p| !(p.fork && matches!(p.branch.as_str(), "main" | "master")))
+            .find(|p| branches.contains(&p.branch))
+            .map(|p| format!("{repo}#{} is open on its branch {}", p.number, p.branch)),
+    }
 }
 
 /// Every uncommitted change in `wt` that is work, labelled against `base` and `origin/<branch>`.
@@ -931,6 +1030,8 @@ pub struct Plan<'a> {
     /// per-uid scratch dir — each removed after the tree is gone, and only while no path the
     /// name could encode still exists.
     pub transcripts: &'a [PathBuf],
+    /// The agent's own Devin sessions (`devin::sessions_for`), deleted once it retired.
+    pub devin: &'a [String],
     /// Keeps or other outside proof a process stop must honor. `None` disables the stop:
     /// use it only where no stop may happen.
     pub protect: Option<Box<crate::scan::Protect<'a>>>,
@@ -1088,6 +1189,7 @@ pub async fn sweep(
         merged,
         reviewer: false,
         transcripts: &[],
+        devin: &[],
         protect: None,
         agent: Some(agent),
     };
@@ -1520,6 +1622,7 @@ pub async fn finish(
             Err(e) => clean.cache_notes.push(e),
         }
     }
+    crate::devin::remove_sessions(plan.devin);
     // Last, the claude leftovers named by the plan: the tree is gone, and a folder whose name
     // also encodes a live path stays (`remove_dead` proves the negative itself).
     for dir in plan.transcripts {
@@ -1566,6 +1669,90 @@ fn test_daemons(
     )
 }
 
+/// When the processes of an agent's scratch are looked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scratch {
+    /// The fleet is about to delete the folder, or retires its agent: a cwd, program file or
+    /// `AGENT_FLEET_HOME` in it counts.
+    Deleting,
+    /// An earlier retire deleted it: only a cwd or program file the kernel marks deleted.
+    Deleted,
+}
+
+/// What `agent` left running from its own scratch `dir` (`kill::scratch_ground`, #1440):
+/// the reparented processes there and what runs under them, an `agent-fleet` one only as a
+/// proven test daemon or the agent's own CLI call. Never a kept one, one marked as another
+/// `live` agent's, or the caller's lineage. A folder or environment that cannot be read
+/// proves nothing.
+pub(crate) fn scratch_leaks(
+    procs: &crate::scan::Procs,
+    dir: &str,
+    agent: &str,
+    live: &std::collections::HashSet<String>,
+    when: Scratch,
+    kept: &dyn Fn(u32) -> bool,
+) -> Vec<crate::scan::Leftover> {
+    let inside = |p: &str| crate::scan::inside(p, dir);
+    let rooted = |pid: u32, p: &crate::scan::Proc| {
+        let cwd = p.cwd.as_deref().is_some_and(inside);
+        let exe = crate::scan::exe_of(pid);
+        let here = match when {
+            Scratch::Deleting => {
+                cwd || exe.is_some_and(|(x, _)| inside(&x))
+                    || crate::scan::env_value(pid, "AGENT_FLEET_HOME").is_some_and(|h| inside(&h))
+            }
+            Scratch::Deleted => {
+                (cwd && p.deleted) || exe.is_some_and(|(x, deleted)| deleted && inside(&x))
+            }
+        };
+        here && !kept(pid)
+            && !crate::scan::env_mark(pid)
+                .and_then(|m| m.agent)
+                .is_some_and(|a| a != agent && live.contains(&a))
+    };
+    let registered = crate::client::Paths::instance_dirs();
+    let grounds = crate::kill::temp_roots();
+    let own = [dir.to_string()];
+    let test = |pid: u32| {
+        procs.0.get(&pid).is_some_and(|p| {
+            let call = p
+                .args
+                .as_deref()
+                .and_then(crate::kill::fleet_subcommand)
+                .is_some_and(|c| !matches!(c, "hub" | "host"))
+                && crate::scan::env_mark(pid).and_then(|m| m.agent).as_deref() == Some(agent);
+            p.name == "agent-fleet"
+                && p.service.is_none()
+                && (call
+                    || registered.as_deref().is_some_and(|reg| {
+                        crate::kill::test_daemon(
+                            &p.name,
+                            p.args.as_deref(),
+                            reg,
+                            &|k| crate::scan::env_value(pid, k),
+                            &grounds,
+                            &own,
+                        )
+                    }))
+        })
+    };
+    let me = crate::scan::lineage(procs, std::process::id());
+    leaks_in(procs, &me, &rooted, &test, true)
+}
+
+/// TERM, then KILL, to what `scratch_leaks` found; the line to log, `None` for nothing.
+pub(crate) async fn stop_scratch(
+    them: &[crate::scan::Leftover],
+    protect: &crate::scan::Protect<'_>,
+) -> Option<String> {
+    if them.is_empty() {
+        return None;
+    }
+    let proven = them.iter().map(|l| l.pid).collect();
+    let how = crate::scan::stop_identified_proven(them, crate::scan::GRACE, protect, &proven).await;
+    Some(format!("in its scratch: {}", how.unwrap_or_else(|e| e)))
+}
+
 /// `test_daemons` over an instance registry, the throwaway grounds (temp roots, and the
 /// per-agent `own`) and an environment read given to it.
 #[allow(clippy::too_many_arguments)] // one proof input per argument; a struct would only rename them
@@ -1581,6 +1768,11 @@ fn test_daemons_in(
     mark: &dyn Fn(u32) -> Option<crate::scan::Marks>,
 ) -> Vec<crate::scan::Leftover> {
     let dir = &crate::scan::real(dir);
+    let in_dir = |_: u32, p: &crate::scan::Proc| {
+        p.cwd
+            .as_deref()
+            .is_some_and(|c| crate::scan::inside(c, dir))
+    };
     // #1106: the retired agent's own CLI call (`read`, `ps`, `tell`) — its job mark names it,
     // and it is no `hub`/`host` — is its leftover too. An unreadable mark proves nothing.
     let call = |pid: u32, p: &crate::scan::Proc| {
@@ -1606,20 +1798,36 @@ fn test_daemons_in(
                     ))
         })
     };
+    leaks_in(procs, me, &in_dir, &test, false)
+}
+
+/// The leak rooted where `rooted` says: what is `reparented`, or under such a root, and no
+/// fleet daemon, agent, mux, pane or service that `test` does not prove a throwaway. With
+/// `every` all of it is taken; without, only the `test` daemons and what runs under them, the
+/// rest being `occupants`' to judge. A login shell is never one with `every`.
+fn leaks_in(
+    procs: &crate::scan::Procs,
+    me: &std::collections::HashSet<u32>,
+    rooted: &dyn Fn(u32, &crate::scan::Proc) -> bool,
+    test: &dyn Fn(u32) -> bool,
+    every: bool,
+) -> Vec<crate::scan::Leftover> {
     let in_dir = |pid: u32| {
-        procs.0.get(&pid).is_some_and(|p| {
-            !p.zombie
-                && p.cwd
-                    .as_deref()
-                    .is_some_and(|c| crate::scan::inside(c, dir))
-        })
+        procs
+            .0
+            .get(&pid)
+            .is_some_and(|p| !p.zombie && rooted(pid, p))
     };
     // The floor `occupants` keeps — the fleet's real daemons, its agents, panes and muxes,
     // and every service manager's own — minus only the daemons `test` proves: a still
     // guarded process can never root a leak. And a test daemon counts only inside a leak
     // `occupants` itself would own (reparented, or under a reparented root): one a live
     // session, a live daemon or a service manager still parents is foreign, never stopped.
-    let mut guarded = crate::scan::fleet_pids(procs);
+    let mut guarded = if every {
+        crate::scan::nosignal_pids(procs)
+    } else {
+        crate::scan::fleet_pids(procs)
+    };
     guarded.extend(
         procs
             .0
@@ -1645,7 +1853,7 @@ fn test_daemons_in(
         .filter(|&&pid| {
             in_dir(pid)
                 && !me.contains(&pid)
-                && test(pid)
+                && (every || test(pid))
                 && (roots.contains(&pid) || procs.under_any(pid, &roots))
         })
         .copied()
@@ -1745,6 +1953,18 @@ async fn stop_detached_in(
             Err(e) => notes.push(e),
         }
     }
+    // What it left in its scratch (#1440), which no mark need name. A respawn under the name
+    // uses the same folder: then it is the new agent's.
+    if !crate::cache::respawning(state, agent)
+        && let Some(dir) =
+            crate::tmpdir::base().and_then(|b| crate::kill::scratch_ground(&b, agent))
+        && let Some(procs) = crate::scan::table_wait().await
+    {
+        let live = crate::scan::Fleet::of(state, host, "", &[]).live;
+        let kept = |pid: u32| protect(&procs, pid);
+        let them = scratch_leaks(&procs, &dir, agent, &live, Scratch::Deleting, &kept);
+        notes.extend(stop_scratch(&them, &protect).await);
+    }
     notes
 }
 
@@ -1800,6 +2020,7 @@ pub async fn hold(
         merged: &none_merged,
         reviewer: false,
         transcripts: &[],
+        devin: &[],
         protect: None,
         agent: None,
     };
@@ -2371,6 +2592,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
         crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
+    let devin = crate::devin::sessions_of(&cfg, Some(sp), &wt);
     let plan = Plan {
         checkout: &checkout,
         script: cfg.retire_script(),
@@ -2383,6 +2605,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         merged: &merged,
         reviewer: crate::review::made(sp),
         transcripts: &transcripts,
+        devin: &devin,
         protect: Some(protect_for(h.state, h.host, Some(&sp.request.agent))),
         agent: Some(&sp.request.agent),
     };
@@ -3338,6 +3561,9 @@ async fn try_path(
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
         }
     }
+    let devin = cfg
+        .as_ref()
+        .map_or_else(Vec::new, |c| crate::devin::sessions_of(c, maker, &wt));
     let plan = Plan {
         checkout: &repo,
         script: cfg.as_ref().and_then(|c| c.retire_script()),
@@ -3350,6 +3576,7 @@ async fn try_path(
         merged: &merged,
         reviewer,
         transcripts: &transcripts,
+        devin: &devin,
         protect: Some(protect_for(h.state, h.host, retiring)),
         agent: retiring,
     };
@@ -3757,6 +3984,7 @@ mod tests {
                 merged: &none_merged,
                 reviewer: false,
                 transcripts: &[],
+                devin: &[],
                 protect: Some(Box::new(|_: &crate::scan::Procs, _: u32| false)),
                 agent: None,
             }
@@ -4797,6 +5025,109 @@ mod tests {
         assert!(d.text.contains("group 4000000"), "{}", d.text);
     }
 
+    /// #1440 with real processes. Linux only: a copy of macOS's `/bin/sh` does not run.
+    #[cfg(target_os = "linux")]
+    mod bare_scratch_hub {
+        use super::*;
+        use std::os::unix::process::CommandExt;
+
+        /// A test hub as #1440's trial started one: from `dir` (also its data root), with an empty
+        /// environment, its launcher gone. It is `sh` under the name `agent-fleet` running the
+        /// script `hub`, copied by another process so no fork here holds its write fd.
+        fn bare_hub(dir: &Path) -> u32 {
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            let bin = dir.join("bin/agent-fleet");
+            let copy = std::process::Command::new("cp")
+                .args(["/bin/sh".as_ref(), bin.as_os_str()])
+                .status()
+                .unwrap();
+            assert!(copy.success());
+            // Short: a hub a failed test leaves behind ends by itself.
+            std::fs::write(dir.join("hub"), "sleep 30\n:\n").unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "bin/agent-fleet hub >/dev/null 2>&1 </dev/null & echo $!",
+                ])
+                .current_dir(dir)
+                .env_clear()
+                .env("AGENT_FLEET_HOME", dir)
+                .process_group(0)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+        }
+
+        /// Whether `pid` still runs; a zombie its new parent has not reaped does not.
+        fn runs(pid: u32) -> bool {
+            crate::scan::Procs::read()
+                .0
+                .get(&pid)
+                .is_some_and(|p| !p.zombie)
+        }
+
+        /// Stops a test's own `bare_hub`, by pid and start, as the fleet stops a proven daemon.
+        async fn stop_bare_hub(pid: u32) {
+            let procs = crate::scan::Procs::read();
+            let Some(p) = procs.0.get(&pid).filter(|p| !p.zombie) else {
+                return;
+            };
+            let it = [crate::scan::Leftover {
+                pid,
+                started: p.started,
+                command: "bare_hub".into(),
+            }];
+            stop_scratch(&it, &|_, _| false).await;
+        }
+
+        /// #1440: a retire stops the test hub the agent left in its own scratch, though no mark
+        /// names it and its cwd is in no tree.
+        #[tokio::test]
+        async fn a_retire_stops_the_bare_hub_in_the_agents_scratch() {
+            let agent = "agent:h/s/me";
+            let scratch = crate::tmpdir::dir(agent).unwrap();
+            let mine = bare_hub(&scratch);
+            let other_dir = crate::tmpdir::dir("agent:h/s/other").unwrap();
+            let other = bare_hub(&other_dir);
+            let state = crate::state::State::default();
+            let notes = stop_detached_in(&state, "h", agent, &|_| None).await;
+            let (mine_runs, other_runs) = (runs(mine), runs(other));
+            stop_bare_hub(other).await;
+            let _ = std::fs::remove_dir_all(crate::tmpdir::base().unwrap());
+            assert!(!mine_runs, "{notes:?}");
+            assert!(other_runs, "another agent's scratch is left alone");
+        }
+
+        /// #1440: what counts as left in a scratch, before the folder goes and after.
+        #[tokio::test]
+        async fn a_scratch_leak_needs_the_folder_or_its_deleted_mark() {
+            let t = tempfile::tempdir().unwrap();
+            let base = t.path().join("tmp");
+            let dir = base.join("s/me");
+            let hub = bare_hub(&dir);
+            let dir = crate::kill::scratch_ground(&base, "agent:h/s/me").unwrap();
+            let live = std::collections::HashSet::new();
+            let found = |dir: &str, when, kept: bool| -> bool {
+                let procs = crate::scan::Procs::read();
+                scratch_leaks(&procs, dir, "agent:h/s/me", &live, when, &|_| kept)
+                    .iter()
+                    .any(|l| l.pid == hub)
+            };
+            let other = base.join("s/m");
+            let got = (
+                found(&dir, Scratch::Deleting, false),
+                found(&dir, Scratch::Deleting, true),
+                found(other.to_str().unwrap(), Scratch::Deleting, false),
+                found(&dir, Scratch::Deleted, false),
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+            let after = found(&dir, Scratch::Deleted, false);
+            stop_bare_hub(hub).await;
+            assert_eq!(got, (true, false, false, false));
+            assert!(after);
+        }
+    }
+
     /// #840: a provable test daemon rooted in the tree is the retire's own to stop; a
     /// registered instance's daemon rooted there, a test daemon rooted elsewhere, and the
     /// caller's own lineage are not.
@@ -5305,6 +5636,56 @@ profile = "p"
         let d = run_here(&here_with(&f, &s, &sp, sock, &recheck)).await;
         assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+    }
+
+    fn heads(
+        branches: &'static [&'static str],
+    ) -> impl Fn(&str) -> Result<Vec<crate::worktree::OpenHead>> {
+        move |_| {
+            Ok(branches
+                .iter()
+                .map(|b| crate::worktree::OpenHead {
+                    number: 7,
+                    branch: (*b).into(),
+                    fork: false,
+                })
+                .collect())
+        }
+    }
+
+    /// #1444: every branch the tree's HEAD reflog names counts, not only the current one.
+    #[test]
+    fn an_open_pr_on_a_branch_the_tree_left_keeps_the_agent() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _) = spawned_in(&f, id);
+        sh(&f.wt, &["switch", "-qc", "side"]);
+        sh(&f.wt, &["switch", "-q", "feat"]);
+        for branch in [&["side"], &["feat"]] {
+            let why = open_pr_keeps(&s, id, &heads(branch)).expect("kept");
+            assert!(why.contains("o/r#7"), "{why}");
+        }
+        assert_eq!(open_pr_keeps(&s, id, &heads(&["elsewhere"])), None);
+        sh(&f.wt, &["switch", "-q", "--detach"]);
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("no branch to name");
+        assert!(why.contains("cannot be named"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_head_reflog_that_cannot_be_read_keeps_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _) = spawned_in(&f, id);
+        let (log, _) = head_log(&f.wt).unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same: nothing to prove there.
+        if std::fs::read(&log).is_ok() {
+            return;
+        }
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
+        assert!(why.contains("reflog"), "{why}");
     }
 
     #[tokio::test]
@@ -8255,6 +8636,7 @@ profile = "p"
         }
         let plan = Plan {
             transcripts: &folders,
+            devin: &[],
             ..f.plan()
         };
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
@@ -8265,6 +8647,44 @@ profile = "p"
         assert_eq!(clean.transcripts_freed, 128);
         let t = clean.text();
         assert!(t.contains("transcripts freed"), "{t}");
+    }
+
+    /// #1452: once retired, each of the agent's sessions is deleted with `devin rm`; a
+    /// plan that names none runs nothing.
+    #[tokio::test]
+    async fn a_retire_deletes_the_devin_sessions_the_plan_names() {
+        let f = fx();
+        let bin = crate::devin::cli_dir()
+            .unwrap()
+            .join("_versions/current/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = bin.join("asked");
+        std::fs::write(
+            bin.join("devin"),
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("devin"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let ids = ["bright-cockroach".to_string()];
+        let plan = Plan {
+            devin: &ids,
+            ..f.plan()
+        };
+        let (outcome, _) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        // The retire does not wait for the delete.
+        for _ in 0..1000 {
+            if std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with('\n')) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "rm bright-cockroach\n"
+        );
     }
 
     #[tokio::test]
@@ -8283,6 +8703,7 @@ profile = "p"
         std::fs::write(folder.join("s.jsonl"), "x".repeat(64)).unwrap();
         let plan = Plan {
             transcripts: std::slice::from_ref(&folder),
+            devin: &[],
             ..f.plan()
         };
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();

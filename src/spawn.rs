@@ -545,6 +545,7 @@ pub(crate) async fn run_retire<'a>(
     unproven: &[String],
     reviewer: bool,
     transcripts: &[PathBuf],
+    devin: &[String],
     protect: Option<Box<crate::scan::Protect<'a>>>,
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
@@ -561,6 +562,7 @@ pub(crate) async fn run_retire<'a>(
         merged: &crate::retire::none_merged,
         reviewer,
         transcripts,
+        devin,
         protect,
         agent: Some(agent),
     };
@@ -610,6 +612,9 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                     worktree,
                 )
             });
+            let devin = view.as_ref().map_or_else(Vec::new, |v| {
+                crate::devin::sessions_of(&cfg, find_spawn(&v.state, agent), worktree)
+            });
             let protect = view
                 .as_ref()
                 .map(|v| crate::retire::protect_for(&v.state, &host.cfg.host, None));
@@ -624,6 +629,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                 &extra.kept,
                 reviewer,
                 &transcripts,
+                &devin,
                 protect,
             )
             .await
@@ -4141,6 +4147,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            &[],
             None,
         )
         .await
@@ -4167,6 +4174,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            &[],
             None,
         )
         .await
@@ -4183,6 +4191,7 @@ profile = "devin"
             &[],
             &[],
             false,
+            &[],
             &[],
             None,
         )
