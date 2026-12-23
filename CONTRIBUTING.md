@@ -251,11 +251,9 @@ clippy and tests on the ARM macOS runner image, without debug info, with the who
 thirty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build,
 not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
-the crate. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
-touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops processes or updates
-the binary, code only macOS compiles, and that CI itself), and a push to `main` always runs it.
-While `main` is red, in a repository with a `[merge] gate`, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
-whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
+the crate. A PR whose diff touches only paths that `scripts/ci-macos-needed.sh` lists (docs,
+`web/` and the built page) skips `build-macos`, which counts as success; a push to `main` always
+runs it. A newer run for the same PR cancels the superseded one so stale runs do not compete for
 macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
 newer push. The `web`
 job builds the page from `web/`, fails if the committed file differs, and runs its tests.

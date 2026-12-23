@@ -33,7 +33,6 @@ mod prs;
 mod queued;
 mod quota;
 mod recommend;
-mod red_main;
 mod replay;
 mod restart;
 mod retire;
