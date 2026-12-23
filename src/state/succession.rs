@@ -86,6 +86,14 @@ impl State {
         }
     }
 
+    /// The spawn `r` asked for, once its agent has the name it asked for.
+    pub(crate) fn under_its_name(&self, r: &crate::event::SpawnRequested) -> Option<&Spawn> {
+        let now = self.current(&r.agent);
+        (r.takes_name == Some(true) && now != r.agent)
+            .then(|| self.spawn_of(now))
+            .flatten()
+    }
+
     /// Whether a tell to `name` waits for the successor that is about to take the name, so it is
     /// rung once and to the session that stays. Only `RING_HELD` long: a succession that hangs
     /// does not make the name deaf.
@@ -664,6 +672,46 @@ pub(crate) mod tests {
         let session = f.s.agents[NAME].session.clone();
         f.down(NEXT, &session);
         assert!(!f.s.agents.contains_key(NAME), "its host's late report");
+    }
+
+    /// A host that has not folded the succession reports the old session under the name.
+    #[test]
+    fn a_late_report_of_the_old_session_is_about_it_and_not_the_successor() {
+        let (mut f, old) = Fleet::lead();
+        f.due("w1");
+        let e = f.take("w1");
+        f.s.apply(&e);
+        let new = f.s.agents[NAME].clone();
+        let of = |f: &Fleet, id: &str| f.s.agents[id].state;
+
+        let state = Known::AgentState(AgentStateChanged {
+            agent: NAME.into(),
+            state: AgentState::Working,
+            session: Some(old.clone()),
+            bg_job: None,
+        });
+        f.fold(HOST, state, None);
+        assert_eq!(of(&f, PREV), AgentState::Working);
+        let seen = Known::AgentSeen(AgentSeen {
+            agent: NAME.into(),
+            session: old.clone(),
+            state: AgentState::Blocked,
+        });
+        f.fold(HOST, seen, None);
+        assert_eq!(of(&f, PREV), AgentState::Blocked);
+        let usage = serde_json::json!({ "agent": NAME, "procs": 7, "session": old });
+        let usage = Known::AgentUsage(serde_json::from_value(usage).unwrap());
+        f.fold(HOST, usage, None);
+        assert_eq!(f.s.agents[PREV].usage.as_ref().unwrap().procs, Some(7));
+        f.up(NAME, "w0");
+        assert_eq!(f.s.agents[PREV].pane.as_deref(), Some("w0"));
+
+        let now = &f.s.agents[NAME];
+        assert_eq!(
+            (&now.session, now.state, &now.pane),
+            (&new.session, new.state, &new.pane)
+        );
+        assert!(now.usage.is_none());
     }
 
     #[test]

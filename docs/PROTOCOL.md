@@ -1106,7 +1106,7 @@ host that reported in the last week, has not sent `succeeds: true` in `host.heal
 names the host to update.
 
 Readers ship first: no writer sends `succeeds`, `takes_name` or the rule yet. A binary older than
-the readers refuses the two fields and folds the rule as a plain move of the role.
+the readers refuses all three fields, `prev` with them, so it takes no event of this rule.
 
 ### Renaming an agent or a task
 
