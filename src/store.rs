@@ -84,6 +84,10 @@ impl Store {
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // An fsync per event is most of the time of a test that writes thousands (#1563), and
+        // no test cuts the power. Every other pragma and the WAL stay as shipped.
+        #[cfg(test)]
+        conn.pragma_update(None, "synchronous", "OFF")?;
         let mut s = Self::init(conn)?;
         s.path = Some(path.to_path_buf());
         Ok(s)
