@@ -338,7 +338,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
       <Folded
         item={item}
         dot="success"
-        status={`${late ?? `${answer.approve ? 'Approved' : 'Answered'}: ${answer.answer}.`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}`}
+        status={`${late ?? `${answer.approve ? 'Approved' : 'Answered'}: ${answer.answer}${/[.?!…]$/.test(answer.answer) ? '' : '.'}`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}`}
         action={<Button label="Change" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: true})} />}
       />
     );
