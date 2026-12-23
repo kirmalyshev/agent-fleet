@@ -11,12 +11,14 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 
 mod attribution;
+mod leftbehind;
 mod locks;
 mod open_files;
 mod stop;
 mod worktrees;
 
 pub(crate) use attribution::*;
+pub(crate) use leftbehind::*;
 pub(crate) use locks::*;
 pub(crate) use open_files::*;
 pub(crate) use stop::*;
@@ -497,14 +499,16 @@ pub const STRAY_LEADER_MIN: chrono::Duration = chrono::Duration::minutes(2);
 /// The `ios` check preset's device tools (`[checks] ios = true`; callers apply this only with
 /// the preset on): `true` when the process is a device or test tool a dead session can leave
 /// behind:
-/// `xcodebuild`, `maestro`, `simctl`, `idb`, `xctest`, the WDA runner, `log stream`, or a
+/// `xcodebuild`, `maestro`, `simctl`, `idb`, `xctest`, `ios-deploy`, `idevice*`, the WDA runner, `log stream`, or a
 /// `java` running maestro — the CLI's real name, since it runs as `java -classpath
 /// …/.maestro/lib/… maestro.cli.AppKt`.
 pub(crate) fn device_tool(p: &Proc) -> bool {
     matches!(
         p.name.as_str(),
-        "xcodebuild" | "maestro" | "simctl" | "idb" | "xctest"
+        "xcodebuild" | "maestro" | "simctl" | "idb" | "xctest" | "ios-deploy"
     ) || p.name.starts_with("WebDriverAgentRunner")
+        // libimobiledevice: idevicesyslog, idevice_id, ideviceinstaller and the rest.
+        || p.name.starts_with("idevice")
         || (p.name == "log" && p.args.as_deref().is_some_and(|a| a.contains("log stream")))
         || (p.name == "java"
             && p.args

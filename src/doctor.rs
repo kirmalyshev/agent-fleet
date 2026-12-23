@@ -1953,7 +1953,23 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         let key = format!("{}:{}", o.host, o.pid);
         // A stray in a live agent's tree is reported, not killable: nobody's `kill` should
         // reach into a worktree an agent still runs.
-        let how = if p.report_only() {
+        let how = if o.why.starts_with(crate::scan::LEFT_REPORT) {
+            format!(
+                "reparented {}, {}; started {} — a person can: kill {}",
+                o.pid,
+                o.why,
+                ago(now, o.started),
+                o.pid
+            )
+        } else if o.why.starts_with(crate::scan::LEFT) {
+            format!(
+                "reparented {}, {}; started {} — kill: agent-fleet kill {}",
+                o.pid,
+                o.why,
+                ago(now, o.started),
+                o.pid
+            )
+        } else if p.report_only() {
             format!("reparented {}, {}", o.pid, o.why)
         } else {
             format!(

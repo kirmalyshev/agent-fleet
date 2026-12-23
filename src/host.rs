@@ -1188,6 +1188,8 @@ impl Host {
             &assigned,
             &all,
         );
+        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all)
+            .await;
         let now = chrono::Utc::now();
         // Proof descends before the keep cover is applied: a kept process can carry proof
         // down to a descendant its own cover does not prove. What a live keep covers is no
@@ -1790,6 +1792,36 @@ impl Host {
         }
     }
 
+    /// `scan_once`, in order: what a gone agent left running (#1371), added to `proved`. A
+    /// deleted-file read that does not answer adds nothing.
+    async fn prove_left_behind(
+        &self,
+        proved: &mut HashMap<u32, String>,
+        state: &State,
+        procs: &scan::Procs,
+        exclude: &HashSet<u32>,
+        all: &[(String, bool)],
+    ) {
+        let spawned: Vec<(String, String)> = all
+            .iter()
+            .filter(|(_, linked)| *linked)
+            .filter_map(|(path, _)| Some((path.clone(), scan::marked_agent(path)?)))
+            .collect();
+        let trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        let fleet = scan::Fleet::of(state, &self.cfg.host, &self.cfg.session, &trees);
+        let now = Utc::now();
+        let found = scan::candidates(procs, &fleet, &scan::fleet_env, exclude, now);
+        if found.is_empty() {
+            return;
+        }
+        let pids: Vec<u32> = found.iter().map(|c| c.pid).collect();
+        let Some(deleted) = scan::deleted_files(&pids).await else {
+            return;
+        };
+        let exists = |p: &Path| p.try_exists().ok();
+        scan::merge(proved, scan::judge(procs, &found, &deleted, &exists, now));
+    }
+
     /// `scan_once`, in order: a proven orphan the fleet has held proven for `REAP_AFTER` is
     /// stopped here, with `agent-fleet kill`'s safety: only what `doctor::killable` offers (a
     /// live proof, no keep) that this scan still proves, never an agent, pane, multiplexer or
@@ -1811,7 +1843,11 @@ impl Host {
             procs,
             &table,
             now,
-            &|pid| offered.contains_key(&pid),
+            // The second test holds against a hub too old to know a report-only `why`.
+            &|pid| {
+                offered.contains_key(&pid)
+                    && !proved.get(&pid).is_some_and(|w| scan::report_only(w))
+            },
             &|pid| state.orphan(host, pid).map(|o| (o.started, o.since)),
             &|pid| scan::keep_covers_for_automation(state, procs, host, pid, now),
         );
