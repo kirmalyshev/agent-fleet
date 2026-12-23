@@ -158,7 +158,7 @@ Undo. Answering there and in the Inbox is one code path.
 Two screens. **List**: "Needs you" first (questions, answerable there), then the agents.
 **Agent**: a back arrow with the count of others waiting, then **Read** (wrapped recent output,
 the default) or **Screen** (the exact terminal, pan and pinch), the question card, the composer.
-A key row (Esc, Tab, ↑, ↓, Enter, Ctrl+C) sits above the phone's keyboard. No splits.
+A key row (Esc, Tab, ↑, ↓, Enter, Ctrl+C; also 1 2 3 while the pane is `blocked`) sits above the phone’s keyboard. No splits. This layout is used below 900 px of width.
 
 `Fit to this screen` stays, off by default, with its warning: it changes the pane's size in herdr.
 
