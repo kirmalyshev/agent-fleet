@@ -133,10 +133,11 @@ mod tests {
         ];
         for state in &states {
             for code in [Some(1), None] {
-                let want = (*state == JobPhase::Running).then(|| match code {
+                let to = match code {
                     Some(code) => JobPhase::Ended { code, at },
                     None => JobPhase::Lost { at },
-                });
+                };
+                let want = (*state == JobPhase::Running).then_some(to);
                 assert_eq!(state.next(code, at), want, "{state:?} {code:?}");
             }
         }
