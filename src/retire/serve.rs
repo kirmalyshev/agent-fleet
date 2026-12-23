@@ -665,9 +665,12 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 );
             }
         }
-        // A task-ended retire was the host's own call: the lead hears what it did (#903).
+        // A rule's retire was the host's own call: the lead hears what it did (#903, #1390).
         if done.outcome.removed()
-            && req.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE)
+            && matches!(
+                req.request.rule.as_deref(),
+                Some(crate::state::TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+            )
             && let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent)
         {
             send.push(Envelope::new(

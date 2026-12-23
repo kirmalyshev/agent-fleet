@@ -175,6 +175,8 @@ pub(crate) struct Host {
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
     pub(crate) restarts: Mutex<restart::Runs>,
+    /// What each pane up for the task.ended retire showed, and since when (#1390).
+    pub(crate) quiet: Mutex<crate::idle::Quiet>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
@@ -447,6 +449,7 @@ impl Host {
             wake: Notify::new(),
             restarts,
             typing: Default::default(),
+            quiet: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
