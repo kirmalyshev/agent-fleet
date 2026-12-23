@@ -785,14 +785,15 @@ mod tests {
         let inner = clone.join("s");
         std::fs::remove_file(inner.join(".git")).unwrap();
         std::fs::rename(clone.join(".git/modules/s"), inner.join(".git")).unwrap();
+        // From the clone: in `s`, git would first follow the stale path.
         let unset = [
             "config",
             "--file",
-            ".git/config",
+            "s/.git/config",
             "--unset",
             "core.worktree",
         ];
-        sh(&inner, &unset);
+        sh(&clone, &unset);
         let outside = r.root.parent().unwrap().join("outside");
         let add = ["worktree", "add", "-q", "--detach"];
         sh(&inner, &[&add[..], &[outside.to_str().unwrap()]].concat());
