@@ -2,14 +2,14 @@ import {useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
-import {worktreeRows, type Row} from '../worktrees.ts';
-import {Flags, Hint, Path} from './marks.tsx';
+import {worktreeRows, type Group, type Row} from '../worktrees.ts';
+import {Flags, Hint, Path, TaskList} from './marks.tsx';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -17,7 +17,12 @@ const Count = ({value}: {value?: number}) =>
   value ? <Badge variant="warning" label={value} /> : <Dim>0</Dim>;
 
 const COLUMNS: Column<Row>[] = [
-  {key: 'branch', header: 'Branch', width: 160, cell: row => (row.worktree ? <Words>{row.branch}</Words> : <Hint color="orange" label={row.branch} />)},
+  {key: 'branch', header: 'Branch', width: 200, phoneWidth: 160, cell: row => (
+    <VStack gap={1}>
+      {row.worktree ? <Words>{row.branch}</Words> : <Hint color="orange" label={row.branch} />}
+      <TaskList tasks={row.tasks} />
+    </VStack>
+  )},
   {key: 'agents', header: 'Agent', width: 130, cell: row => <Words>{row.agents.join(', ')}</Words>},
   {key: 'unpushed', header: 'Unpushed', width: 90, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.unpushed} />},
   {key: 'dirty', header: 'Dirty', width: 70, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.dirty} />},
@@ -37,11 +42,12 @@ const COLUMNS: Column<Row>[] = [
 
 const Rows = ({rows}: {rows: Row[]}) => <Sheet rows={rows} columns={COLUMNS} filter="" />;
 
-/** The quiet ones, folded. Their table is built only while it is open. */
-function Quiet({rows}: {rows: Row[]}) {
-  const [isOpen, setOpen] = useState(() => opened.get('worktrees:quiet') ?? false);
+/** A repository's quiet ones, folded. Their table is built only while it is open. */
+function Quiet({repo, rows}: {repo: string; rows: Row[]}) {
+  const key = `worktrees:quiet:${repo}`;
+  const [isOpen, setOpen] = useState(() => opened.get(key) ?? false);
   const toggle = (next: boolean) => {
-    opened.set('worktrees:quiet', next);
+    opened.set(key, next);
     setOpen(next);
   };
   return (
@@ -59,23 +65,34 @@ function Quiet({rows}: {rows: Row[]}) {
   );
 }
 
+function Repo({repo, shown, quiet}: Group) {
+  return (
+    <VStack gap={2}>
+      <HStack gap={2} vAlign="center">
+        <Heading level={2} wordBreak="break-word">{repo || 'Deleted worktrees'}</Heading>
+        {/* A long repository name wraps; it does not squeeze its count. */}
+        <StackItem style={{flexShrink: 0}}>
+          <Badge variant="neutral" label={shown.length + quiet.length} />
+        </StackItem>
+      </HStack>
+      {shown.length > 0 && <Rows rows={shown} />}
+      {quiet.length > 0 && <Quiet repo={repo} rows={quiet} />}
+    </VStack>
+  );
+}
+
 export function WorktreesTab({title, board, filter, onFilter}: TabProps) {
-  const fleet = board as Fleet;
-  const {shown, quiet} = worktreeRows(fleet, filter);
-  const isFiltered = !!filter.trim();
+  const groups = worktreeRows(board as Fleet, filter);
   return (
     <Page title={title} summary="Every git worktree the hosts report: unsaved work, what runs in it, what needs a look." filter={filter} onFilter={onFilter}>
-      <VStack gap={4}>
-        {shown.length ? (
-          <Rows rows={shown} />
-        ) : quiet.length ? (
-          <EmptyState headingLevel={2} title={isFiltered ? 'Every match is a quiet worktree' : 'Every worktree is quiet'} description="Merged, clean, agentless, nothing running: they sit folded below." />
-        ) : isFiltered ? (
+      <VStack gap={6}>
+        {groups.length ? (
+          groups.map(group => <Repo key={group.repo} {...group} />)
+        ) : filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see everything." />
         ) : (
           <EmptyState headingLevel={2} title="No worktrees reported yet" description="Host agents report every git worktree of the repositories their agents work in." />
         )}
-        {quiet.length > 0 && <Quiet rows={quiet} />}
       </VStack>
     </Page>
   );
