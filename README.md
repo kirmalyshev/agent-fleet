@@ -1,6 +1,6 @@
 # agent-fleet
 
-Run a team of AI coding agents on your GitHub repositories.
+Run a team of AI agents. Get the most from your machines. Save your attention and tokens.
 
 ## The problem
 
@@ -8,6 +8,8 @@ One person can follow a few agents. With ten or more, their questions and stuck 
 on that person.
 
 <img width="500" alt="Without a fleet, Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, OpenCode and Devin each wait in their own terminal with a question, a reached limit or a permission prompt. With agent-fleet, Claude Code, Codex, Antigravity, Devin and Oh My Pi agents report to leads, leads to a coordinator, and fewer questions reach you." src="docs/images/bottleneck.gif">
+
+New here? [Start with your first day](docs/FIRST-DAY.md).
 
 ## How the team is set up
 
@@ -103,6 +105,7 @@ agent-fleet retire <agent>             # close it and clean up
 - [Guide](docs/GUIDE.md): the manual and [every command](docs/GUIDE.md#commands)
 - [Protocol](docs/PROTOCOL.md): the spec
 - [Other documents](docs/README.md)
+- [The fleet in Russian camp slang](docs/README.blatnoy.ru.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md): trust model and reporting
 
