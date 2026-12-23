@@ -102,8 +102,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path` and `lead` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead` and `tick` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -750,6 +750,59 @@ pub fn stale_fleet_toml_findings(
             })
         })
         .collect()
+}
+
+/// The docs schedule the tick every 5 minutes. Six of those leave room for slow ticks (each
+/// `gh` and probe call may take 15 s), ones skipped behind the lock and a short sleep of the
+/// machine, and still report within the half hour a change already waits before it wakes.
+pub const TICK_STALE: Duration = Duration::minutes(30);
+
+/// `tick`: on the root coordinator's host, no `coordinator tick` completed lately, so nothing
+/// schedules it or its scheduler entry fails. `dir` is the machine's config dir. Report only.
+pub fn tick_findings(
+    s: &State,
+    host: &str,
+    dir: &std::path::Path,
+    instance: &str,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    let root = s.coordinator()?;
+    if s.agents.get(root)?.host != host {
+        return None;
+    }
+    let path = crate::tick::completed_path(dir);
+    let what = match crate::tick::read_completed(&path) {
+        Ok(Some(at)) if now - at <= TICK_STALE => return None,
+        Ok(Some(at)) => format!(
+            "`coordinator tick` last completed {} minutes ago",
+            (now - at).num_minutes()
+        ),
+        Ok(None) => "`coordinator tick` has never completed on this machine".into(),
+        Err(e) => {
+            return Some(finding(
+                "tick",
+                format!("{host}:coordinator-tick"),
+                format!(
+                    "unknown whether `coordinator tick` runs: {}: {e:#}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let flag = match instance {
+        crate::client::DEFAULT_INSTANCE => String::new(),
+        name => format!(" --instance {name}"),
+    };
+    Some(finding(
+        "tick",
+        format!("{host}:coordinator-tick"),
+        format!(
+            "{what}: red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is \
+             not refreshed. Schedule it (docs/GUIDE.md): cron `*/5 * * * * \
+             /usr/local/bin/agent-fleet coordinator tick{flag}` with a PATH that holds `gh`; on \
+             macOS the LaunchAgent there, not cron"
+        ),
+    ))
 }
 
 /// `lead`: each standing lead the machine's fleet.toml declares (`[leads]`, #1265) that is not up,
@@ -1900,7 +1953,23 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         let key = format!("{}:{}", o.host, o.pid);
         // A stray in a live agent's tree is reported, not killable: nobody's `kill` should
         // reach into a worktree an agent still runs.
-        let how = if p.report_only() {
+        let how = if o.why.starts_with(crate::scan::LEFT_REPORT) {
+            format!(
+                "reparented {}, {}; started {} — a person can: kill {}",
+                o.pid,
+                o.why,
+                ago(now, o.started),
+                o.pid
+            )
+        } else if o.why.starts_with(crate::scan::LEFT) {
+            format!(
+                "reparented {}, {}; started {} — kill: agent-fleet kill {}",
+                o.pid,
+                o.why,
+                ago(now, o.started),
+                o.pid
+            )
+        } else if p.report_only() {
             format!("reparented {}, {}", o.pid, o.why)
         } else {
             format!(
@@ -2756,6 +2825,7 @@ mod tests {
         s.spawns.get_mut("sp").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: fresh.into(),
             old_closed: true,
+            name: Default::default(),
         };
         s.agents
             .insert(fresh.into(), agent(AgentState::Idle, now, "/w/l", 0, 1));
@@ -3327,6 +3397,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
                 ts: now,
                 started: None,
@@ -3380,6 +3451,7 @@ mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
             ts: now - Duration::minutes(ago_min),
             started: None,
@@ -3453,6 +3525,7 @@ mod tests {
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
             ts: now,
             started: None,
@@ -3511,6 +3584,7 @@ mod tests {
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
@@ -3586,6 +3660,7 @@ mod tests {
             commit: Some("aaa".into()),
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
             ts: now - reported_ago,
             started: None,
@@ -3642,6 +3717,7 @@ mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
@@ -4251,6 +4327,7 @@ mod tests {
                 commit: commit.map(str::to_string),
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
                 ts: now - Duration::minutes(age),
                 started: None,
@@ -4293,6 +4370,7 @@ mod tests {
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
                 ts: now,
                 started: None,
@@ -5875,6 +5953,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
                 ts: now,
                 started: None,
@@ -6301,5 +6380,63 @@ profile = "devin"
             .find(|l| l.starts_with("agent:h/s/held"))
             .unwrap();
         assert!(row.contains(" held "), "{row}");
+    }
+
+    /// #1361: never ran, stale, fresh, unreadable; silent off the root's host or with no root.
+    #[test]
+    fn a_tick_that_no_scheduler_runs_is_reported_on_the_root_host() {
+        use super::*;
+        let now: DateTime<Utc> = "2026-12-04T12:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::tick::completed_path(dir.path());
+        let mut s = State::default();
+        let find = |s: &State, host: &str| {
+            tick_findings(s, host, dir.path(), "default", now).map(|f| f.detail)
+        };
+        assert_eq!(find(&s, "h"), None, "no root");
+
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/root".into(),
+                since: now,
+            },
+        );
+        assert_eq!(find(&s, "h"), None, "the root is not up");
+        s.agents.insert(
+            "agent:h/s/root".into(),
+            agent(AgentState::Idle, now, "/r", 0, 0),
+        );
+        assert_eq!(find(&s, "other"), None, "not the root's host");
+
+        let never = find(&s, "h").unwrap();
+        assert!(never.contains("never completed"), "{never}");
+        assert!(
+            never.contains("`CHECKS`") && never.contains("coordinator tick`"),
+            "{never}"
+        );
+        let named = tick_findings(&s, "h", dir.path(), "p", now).unwrap();
+        assert!(
+            named.detail.contains("coordinator tick --instance p`"),
+            "{}",
+            named.detail
+        );
+
+        crate::tick::write_completed(&path, now - TICK_STALE).unwrap();
+        assert_eq!(find(&s, "h"), None, "fresh");
+        crate::tick::write_completed(&path, now - Duration::minutes(31)).unwrap();
+        let stale = find(&s, "h").unwrap();
+        assert!(stale.contains("last completed 31 minutes ago"), "{stale}");
+
+        std::fs::write(&path, "not a time").unwrap();
+        let bad = find(&s, "h").unwrap();
+        assert!(bad.starts_with("unknown whether"), "{bad}");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let bad = find(&s, "h").unwrap();
+        assert!(bad.starts_with("unknown whether"), "{bad}");
     }
 }

@@ -1963,7 +1963,9 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         let report_only = s
             .proof(&me, top)
             .is_some_and(crate::state::ProcProof::report_only);
-        let kill = if report_only {
+        let kill = if why.starts_with(crate::scan::LEFT_REPORT) {
+            format!("a person can: kill {top}")
+        } else if report_only {
             c.agent.as_deref().map_or_else(
                 || "a live agent's tree holds it".to_string(),
                 |a| format!("ask {}", crate::spawn::short(a)),

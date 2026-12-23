@@ -33,6 +33,7 @@ mod presence;
 mod quota;
 mod restart;
 mod retire;
+mod succession;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -174,6 +175,8 @@ pub(crate) struct Host {
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
     pub(crate) restarts: Mutex<restart::Runs>,
+    /// What each pane up for the task.ended retire showed, and since when (#1390).
+    pub(crate) quiet: Mutex<crate::idle::Quiet>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
@@ -446,6 +449,7 @@ impl Host {
             wake: Notify::new(),
             restarts,
             typing: Default::default(),
+            quiet: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
@@ -854,6 +858,8 @@ impl Host {
                 // Free to read, and the hub replaces the whole record: without it `rename`
                 // is refused until the first full report.
                 renames: Some(self.cfg.mux.renames()),
+                // This build folds a succession (#1356).
+                succeeds: Some(true),
                 scanned_at: None,
             }))))
             .await;
@@ -960,6 +966,8 @@ impl Host {
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(self.cfg.mux.renames()),
+                // This build folds a succession (#1356).
+                succeeds: Some(true),
                 scanned_at,
             }))))
             .await;
@@ -1188,6 +1196,8 @@ impl Host {
             &assigned,
             &all,
         );
+        self.prove_left_behind(&mut proved, state, &procs, &exclude, &all)
+            .await;
         let now = chrono::Utc::now();
         // Proof descends before the keep cover is applied: a kept process can carry proof
         // down to a descendant its own cover does not prove. What a live keep covers is no
@@ -1790,6 +1800,36 @@ impl Host {
         }
     }
 
+    /// `scan_once`, in order: what a gone agent left running (#1371), added to `proved`. A
+    /// deleted-file read that does not answer adds nothing.
+    async fn prove_left_behind(
+        &self,
+        proved: &mut HashMap<u32, String>,
+        state: &State,
+        procs: &scan::Procs,
+        exclude: &HashSet<u32>,
+        all: &[(String, bool)],
+    ) {
+        let spawned: Vec<(String, String)> = all
+            .iter()
+            .filter(|(_, linked)| *linked)
+            .filter_map(|(path, _)| Some((path.clone(), scan::marked_agent(path)?)))
+            .collect();
+        let trees = scan::remember_trees(&self.cfg.data_dir, &spawned);
+        let fleet = scan::Fleet::of(state, &self.cfg.host, &self.cfg.session, &trees);
+        let now = Utc::now();
+        let found = scan::candidates(procs, &fleet, &scan::fleet_env, exclude, now);
+        if found.is_empty() {
+            return;
+        }
+        let pids: Vec<u32> = found.iter().map(|c| c.pid).collect();
+        let Some(deleted) = scan::deleted_files(&pids).await else {
+            return;
+        };
+        let exists = |p: &Path| p.try_exists().ok();
+        scan::merge(proved, scan::judge(procs, &found, &deleted, &exists, now));
+    }
+
     /// `scan_once`, in order: a proven orphan the fleet has held proven for `REAP_AFTER` is
     /// stopped here, with `agent-fleet kill`'s safety: only what `doctor::killable` offers (a
     /// live proof, no keep) that this scan still proves, never an agent, pane, multiplexer or
@@ -1811,7 +1851,11 @@ impl Host {
             procs,
             &table,
             now,
-            &|pid| offered.contains_key(&pid),
+            // The second test holds against a hub too old to know a report-only `why`.
+            &|pid| {
+                offered.contains_key(&pid)
+                    && !proved.get(&pid).is_some_and(|w| scan::report_only(w))
+            },
             &|pid| state.orphan(host, pid).map(|o| (o.started, o.since)),
             &|pid| scan::keep_covers_for_automation(state, procs, host, pid, now),
         );
@@ -3288,6 +3332,9 @@ pub(crate) mod tests {
         subs: tokio::sync::Mutex<Vec<OwnedWriteHalf>>,
         /// The `(target, name)` of each `agent.rename`.
         pub(super) renames: Mutex<Vec<(String, String)>>,
+        /// pane -> the name `agent.get` gives it, which `agent.rename` changes; a pane not here
+        /// is always `a`.
+        pub(super) names: Mutex<HashMap<String, String>>,
         /// The `(target, keys)` of each `agent.send_keys`.
         pub(super) keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
@@ -3369,7 +3416,10 @@ pub(crate) mod tests {
                         }
                         "agent.get" => {
                             let status = fake.status.lock().unwrap().clone();
-                            let agent = json!({ "name": "a", "agent": "claude", "agent_status": status, "pane_id": "w:1" });
+                            let target = req["params"]["target"].as_str().unwrap_or_default();
+                            let name = fake.names.lock().unwrap().get(target).cloned();
+                            let name = name.unwrap_or_else(|| "a".into());
+                            let agent = json!({ "name": name, "agent": "claude", "agent_status": status, "pane_id": "w:1" });
                             wr.write_all(reply(json!({ "agent": agent })).as_bytes())
                                 .await
                                 .unwrap();
@@ -3431,6 +3481,10 @@ pub(crate) mod tests {
                                     json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
                                 )
                             } else {
+                                let mut names = fake.names.lock().unwrap();
+                                if let Some(n) = names.get_mut(p["target"].as_str().unwrap()) {
+                                    *n = p["name"].as_str().unwrap().into();
+                                }
                                 reply(json!({ "type": "ok" }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();
@@ -4556,6 +4610,7 @@ pub(crate) mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                 })),
             )

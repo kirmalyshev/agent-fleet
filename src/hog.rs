@@ -274,7 +274,7 @@ pub fn orphan_group(hog: &Hog, proved: &HashMap<u32, String>) -> bool {
         && hog.pids.iter().all(|pid| {
             proved
                 .get(pid)
-                .is_some_and(|why| why != crate::scan::LIVE_WHY)
+                .is_some_and(|why| !crate::scan::report_only(why))
         })
 }
 

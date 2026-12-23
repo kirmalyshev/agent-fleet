@@ -498,6 +498,33 @@ pub fn write_observed(path: &Path, observed: &Continuity) -> Result<()> {
     Ok(())
 }
 
+/// When the last tick on this machine ran to its end: `doctor`'s proof that a scheduler runs it.
+/// Its own file, not the observations above: those are written before the wake is sent.
+pub fn completed_path(dir: &Path) -> PathBuf {
+    dir.join("coordinator-tick-completed")
+}
+
+/// Temporary file and rename, so `doctor` never reads a half-written time.
+pub fn write_completed(path: &Path, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, at.to_rfc3339()).context("write temporary tick time")?;
+    std::fs::rename(&tmp, path).context("replace coordinator tick time")?;
+    Ok(())
+}
+
+/// `None` when no tick ever completed here; an error when that cannot be told.
+pub fn read_completed(path: &Path) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(
+            chrono::DateTime::parse_from_rfc3339(text.trim())
+                .context("parse coordinator tick time")?
+                .into(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("read coordinator tick time"),
+    }
+}
+
 /// One tick at a time per machine config. Probes and GitHub calls have timeouts, but several of
 /// them can still outlive a short scheduler interval; overlap must never write two wakes.
 pub fn try_lock(dir: &Path) -> Result<Option<crate::client::Held>> {
@@ -519,12 +546,28 @@ pub fn try_lock(dir: &Path) -> Result<Option<crate::client::Held>> {
 const OPEN_PRS_LIMIT_ARG: &str = "200";
 const OPEN_PRS_LIMIT: usize = 200;
 
-/// Open PRs with the tick's timeout discipline. `gh` is a network call; an unbounded one would
-/// make the cheap script the hang it exists to prevent.
-pub async fn open_prs(gh: &str, slug: &str) -> Result<Vec<crate::prs::OpenPr>> {
+/// The fields of one open PR the tick reads.
+const PR_FIELDS: &str =
+    "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup,reviewDecision";
+
+/// Under `Watch::Ours` every open PR is also listed with three cheap fields, up to this many.
+const ALL_PRS_LIMIT: usize = 1000;
+
+/// One `gh pr` call with the tick's timeout discipline. `gh` is a network call; an unbounded one
+/// would make the cheap script the hang it exists to prevent.
+async fn gh_pr<T: serde::de::DeserializeOwned>(gh: &str, args: &[&str]) -> Result<T> {
     let mut cmd = tokio::process::Command::new(gh);
-    cmd.args([
-        "pr",
+    cmd.arg("pr").args(args);
+    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// The open PRs of `slug`, only the `gh` account's when `mine`.
+pub async fn open_prs(gh: &str, slug: &str, mine: bool) -> Result<Vec<crate::prs::OpenPr>> {
+    let mut args = vec![
         "list",
         "-R",
         slug,
@@ -533,13 +576,132 @@ pub async fn open_prs(gh: &str, slug: &str) -> Result<Vec<crate::prs::OpenPr>> {
         "--limit",
         OPEN_PRS_LIMIT_ARG,
         "--json",
-        "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup,reviewDecision",
-    ]);
-    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
-    if !out.status.success() {
-        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        PR_FIELDS,
+    ];
+    if mine {
+        args.extend(["--author", "@me"]);
     }
-    Ok(serde_json::from_slice(&out.stdout)?)
+    gh_pr(gh, &args).await
+}
+
+/// The open PRs of a repository the tick does not watch: still open, so not to be asked how they
+/// ended. `None`: the list may be cut short, so no PR that left it proves anything.
+pub type Unwatched = Option<std::collections::BTreeSet<u64>>;
+
+#[derive(Deserialize)]
+struct Head {
+    number: u64,
+    #[serde(rename = "headRefName")]
+    branch: String,
+    #[serde(rename = "isCrossRepository")]
+    fork: bool,
+}
+
+/// The watched open PRs of `slug` under `Watch::Ours`: the `gh` account's, and those whose head
+/// is in `branches`, the ones this fleet's agents hold. A fork's head names no branch of ours.
+/// Any failed call fails the whole list: a partial one would read as PRs that left.
+async fn our_open_prs(
+    gh: &str,
+    slug: &str,
+    branches: &std::collections::BTreeSet<String>,
+) -> Result<(Vec<crate::prs::OpenPr>, Unwatched)> {
+    let limit = ALL_PRS_LIMIT.to_string();
+    let args = [
+        "list",
+        "-R",
+        slug,
+        "--state",
+        "open",
+        "--limit",
+        &limit,
+        "--json",
+        "number,headRefName,isCrossRepository",
+    ];
+    let (mut prs, all) = tokio::try_join!(open_prs(gh, slug, true), gh_pr::<Vec<Head>>(gh, &args))?;
+    let mine: std::collections::BTreeSet<u64> = prs.iter().map(|p| p.number).collect();
+    let others = all
+        .iter()
+        .filter(|h| !h.fork && !mine.contains(&h.number) && branches.contains(&h.branch))
+        .map(|h| async move {
+            let n = h.number.to_string();
+            gh_pr::<crate::prs::OpenPr>(gh, &["view", &n, "-R", slug, "--json", PR_FIELDS]).await
+        });
+    for pr in futures_util::future::join_all(others).await {
+        prs.push(pr?);
+    }
+    let rest = (all.len() < ALL_PRS_LIMIT).then(|| {
+        all.iter()
+            .map(|h| h.number)
+            .filter(|n| !prs.iter().any(|p| p.number == *n))
+            .collect()
+    });
+    Ok((prs, rest))
+}
+
+/// What one tick listed: per repository its watched open PRs, and for one under `Watch::Ours`
+/// what it left out.
+pub struct Listed {
+    pub results: Vec<(String, Result<Vec<crate::prs::OpenPr>>)>,
+    pub unwatched: BTreeMap<String, Unwatched>,
+}
+
+/// List the watched open PRs of every repository in `slugs`, all at once. A `[watch_prs]` that
+/// cannot be read fails every list: it never reads as "all" or as "none".
+pub async fn list_watched(
+    gh: &str,
+    s: &crate::state::State,
+    slugs: Vec<String>,
+    watch: &Result<crate::fleet_config::WatchPrs>,
+) -> Listed {
+    use crate::fleet_config::Watch;
+    let answers = futures_util::future::join_all(slugs.into_iter().map(|slug| async move {
+        let answer = match watch {
+            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            Ok(w) if w.of(&slug) == Watch::All => {
+                open_prs(gh, &slug, false).await.map(|prs| (prs, None))
+            }
+            Ok(_) => {
+                // An agent spawned for another repository holds no branch of this one. An
+                // agent whose branch is unknown adds none.
+                let (branches, _) = crate::orphanpr::live_branches_where(s, |id| {
+                    crate::spawn::find_spawn(s, id)
+                        .is_none_or(|sp| sp.request.repo.eq_ignore_ascii_case(&slug))
+                });
+                our_open_prs(gh, &slug, &branches)
+                    .await
+                    .map(|(prs, rest)| (prs, Some(rest)))
+            }
+        };
+        (slug, answer)
+    }))
+    .await;
+    let mut out = Listed {
+        results: Vec::new(),
+        unwatched: BTreeMap::new(),
+    };
+    for (slug, answer) in answers {
+        let prs = answer.map(|(prs, rest)| {
+            if let Some(rest) = rest {
+                out.unwatched.insert(slug.clone(), rest);
+            }
+            prs
+        });
+        out.results.push((slug, prs));
+    }
+    out
+}
+
+impl Listed {
+    /// `pr_observations`, without an end lookup for a PR that only is not watched: it has not
+    /// left the open list.
+    pub fn observations(&self, s: &crate::state::State) -> Observed {
+        let mut out = pr_observations(s, &self.results);
+        out.1.retain(|(slug, n)| match self.unwatched.get(slug) {
+            Some(rest) => rest.as_ref().is_some_and(|open| !open.contains(n)),
+            None => true,
+        });
+        out
+    }
 }
 
 /// #456: what GitHub says of an open PR, as a `pr.state`. GitHub answers mergeability UNKNOWN
@@ -732,8 +894,10 @@ pub fn checks_rings(
 /// a veto at the sha its newest READY names (the reviewer's findings are in the PR's VERDICT
 /// comment), and a merge-gate refusal at that sha, naming the failing step (the last line of the
 /// gate's output). A refusal that is not the PR's to fix (no verdict, a host down, a timeout) is
-/// not told. One per kind and sha: a CHANGES to the implementer for that PR in its mail or in
-/// `spooled` that names the sha is not sent again. The coordinator is never told.
+/// not told. A lead's or the root's hold (`State::holds`) is told to the PR's reader too, whose
+/// READY does not lift it (#1377). One per kind, recipient and sha (a hold: per writer too): a
+/// CHANGES for that PR in its mail or in `spooled` that names the sha is not sent again. The
+/// coordinator is never told.
 pub fn changes_rings(
     s: &crate::state::State,
     spooled: &[crate::event::MsgSent],
@@ -745,23 +909,43 @@ pub fn changes_rings(
     let mut out = Vec::new();
     for (key, life) in &s.prs {
         let PrLifecycle::Open(o) = life else { continue };
-        let (Some(imp), Some(ready)) = (&o.implementer, &o.ready) else {
-            continue;
-        };
-        if !s.agents.contains_key(imp) || Some(imp.as_str()) == s.coordinator() {
-            continue;
-        }
-        let mut owed: Vec<(&str, &str, String)> = Vec::new();
-        if let VerdictState::Changes { sha, by, .. } = &o.verdict
+        let Some(ready) = &o.ready else { continue };
+        let up = |a: &str| s.agents.contains_key(a) && Some(a) != s.coordinator();
+        let imp = o.implementer.as_deref().filter(|a| up(a));
+        // (recipient, how the text starts, sha, text)
+        let mut owed: Vec<(&str, String, &str, String)> = Vec::new();
+        if let VerdictState::Changes { sha, .. } = &o.verdict
             && same_sha(sha, &ready.sha)
         {
-            owed.push((
-                "review CHANGES",
-                sha,
-                format!(
-                    "review CHANGES at {sha} by {by}: read the PR's VERDICT comment, fix, send READY"
-                ),
-            ));
+            let changes = o.open_changes();
+            for (by, _) in changes.iter().filter(|(by, _)| s.holds(o, by)) {
+                let lead = format!("CHANGES held by {by}");
+                let text = format!(
+                    "{lead} at {sha}: only {by} or the root lifts it, or a new head; a reader's READY does not"
+                );
+                let named = o.named_reviewer.as_ref().map(|n| n.reviewer.as_str());
+                let mut readers: Vec<&str> = [o.review.reviewer_named_at(sha), named]
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| up(a) && a != by && Some(*a) != imp)
+                    .collect();
+                readers.dedup();
+                for to in imp.into_iter().chain(readers) {
+                    owed.push((to, lead.clone(), sha, text.clone()));
+                }
+            }
+            if let Some(imp) = imp
+                && let Some((by, _)) = changes.iter().find(|(by, _)| !s.holds(o, by))
+            {
+                owed.push((
+                    imp,
+                    "review CHANGES".into(),
+                    sha,
+                    format!(
+                        "review CHANGES at {sha} by {by}: read the PR's VERDICT comment, fix, send READY"
+                    ),
+                ));
+            }
         }
         if let MergeState::Answered {
             sha,
@@ -772,9 +956,11 @@ pub fn changes_rings(
             && same_sha(sha, &ready.sha)
             && let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty())
             && GATE.iter().any(|g| line.contains(g))
+            && let Some(imp) = imp
         {
             owed.push((
-                "merge gate refused",
+                imp,
+                "merge gate refused".into(),
                 sha,
                 format!(
                     "merge gate refused at {sha}: {}; fix, send READY",
@@ -782,12 +968,12 @@ pub fn changes_rings(
                 ),
             ));
         }
-        for (lead, sha, text) in owed {
+        for (who, lead, sha, text) in owed {
             let told = |to: &str, k: &str, r: &str, t: &str| {
-                to == imp
+                to == who
                     && k == kind
                     && r.eq_ignore_ascii_case(key)
-                    && t.starts_with(lead)
+                    && t.starts_with(&lead)
                     && t.contains(sha)
             };
             let sent = s
@@ -800,7 +986,7 @@ pub fn changes_rings(
                     .any(|m| told(&m.to, &m.kind, &m.reference, &m.text));
             if !sent {
                 out.push(crate::event::MsgSent {
-                    to: imp.clone(),
+                    to: who.into(),
                     kind: kind.into(),
                     reference: key.clone(),
                     text,
@@ -1069,6 +1255,32 @@ mod tests {
         s.prs
             .insert("o/r#2".into(), open(changes(A), refused(A, gate), A));
         assert_eq!(changes_rings(&s, &[]).len(), 2);
+        // #1377: a lead's hold is told to the author and the reader, even after a reader's
+        // CHANGES at that sha was told.
+        let reader = s.agents.get("agent:h/s/c-1").unwrap().clone();
+        s.agents.insert("agent:h/s/rv".into(), reader);
+        s.prs
+            .insert("o/r#2".into(), open(changes(A), MergeState::None, A));
+        let told = changes_rings(&s, &[]);
+        let Some(PrLifecycle::Open(o)) = s.prs.get_mut("o/r#2") else {
+            panic!("open")
+        };
+        o.ready.as_mut().unwrap().lead = Some("agent:h/s/lead".into());
+        o.named_reviewer = Some(crate::pr_lifecycle::NamedReviewer {
+            reviewer: "agent:h/s/rv".into(),
+            by: "agent:h/s/lead".into(),
+            at: at(),
+        });
+        o.verdict = VerdictState::Changes {
+            sha: A.into(),
+            by: "agent:h/s/lead".into(),
+            at: at(),
+            at_head: Some(true),
+        };
+        let got = changes_rings(&s, &told);
+        let to: Vec<&str> = got.iter().map(|m| m.to.as_str()).collect();
+        assert_eq!(to, ["agent:h/s/c-1", "agent:h/s/rv"], "{got:?}");
+        assert!(changes_rings(&s, &got).is_empty());
     }
 
     #[test]
@@ -1566,6 +1778,7 @@ mod tests {
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
                 ts: at(),
                 started: None,
@@ -2353,7 +2566,7 @@ printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"headRefOid\"
         );
         let rt = tokio::runtime::Runtime::new().unwrap();
         let prs = rt
-            .block_on(open_prs(&format!("{}", gh.display()), "o/r"))
+            .block_on(open_prs(&format!("{}", gh.display()), "o/r", false))
             .unwrap();
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 2);
@@ -2390,5 +2603,193 @@ printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"headRefOid\"
             "valid unicode, bounded: {}",
             prompt.len()
         );
+    }
+
+    /// #1360: under "ours" a PR neither by the `gh` account nor on an agent's branch reaches
+    /// nothing the tick builds; "all" reaches everything.
+    #[test]
+    fn the_tick_watches_only_our_prs_unless_the_repository_says_all() {
+        use crate::event::WorktreeState;
+        use crate::fleet_config::WatchPrs;
+        use crate::state::{Usage, Worktree, worktree_key};
+        let red = r#"[{"name":"b","status":"COMPLETED","conclusion":"FAILURE"}]"#;
+        let green = r#"[{"name":"b","status":"COMPLETED","conclusion":"SUCCESS"}]"#;
+        let pr = |n: u64, branch: &str, checks: &str| {
+            format!(
+                r#"{{"number":{n},"title":"t","headRefName":"{branch}","headRefOid":"abc","isDraft":false,"url":"u","mergeable":"MERGEABLE","statusCheckRollup":{checks},"reviewDecision":""}}"#
+            )
+        };
+        let head = |n: u64, branch: &str, fork: bool| {
+            format!(r#"{{"number":{n},"headRefName":"{branch}","isCrossRepository":{fork}}}"#)
+        };
+        // 1 the account's; 2 another's, red; 3 another's, green; 4 another's on our agent's
+        // branch; 5 a fork's branch of the same name.
+        let (mine, theirs_red, theirs_green) =
+            (pr(1, "m", red), pr(2, "x", red), pr(3, "y", green));
+        let (on_agent, fork) = (pr(4, "c-1", green), pr(5, "c-1", green));
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: String| std::fs::write(dir.path().join(name), body).unwrap();
+        file(
+            "all",
+            format!("[{fork},{mine},{theirs_red},{theirs_green},{on_agent}]"),
+        );
+        file("mine", format!("[{mine}]"));
+        file("view", on_agent.clone());
+        file(
+            "heads",
+            format!(
+                "[{},{},{},{},{}]",
+                head(1, "m", false),
+                head(2, "x", false),
+                head(3, "y", false),
+                head(4, "c-1", false),
+                head(5, "c-1", true)
+            ),
+        );
+        let gh = dir.path().join("gh");
+        let d = dir.path().display();
+        crate::write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n*'pr view 4 '*) cat {d}/view;;\n*--author*) cat {d}/mine;;\n\
+                 *isCrossRepository*) cat {d}/heads;;\n'pr list '*) cat {d}/all;;\n*) exit 1;;\nesac\n"
+            ),
+        );
+        let gh = gh.display().to_string();
+
+        let mut s = base_state();
+        let mut a = s.agents.get("agent:h/s/root").unwrap().clone();
+        a.state = AgentState::Done;
+        a.usage = Some(Usage {
+            rss_kb: None,
+            cpu_pct: None,
+            procs: None,
+            cwd: Some("/w/c-1".into()),
+            ts: at(),
+        });
+        s.agents.insert("agent:h/s/c-1".into(), a);
+        s.worktrees.insert(
+            worktree_key("h", "/w/c-1"),
+            Worktree {
+                state: WorktreeState {
+                    host: "h".into(),
+                    path: "/w/c-1".into(),
+                    repo: "/r".into(),
+                    branch: Some("c-1".into()),
+                    head: "abc".into(),
+                    unpushed: 0,
+                    dirty: 0,
+                    dirty_submodules: 0,
+                    files: vec![],
+                    last_commit: at(),
+                    in_main: false,
+                    herdr: false,
+                },
+                since: at(),
+                orphaned: None,
+            },
+        );
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "c-1", "agent": "agent:h/s/c-1", "host": "h", "session": "s", "repo": "o/r",
+            "issue": 1, "branch": "c-1", "profile": "p", "brief": "",
+            "lead": "agent:h/s/root", "why": "t"
+        }))
+        .unwrap();
+        s.apply(
+            &crate::event::Envelope::new(
+                crate::event::Actor {
+                    kind: crate::event::ActorKind::Agent,
+                    id: "agent:h/s/root".into(),
+                },
+                "r",
+                crate::event::Known::SpawnRequested(Box::new(req)),
+            )
+            .into_event(),
+        );
+        // The fold holds #2 and #3 open (observed before the setting) and #9, which closed.
+        for n in [2, 3, 9] {
+            let body = serde_json::from_value(serde_json::json!({
+                "repo": "o/r", "pr": n, "state": "open"
+            }))
+            .unwrap();
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let body = crate::event::Known::PrState(body);
+            s.apply(&crate::event::Envelope::new(by, "r", body).into_event());
+        }
+        assert_eq!(s.pr_states.len(), 3);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let list = |toml: &str| {
+            let watch = Ok(toml::from_str::<WatchPrs>(toml).unwrap());
+            rt.block_on(list_watched(&gh, &s, vec!["o/r".into()], &watch))
+        };
+        let numbers = |l: &Listed| {
+            let mut n: Vec<u64> = l.results[0]
+                .1
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|p| p.number)
+                .collect();
+            n.sort_unstable();
+            n
+        };
+        let seen = |l: &Listed| {
+            let mut snap = Snapshot::default();
+            for p in l.results[0].1.as_ref().unwrap() {
+                snap.add_pr_of("o/r", p, None, p.branch == "c-1");
+            }
+            let (changed, gone) = l.observations(&s);
+            let mut observed: Vec<u64> = changed.iter().map(|o| o.pr).collect();
+            observed.sort_unstable();
+            let rung: Vec<String> = checks_rings(&s, &l.results, &[])
+                .into_iter()
+                .map(|r| r.reference)
+                .collect();
+            (
+                snap.entries.into_keys().collect::<Vec<_>>(),
+                observed,
+                gone,
+                rung,
+            )
+        };
+
+        let ours = list("");
+        assert_eq!(numbers(&ours), [1, 4]);
+        let (entries, observed, gone, rung) = seen(&ours);
+        assert_eq!(entries, ["pr.o/r#1"]);
+        assert_eq!(observed, [1, 4]);
+        // #2 and #3 are only not watched: neither looked up nor written as closed.
+        assert_eq!(gone, [("o/r".to_string(), 9)]);
+        assert_eq!(rung, ["o/r#4"]);
+
+        let all = list("\"O/R\" = \"all\"");
+        assert_eq!(numbers(&all), [1, 2, 3, 4, 5]);
+        let (entries, observed, gone, rung) = seen(&all);
+        assert_eq!(entries, ["pr.o/r#1", "pr.o/r#2", "pr.o/r#3"]);
+        assert_eq!(observed, [1, 2, 3, 4, 5]);
+        assert_eq!(gone, [("o/r".to_string(), 9)]);
+        // Two PRs head a branch of the agent's name: both ring under "all".
+        assert_eq!(rung, ["o/r#5", "o/r#4"]);
+
+        // A list that may be cut short proves nothing gone.
+        let mut cut = list("");
+        cut.unwatched.insert("o/r".into(), None);
+        assert!(cut.observations(&s).1.is_empty());
+
+        // An unreadable setting fails the list: not "all", not "none".
+        let bad = rt.block_on(list_watched(
+            &gh,
+            &s,
+            vec!["o/r".into()],
+            &Err(anyhow::anyhow!("bad watch_prs")),
+        ));
+        assert!(bad.results[0].1.is_err());
+        // So does a failed lookup of one of our PRs.
+        std::fs::remove_file(dir.path().join("view")).unwrap();
+        assert!(list("").results[0].1.is_err());
     }
 }

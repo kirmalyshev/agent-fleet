@@ -290,6 +290,32 @@ impl State {
             || self.named_reviewer_before(repo, pr, writer, at)
     }
 
+    /// Whether a CHANGES by `by` is a hold on `open` (#1377): the root's, or one by a lead of
+    /// its task — the lead its READY recorded, or one above its implementer or author.
+    pub fn holds(&self, open: &crate::pr_lifecycle::OpenPr, by: &str) -> bool {
+        self.is_root(by)
+            || open.ready.as_ref().and_then(|r| r.lead.as_deref()) == Some(by)
+            || open
+                .implementer
+                .iter()
+                .chain(&open.lead_authors)
+                .any(|author| self.chain(author).contains(&by))
+    }
+
+    /// The writers of `<repo>#<pr>`'s open CHANGES that are holds (`holds`) against `writer`:
+    /// a hold is lifted only by its own writer or the root (#1377).
+    fn held_against(&self, repo: &str, pr: u64, writer: &str) -> Vec<String> {
+        let Some(open) = self.open_pr(repo, pr) else {
+            return Vec::new();
+        };
+        open.open_changes()
+            .into_iter()
+            .map(|(by, _)| by)
+            .filter(|by| *by != writer && !self.is_root(writer) && self.holds(open, by))
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Whether `agent` is the PR's named reviewer (#1265), at any head after its naming, and still
     /// independent of the PR's author.
     fn named_reviewer_before(&self, repo: &str, pr: u64, agent: &str, at: DateTime<Utc>) -> bool {
@@ -445,6 +471,15 @@ impl State {
             });
         }
         out
+    }
+
+    /// The keys of the PRs whose lifecycle is open.
+    fn open_pr_keys(&self) -> Vec<String> {
+        self.prs
+            .iter()
+            .filter(|(_, p)| matches!(p, crate::pr_lifecycle::PrLifecycle::Open(_)))
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Fold one event into the canonical PR lifecycle. The mapping from protocol events to
@@ -658,6 +693,7 @@ impl State {
                         by: e.actor.id.clone(),
                         refused: self.verdict_refused(&e.actor.id, d, ts),
                         lifts_veto: self.lifts_veto(&e.actor.id, &d.repo, d.pr, ts),
+                        held: self.held_against(&d.repo, d.pr, &e.actor.id),
                         at: ts,
                         at_head: d.at_head,
                     },
@@ -771,8 +807,9 @@ impl State {
             }
             _ => {}
         }
+        // None of these events moves an ended PR (`pr_lifecycle::next`), and most PRs are ended.
         for event in all {
-            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+            for key in self.open_pr_keys() {
                 one.push((key, event.clone()));
             }
         }
@@ -794,7 +831,7 @@ impl State {
                 | Known::AgentRole(_)
         );
         if ready_context_evidence {
-            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+            for key in self.open_pr_keys() {
                 let before = self.prs[&key].clone();
                 let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                     continue;
@@ -811,6 +848,11 @@ impl State {
                 else {
                     continue;
                 };
+                // Only a gap can be filled, and `ready_context` scans the spawns.
+                if evidence.profile.is_some() && evidence.repo.is_some() && evidence.lead.is_some()
+                {
+                    continue;
+                }
                 let (profile, repo, lead) = self.ready_context(&worker);
                 let mut enriched = evidence.clone();
                 let mut changed = false;
@@ -865,10 +907,16 @@ impl State {
                 Known::MsgSent(d)
                     if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
             );
-        if implementer_evidence {
+        // One scan of the spawns for every open PR: the loop below moves PRs, never spawns.
+        let replacements = if implementer_evidence {
+            self.successful_replacements()
+        } else {
+            BTreeMap::new()
+        };
+        if !replacements.is_empty() {
             loop {
                 let mut moved = false;
-                for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+                for key in self.open_pr_keys() {
                     let before = self.prs[&key].clone();
                     let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                         continue;
@@ -877,7 +925,7 @@ impl State {
                         // The same proof moves a lead author's work to its replacement (#1265).
                         let mut after = before.clone();
                         for old in &open.lead_authors {
-                            if let Some(new) = self.successful_replacement_of(old) {
+                            if let Some(new) = replacements.get(old) {
                                 let event = PrEvent::LeadAuthor {
                                     agent: new.to_string(),
                                     replaces: Some(old.clone()),
@@ -891,7 +939,7 @@ impl State {
                         }
                         continue;
                     };
-                    let Some(new) = self.successful_replacement_of(&old) else {
+                    let Some(new) = replacements.get(&old) else {
                         continue;
                     };
                     let Some(spawn) = crate::state::find_spawn(self, new) else {
@@ -938,7 +986,7 @@ impl State {
                     if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
             );
         if reviewer_spawn_evidence {
-            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+            for key in self.open_pr_keys() {
                 let before = self.prs[&key].clone();
                 let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                     continue;
@@ -953,8 +1001,8 @@ impl State {
                     .spawns
                     .iter()
                     .filter(|(_, sp)| {
-                        crate::state::made(sp)
-                            && sp.since >= *since
+                        sp.since >= *since
+                            && crate::state::made(sp)
                             && crate::state::made_parts(&sp.request.why).is_some_and(
                                 |(spawn_worker, spawn_slug, spawn_pr, spawn_sha)| {
                                     spawn_worker == *worker
@@ -1032,7 +1080,7 @@ impl State {
                 if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
         );
         if verdict_evidence {
-            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+            for key in self.open_pr_keys() {
                 let before = self.prs[&key].clone();
                 let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                     continue;
@@ -1076,6 +1124,7 @@ impl State {
                         by: by.clone(),
                         refused,
                         lifts_veto: self.lifts_veto(by, repo, pr, *at),
+                        held: self.held_against(repo, pr, by),
                         at: *at,
                         at_head: *at_head,
                     },
@@ -1163,6 +1212,7 @@ mod tests {
     use crate::state::tests::{
         agent_ev, ev, from, prior_spawn_req_ev, ready_by, role, role_led, spawn_req_ev,
     };
+    use std::collections::BTreeMap;
 
     fn pr_state_at(pr: u64, state: PrPhase, seconds: i64) -> Event {
         let mut e = ev(
@@ -2728,6 +2778,143 @@ mod tests {
         assert!(ready(&s));
     }
 
+    /// #1377: every order of two writers' CHANGES and a third's READY at one sha, and a new head.
+    #[test]
+    fn a_leads_changes_falls_only_to_that_lead_or_the_root() {
+        use crate::event::Verdict::{self, Changes, Ready};
+        const ROOT: &str = "agent:h/s/root";
+        const UPPER: &str = "agent:h/s/upper";
+        const LEAD: &str = "agent:h/s/lead";
+        const READER: &str = "agent:h/s/reader";
+        const AUTHOR: &str = "agent:h/s/x";
+        const OTHER: &str = "agent:h/s/other";
+        const ALL: [&str; 6] = [ROOT, UPPER, LEAD, READER, AUTHOR, OTHER];
+        // Whose CHANGES, and whose READY removes it. The author's and the other agent's own
+        // READY is refused, so it removes nothing.
+        let lifts: BTreeMap<&str, [&str; 2]> = [
+            (ROOT, [ROOT, ROOT]),
+            (UPPER, [ROOT, UPPER]),
+            (LEAD, [ROOT, LEAD]),
+            (READER, [ROOT, READER]),
+            (AUTHOR, [ROOT, READER]),
+            (OTHER, [ROOT, READER]),
+        ]
+        .into();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let later = "89abcdef0123456789abcdef0123456789abcdef";
+        let t0 = Utc::now();
+        let at = |mut e: Event, secs: i64| {
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e
+        };
+        let folded = |verdicts: &[(&str, Verdict)]| {
+            let mut s = State::default();
+            s.apply(&at(role(ROOT, Level::RootCoordinator), 0));
+            s.apply(&at(role_led(UPPER, Level::DomainLead, Some(ROOT)), 0));
+            s.apply(&at(
+                role_led(LEAD, Level::ImplementationLead, Some(UPPER)),
+                0,
+            ));
+            s.apply(&at(role_led(AUTHOR, Level::Implementer, Some(LEAD)), 0));
+            s.apply(&at(ready_by(AUTHOR, "o/r", 7, sha), 1));
+            let mut named = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: READER.into(),
+                }),
+            );
+            named.actor.id = ROOT.into();
+            s.apply(&at(named.into_event(), 2));
+            for (i, (by, v)) in verdicts.iter().enumerate() {
+                s.apply(&at(verdict_by(by, *v, sha), 10 + i as i64));
+            }
+            s
+        };
+        let open_changes = |s: &State| -> std::collections::BTreeSet<String> {
+            let open = s.open_pr("o/r", 7).expect("open");
+            open.open_changes()
+                .into_iter()
+                .map(|(by, _)| by.to_string())
+                .collect()
+        };
+        for first in ALL {
+            for second in ALL {
+                for reader in ALL {
+                    let s = folded(&[(first, Changes), (second, Changes), (reader, Ready)]);
+                    let left: std::collections::BTreeSet<String> = [first, second]
+                        .into_iter()
+                        .filter(|c| !lifts[c].contains(&reader))
+                        .map(str::to_string)
+                        .collect();
+                    let order = format!("{first} CHANGES, {second} CHANGES, {reader} READY");
+                    assert_eq!(open_changes(&s), left, "{order}");
+                    let kept = kept_verdict(&s);
+                    if left.is_empty() {
+                        assert_eq!((kept.verdict, kept.by.as_str()), (Ready, reader), "{order}");
+                    } else {
+                        assert_eq!(kept.verdict, Changes, "{order}");
+                    }
+                }
+            }
+            // A new head clears them all.
+            let mut s = folded(&[(first, Changes), (LEAD, Changes)]);
+            s.apply(&at(ready_by(AUTHOR, "o/r", 7, later), 20));
+            s.apply(&at(verdict_by(READER, Ready, later), 21));
+            assert_eq!(kept_verdict(&s).verdict, Ready, "{first}, new head");
+            assert!(open_changes(&s).is_empty(), "{first}, new head");
+        }
+        let kept = |verdicts: &[(&str, Verdict)]| {
+            let v = kept_verdict(&folded(verdicts));
+            (v.verdict, v.by)
+        };
+        // The issue's three cases.
+        assert_eq!(
+            kept(&[(LEAD, Changes), (READER, Ready)]),
+            (Changes, LEAD.to_string())
+        );
+        assert_eq!(
+            kept(&[(LEAD, Changes), (LEAD, Ready), (READER, Ready)]),
+            (Ready, READER.to_string())
+        );
+        assert_eq!(
+            kept(&[(READER, Changes), (READER, Ready)]),
+            (Ready, READER.to_string())
+        );
+        // The review's two: the lead's READY leaves the reader's CHANGES, and a lead above
+        // does not lift the lead's.
+        assert_eq!(
+            kept(&[(LEAD, Changes), (READER, Changes), (LEAD, Ready)]),
+            (Changes, READER.to_string())
+        );
+        assert_eq!(
+            kept(&[(LEAD, Changes), (UPPER, Changes), (UPPER, Ready)]),
+            (Changes, LEAD.to_string())
+        );
+    }
+
+    /// A state from before `other_changes` loads, and one with it keeps it.
+    #[test]
+    fn an_open_pr_from_before_the_other_changes_loads() {
+        let mut s = leads();
+        for by in ["agent:h/s/a", "agent:h/s/b"] {
+            s.apply(&verdict_by(by, crate::event::Verdict::Changes, PR_SHA));
+        }
+        let mut v = serde_json::to_value(&s).unwrap();
+        let again: State = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(again.prs, s.prs);
+        let open = v["prs"]["o/r#7"]["open"]
+            .as_object_mut()
+            .expect("the open PR");
+        assert!(open.remove("other_changes").is_some(), "{open:?}");
+        let old: State = serde_json::from_value(v).unwrap();
+        assert!(
+            old.open_pr("o/r", 7)
+                .is_some_and(|o| o.other_changes.is_empty())
+        );
+    }
+
     #[test]
     fn a_reviewer_a_lead_or_root_spawns_for_the_pr_at_its_sha_counts() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
@@ -2965,6 +3152,7 @@ mod tests {
                 in_place: false,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
                 why: format!(
@@ -3010,6 +3198,7 @@ mod tests {
                 in_place: false,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
                 why: format!(
@@ -3073,6 +3262,7 @@ mod tests {
                 in_place: false,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
                 why: format!(

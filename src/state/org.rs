@@ -24,7 +24,11 @@ impl State {
         if let Some(why) = self.rename_problem(from, &r.agent, &r.pane, e.ts) {
             return Some(why);
         }
-        let by = e.actor.id.as_str();
+        self.refuses_renamer(&e.actor.id, from)
+    }
+
+    /// Why `by` may not rename `from`.
+    pub(super) fn refuses_renamer(&self, by: &str, from: &str) -> Option<String> {
         let domain = |id: &str| self.roles.get(id).and_then(|r| r.domain.as_deref());
         let may = by == from
             || self.chain(from).contains(&by)
@@ -133,7 +137,7 @@ impl State {
 
     /// Whether any record but the rename aliases names `id`: a rename onto it would merge the
     /// earlier holder's records into the renamed one (#711).
-    fn mentions(&self, id: &str) -> bool {
+    pub(super) fn mentions(&self, id: &str) -> bool {
         fn names(v: &serde_json::Value, id: &str) -> bool {
             use serde_json::Value;
             match v {
@@ -181,12 +185,33 @@ impl State {
             swap(t);
         }
         let session_of = |id: &str| self.renamed_to(id).and_then(|n| self.agents.get(n));
+        // An earlier session, reported under the name its successor took (#1356).
+        let earlier = |agent: &mut String, session: Option<&str>| {
+            if let Some(prev) = session.and_then(|s| self.session_owner(agent, s)) {
+                *agent = prev.clone();
+            }
+        };
+        match &mut e.body {
+            Known::AgentUp(u) => {
+                if let Some(prev) = u
+                    .pane
+                    .as_deref()
+                    .and_then(|p| self.pane_owner(&u.agent, &u.host, p))
+                {
+                    u.agent = prev.clone();
+                }
+            }
+            Known::AgentSeen(d) => earlier(&mut d.agent, Some(&d.session)),
+            Known::AgentState(d) => earlier(&mut d.agent, d.session.as_deref()),
+            Known::AgentDown(d) => earlier(&mut d.agent, d.session.as_deref()),
+            Known::AgentUsage(d) => earlier(&mut d.agent, d.session.as_deref()),
+            _ => {}
+        }
         match &mut e.body {
             Known::MsgSent(m) => swap(&mut m.to),
             Known::MsgDelivered(m) => swap(&mut m.to),
             Known::DepAdded(d) | Known::DepRemoved(d) => swap(&mut d.on),
             Known::AgentCleared(d) => swap(&mut d.agent),
-            Known::AgentUsage(d) => swap(&mut d.agent),
             Known::Handoff(h) => swap(&mut h.to),
             Known::ReviewerNamed(d) => swap(&mut d.reviewer),
             Known::TaskAssigned(a) => swap(&mut a.agent),
@@ -196,6 +221,7 @@ impl State {
                     swap(l);
                 }
             }
+            Known::AgentUsage(d) => swap(&mut d.agent),
             Known::AgentUp(u)
                 if session_of(&u.agent)
                     .is_some_and(|a| a.host == u.host && a.pane.is_some() && a.pane == u.pane) =>
@@ -600,6 +626,8 @@ impl State {
                     self.rename(from, &d.agent);
                 }
             }
+            // A successor takes its predecessor's name (#1356).
+            Known::AgentRenamed(d) if d.rule == SUCCEED => self.fold_succession(e, d),
             // The `agent.up` after a rename carries the new id; the role, and every role that
             // names the old id as its lead, move with it (#268).
             Known::AgentRenamed(d) => {
@@ -898,6 +926,7 @@ mod tests {
                     pane: "w1:p1".into(),
                     from: Some("agent:h/s/w1:p1".into()),
                     rule: "t".into(),
+                    prev: None,
                 }),
             )
             .into_event(),
@@ -925,6 +954,7 @@ mod tests {
                     pane: "p9".into(),
                     from: Some("agent:h/s/p9".into()),
                     rule: "t".into(),
+                    prev: None,
                 }),
             )
             .into_event(),
@@ -941,6 +971,7 @@ mod tests {
                 pane: pane.into(),
                 from: Some(old.into()),
                 rule: RENAME.into(),
+                prev: None,
             }),
         )
         .into_event()
@@ -1327,6 +1358,7 @@ mod tests {
                     pane: "w1:p1".into(),
                     from: Some("agent:h/s/a".into()),
                     rule: "adopt".into(),
+                    prev: None,
                 }),
             )
             .into_event(),

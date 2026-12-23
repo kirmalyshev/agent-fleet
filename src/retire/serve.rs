@@ -665,9 +665,12 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 );
             }
         }
-        // A task-ended retire was the host's own call: the lead hears what it did (#903).
+        // A rule's retire was the host's own call: the lead hears what it did (#903, #1390).
         if done.outcome.removed()
-            && req.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE)
+            && matches!(
+                req.request.rule.as_deref(),
+                Some(crate::state::TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+            )
             && let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent)
         {
             send.push(Envelope::new(
@@ -836,6 +839,7 @@ mod tests {
                     worktree: None,
                     replaces: None,
                     handoff: None,
+                    takes_name: None,
                     in_place: false,
                     mcp: Vec::new(),
                     why: String::new(),
@@ -1061,57 +1065,62 @@ mod tests {
     /// #903: a task-ended retire is the host's own call — once it removed the agent the lead
     /// hears what it did.
     #[tokio::test]
-    async fn serve_tells_the_lead_what_a_task_ended_retire_did() {
-        let f = fx();
-        configure(&f);
-        let (sock, _calls) = herdr(f.co.parent().unwrap());
-        let (host, store) = serving_host(&f, sock);
-        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
-        wrote_spawn(&store, &sp);
-        let mut up = Envelope::new(
-            crate::event::Actor {
-                kind: crate::event::ActorKind::Host,
-                id: "host:h".into(),
-            },
-            "s",
-            crate::event::Known::AgentUp(crate::event::AgentUp {
-                agent: "agent:h/s/t-1".into(),
-                host: "h".into(),
-                kind: None,
-                state: crate::event::AgentState::Idle,
-                pane: Some("p1".into()),
-            }),
-        )
-        .into_event();
-        up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
-        store.append(&up).unwrap();
-        let rid = wrote(
-            &store,
-            crate::event::Known::RetireRequested(crate::event::RetireRequested {
-                agent: "agent:h/s/t-1".into(),
-                host: "h".into(),
-                decide: None,
-                rule: Some(crate::state::TASK_ENDED_RULE.into()),
-                replace_lead: None,
-            }),
-            1,
-        );
-        serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
-        let view = host.view().unwrap();
-        assert_eq!(
-            view.state.retires[&rid].closed().map(|c| c.0),
-            Some(RetireOutcome::Retired),
-            "{:?}",
-            view.state.retires[&rid].closed()
-        );
-        let told = host.replica.lock().unwrap().all().unwrap().iter().any(|e| {
+    async fn serve_tells_the_lead_what_a_rules_retire_did() {
+        for rule in [
+            crate::state::TASK_ENDED_RULE,
+            crate::review::RECORDED_RETIRE_RULE,
+        ] {
+            let f = fx();
+            configure(&f);
+            let (sock, _calls) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+            wrote_spawn(&store, &sp);
+            let mut up = Envelope::new(
+                crate::event::Actor {
+                    kind: crate::event::ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "s",
+                crate::event::Known::AgentUp(crate::event::AgentUp {
+                    agent: "agent:h/s/t-1".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: Some("p1".into()),
+                }),
+            )
+            .into_event();
+            up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
+            store.append(&up).unwrap();
+            let rid = wrote(
+                &store,
+                crate::event::Known::RetireRequested(crate::event::RetireRequested {
+                    agent: "agent:h/s/t-1".into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(rule.into()),
+                    replace_lead: None,
+                }),
+                1,
+            );
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+            let view = host.view().unwrap();
+            assert_eq!(
+                view.state.retires[&rid].closed().map(|c| c.0),
+                Some(RetireOutcome::Retired),
+                "{:?}",
+                view.state.retires[&rid].closed()
+            );
+            let told = host.replica.lock().unwrap().all().unwrap().iter().any(|e| {
             matches!(
                 &e.body,
                 crate::event::Body::Known(crate::event::Known::MsgSent(m))
                     if m.kind == "INFO" && m.to == "agent:h/s/me" && m.reference == "agent:h/s/t-1"
             )
         });
-        assert!(told, "the lead was not told what the retire did");
+            assert!(told, "the lead was not told what the retire did");
+        }
     }
 
     #[tokio::test]
@@ -1769,6 +1778,7 @@ mod tests {
                     commit: None,
                     behind_since: None,
                     renames: false,
+                    succeeds: false,
                     scanned_at: None,
                     ts: now - chrono::Duration::minutes(ago),
                     started: None,

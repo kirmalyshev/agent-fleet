@@ -508,7 +508,7 @@ async fn main() -> Result<()> {
             let checkouts = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::registered(&d).ok())
                 .unwrap_or_default();
-            let mut s = ctx.state().await?;
+            let mut s = ctx.state_to_show().await?;
             s.context = rotate::context_sizes(&s, &ctx.host_name(), &ctx.paths.dir, now);
             // Detached jobs beyond the records: the reparented roots this host's
             // attribution gives to a live agent show under their owner too (#449).
@@ -542,7 +542,10 @@ async fn main() -> Result<()> {
             }
             print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
         }
-        Cmd::Top => print!("{}", top::run(&ctx.state().await?, &ctx.host_name())),
+        Cmd::Top => print!(
+            "{}",
+            top::run(&ctx.state_to_show().await?, &ctx.host_name())
+        ),
         Cmd::SelfUpdate => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.
@@ -688,10 +691,7 @@ async fn main() -> Result<()> {
             let client = ctx.client()?;
             let state = client.state().await?;
             let from = if agent.starts_with("agent:") {
-                state
-                    .renamed_to(agent)
-                    .cloned()
-                    .unwrap_or_else(|| agent.clone())
+                state.current(agent).to_string()
             } else {
                 up_named(&state, agent)?
             };
@@ -700,11 +700,18 @@ async fn main() -> Result<()> {
             };
             let base = from.rsplit_once('/').map_or("", |(b, _)| b);
             let to = format!("{base}/{new_name}");
+            // A name an earlier session of the same job left is taken over, records and all.
+            let prev = state.takes_name_over(&from, &to);
+            let rule = match prev {
+                Some(_) => state::SUCCEED,
+                None => state::RENAME,
+            };
             let body = Known::AgentRenamed(event::AgentRenamed {
                 agent: to.clone(),
                 pane: pane.clone(),
                 from: Some(from.clone()),
-                rule: state::RENAME.into(),
+                rule: rule.into(),
+                prev,
             });
             client
                 .write_unspooled(&Envelope::new(ctx.me().await?, &ctx.cli.project, body))
@@ -739,6 +746,7 @@ async fn main() -> Result<()> {
                 pane: pane.clone(),
                 from: plan.from,
                 rule: "adopt".into(),
+                prev: None,
             });
             ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
                 .await?;
@@ -765,6 +773,13 @@ async fn main() -> Result<()> {
             }
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::lead_findings(&state, &setup::leads(&d)?));
+                f.extend(doctor::tick_findings(
+                    &state,
+                    &ctx.host_name(),
+                    &d,
+                    &ctx.cli.instance,
+                    now,
+                ));
             }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
@@ -1216,21 +1231,17 @@ async fn main() -> Result<()> {
 
 /// The up agent whose short name is `name`.
 fn up_named(s: &State, name: &str) -> Result<String> {
-    let found: Vec<&String> = s.agents.keys().filter(|a| short(a) == name).collect();
-    match found.as_slice() {
+    // A name a rename or a succession replaced still names its agent (#711, #1356).
+    match s.agents_named(name).as_slice() {
         [one] => Ok((*one).clone()),
-        // A name a rename replaced still names its agent (#711).
-        [] => match renamed_named(s, name).as_slice() {
-            [one] => Ok((*one).clone()),
-            [] => bail!("no agent named {name} is up (see `agent-fleet ps`)"),
-            many => bail!(
-                "{name} was renamed in more than one session: {}",
-                many.iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        },
+        [] => bail!("no agent named {name} is up (see `agent-fleet ps`)"),
+        many if many.iter().any(|id| short(id) != name) => bail!(
+            "{name} was renamed in more than one session: {}",
+            many.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         many => bail!(
             "{name} is ambiguous: {}",
             many.iter()
@@ -1239,16 +1250,6 @@ fn up_named(s: &State, name: &str) -> Result<String> {
                 .join(", ")
         ),
     }
-}
-
-/// The up agents whose old short name, before a rename, is `name`.
-fn renamed_named<'a>(s: &'a State, name: &str) -> Vec<&'a String> {
-    s.renamed
-        .keys()
-        .filter(|old| old.starts_with("agent:") && short(old) == name)
-        .filter_map(|old| s.renamed_to(old))
-        .filter(|id| s.agents.contains_key(id))
-        .collect()
 }
 
 /// One tell to the root coordinator per PR while it is unanswered; the result is a detail suffix.

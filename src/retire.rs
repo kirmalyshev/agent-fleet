@@ -3762,6 +3762,7 @@ mod tests {
         replaced.handoff = crate::handoff::Handoff::Replaced {
             by: id.into(),
             old_closed: true,
+            name: Default::default(),
         };
         s.spawns.insert("target".into(), replaced);
         s.agents
@@ -3930,6 +3931,7 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/s-1".into(),
             old_closed: false,
+            name: Default::default(),
         };
         add_up(&mut s, "agent:h/s/s-1", f.wt());
         // `agent.get` names the pane's holder for the down-agent verify: a `dv` pane is his.
@@ -3982,6 +3984,7 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/s-1".into(),
             old_closed: false,
+            name: Default::default(),
         };
         s.agents.remove(id);
         s.agents.insert_away(id.into(), chrono::Utc::now());
@@ -4008,6 +4011,7 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/s-1".into(),
             old_closed: false,
+            name: Default::default(),
         };
         s.agents.remove(id);
         s.agents.insert_away(id.into(), chrono::Utc::now());
@@ -4153,6 +4157,7 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: by.into(),
             old_closed: false,
+            name: Default::default(),
         };
     }
 
@@ -4276,6 +4281,7 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/lead-2".into(),
             old_closed: false,
+            name: Default::default(),
         };
         let (sock, calls) = herdr(f.co.parent().unwrap());
         let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
@@ -4319,6 +4325,7 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/dv-2".into(),
             old_closed: false,
+            name: Default::default(),
         };
         let (_, req) = request(
             &s,
@@ -4378,10 +4385,12 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/dv-2".into(),
             old_closed: false,
+            name: Default::default(),
         };
         s.spawns.get_mut("e2").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/s-1".into(),
             old_closed: false,
+            name: Default::default(),
         };
         add_up(&mut s, "agent:h/s/dv-2", f.wt());
         s.agents.get_mut("agent:h/s/dv-2").unwrap().pane = Some("p2".into());
@@ -4424,6 +4433,7 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/dv-2".into(),
             old_closed: false,
+            name: Default::default(),
         };
         add_up(&mut s, "agent:h/s/dv", f.wt());
         s.agents.get_mut("agent:h/s/dv").unwrap().pane = Some("p1".into());
@@ -4458,6 +4468,7 @@ mod tests {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: end.into(),
             old_closed: true,
+            name: Default::default(),
         };
         add_up(&mut s, end, f.wt());
         s.agents.get_mut(end).unwrap().pane = Some("p2".into());
@@ -7009,6 +7020,7 @@ profile = "p"
                     in_place: false,
                     replaces: None,
                     handoff: None,
+                    takes_name: None,
                     mcp: Vec::new(),
                     why: String::new(),
                 },
@@ -7078,6 +7090,7 @@ profile = "p"
                         in_place: false,
                         replaces: None,
                         handoff: None,
+                        takes_name: None,
                         mcp: Vec::new(),
                         why: why.into(),
                     },
@@ -7140,6 +7153,7 @@ profile = "p"
                     in_place: false,
                     replaces: None,
                     handoff: None,
+                    takes_name: None,
                     mcp: Vec::new(),
                     why: why.into(),
                 },
@@ -7282,6 +7296,7 @@ profile = "p"
             worktree: wt,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
             mcp: Vec::new(),
             why: String::new(),
@@ -7400,6 +7415,7 @@ profile = "p"
                         worktree,
                         replaces: None,
                         handoff: None,
+                        takes_name: None,
                         in_place: false,
                         mcp: Vec::new(),
                         why: String::new(),
@@ -7450,6 +7466,7 @@ profile = "p"
                     worktree: Some(f.wt().to_string()),
                     replaces: None,
                     handoff: None,
+                    takes_name: None,
                     in_place: false,
                     mcp: Vec::new(),
                     why: String::new(),

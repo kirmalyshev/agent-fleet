@@ -46,6 +46,8 @@ pub enum Keep {
     Unpushed(u32),
     Dirty(u32),
     UnansweredTell,
+    /// A message to it, queued or rung, it has not read (#1390).
+    Unread,
     OpenAsk,
     KeptProcess,
     Resource(String),
@@ -63,6 +65,7 @@ impl std::fmt::Display for Keep {
             Self::Unpushed(n) => write!(f, "{n} unpushed commit(s)"),
             Self::Dirty(n) => write!(f, "{n} uncommitted file(s)"),
             Self::UnansweredTell => write!(f, "its lead told it something it has not answered"),
+            Self::Unread => write!(f, "a message to it is unread"),
             Self::OpenAsk => write!(f, "an ask of its is open"),
             Self::KeptProcess => write!(f, "it owns a kept process"),
             Self::Resource(r) => write!(f, "holds or queues for {r}"),
@@ -106,6 +109,9 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
     }
     if crate::idle::waiting_ended(s, id, a, now) {
         keep.push(Keep::UnansweredTell);
+    }
+    if !s.unread_for(id, now).is_empty() {
+        keep.push(Keep::Unread);
     }
     if s.asks.values().filter_map(|k| k.open()).any(|k| k.by == id) {
         keep.push(Keep::OpenAsk);

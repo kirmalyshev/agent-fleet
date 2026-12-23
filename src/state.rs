@@ -37,6 +37,7 @@ mod proofs;
 mod restarts;
 mod retire;
 mod spawns;
+mod succession;
 mod sweeps;
 mod tasks;
 pub(crate) use asks::*;
@@ -47,6 +48,7 @@ pub(crate) use pr::*;
 pub(crate) use proofs::*;
 pub(crate) use retire::*;
 pub(crate) use spawns::*;
+pub(crate) use succession::*;
 pub(crate) use tasks::*;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -78,6 +80,9 @@ pub struct State {
     /// Undelivered doorbells by the id of their `msg.sent`.
     /// Required: an older hub's `/state` must fail to parse, not read as an empty inbox.
     pub mail: BTreeMap<String, Mail>,
+    /// Spares the reducer a scan of `mail` after every event; no part of the state.
+    #[serde(skip)]
+    pub(crate) mail_due: MailDue,
     /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
     #[serde(default)]
     pub waiting: BTreeMap<String, Waiting>,
@@ -297,6 +302,19 @@ pub struct State {
     pub unknown: u64,
 }
 
+/// The earliest end among the ended tells in `State::mail` and how many tells the map held when
+/// that was read: until that end is `READ_KEPT` old, none is due to go. `None`: not read yet.
+/// `State::move_mail`, the one writer of a tell's state, moves it back.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct MailDue(pub(crate) Option<(DateTime<Utc>, usize)>);
+
+/// Two states with the same tells are equal, whenever each of them last looked.
+impl PartialEq for MailDue {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 fn cloned_entries<K, V>(
     map: &BTreeMap<K, V>,
     mut keep: impl FnMut(&K, &V) -> bool,
@@ -337,6 +355,9 @@ pub struct Host {
     /// Its last `host.health` said it follows `agent-fleet rename` (#711).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renames: bool,
+    /// Its last `host.health` said it follows the rule `succeed` (#1356).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub succeeds: bool,
     /// When its last worktree scan began, as its last `host.health` said (#801).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_at: Option<DateTime<Utc>>,
@@ -2079,6 +2100,7 @@ impl State {
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
                         renames: d.renames == Some(true),
+                        succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
                         ts,
                         started: d
@@ -2865,8 +2887,7 @@ impl State {
             AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
         });
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
-        self.mail
-            .retain(|_, m| m.ended().is_none_or(|at| e.ts - at <= READ_KEPT));
+        self.prune_mail(e.ts);
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));
@@ -2938,10 +2959,12 @@ impl State {
             !answers.is_empty()
         });
         let agents = &self.agents;
+        // The age first: it spares most records the two lookups.
+        let cut = e.ts - SPAWN_KEPT;
         self.spawns.retain(|_, s| {
-            agents.contains_key(&s.request.agent)
+            s.answered().unwrap_or(s.since) >= cut
+                || agents.contains_key(&s.request.agent)
                 || agents.returning(&s.request.agent)
-                || e.ts - s.answered().unwrap_or(s.since) <= SPAWN_KEPT
         });
         // A successor whose spawn is answered may not be up yet: its record counts too.
         // ponytail: runs on every event and scans the spawns for a successor that is not up.
@@ -6168,6 +6191,7 @@ mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
@@ -6255,6 +6279,7 @@ mod tests {
                     commit: Some(commit.into()),
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                     stats: None,
                 })),
@@ -6555,6 +6580,7 @@ mod tests {
                     commit: Some(commit.into()),
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                     stats: None,
                 })),
@@ -6605,6 +6631,7 @@ mod tests {
                     commit: Some("aaa".into()),
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                     stats: None,
                 })),
@@ -6660,6 +6687,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
                 stats: None,
             })),
@@ -6677,6 +6705,7 @@ mod tests {
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
             ts: now,
             started: None,
@@ -6752,6 +6781,7 @@ mod tests {
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
                 stats: None,
             })),
@@ -6827,6 +6857,7 @@ mod tests {
             commit: Some("abc".into()),
             behind_since: None,
             renames: None,
+            succeeds: None,
             scanned_at: None,
         }));
         let mut s = State::default();

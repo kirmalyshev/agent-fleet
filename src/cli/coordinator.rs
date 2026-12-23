@@ -451,14 +451,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     if cfg.prs {
         let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
         let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
-        let results = futures_util::future::join_all(slugs.into_iter().map(|slug| {
-            let gh = gh.clone();
-            async move { (slug.clone(), tick::open_prs(&gh, &slug).await) }
-        }))
-        .await;
+        let watch = setup::watch_prs(&dir);
+        let listed = tick::list_watched(&gh, &state, slugs, &watch).await;
+        let results = &listed.results;
         // An agent whose branch is unknown might own any PR: then none is unowned.
         let (live, unknown) = orphanpr::live_branches(&state);
-        for (slug, result) in &results {
+        for (slug, result) in results {
             match result {
                 Ok(prs) => {
                     for pr in prs {
@@ -475,8 +473,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                 }
             }
         }
-        observed = tick::pr_observations(&state, &results);
-        rings = tick::checks_rings(&state, &results, &tick::spooled_tells(&ctx.paths.spool()));
+        observed = listed.observations(&state);
+        rings = tick::checks_rings(&state, results, &tick::spooled_tells(&ctx.paths.spool()));
     }
     // #454: no `gh` needed; the host tells the implementer a veto or a gate refusal itself.
     rings.extend(tick::changes_rings(
@@ -635,6 +633,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     }
     woke?;
+    // Last, so a tick that failed above does not count; a quiet one does.
+    if !*dry_run
+        && let Err(e) = tick::write_completed(&tick::completed_path(&dir), chrono::Utc::now())
+    {
+        eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
+    }
     Ok(())
 }
 

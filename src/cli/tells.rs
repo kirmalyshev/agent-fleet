@@ -76,9 +76,7 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
     if !agent.starts_with("agent:") {
         return up_named(s, agent);
     }
-    if let Some(now) = s.renamed_to(agent).filter(|id| s.agents.contains_key(id)) {
-        return Ok(now.clone());
-    }
+    let agent = s.current(agent);
     if !s.agents.contains_key(agent) {
         bail!("{agent} is not up; nothing would deliver the message (see `agent-fleet ps`)");
     }
@@ -91,7 +89,7 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     };
     let me = ctx.me().await?;
     ack_shown(ctx, &me).await?;
-    let state = ctx.state().await?;
+    let state = ctx.state_to_show().await?;
     let now = chrono::Utc::now();
     let mail = state.unread_for(&me.id, now);
     if mail.is_empty() {
@@ -111,7 +109,7 @@ pub(crate) async fn sent(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     let me = ctx.me().await?;
-    let state = ctx.state().await?;
+    let state = ctx.state_to_show().await?;
     print!("{}", ui::outbox(&state, &me.id, chrono::Utc::now()));
     Ok(())
 }

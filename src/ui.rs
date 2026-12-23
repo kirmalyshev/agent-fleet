@@ -1053,6 +1053,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
                 ts: now,
                 started: None,
