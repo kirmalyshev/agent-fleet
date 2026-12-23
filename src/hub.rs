@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -1918,18 +1918,64 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .with_state(hub)
 }
 
+/// The board page as `/` sends it, gzipped once. Each encoding has its own strong `ETag` from
+/// the page's bytes, so a binary with another page never answers 304 for the old one.
+struct Page {
+    zipped: Bytes,
+    tag: String,
+    zipped_tag: String,
+}
+
+static PAGE: LazyLock<Page> = LazyLock::new(|| {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let zipped = encoder
+        .write_all(BOARD.as_bytes())
+        .and_then(|()| encoder.finish())
+        .expect("gzip into memory cannot fail");
+    let hash = fnv1a(FNV_START, BOARD.as_bytes());
+    Page {
+        zipped: zipped.into(),
+        tag: format!("\"{hash:016x}\""),
+        zipped_tag: format!("\"{hash:016x}-gz\""),
+    }
+});
+
 /// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
-/// design, still open it (#1253).
-async fn board_page() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_SECURITY_POLICY, BOARD_CSP),
-        ],
-        BOARD,
-    )
-        .into_response()
+/// design, still open it (#1253). The browser keeps the page and asks each time whether it is
+/// still this one (#1534).
+async fn board_page(headers: HeaderMap) -> Response {
+    let gzip = accepts_gzip(&headers);
+    let etag = if gzip { &PAGE.zipped_tag } else { &PAGE.tag };
+    let mut response = if if_none_match(&headers, etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let mut response = if gzip {
+            PAGE.zipped.clone().into_response()
+        } else {
+            BOARD.into_response()
+        };
+        let h = response.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        if gzip {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        response
+    };
+    let h = response.headers_mut();
+    h.insert(
+        header::ETAG,
+        HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(BOARD_CSP),
+    );
+    response
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
@@ -2044,6 +2090,14 @@ struct BoardQuery {
     all: Option<String>,
 }
 
+const FNV_START: u64 = 0xcbf29ce484222325;
+
+fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
+}
+
 fn board_etag(
     events: u64,
     all: bool,
@@ -2052,13 +2106,8 @@ fn board_etag(
     images_version: u64,
     images: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut mix = |bytes: &[u8]| {
-        for b in bytes {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    };
+    let mut hash = FNV_START;
+    let mut mix = |bytes: &[u8]| hash = fnv1a(hash, bytes);
     for (ask, names) in images {
         mix(ask.as_bytes());
         mix(&[0]);
@@ -4237,6 +4286,64 @@ mod tests {
         store.append(&serde_json::from_value(v).unwrap()).unwrap();
         let err = Hub::new(store).err().unwrap();
         assert!(err.to_string().contains("cannot read"), "{err}");
+    }
+
+    /// #1534: the page is small on the wire, and a browser that has it downloads it once.
+    #[tokio::test]
+    async fn the_board_page_is_compressed_and_downloaded_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let mut tags = Vec::new();
+        for encoding in ["gzip", "identity"] {
+            let get = || http.get(&base).header(header::ACCEPT_ENCODING, encoding);
+            let first = get().send().await.unwrap();
+            assert_eq!(first.status(), 200);
+            let headers = first.headers().clone();
+            let etag = headers[header::ETAG].to_str().unwrap().to_string();
+            assert!(etag.starts_with('"'), "strong: {etag}");
+            let body = first.bytes().await.unwrap();
+            if encoding == "gzip" {
+                assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
+                assert!(body.len() < 560_000, "{} bytes on the wire", body.len());
+                let mut plain = String::new();
+                std::io::Read::read_to_string(
+                    &mut flate2::read::GzDecoder::new(&body[..]),
+                    &mut plain,
+                )
+                .unwrap();
+                assert_eq!(plain, super::BOARD);
+            } else {
+                assert!(!headers.contains_key(header::CONTENT_ENCODING));
+                assert_eq!(body, super::BOARD.as_bytes());
+            }
+            let again = get()
+                .header(header::IF_NONE_MATCH, &etag)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(again.status(), 304);
+            for name in [
+                header::ETAG,
+                header::CACHE_CONTROL,
+                header::VARY,
+                header::CONTENT_SECURITY_POLICY,
+            ] {
+                assert_eq!(again.headers()[&name], headers[&name], "{encoding} {name}");
+            }
+            assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+            assert!(again.bytes().await.unwrap().is_empty());
+            let other = get()
+                .header(header::IF_NONE_MATCH, "\"another-page\"")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(other.status(), 200);
+            tags.push(etag);
+        }
+        assert_ne!(tags[0], tags[1], "one strong tag per encoding");
     }
 
     #[tokio::test]
