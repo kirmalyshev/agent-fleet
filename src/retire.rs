@@ -2376,11 +2376,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
         crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
-    let devin = if sp.request.in_place {
-        Vec::new()
-    } else {
-        crate::devin::sessions_for(&cfg, Some(sp.request.profile.as_str()), &wt, Some(sp.since))
-    };
+    let devin = crate::devin::sessions_of(&cfg, Some(sp), &wt);
     let plan = Plan {
         checkout: &checkout,
         script: cfg.retire_script(),
@@ -3349,13 +3345,9 @@ async fn try_path(
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
         }
     }
-    let devin = cfg.as_ref().map_or_else(Vec::new, |c| {
-        maker
-            .filter(|s| !s.request.in_place)
-            .map_or_else(Vec::new, |s| {
-                crate::devin::sessions_for(c, Some(s.request.profile.as_str()), &wt, Some(s.since))
-            })
-    });
+    let devin = cfg
+        .as_ref()
+        .map_or_else(Vec::new, |c| crate::devin::sessions_of(c, maker, &wt));
     let plan = Plan {
         checkout: &repo,
         script: cfg.as_ref().and_then(|c| c.retire_script()),

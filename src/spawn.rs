@@ -613,12 +613,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                 )
             });
             let devin = view.as_ref().map_or_else(Vec::new, |v| {
-                find_spawn(&v.state, agent)
-                    .filter(|s| !s.request.in_place)
-                    .map_or_else(Vec::new, |s| {
-                        let profile = Some(s.request.profile.as_str());
-                        crate::devin::sessions_for(&cfg, profile, worktree, Some(s.since))
-                    })
+                crate::devin::sessions_of(&cfg, find_spawn(&v.state, agent), worktree)
             });
             let protect = view
                 .as_ref()

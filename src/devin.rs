@@ -13,30 +13,44 @@ const RM_LIMIT: Duration = Duration::from_secs(30);
 /// A version younger than this may be an update that `current` does not point to yet.
 const SETTLED: Duration = Duration::from_secs(3600);
 
-/// The platform data dir's `devin/cli`.
+/// Devin's `cli` data dir.
 pub fn cli_dir() -> Option<PathBuf> {
     if cfg!(test) {
         // A test never reads, much less deletes from, a real Devin.
         return crate::tmpdir::base().map(|t| t.join("devin-cli"));
     }
-    directories::BaseDirs::new().map(|b| b.data_dir().join("devin").join("cli"))
+    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+    Some(cli_dir_in(&home, std::env::var_os("XDG_DATA_HOME")))
 }
 
-/// The sessions a Devin agent of `profile` ran in its own tree `wt` since it was asked for.
-/// Empty for another program, and where nothing says since when: a session may be a person's.
-pub fn sessions_for(
+/// Devin follows the XDG layout on macOS too, never `~/Library/Application Support`.
+fn cli_dir_in(home: &Path, xdg_data: Option<std::ffi::OsString>) -> PathBuf {
+    xdg_data
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("devin/cli")
+}
+
+/// The Devin sessions a retire of `wt` deletes: those the agent of `spawn` ran there since it
+/// was asked for, when its profile is `devin`'s and the tree was its own. None for an in-place
+/// spawn, whose directory is shared, or with no spawn: a session there may be a person's.
+pub fn sessions_of(
     cfg: &crate::spawn::FleetConfig,
-    profile: Option<&str>,
+    spawn: Option<&crate::state::Spawn>,
     wt: &str,
-    since: Option<DateTime<Utc>>,
 ) -> Vec<String> {
-    let devin = profile
-        .and_then(|p| cfg.profiles.get(p))
-        .is_some_and(|p| p.kind == "devin");
-    let (true, Some(since), Some(cli)) = (devin, since, cli_dir()) else {
+    let Some(sp) = spawn.filter(|s| !s.request.in_place) else {
         return Vec::new();
     };
-    sessions_in(&cli.join("sessions.db"), wt, since).unwrap_or_else(|e| {
+    let devin = cfg
+        .profiles
+        .get(&sp.request.profile)
+        .is_some_and(|p| p.kind == "devin");
+    let (true, Some(cli)) = (devin, cli_dir()) else {
+        return Vec::new();
+    };
+    sessions_in(&cli.join("sessions.db"), wt, sp.since).unwrap_or_else(|e| {
         eprintln!("agent-fleet: devin's sessions of {wt} unread, none deleted: {e:#}");
         Vec::new()
     })
@@ -181,9 +195,31 @@ mod tests {
              [profiles.c]\nkind = \"claude\"\n[[rules]]\nprofile = \"d\"\n",
         )
         .unwrap();
-        assert_eq!(sessions_for(&cfg, Some("d"), &wt, Some(since)), ["mine"]);
-        assert!(sessions_for(&cfg, Some("c"), &wt, Some(since)).is_empty());
-        assert!(sessions_for(&cfg, Some("d"), &wt, None).is_empty());
+        let spawn = |profile: &str, in_place: bool| {
+            let req = serde_json::from_value(serde_json::json!({
+                "name": "dv", "agent": "agent:h/s/dv", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": profile, "brief": "x", "why": "t",
+                "in_place": in_place
+            }))
+            .unwrap();
+            crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), since)
+        };
+        assert_eq!(sessions_of(&cfg, Some(&spawn("d", false)), &wt), ["mine"]);
+        assert!(sessions_of(&cfg, Some(&spawn("c", false)), &wt).is_empty());
+        assert!(sessions_of(&cfg, Some(&spawn("d", true)), &wt).is_empty());
+        assert!(sessions_of(&cfg, None, &wt).is_empty());
+    }
+
+    #[test]
+    fn devins_data_is_under_the_xdg_data_dir_on_every_system() {
+        let home = Path::new("/h");
+        let default = Path::new("/h/.local/share/devin/cli");
+        assert_eq!(cli_dir_in(home, None), default);
+        assert_eq!(cli_dir_in(home, Some("rel".into())), default);
+        assert_eq!(
+            cli_dir_in(home, Some("/x".into())),
+            Path::new("/x/devin/cli")
+        );
     }
 
     #[test]
