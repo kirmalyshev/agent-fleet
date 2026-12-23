@@ -290,6 +290,35 @@ impl State {
             || self.named_reviewer_before(repo, pr, writer, at)
     }
 
+    /// Whether a CHANGES by `by` is a hold on `open` (#1377): the root's, or one by a lead of
+    /// its task — the lead its READY recorded, or one above its implementer or author.
+    pub fn holds(&self, open: &crate::pr_lifecycle::OpenPr, by: &str) -> bool {
+        self.is_root(by)
+            || open.ready.as_ref().and_then(|r| r.lead.as_deref()) == Some(by)
+            || open
+                .implementer
+                .iter()
+                .chain(&open.lead_authors)
+                .any(|author| self.chain(author).contains(&by))
+    }
+
+    /// Whether `writer`'s `verdict` leaves the kept CHANGES of `<repo>#<pr>` in place because it
+    /// is a hold (`holds`): only its own writer or the root moves it, and a lead above that
+    /// writer may take it over with a CHANGES.
+    fn veto_held(&self, repo: &str, pr: u64, writer: &str, verdict: crate::event::Verdict) -> bool {
+        use crate::pr_lifecycle::VerdictState;
+        let Some(open) = self.open_pr(repo, pr) else {
+            return false;
+        };
+        let VerdictState::Changes { by, .. } = &open.verdict else {
+            return false;
+        };
+        by != writer
+            && !self.is_root(writer)
+            && self.holds(open, by)
+            && !(verdict == crate::event::Verdict::Changes && self.chain(by).contains(&writer))
+    }
+
     /// Whether `agent` is the PR's named reviewer (#1265), at any head after its naming, and still
     /// independent of the PR's author.
     fn named_reviewer_before(&self, repo: &str, pr: u64, agent: &str, at: DateTime<Utc>) -> bool {
@@ -658,6 +687,7 @@ impl State {
                         by: e.actor.id.clone(),
                         refused: self.verdict_refused(&e.actor.id, d, ts),
                         lifts_veto: self.lifts_veto(&e.actor.id, &d.repo, d.pr, ts),
+                        held: self.veto_held(&d.repo, d.pr, &e.actor.id, d.verdict),
                         at: ts,
                         at_head: d.at_head,
                     },
@@ -1076,6 +1106,7 @@ impl State {
                         by: by.clone(),
                         refused,
                         lifts_veto: self.lifts_veto(by, repo, pr, *at),
+                        held: self.veto_held(repo, pr, by, crate::event::Verdict::Ready),
                         at: *at,
                         at_head: *at_head,
                     },
@@ -2726,6 +2757,93 @@ mod tests {
         assert!(!ready(&after));
         s.apply(&named_at(5));
         assert!(ready(&s));
+    }
+
+    /// #1377: every writer's CHANGES, then every writer's CHANGES or READY at the same sha, and
+    /// the same at a new head.
+    #[test]
+    fn a_leads_changes_falls_only_to_that_lead_or_the_root() {
+        use crate::event::Verdict::{self, Changes, Ready};
+        const ROOT: &str = "agent:h/s/root";
+        const UPPER: &str = "agent:h/s/upper";
+        const LEAD: &str = "agent:h/s/lead";
+        const READER: &str = "agent:h/s/reader";
+        const AUTHOR: &str = "agent:h/s/x";
+        const OTHER: &str = "agent:h/s/other";
+        const ALL: [&str; 6] = [ROOT, UPPER, LEAD, READER, AUTHOR, OTHER];
+        // Who wrote the kept CHANGES, whose CHANGES replaces it, whose READY lifts it.
+        let table: [(&str, &[&str], &[&str]); 6] = [
+            (ROOT, &[ROOT], &[ROOT]),
+            (UPPER, &[ROOT, UPPER], &[ROOT, UPPER]),
+            (LEAD, &[ROOT, UPPER, LEAD], &[ROOT, LEAD]),
+            (READER, &ALL, &[ROOT, READER]),
+            (AUTHOR, &ALL, &[ROOT, READER]),
+            (OTHER, &ALL, &[ROOT, READER]),
+        ];
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let later = "89abcdef0123456789abcdef0123456789abcdef";
+        let t0 = Utc::now();
+        let at = |mut e: Event, secs: i64| {
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e
+        };
+        let folded = |verdicts: &[(&str, Verdict)]| {
+            let mut s = State::default();
+            s.apply(&at(role(ROOT, Level::RootCoordinator), 0));
+            s.apply(&at(role_led(UPPER, Level::DomainLead, Some(ROOT)), 0));
+            s.apply(&at(
+                role_led(LEAD, Level::ImplementationLead, Some(UPPER)),
+                0,
+            ));
+            s.apply(&at(role_led(AUTHOR, Level::Implementer, Some(LEAD)), 0));
+            s.apply(&at(ready_by(AUTHOR, "o/r", 7, sha), 1));
+            let mut named = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: READER.into(),
+                }),
+            );
+            named.actor.id = ROOT.into();
+            s.apply(&at(named.into_event(), 2));
+            for (i, (by, v)) in verdicts.iter().enumerate() {
+                s.apply(&at(verdict_by(by, *v, sha), 10 + i as i64));
+            }
+            s
+        };
+        let kept = |s: &State| {
+            let v = kept_verdict(s);
+            (v.verdict, v.by)
+        };
+        for (holder, replaces, lifts) in table {
+            for writer in ALL {
+                for (verdict, moves) in [(Changes, replaces), (Ready, lifts)] {
+                    let want = if moves.contains(&writer) {
+                        (verdict, writer.to_string())
+                    } else {
+                        (Changes, holder.to_string())
+                    };
+                    let s = folded(&[(holder, Changes), (writer, verdict)]);
+                    assert_eq!(kept(&s), want, "{holder} CHANGES, {writer} {verdict:?}");
+                }
+            }
+            // A new head clears it.
+            let mut s = folded(&[(holder, Changes)]);
+            s.apply(&at(ready_by(AUTHOR, "o/r", 7, later), 20));
+            s.apply(&at(verdict_by(READER, Ready, later), 21));
+            assert_eq!(kept(&s), (Ready, READER.to_string()), "{holder}, new head");
+        }
+        // The issue's three cases.
+        let s = folded(&[(LEAD, Changes), (READER, Ready)]);
+        assert_eq!(kept(&s), (Changes, LEAD.to_string()));
+        let s = folded(&[(LEAD, Changes), (LEAD, Ready), (READER, Ready)]);
+        assert_eq!(kept(&s), (Ready, READER.to_string()));
+        let s = folded(&[(READER, Changes), (READER, Ready)]);
+        assert_eq!(kept(&s), (Ready, READER.to_string()));
+        // The reader's CHANGES does not take the lead's hold over for its READY to lift.
+        let s = folded(&[(LEAD, Changes), (READER, Changes), (READER, Ready)]);
+        assert_eq!(kept(&s), (Changes, LEAD.to_string()));
     }
 
     #[test]

@@ -988,8 +988,11 @@ branch, so a PR cannot change the rules that route it).
    for every later head of that PR. That agent's `review-posted` settles the review owed and
    its verdict counts. A `CHANGES` from anyone blocks the merge at that sha. The `READY` of the
    root, or of a reviewer spawned or named for the PR, replaces every `CHANGES` written before it
-   at the same sha, also one by somebody else (another lead's veto, for example). A `CHANGES`
-   written after that `READY` blocks again.
+   at the same sha, also one by somebody else. A `CHANGES`
+   written after that `READY` blocks again. The exception is a hold (#1377): a `CHANGES` by a
+   lead of the task or by the root. At that sha only its writer or the root lifts it (a lead
+   above the writer may take it over with its own `CHANGES`); a reviewer's `READY` does not, and
+   the author and the reviewer are told. A new head clears it.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
    its worker's `READY` on still can. When nobody sent a `READY` tell on a PR (a person's or a

@@ -64,3 +64,7 @@ falls to a READY at the same sha from its own writer, or from the root or a revi
 that PR (`State::lifts_veto` decides, the table only reads it). It is for a fix outside the
 code, such as the PR body, where the head never moves. A READY from another agent, or one older
 than the CHANGES, leaves it. Both verdicts stay in the log.
+
+A CHANGES by a lead of the task, or by the root, is a hold (`State::holds`, #1377): at its sha
+only its own writer or the root moves it, and a lead above that writer may take it over with a
+CHANGES. A reader's READY or CHANGES leaves it. A new head clears it.
