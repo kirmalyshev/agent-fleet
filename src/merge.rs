@@ -7,7 +7,7 @@
 //!
 //! The host's side of `merge.requested` is in `merge/serve.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
+mod rebuild;
 mod serve;
 
 pub(crate) use serve::serve;
@@ -499,6 +500,7 @@ async fn approved(
     state: Option<&crate::state::State>,
     base: &str,
     head: &str,
+    proven: &mut HashSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String> {
     let (x, by) = verdict(a.repo, a.pr, state).map_err(|e| anyhow!("#{}: {e}", a.pr))?;
@@ -507,7 +509,7 @@ async fn approved(
         head.to_string()
     } else {
         let x = x.to_string();
-        carried(a, base, head, &x, say).await?;
+        carried(a, base, head, &x, proven, say).await?;
         x
     };
     say(format!("#{}: READY at {} by {}", a.pr, sha8(&at), by));
@@ -905,14 +907,16 @@ async fn review_gate(
 }
 
 /// A READY at `x` still counts at `head` when every commit on head's first-parent chain down
-/// to `x` is a clean two-parent merge: the other parent an ancestor of `origin/<base>` and the
-/// merge's tree equal to `git merge-tree --write-tree`'s own answer, so nothing hand-edited
-/// rides in on an approval. Up to 50 merges; Err says why the carry refuses.
+/// to `x` is a two-parent merge nothing was hand-edited into: the other parent an ancestor of
+/// `origin/<base>` and the merge's tree equal to [`rebuild::merge_tree`]'s answer (git's own
+/// clean merge, or one that only rebuilds the built files, #1459). Up to 50 merges; Err says
+/// why the carry refuses. `proven` keeps the merges this run has proved, so none builds twice.
 async fn carried(
     a: &Ask<'_>,
     base: &str,
     head: &str,
     x: &str,
+    proven: &mut HashSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let n = a.pr;
@@ -971,28 +975,28 @@ async fn carried(
                 short(&p2)
             )));
         }
-        let t = git(&co, &["merge-tree", "--write-tree", &p1, &p2])
-            .await
-            .map_err(|e| {
-                no(format!(
-                    "{} does not merge clean: {}",
-                    short(&c),
-                    if e.is_empty() { "conflicts" } else { &e }
-                ))
-            })?;
-        let ct = git(&co, &["rev-parse", &format!("{c}^{{tree}}")])
-            .await
-            .map_err(|e| no(format!("rev-parse {c}: {e}")))?;
-        if t.lines().next().unwrap_or_default() != ct {
-            return Err(no(format!(
-                "{} is not the clean auto-merge (its tree is not merge-tree's answer)",
-                short(&c)
-            )));
+        if !proven.contains(&c) {
+            let t = rebuild::merge_tree(a, &co, base, &p1, &p2, say)
+                .await
+                .map_err(|e| {
+                    let e = if e.is_empty() { "conflicts" } else { &e };
+                    no(format!("{} does not merge clean: {e}", short(&c)))
+                })?;
+            let ct = git(&co, &["rev-parse", &format!("{c}^{{tree}}")])
+                .await
+                .map_err(|e| no(format!("rev-parse {c}: {e}")))?;
+            if t != ct {
+                return Err(no(format!(
+                    "{} is not the clean auto-merge (its tree is not merge-tree's answer)",
+                    short(&c)
+                )));
+            }
+            proven.insert(c.clone());
         }
         c = p1;
     }
     say(format!(
-        "#{n} READY at {} carried to {} ({count} clean merge(s) of {base}, each the auto-merge)",
+        "#{n} READY at {} carried to {} ({count} clean merge(s) of {base}, each the auto-merge or its rebuild)",
         short(x),
         short(head)
     ));
@@ -1325,23 +1329,32 @@ async fn gate_output(
     cmd.arg(head)
         .current_dir(cwd)
         .env("AGENT_FLEET_MERGE_PR", merge_pr)
-        .env("AGENT_FLEET_MERGE_BASE", base_sha)
+        .env("AGENT_FLEET_MERGE_BASE", base_sha);
+    if let Some(r) = allow_pin_rewind {
+        cmd.env("AGENT_FLEET_ALLOW_PIN_REWIND", r);
+    }
+    scrub_git_env(&mut cmd);
+    grouped(cmd, &format!("the merge gate {gate}"), pr).await
+}
+
+/// `cmd` to its end in a process group of its own, which is killed after `GATE_MAX`.
+async fn grouped(
+    mut cmd: tokio::process::Command,
+    what: &str,
+    pr: u64,
+) -> Result<std::process::Output> {
+    let child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         // Its own group, so a timeout stops what it started (a test run) too.
         .process_group(0)
-        .kill_on_drop(true);
-    if let Some(r) = allow_pin_rewind {
-        cmd.env("AGENT_FLEET_ALLOW_PIN_REWIND", r);
-    }
-    scrub_git_env(&mut cmd);
-    let child = cmd
+        .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("the merge gate {gate} did not start"))?;
+        .with_context(|| format!("{what} did not start"))?;
     let pgid = child.id();
     match tokio::time::timeout(GATE_MAX, child.wait_with_output()).await {
-        Ok(out) => out.context("the merge gate"),
+        Ok(out) => out.with_context(|| what.to_string()),
         Err(_) => {
             // kill(-g, 0) probes first: a leader that died cleanly — with its whole group —
             // does not lend its pgid a SIGKILL a reuser could catch.
@@ -1351,10 +1364,7 @@ async fn gate_output(
                 // SAFETY: killpg only sends a signal.
                 unsafe { libc::killpg(g as libc::pid_t, libc::SIGKILL) };
             }
-            bail!(
-                "#{}: the merge gate timed out (60 min); its process group was killed",
-                pr
-            );
+            bail!("#{pr}: {what} timed out (60 min); its process group was killed");
         }
     }
 }
@@ -1512,7 +1522,15 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
 ///
 /// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
 /// checks merges on the gate alone; without a gate, none refuses.
-async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+///
+/// `pushed`: this run just pushed the head (#1459). Its checks take a moment to appear and run
+/// from the start, so none yet is waited on and they get longer.
+async fn required_checks(
+    a: &Ask<'_>,
+    gated: bool,
+    pushed: bool,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<()> {
     let n = a.pr.to_string();
     let args = [
         "pr",
@@ -1527,7 +1545,8 @@ async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)
     // Checks re-run because they were cancelled before any step ran (once each per merge), and
     // the jobs re-run: a poll still showing one of those jobs is the old attempt, not news.
     let mut rerun = Rerun::default();
-    for _ in 0..27 {
+    let polls = if pushed { PUSHED_POLLS } else { 27 };
+    for poll in 0..polls {
         let out = match gh(a.gh, &args, &[1, 8]).await {
             Ok(out) => out,
             // A repository with no checks at all: gh exits 1, empty stdout, and says so on stderr.
@@ -1548,6 +1567,7 @@ async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)
         match checks(&v) {
             Ok(None) => return Ok(()),
             Ok(Some(_)) => {}
+            Err(f) if f.is_empty() && pushed && poll < 9 => {}
             Err(f) if f.is_empty() && gated => return Ok(()),
             Err(f) if f.is_empty() => bail!(
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
@@ -1565,8 +1585,15 @@ async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)
         }
         tokio::time::sleep(a.tick * 20).await;
     }
-    bail!("#{}: required checks still running after 9 min", a.pr)
+    bail!(
+        "#{}: required checks still running after {} min",
+        a.pr,
+        polls / 3
+    )
 }
+
+/// The 20 s polls of the checks of a head this run pushed: 30 min.
+const PUSHED_POLLS: u32 = 90;
 
 /// What `required_checks` re-ran, per merge (#320).
 #[derive(Default)]
@@ -1791,7 +1818,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
             m.from
         );
     }
-    let head = pr.head;
+    let mut head = pr.head;
     let mut cfg = base_config(a.gh, a.repo, &pr.base, a.machine).await?;
     // The worker's repository defines the worker and reviewer profiles `review::want` reads;
     // one that cannot be read counts as not loaded, so the gate refuses it as misplaced.
@@ -1819,7 +1846,8 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
             }
         }
     }
-    let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
+    let mut proven = HashSet::new();
+    let approved_sha = approved(a, a.hub, &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
     let gated = cfg.merge.gate.is_some();
@@ -1834,14 +1862,20 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         tokio::time::sleep(a.tick * 6).await;
         mergeable = pr_view(a).await?.mergeable;
     }
-    if mergeable == "CONFLICTING" {
-        bail!("#{n} CONFLICTS with {}", pr.base);
+    let pushed = mergeable == "CONFLICTING";
+    if pushed {
+        head = rebuild_head(a, &pr.base, &head, say).await?;
+        proven.insert(head.clone());
     }
     // The gate adds to the head's required checks and does not replace them (#1051).
     if let Some(g) = &cfg.merge.gate {
-        run_gate(a, g, &pr.base, &head, say).await?;
+        run_gate(a, g, &pr.base, &head, say)
+            .await
+            .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
-    required_checks(a, cfg.merge.gate.is_some(), say).await?;
+    required_checks(a, cfg.merge.gate.is_some(), pushed, say)
+        .await
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
     // The head's CI proved the head, not its merge with the base as it is now: two PRs green on
     // their own can break each other (#595). So the base must not have moved past the head.
     // The base can still move between this read and `gh pr merge`; the check narrows the window.
@@ -1880,7 +1914,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         Some(f) => f().await,
         None => a.hub.cloned(),
     };
-    let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, say).await?;
+    let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
     if gated {
         main_gate(a, &pr.base, say).await?;
@@ -1938,6 +1972,45 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         commit: None,
         already: false,
     })
+}
+
+/// The head a conflicting PR merges at: its built files rebuilt and pushed (#1459), once GitHub
+/// shows it. Any other conflict refuses.
+async fn rebuild_head(
+    a: &Ask<'_>,
+    base: &str,
+    head: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<String> {
+    let new = rebuild::push(a, base, head, say)
+        .await
+        // One line: the last line of a refusal is what reaches the implementer.
+        .map_err(|e| anyhow!("#{} CONFLICTS with {base}: {}", a.pr, e.replace('\n', " ")))?;
+    for _ in 0..10 {
+        let at = pr_view(a).await?.head;
+        if at == new {
+            return Ok(new);
+        }
+        if at != head {
+            bail!("#{}: head moved after the rebuild: {at}", a.pr);
+        }
+        tokio::time::sleep(a.tick * 6).await;
+    }
+    let e = anyhow!("#{}: GitHub does not show the pushed head yet", a.pr);
+    Err(with_retry(e, a, true, &new))
+}
+
+/// A refusal after this run moved the head also says which sha to ask with again, on its own
+/// last line's end.
+fn with_retry(e: anyhow::Error, a: &Ask<'_>, pushed: bool, head: &str) -> anyhow::Error {
+    if !pushed {
+        return e;
+    }
+    anyhow!(
+        "{e:#} (the built files were rebuilt and pushed: retry `agent-fleet merge {}#{} {head}`)",
+        a.repo,
+        a.pr
+    )
 }
 
 /// What `agent-fleet merge` prints for a merged PR.
@@ -2070,13 +2143,13 @@ mod tests {
     pub(super) const H: &str = "0123456789abcdef0123456789abcdef01234567";
 
     /// A fake `gh` answering from files in its own directory, logging every call to `calls`.
-    struct Fake {
-        dir: tempfile::TempDir,
+    pub(super) struct Fake {
+        pub(super) dir: tempfile::TempDir,
         machine: Config,
     }
 
     impl Fake {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let d = dir.path().display();
             let script = format!(
@@ -2144,13 +2217,13 @@ esac
         fn comment(&self, body: &str, who: &str) {
             self.comments(&[(body, who)]);
         }
-        fn put(&self, name: &str, body: &str) {
+        pub(super) fn put(&self, name: &str, body: &str) {
             std::fs::write(self.dir.path().join(name), body).unwrap();
         }
         fn read(&self, name: &str) -> String {
             std::fs::read_to_string(self.dir.path().join(name)).unwrap()
         }
-        fn calls(&self) -> String {
+        pub(super) fn calls(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
         }
         fn head(&self) -> String {
@@ -2161,7 +2234,7 @@ esac
             self.run_review(sha, allow, None, Some(&state)).await
         }
 
-        async fn run_review(
+        pub(super) async fn run_review(
             &self,
             sha: &str,
             allow: Option<&str>,
@@ -2274,7 +2347,7 @@ esac
     }
 
     /// A hub state whose kept verdict for o/r#7 is a lead's READY at `sha`.
-    fn verdict_state(sha: &str) -> crate::state::State {
+    pub(super) fn verdict_state(sha: &str) -> crate::state::State {
         verdict_state_at(crate::event::Verdict::Ready, sha)
     }
 

@@ -35,7 +35,7 @@ fn step<'a>(job: &'a str, name: &str) -> &'a str {
 }
 
 #[test]
-fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_work() {
+fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     let text = workflow();
     assert!(
         text.contains(
@@ -49,10 +49,14 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
         .find_map(|l| l.trim().strip_prefix("runs-on:"))
         .map(str::trim)
         .expect("build-macos runs-on");
-    assert_eq!(
-        runner, "macos-26-intel",
-        "the macOS leg uses the Intel pool while arm64 runner acquisition is unreliable"
-    );
+    // Intel is the way back when ARM runners cannot be had (#588): one line.
+    assert!(["macos-26", "macos-26-intel"].contains(&runner), "{runner}");
+    for profile in ["DEV", "TEST"] {
+        assert!(
+            macos.contains(&format!("      CARGO_PROFILE_{profile}_DEBUG: \"0\"\n")),
+            "debug info doubles the ARM test build"
+        );
+    }
     let before_steps = macos
         .split_once("\n    steps:\n")
         .map(|(before, _)| before)
@@ -60,7 +64,7 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 35"),
+            .any(|line| line == "    timeout-minutes: 30"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -69,8 +73,8 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // 1.5x the cold-cache times measured in #770; together they fit the job's 35.
-    for (name, limit) in [("Clippy", 10), ("Run tests", 20)] {
+    // About 1.5x the Intel cold times measured in #1433; together they fit the job's 30.
+    for (name, limit) in [("Clippy", 8), ("Run tests", 18)] {
         assert!(
             step(macos, name)
                 .lines()
@@ -93,7 +97,7 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
         linux.contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""),
         "the Linux tests fail without tmux instead of skipping"
     );
-    // Homebrew builds tmux from source on Intel macOS: too slow for the scarce runner.
+    // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
 }
 
@@ -278,4 +282,25 @@ fn no_file_outside_the_macos_list_gains_a_delete_or_a_signal() {
         found, known,
         "add a file that deletes or signals to scripts/ci-macos-needed.sh, or justify it here"
     );
+}
+
+/// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).
+#[test]
+fn the_rebuild_script_names_every_file_the_web_job_proves() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join(".agent-fleet/rebuild.sh");
+    let out = Command::new("sh")
+        .arg(script)
+        .arg("--list")
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(out.stdout).unwrap();
+    let proved =
+        "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md";
+    assert!(
+        workflow().contains(proved),
+        "the web job changed: check --list"
+    );
+    for path in proved.split("../").skip(1) {
+        assert!(listed.lines().any(|l| l == path.trim()), "{path}: {listed}");
+    }
 }

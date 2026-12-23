@@ -13,7 +13,7 @@ while IFS= read -r path || [ -n "$path" ]; do
   seen=true
   case $path in
     src/kill.rs | src/retire.rs | src/sweep.rs | src/scan.rs | src/spawn.rs | src/mux.rs) needed=true ;;
-    src/kill/* | src/retire/* | src/sweep/* | src/scan/* | src/spawn/* | src/mux/*) needed=true ;;
+    src/kill/* | src/retire/* | src/sweep/* | src/scan/* | src/spawn/* | src/mux/* | src/merge/*) needed=true ;;
     src/worktree.rs | src/tmpdir.rs | src/cache.rs | src/transcripts.rs) needed=true ;;
     src/heavy.rs | src/dev.rs | src/update.rs | src/hostseal.rs | src/merge.rs | src/rotate.rs) needed=true ;;
     src/host/retire.rs | src/host/disk.rs | src/host/delivery.rs) needed=true ;;
