@@ -3428,9 +3428,6 @@ mod tests {
     fn committed_schema_is_current() {
         let committed = include_str!("../schema/agent-fleet.schema.json");
         let current = serde_json::to_string_pretty(&api_schema()).unwrap() + "\n";
-        if committed != current {
-            eprintln!("SCHEMA-BEGIN\n{current}SCHEMA-END");
-        }
         assert!(
             committed == current,
             "schema/agent-fleet.schema.json is stale: run `agent-fleet api schema > schema/agent-fleet.schema.json`"

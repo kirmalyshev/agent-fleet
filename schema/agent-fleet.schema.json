@@ -6659,7 +6659,6 @@
                   "type": "string"
                 },
                 "to": {
-error: test failed, to rerun pass `--bin agent-fleet`
                   "type": "string"
                 },
                 "told": {
