@@ -427,9 +427,23 @@ impl State {
             .max_by_key(|sp| sp.since)
     }
 
-    pub(super) fn successful_replacement_of(&self, agent: &str) -> Option<&str> {
-        self.successful_replacement_spawn_of(agent)
-            .map(|sp| sp.request.agent.as_str())
+    /// Each replaced agent and the agent of its `successful_replacement_spawn_of`, in one scan of
+    /// the spawns.
+    pub(super) fn successful_replacements(&self) -> BTreeMap<String, String> {
+        let mut newest: BTreeMap<&str, &Spawn> = BTreeMap::new();
+        for sp in self.spawns.values() {
+            if let Some((_, target)) = self.current_handoff_target(sp) {
+                let slot = newest.entry(&target.request.agent).or_insert(sp);
+                // The later of two equally new ones, as `max_by_key` picks.
+                if sp.since >= slot.since {
+                    *slot = sp;
+                }
+            }
+        }
+        newest
+            .into_iter()
+            .map(|(old, sp)| (old.to_string(), sp.request.agent.clone()))
+            .collect()
     }
 
     /// The latest `spawn.requested` for `agent`, with its request id, if the fleet spawned it.
@@ -2249,7 +2263,10 @@ mod tests {
         };
         let ok = spawn_result_ev(&replacement, b, true, None);
         let s = State::fold([&target, &replacement, &ok]);
-        assert_eq!(s.successful_replacement_of(a), Some(b));
+        let by_scan = s.successful_replacement_spawn_of(a);
+        assert_eq!(by_scan.map(|sp| sp.request.agent.as_str()), Some(b));
+        let all = s.successful_replacements();
+        assert_eq!(all, BTreeMap::from([(a.to_string(), b.to_string())]));
     }
 
     #[test]
@@ -2260,7 +2277,8 @@ mod tests {
         // No spawn of `a` ever folded, so the request could not open any incarnation's
         // handoff. Its ok answer alone is not replacement evidence for the PR lifecycle.
         let s = State::fold([&replacement, &ok]);
-        assert!(s.successful_replacement_of(a).is_none());
+        assert!(s.successful_replacement_spawn_of(a).is_none());
+        assert!(s.successful_replacements().is_empty());
     }
 
     #[test]
