@@ -140,11 +140,10 @@ press its option's number, or type and Enter; Alt+Backquote back.
   not send; the composer says so and shows keys: 1 2 3 ↑ ↓ Enter Esc. "Send text anyway" is a
   click. This relies on the host's `blocked` being right; where it is late, the risk stays.
 - Typing straight into the terminal works as today.
-- **Pictures and files** (question 1): the browser uploads to the hub, which writes the file on
-  its machine and puts the path in the composer. New server work, so its own PR.
-
-**A question from that agent** shows as a card above the composer: the Inbox's own card, with its
-Undo. Answering there and in the Inbox is one code path.
+- **Pictures and files** (decided by the operator, 2026-12-23): the browser uploads to the hub,
+  which writes the file on its machine and puts the path in the composer. Images and text files,
+  10 MB each, removed after 7 days. Anyone who holds the shared token can upload. New server
+  work, so its own PR.
 
 ## Reading output
 
@@ -209,8 +208,6 @@ visible delay; whether a program takes Enter right after a paste.
 
 ## Questions for the operator
 
-1. Pictures and files mean the hub writes uploads to disk, for whoever holds the shared token.
-   Build it? Proposed: yes, images and text files, 10 MB each, removed after 7 days.
 2. The terminal stays dark in the light theme too, since agents' colours are made for dark. A
    light terminal instead?
 3. Alt chords are taken from the pane. Is one of them needed by a program you use?
