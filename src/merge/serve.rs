@@ -211,6 +211,19 @@ async fn answer(host: &crate::host::Host, id: &str, ok: bool, text: String) {
     }
 }
 
+/// A request whose gate job was started is followed, however old it is: the job has its result.
+fn followed(
+    data_dir: &std::path::Path,
+    mut todo: Vec<String>,
+    expired: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let (adopted, expired): (Vec<_>, Vec<_>) = expired
+        .into_iter()
+        .partition(|id| crate::job::has(data_dir, id));
+    todo.extend(adopted);
+    (todo, expired)
+}
+
 /// The host's side: each merge asked of this host runs in its own task (a gate takes minutes,
 /// the spawn loop must not wait on it) and is answered with `merge.result`, plus `merge.done`.
 // ponytail: two host agents on one host (two herdr sessions) both run it; the second finds the
@@ -230,11 +243,7 @@ pub fn serve(
         }
     }
     let (todo, expired) = due(&view.state, &host.cfg.host, seen, chrono::Utc::now());
-    // A request whose gate job was started is followed, however old it is: the job has its result.
-    let (followed, expired): (Vec<_>, Vec<_>) = expired
-        .into_iter()
-        .partition(|id| crate::job::has(&host.cfg.data_dir, id));
-    let todo = todo.into_iter().chain(followed);
+    let (todo, expired) = followed(&host.cfg.data_dir, todo, expired);
     for id in expired {
         let Some(m) = view.state.merges.get(&id).cloned() else {
             continue;
@@ -438,6 +447,19 @@ mod tests {
             };
             assert_eq!(queued_answer(&ask).await.is_some(), want, "{queued} {head}");
         }
+    }
+
+    #[test]
+    fn an_old_request_with_a_job_is_followed_not_expired() {
+        let data = tempfile::tempdir().unwrap();
+        let job = data.path().join("jobs/o_r-7-abc-main");
+        std::fs::create_dir_all(&job).unwrap();
+        let spec = serde_json::json!({ "request": "old", "checkout": "/x", "repo": "o/r",
+            "pr": 7, "base": "main", "gate": "g", "head": "abc" });
+        std::fs::write(job.join("spec.json"), spec.to_string()).unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (todo, expired) = followed(data.path(), ids(&["new"]), ids(&["old", "gone"]));
+        assert_eq!((todo, expired), (ids(&["new", "old"]), ids(&["gone"])));
     }
 
     #[test]
