@@ -19,9 +19,9 @@ pub fn codex_sessions() -> Option<PathBuf> {
         .map(|d| d.join("sessions"))
 }
 
-/// The platform cache dir's `devin/cli` (`~/.cache/devin/cli` on Linux).
+/// Devin's `cli` cache dir (`~/.cache/devin/cli`, on macOS too).
 pub fn devin_cache() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.cache_dir().join("devin").join("cli"))
+    crate::devin::cache_dir()
 }
 
 /// The `logs` of Devin's `cli` data dir: one `devin_<start>_<pid>.log` per process.
