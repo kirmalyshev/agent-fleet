@@ -501,7 +501,24 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             }
         }
         observed = listed.observations(&state);
-        rings = tick::checks_rings(&state, results, &tick::spooled_tells(&ctx.paths.spool()));
+        let spooled = tick::spooled_tells(&ctx.paths.spool());
+        rings = tick::checks_rings(&state, results, &spooled);
+        // #1433: a red default branch, asked for all repositories at once.
+        let reds = futures_util::future::join_all(results.iter().map(|(slug, _)| {
+            let gh = &gh;
+            async move { (slug, red_main::read_default(gh, slug).await) }
+        }))
+        .await;
+        for (slug, read) in reds {
+            match read {
+                Ok((branch, reds)) => {
+                    rings.extend(red_main::rings(&state, slug, &branch, &reds, &spooled));
+                }
+                Err(e) => {
+                    eprintln!("agent-fleet: tick: CI of {slug}'s default branch unknown: {e:#}")
+                }
+            }
+        }
     }
     // #454: no `gh` needed; the host tells the implementer a veto or a gate refusal itself.
     rings.extend(tick::changes_rings(

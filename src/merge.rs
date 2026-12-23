@@ -1481,6 +1481,35 @@ pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 ///
 /// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
 /// checks merges on the gate alone; without a gate, none refuses.
+/// While `base` is red only its fix merges (#1433); CI that cannot be read proves nothing.
+async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let n = a.pr;
+    let reds = crate::red_main::read(a.gh, a.repo, base)
+        .await
+        .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?;
+    let Some(red) = reds.first() else {
+        return Ok(());
+    };
+    let pr = n.to_string();
+    let args = [
+        "pr", "view", &pr, "-R", a.repo, "--json", "body", "--jq", ".body",
+    ];
+    let body = gh(a.gh, &args, &[])
+        .await
+        .with_context(|| format!("#{n}: {base} is red and the PR body is unreadable"))?;
+    if crate::red_main::fix_named(&body, &reds) {
+        say(format!("#{n}: {base} is red; merging as its fix"));
+        return Ok(());
+    }
+    bail!(
+        "#{n}: {base} is red: {}; only its fix merges: add a line `Fixes-main: {}` to that PR's body, or, for a flake, `gh run rerun {} --failed -R {}`",
+        red.says(),
+        short(&red.failed[0]),
+        red.run,
+        a.repo
+    )
+}
+
 async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let n = a.pr.to_string();
     let args = [
@@ -1791,6 +1820,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
+    main_gate(a, &pr.base, say).await?;
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
         if mergeable != "UNKNOWN" {
@@ -1847,6 +1877,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     };
     let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
+    main_gate(a, &pr.base, say).await?;
     let nn = n.to_string();
     gh(
         a.gh,
@@ -2070,6 +2101,9 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
+  "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
+  "run list -R o/r --limit 50 --event pull_request "*) echo '[{{"workflowName":"ci"}}]' ;;
+  "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
   "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
   "api -X POST repos/o/r/issues/7/comments"*) echo "$*" >> $d/comment_posts; echo '{{}}' ;;
   "pr merge 7"*) touch $d/merged; echo merged ;;
@@ -2447,6 +2481,41 @@ esac
         state.apply(&read.into_event());
         let (r, _) = f.run_review(&H[..9], None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_red_base_merges_only_the_pr_named_as_its_fix() {
+        let f = Fake::new();
+        let run = |c: &str, sha: &str| {
+            format!(
+                r#"{{"workflowName":"ci","conclusion":"{c}","headSha":"{sha}","databaseId":9}}"#
+            )
+        };
+        let red = format!(
+            "[{},{}]",
+            run("failure", "cccccccccc"),
+            run("success", "aaaaaaaaaa")
+        );
+        f.put("push_runs", &red);
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(
+            e.contains("main is red: ci failed at cccccccc, green last at aaaaaaaa"),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        f.put("push_runs", "not json");
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(e.contains("cannot tell whether main is red"), "{e}");
+        f.put("push_runs", &red);
+        f.put("body", "Fixes-main: cccccccc\n");
+        let (out, said) = f.run(H, None).await;
+        out.unwrap();
+        assert!(
+            said.iter().any(|l| l.contains("merging as its fix")),
+            "{said:?}"
+        );
     }
 
     #[tokio::test]
