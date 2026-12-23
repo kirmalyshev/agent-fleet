@@ -165,7 +165,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | gate | `gate.started` | gate — a release gate run began (#1167); its event id names the run, kept in `State.gates` as `GateRun::Running` (at most 64, oldest out). Written by `agent-fleet gate started` | | agent |
 | | `gate.lane` | name, result (`green` `red` `waived`), secs — one lane of the run ended; a later report of a lane name replaces it. Folds only into a `Running` run that the same actor started in the same project; a lane of a finished or unknown run folds nothing | re = the `gate.started` | agent |
 | | `gate.finished` | sha (7 to 40 hex), verdict (`green` `red`) — the run ended at `sha`; the first one is final (`GateRun::Finished`), a second or a later lane changes nothing. Same actor and project as the start. A red one is followed by one unowned `task.created` (`gate-red-<run>`, written by `agent-fleet gate finished`, only for the run's first finish) so the root cause is one task, not a watcher | re = the `gate.started` | agent |
-| | `pr.state` | repo, pr, state (`open`, `draft`, `merged`, `closed`), head?, checks? (`pending`, `pass`, `fail`), review? (GitHub's review decision), mergeable? — what the PR looked like when the writer read it (#456). The fold keeps the newest observation per `<repo>#<pr>` in `State.pr_states` and refuses an older one and a move the phase table (`PrPhase::may_become`) lacks: open and draft move freely, closed may reopen, merged is terminal; a merged or closed PR's is pruned 24 h later, an open or draft one 30 days after its last observation (the tick writes only a change, so a live PR is observed anew; one of a disconnected repository or whose lookup keeps failing ends). The coordinator tick (`coordinator tick`, as its host) writes one per open PR whose observation differs from the folded one (a mergeability GitHub is still computing keeps the last value at the same head), and for a PR the fold holds open that left the open list, the `merged` or `closed` one `gh pr view` reports. It writes them after its TICK, and none on `--dry-run` or when the hub is unreachable (the replica lacks the host's spool, so each tick would spool the same ones again). Its wake stays on the red/unowned PR entries (#803). A `merged` or `closed` observation also ends the PR's lifecycle (#1215), as `merge.done` does; a `closed` one older than the attempt's READY, verdict or merge request does not. After a close a READY written later opens the reopened PR's new attempt, and the close is not a merge: it silences no `MERGED` and proves no tree. The tick needs a scheduler, so every host also asks `gh pr view` every ten minutes about the open lifecycles of its connected repositories, and writes the `merged` or `closed` it finds. `agent-fleet tell` refuses a READY whose number `gh pr view` says is no pull request (an issue), so it opens no lifecycle; the host writes `closed` for such a number that already holds one | | agent, host |
+| | `pr.state` | repo, pr, state (`open`, `draft`, `merged`, `closed`), head?, checks? (`pending`, `pass`, `fail`), review? (GitHub's review decision), mergeable? — what the PR looked like when the writer read it (#456). The fold keeps the newest observation per `<repo>#<pr>` in `State.pr_states` and refuses an older one and a move the phase table (`PrPhase::may_become`) lacks: open and draft move freely, closed may reopen, merged is terminal; a merged or closed PR's is pruned 24 h later, an open or draft one 30 days after its last observation (the tick writes only a change, so a live PR is observed anew; one of a disconnected repository or whose lookup keeps failing ends). The coordinator tick (`coordinator tick`, as its host) writes one per watched open PR (`[watch_prs]`) whose observation differs from the folded one (a mergeability GitHub is still computing keeps the last value at the same head), and for a PR the fold holds open that left the open list, the `merged` or `closed` one `gh pr view` reports. It writes them after its TICK, and none on `--dry-run` or when the hub is unreachable (the replica lacks the host's spool, so each tick would spool the same ones again). Its wake stays on the red/unowned PR entries (#803). A `merged` or `closed` observation also ends the PR's lifecycle (#1215), as `merge.done` does; a `closed` one older than the attempt's READY, verdict or merge request does not. After a close a READY written later opens the reopened PR's new attempt, and the close is not a merge: it silences no `MERGED` and proves no tree. The tick needs a scheduler, so every host also asks `gh pr view` every ten minutes about the open lifecycles of its connected repositories, and writes the `merged` or `closed` it finds. `agent-fleet tell` refuses a READY whose number `gh pr view` says is no pull request (an issue), so it opens no lifecycle; the host writes `closed` for such a number that already holds one | | agent, host |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -871,13 +871,27 @@ the coordinator role, a changed run sends nothing and leaves the snapshot alone,
 diff cannot become the baseline silently. `TICK` joins the coordinator digest, and the folded
 tick still counts as pending until that digest is read. The snapshot holds only what is the root's to
 act on: per host, whether it is under its disk floor (`pressure=disk`, else `-`; load, memory and
-swap are left out), each quota's exhaustion, probes, and each open PR while it is red: not a
+swap are left out), each quota's exhaustion, probes, and each watched open PR while it is red: not a
 draft, and failing a check or conflicting (`branch=<b> health=failing|conflict title=<t>`),
 whoever's PR it is, since a lead has no tick of its own. A green PR's new heads, its opening and
 its merge are its agent's to report and are not in the snapshot, unless no live agent of this
 fleet works on its branch (an agent of another fleet, or one that retired): then nobody here would
 report it, and a PR that is not red stays in as `health=unowned`. While some agent's branch cannot
-be named, no PR counts as unowned. Before the diff, each entry is damped against a continuity
+be named, no PR counts as unowned.
+
+Which open PRs are watched is `[watch_prs]` of the machine's fleet.toml (#1360), `"owner/repo" =
+"ours"` (the default, also for a repository it does not name) or `"all"`, slugs compared without
+case; another value fails both parsers of the file with an error naming the key. Under `ours` a PR
+is watched when the `gh` account wrote it (`gh pr list --author @me`), or its head is a branch, in
+the repository itself rather than a fork, held by an agent of this fleet whose spawn names no other
+repository. An agent whose branch is unknown adds nothing. A PR that is not watched has no
+snapshot entry, `pr.state` or `CHECKS`, and `orphan-pr` neither names nor closes it. It is still
+open: the tick also lists every open PR cheaply (at most 1000), so a PR the fold holds open that is
+only unwatched is not looked up and not written `closed`; a list that may be cut short looks none
+up. A failed lookup, or a setting the tick cannot read, keeps the repository's previous entries and
+marks it unavailable.
+
+Before the diff, each entry is damped against a continuity
 memory kept next to the snapshot (#456): a host-pressure, quota, PR or failed-lookup entry may
 wake only once it has differed from the reported baseline for half an hour, a probe for one
 tick (seen on two consecutive ticks), counting from the first differing tick. The clock ends
@@ -2324,7 +2338,7 @@ fleet.toml refuses unknown keys, so an older binary cannot read a file with `[re
 `[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch (an up agent's, or the last
 tree a fleet-spawned agent landed in while it is down under an hour, respawning or booting) and that has had no
 update for `days` (default 3) is named with its age, the issues it closes and their state. `doctor --apply` closes it, with a comment and the branch kept, only when every issue it closes is closed or closed by a newer
-merged PR in the same repo; anything else is reported. A draft, or a PR touching a `guarded` path, is never
+merged PR in the same repo; anything else is reported. Under `[watch_prs]` `ours`, the default, it reads only the `gh` account's open PRs (another author's PR on a live agent's branch is no orphan), and the limit of 100 open PRs, past which the repository is an error line and nothing is closed, counts those alone. A draft, or a PR touching a `guarded` path, is never
 closed; `--apply` tells the root coordinator of each orphan it does not close, again on a later run once the earlier
 tell is delivered; a tell still pending is not repeated. The default `guarded` is
 `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/`, `schema/`; setting it replaces that list. A PR whose
@@ -2898,7 +2912,9 @@ pass herdr's rule — a lowercase letter first, then only lowercase letters, dig
 1-32 characters — or the spawn is refused with the rule and an example (`r-1154, not r-1.1.54`)
 instead of failing at the host's `agent.start` (#338). A handoff (CLI, quota or stuck) checks
 its new name the same way; without an issue that name is the new profile's prefix plus the old
-name less the old profile's prefix (`dv-x` to `s-` is `s-x`).
+name less the old profile's prefix (`dv-x` to `s-` is `s-x`). A domain lead spawned
+without `--name` is named for its job (#1356): the title's words, with an issue too, and no profile
+prefix.
 
 `spawn --expect 30m` (also `s`, `h` or `d`) fixes how long the task is expected to stay open. The
 request stores it as `expect: {seconds, source}`; without the flag the CLI reads the profile's p90

@@ -399,7 +399,7 @@ pub(crate) enum Cmd {
         /// Extra context for the rules and the `@@SCOPE@@` token.
         #[arg(long)]
         scope: Option<String>,
-        /// The agent's name [default: the profile's prefix + the issue number, or the title's words].
+        /// The agent's name [default: the profile's prefix + the issue number, or the title's words; for a domain-lead the title's words alone].
         #[arg(long)]
         name: Option<String>,
         /// The new worktree's branch [default: the name].

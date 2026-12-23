@@ -178,6 +178,23 @@ still serves it; run it as the coordinator so its identity may end every one of 
 connected checkout here, or the current checkout when it is that repository. `--repo` flags are
 the host's alone, so a target not connected on the machine you spawn from routes by the current
 checkout's file, and `spawn` says so.
+
+**Which pull requests the fleet watches** is a setting per repository, in the machine's
+`fleet.toml` only:
+
+```toml
+[watch_prs]
+"owner/repo" = "all"   # or "ours", the default
+```
+
+Under `"ours"` a PR is watched when the machine's `gh` account wrote it, or when its head branch is
+a branch of this repository that an agent of this fleet holds. Every other open PR wakes nobody, and
+`doctor --apply` and the host never close it. A repository without the setting is `"ours"`; slugs
+compare without case. It covers `coordinator tick` and the `orphan-pr` check; `dev prs` lists your
+own PRs and `dev agents` the PRs on your agents' branches whatever it says. A build from before the
+setting refuses a fleet.toml with this table: add it only after the hub and every host run one that
+knows it, and remove it before you roll a machine back.
+
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](fleet.example.toml).
 
@@ -530,8 +547,8 @@ processes.
 
 The idle check belongs outside the model. On one machine per instance, schedule
 `agent-fleet coordinator tick` with launchd on macOS, cron or systemd on Linux: it snapshots
-host pressure and quota exhaustion from fleet state, the open PRs of every connected
-repository, and the shell probes configured in `[coordinator_tick.probes]` in the machine's
+host pressure and quota exhaustion from fleet state, the watched open PRs of every connected
+repository (`[watch_prs]`, above), and the shell probes configured in `[coordinator_tick.probes]` in the machine's
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
 one line and no model turn. An agent that ended its turn waiting on CI gets one `CHECKS` tell
 when its PR's checks at that head end, green or red, unless it already sent READY there.
@@ -595,6 +612,12 @@ PATH=/usr/local/bin:/usr/bin:/bin
 ```
 
 A named instance adds `--instance <name>` after `tick` (in the plist, one more `<string>` each).
+
+`agent-fleet doctor`, run on the host where the root coordinator is up, shows a `tick` finding
+when no tick ever completed there, or the last one did more than 30 minutes ago: nothing
+schedules it, or the scheduled command fails. A `--dry-run` or a failed tick does not count.
+Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
+refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
