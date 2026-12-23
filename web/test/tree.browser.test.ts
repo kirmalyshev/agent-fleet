@@ -96,9 +96,13 @@ test('Agents and Worktrees link the task and show its title on hover and on focu
       await title.waitFor();
       await tab.mouse.move(0, 0);
       await title.waitFor({state: 'hidden'});
+      // By keyboard: a tooltip opens on visible focus only, which a scripted focus() after a click is not.
       await link.focus();
+      await tab.keyboard.press('Shift+Tab');
+      await tab.keyboard.press('Tab');
       await title.waitFor();
       await link.blur();
+      await title.waitFor({state: 'hidden'});
     }
   }));
 
