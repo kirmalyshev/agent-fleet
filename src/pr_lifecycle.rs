@@ -2197,6 +2197,15 @@ mod tests {
         let open = fold(&[&authored[..], &[post(SHA, 3)]].concat());
         assert_eq!(reviewed(&open), Some((SHA.into(), NM.into())));
         assert_eq!(open.recorded_reviews.len(), 1);
+        // Round 2: the lead tells READY at a new head. A post there dated before that READY
+        // answers nothing; one after it counts, and both reviews stay on record.
+        let again = [&authored[..], &[post(SHA, 3), ready(LEAD, OTHER, 5, false)]].concat();
+        let early = fold(&[&again[..], &[post(OTHER, 4)]].concat());
+        assert_eq!(reviewed(&early), Some((SHA.into(), NM.into())));
+        let second = fold(&[&again[..], &[post(OTHER, 6)]].concat());
+        assert_eq!(reviewed(&second), Some((OTHER.into(), NM.into())));
+        let on_record: Vec<&str> = second.recorded_reviews.iter().map(|p| &*p.sha).collect();
+        assert_eq!(on_record, [SHA, OTHER]);
     }
 
     /// #883: the reviewer is who the host's answer names, so a post from the host that ran it
