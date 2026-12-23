@@ -29,13 +29,26 @@ test('the tree filter matches a repository by its branches and agents, and loose
   assert.equal(treeRows(fleet(), 'delivery price').unowned.length, 1);
 });
 
-test('the worktrees: quiet ones fold, processes of a deleted worktree get a row', () => {
-  const {shown, quiet} = worktreeRows(fleet(), '');
-  assert.deepEqual(shown.map(r => r.key), ['w1', 'w4', 'gone']);
-  assert.deepEqual(quiet.map(r => r.key), ['w2', 'w3']);
-  assert.deepEqual([shown[2].branch, shown[2].host, shown[2].worktree], ['worktree deleted', 'mini', undefined]);
-  assert.deepEqual(shown[0].agents, ['checkout-implementer-with-a-very-long-name', 'payments-reviewer']);
-  assert.deepEqual(worktreeRows(fleet(), 'old-seasonal').quiet.map(r => r.key), ['w3']);
+test('the worktrees: grouped by repository, quiet ones fold, processes of a deleted worktree come last', () => {
+  const [repo, gone] = worktreeRows(fleet(), '');
+  assert.deepEqual([repo.repo, gone.repo], ['storefront-checkout-and-payments-service', '']);
+  assert.deepEqual(repo.shown.map(r => r.key), ['w1', 'w4']);
+  assert.deepEqual(repo.quiet.map(r => r.key), ['w2', 'w3']);
+  assert.deepEqual([gone.shown[0].branch, gone.shown[0].host, gone.shown[0].worktree], ['worktree deleted', 'mini', undefined]);
+  assert.deepEqual(repo.shown[0].agents, ['checkout-implementer-with-a-very-long-name', 'payments-reviewer']);
+  assert.deepEqual(repo.shown[0].tasks.map(t => [t.name, t.state]), [['acme/storefront#418', 'working']]);
+  assert.deepEqual(repo.shown[1].tasks, []);
+  assert.deepEqual(worktreeRows(fleet(), 'old-seasonal').map(g => g.quiet.map(r => r.key)), [['w3']]);
+  assert.deepEqual(worktreeRows(fleet(), 'basket when the payment').map(g => g.shown.map(r => r.key)), [['w1']]);
+});
+
+test('the worktrees: the tasks of two agents in one worktree are newest first', () => {
+  const data = fleet();
+  const [first, second] = Object.keys(data.worktree_of!);
+  const task = (owner: string, minute: number) => ({phase: {kind: 'owned', sub: 'working', owner} as never, title: `t${minute}`, since: `2026-01-01T00:0${minute}:00Z`});
+  data.state.tasks = {'task:r/1': task(first, 1), 'task:r/4': task(first, 4), 'task:r/2': task(second, 2), 'task:r/3': task(second, 3)};
+  const [repo] = worktreeRows(data, '');
+  assert.deepEqual(repo.shown[0].tasks.map(t => t.name), ['r/4', 'r/3', 'r/2', 'r/1']);
 });
 
 test('paths show ~/, only http(s) is a link, an empty filter matches all', () => {

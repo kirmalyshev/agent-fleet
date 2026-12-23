@@ -96,7 +96,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
 | `src/state/retire.rs` | The reducer's worktrees: who works in a tree (`workers`), who holds it (`held_by_another`, `TreeHolder`), and which tree a closed pane retires (`retire_target`, `retire_block`). |
 | `src/state/restarts.rs` | The reducer's restarts: each `restart.requested`, who may ask it, and its one result. |
-| `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns. |
+| `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns, an agent started by hand and adopted. |
 | `src/state/succession.rs` | A successor takes its predecessor's name (`agent.renamed` rule `succeed`): the hub's check, the fold, and the one place that says which agent an id or a short name means now (`State::current`, `State::agents_named`). |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
@@ -241,11 +241,13 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
-clippy and tests on the Intel macOS runner image, with each of those steps bounded at fifteen
-minutes and the whole job bounded at twenty-five. The macOS leg has no separate build step because
-`cargo test` already compiles the crate; leaving one in would consume scarce macOS runner-minutes
-without adding coverage. A newer run for
-the same PR cancels the superseded one so stale runs do not compete for macOS runners; runs of
-`main` are not cancelled, so a newer main push never erases the proof of an older one. The `web`
+clippy and tests on the Intel macOS runner image, with the whole job bounded at thirty-five
+minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold build,
+not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
+the crate. A PR whose diff touches only paths that `scripts/ci-macos-needed.sh` lists (docs,
+`web/` and the built page) skips `build-macos`, which counts as success; a push to `main` always
+runs it. A newer run for the same PR cancels the superseded one so stale runs do not compete for
+macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
+newer push. The `web`
 job builds the page from `web/`, fails if the committed file differs, and runs its tests.
 CI must be green before a PR merges.

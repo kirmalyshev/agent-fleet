@@ -3359,6 +3359,8 @@ pub(crate) mod tests {
         pub(super) blind: Mutex<bool>,
         /// `pane.process_info` fails, as when herdr cannot list the pane's processes.
         pub(super) info_fails: Mutex<bool>,
+        /// Panes with no agent: `pane.list` names them and `agent.list` does not, as herdr.
+        pub(super) bare: Mutex<Vec<Value>>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -3516,6 +3518,15 @@ pub(crate) mod tests {
                             wr.write_all(reply(json!({ "type": "workspace_info" })).as_bytes())
                                 .await
                                 .unwrap();
+                        }
+                        "pane.list" => {
+                            let mut panes = fake.list.lock().unwrap().clone();
+                            panes.extend(fake.bare.lock().unwrap().clone());
+                            wr.write_all(
+                                reply(json!({ "type": "pane_list", "panes": panes })).as_bytes(),
+                            )
+                            .await
+                            .unwrap();
                         }
                         "agent.list" => {
                             *fake.list_calls.lock().unwrap() += 1;

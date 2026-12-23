@@ -17,28 +17,60 @@ jobs:
   build:
 
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v4
+      timeout-minutes: 3
     # Registry and dependency builds; only main saves, so PRs cannot evict its cache (#770).
     - uses: Swatinem/rust-cache@v2
+      timeout-minutes: 5
+      continue-on-error: true
       with:
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Install tmux
+      timeout-minutes: 5
       run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
     - name: Format
+      timeout-minutes: 3
       run: cargo fmt --check
     - name: Clippy
+      timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
     - name: Build
+      timeout-minutes: 10
       run: cargo build --verbose
     - name: Run tests
+      timeout-minutes: 20
       env:
         AGENT_FLEET_REQUIRE_TMUX: "1"
       run: cargo test --verbose
 
+  # Which PRs need the macOS build (#1433). A push to main always runs it, so this job does not.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.paths.outputs.macos }}
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+      with:
+        # HEAD is GitHub's merge of the PR, HEAD^1 the base: their diff is the PR's change.
+        fetch-depth: 2
+    - id: paths
+      timeout-minutes: 1
+      run: |
+        diff=$(git diff --name-only --no-renames HEAD^1 HEAD)
+        echo "macos=$(printf '%s\n' "$diff" | scripts/ci-macos-needed.sh)" >>"$GITHUB_OUTPUT"
+
   build-macos:
 
+    needs: changes
+    # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
+    # `changes` job that failed, or did not run, leaves the output empty.
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
     runs-on: macos-26-intel
     # Limits are 1.5x the cold-cache times measured in #770 (Clippy 401 s, tests 803 s); with
     # the cache warm they take 120 s and 392 s.
@@ -46,8 +78,20 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      timeout-minutes: 3
+      with:
+        fetch-depth: 0
+    # A step here, not a job of its own, which queued for a second macOS place (#1433).
+    - name: Lint AGENTS.md rules
+      if: github.event_name == 'pull_request'
+      timeout-minutes: 3
+      env:
+        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
+      run: scripts/lint-agents.sh
     # Registry and dependency builds; only main saves, so PRs cannot evict its cache (#770).
     - uses: Swatinem/rust-cache@v2
+      timeout-minutes: 5
+      continue-on-error: true
       with:
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Clippy
@@ -71,19 +115,26 @@ jobs:
         working-directory: web
     steps:
     - uses: actions/checkout@v4
+      timeout-minutes: 3
     - uses: actions/setup-node@v4
+      timeout-minutes: 5
       with:
         node-version: 22
         cache: npm
         cache-dependency-path: web/package-lock.json
     - run: npm ci
+      timeout-minutes: 5
     - name: Build
+      timeout-minutes: 3
       run: npm run build
     - name: The committed page is fresh
+      timeout-minutes: 1
       run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md
     - name: Install the test browser
+      timeout-minutes: 5
       run: npx playwright install --with-deps --only-shell chromium
     - name: Tests
+      timeout-minutes: 5
       run: npm test
 
   # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
@@ -93,27 +144,31 @@ jobs:
     timeout-minutes: 25
     steps:
     - uses: actions/checkout@v4
+      timeout-minutes: 3
     - uses: Swatinem/rust-cache@v2
+      timeout-minutes: 5
+      continue-on-error: true
       with:
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Build
+      timeout-minutes: 15
       run: cargo build
     - name: Install and launch the host as root
+      timeout-minutes: 5
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
 
   # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
   lint-agents:
     if: github.event_name == 'pull_request'
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-26-intel]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
     - uses: actions/checkout@v4
+      timeout-minutes: 3
       with:
         fetch-depth: 0
     - name: Lint
+      timeout-minutes: 3
       env:
         AGENTS_LINT_BASE: origin/${{ github.base_ref }}
       run: scripts/lint-agents.sh
