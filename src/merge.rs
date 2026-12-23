@@ -1383,9 +1383,11 @@ async fn grouped(
     // lend its pgid a SIGKILL a reuser could catch.
     let kill_group = || {
         if let Some(g) = pgid
+            // lint-allow(proof): signal 0, to the group of the child started here
             && unsafe { libc::kill(-(g as i32), 0) } == 0
         {
             // SAFETY: killpg only sends a signal.
+            // lint-allow(proof): the group of the child started here, still with a member
             unsafe { libc::killpg(g as libc::pid_t, libc::SIGKILL) };
         }
     };
