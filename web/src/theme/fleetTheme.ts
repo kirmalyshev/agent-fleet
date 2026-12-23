@@ -129,7 +129,11 @@ export const fleetTheme = defineTheme({
   },
   components: {
     // Stone's buttons are pills; this theme's are square.
-    button: {base: {borderRadius: 'var(--radius-element)'}},
+    button: {
+      base: {borderRadius: 'var(--radius-element)'},
+      // A shortcut's keys take the page's text colour: unreadable on the dark primary button.
+      'variant:primary': {'--color-text-primary': 'var(--color-on-accent)'},
+    },
     // SideNavHeading takes its label as a string, so the face goes on the root
     // and the label inherits it.
     'side-nav-heading': {base: WORDMARK},
