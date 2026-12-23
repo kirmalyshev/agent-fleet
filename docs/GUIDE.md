@@ -596,6 +596,12 @@ PATH=/usr/local/bin:/usr/bin:/bin
 
 A named instance adds `--instance <name>` after `tick` (in the plist, one more `<string>` each).
 
+`agent-fleet doctor`, run on the host where the root coordinator is up, shows a `tick` finding
+when no tick ever completed there, or the last one did more than 30 minutes ago: nothing
+schedules it, or the scheduled command fails. A `--dry-run` or a failed tick does not count.
+Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
+refreshed. `doctor` only reports it; `--apply` installs no scheduler.
+
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
 sets `[coordinator] rotate_at_tokens` (default 400000, #1168; it also caps the domain-leads, never an implementer), the host watches the context size the
