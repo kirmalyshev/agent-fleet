@@ -162,9 +162,11 @@ mod tests {
             )
             .unwrap();
         }
-        let cfg: crate::spawn::FleetConfig =
-            toml::from_str("[profiles.d]\nkind = \"devin\"\n[profiles.c]\nkind = \"claude\"\n")
-                .unwrap();
+        let cfg = crate::spawn::FleetConfig::parse(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.d]\nkind = \"devin\"\n\
+             [profiles.c]\nkind = \"claude\"\n[[rules]]\nprofile = \"d\"\n",
+        )
+        .unwrap();
         assert_eq!(sessions_for(&cfg, Some("d"), &wt, Some(since)), ["mine"]);
         assert!(sessions_for(&cfg, Some("c"), &wt, Some(since)).is_empty());
         assert!(sessions_for(&cfg, Some("d"), &wt, None).is_empty());
