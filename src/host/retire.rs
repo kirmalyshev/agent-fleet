@@ -947,16 +947,20 @@ impl Host {
     }
 
     /// The mux's `worktree.list` of `repo`, read once a pass.
-    async fn mux_trees<'c>(&self, cx: &'c mut DeadScan<'_>, repo: &str) -> &'c [Value] {
-        if !cx.wtl.contains_key(repo) {
+    async fn mux_trees<'c>(
+        &self,
+        wtl: &'c mut HashMap<String, Vec<Value>>,
+        repo: &str,
+    ) -> &'c [Value] {
+        if !wtl.contains_key(repo) {
             let v = herdr_call(&self.cfg.mux, "worktree.list", json!({ "cwd": repo }))
                 .await
                 .ok()
                 .and_then(|w| w["worktrees"].as_array().cloned())
                 .unwrap_or_default();
-            cx.wtl.insert(repo.to_string(), v);
+            wtl.insert(repo.to_string(), v);
         }
-        &cx.wtl[repo]
+        &wtl[repo]
     }
 
     /// The shared read a guarded dead-tree retire takes once for all candidates (#438, #442).
@@ -1099,7 +1103,7 @@ impl Host {
         };
         // `unseen` counts only same-uid processes the probe could not read — other
         // uids' hardened daemons never land in it, as the orphan `judge` ignores.
-        self.mux_trees(cx, repo).await;
+        self.mux_trees(&mut cx.wtl, repo).await;
         // The label an owner's spawn wrote on this worktree at `worktree.create`.
         let wants: HashSet<String> = cx
             .state
@@ -1581,7 +1585,7 @@ impl Host {
             let asked: Vec<_> = lost.iter().filter(|s| s.lost_tree(&branch)).collect();
             if !asked.is_empty() {
                 let ws = self
-                    .mux_trees(&mut cx, repo)
+                    .mux_trees(&mut cx.wtl, repo)
                     .await
                     .iter()
                     .find(|w| w["path"].as_str().is_some_and(|p| scan::real(p) == t))
