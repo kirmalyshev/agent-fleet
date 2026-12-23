@@ -112,6 +112,7 @@ impl Host {
         let left = self.panes.read().running(&pane).is_some_and(|l| {
             l.agent == name
                 && l.name
+                    .as_deref()
                     .is_some_and(|n| is_prev_of(&format!("{prefix}{n}"), name))
         });
         if left && let Err(e) = self.name_pane(&pane, short(name)).await {
@@ -280,8 +281,9 @@ mod tests {
     }
 
     fn holds(host: &Host, pane: &str) -> (String, Option<String>) {
-        let l = host.panes.read().running(pane).unwrap();
-        (l.agent, l.name)
+        let panes = host.panes.read();
+        let l = panes.running(pane).unwrap();
+        (l.agent.clone(), l.name.clone())
     }
 
     /// The whole way: the old pane leaves the name, the hub moves the records, and this host's

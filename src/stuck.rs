@@ -3438,7 +3438,6 @@ profile = "work"
             hint: "",
             now: Utc::now(),
             handoff: None,
-            takes_name: None,
         };
         let cause = Cause {
             kind: StuckCause::Account,
@@ -4273,7 +4272,6 @@ profile = "work"
             hint: "",
             now,
             handoff: None,
-            takes_name: None,
         };
         let rl = cause(StuckCause::RateLimit, Some(now + Duration::minutes(5)));
         let mut ep = Episode::default();
@@ -4350,7 +4348,6 @@ profile = "work"
             hint: "",
             now,
             handoff: None,
-            takes_name: None,
         };
         let mut ep = Episode::default();
         let ep = ep.for_cause(&a, a.since, StuckCause::Question);
@@ -4609,7 +4606,6 @@ profile = "work"
                 hint: "",
                 now: later,
                 handoff: None,
-                takes_name: None,
             },
             &rc,
             ep2,
