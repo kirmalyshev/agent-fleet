@@ -15,10 +15,10 @@ on that person.
 |---|---|
 | **You** | Set goals and judge results. |
 | **Coordinator** | Hands out tasks and watches the fleet. |
-| **Lead** | Runs one track, including its merges. |
+| **Lead** | Runs one area of work, including its merges. |
 | **Agents** | Do one task each and report. |
 
-A track that never finishes, such as watching error reports, gets a
+An area of work that never ends, such as watching error reports, gets a
 [standing lead](docs/GUIDE.md#standing-leads) that is restarted if it disappears.
 
 ## What you see
