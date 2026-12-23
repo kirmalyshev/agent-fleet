@@ -575,6 +575,7 @@ mod tests {
                 in_place: false,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
                 why: String::new(),

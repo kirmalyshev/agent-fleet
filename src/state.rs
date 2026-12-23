@@ -37,6 +37,7 @@ mod proofs;
 mod restarts;
 mod retire;
 mod spawns;
+mod succession;
 mod sweeps;
 mod tasks;
 pub(crate) use asks::*;
@@ -47,6 +48,7 @@ pub(crate) use pr::*;
 pub(crate) use proofs::*;
 pub(crate) use retire::*;
 pub(crate) use spawns::*;
+pub(crate) use succession::*;
 pub(crate) use tasks::*;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -337,6 +339,9 @@ pub struct Host {
     /// Its last `host.health` said it follows `agent-fleet rename` (#711).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renames: bool,
+    /// Its last `host.health` said it follows the rule `succeed` (#1356).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub succeeds: bool,
     /// When its last worktree scan began, as its last `host.health` said (#801).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_at: Option<DateTime<Utc>>,
@@ -2079,6 +2084,7 @@ impl State {
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
                         renames: d.renames == Some(true),
+                        succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
                         ts,
                         started: d
@@ -6170,6 +6176,7 @@ mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
@@ -6257,6 +6264,7 @@ mod tests {
                     commit: Some(commit.into()),
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                     stats: None,
                 })),
@@ -6557,6 +6565,7 @@ mod tests {
                     commit: Some(commit.into()),
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                     stats: None,
                 })),
@@ -6607,6 +6616,7 @@ mod tests {
                     commit: Some("aaa".into()),
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                     stats: None,
                 })),
@@ -6662,6 +6672,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
                 stats: None,
             })),
@@ -6679,6 +6690,7 @@ mod tests {
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
             ts: now,
             started: None,
@@ -6754,6 +6766,7 @@ mod tests {
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
                 stats: None,
             })),
@@ -6829,6 +6842,7 @@ mod tests {
             commit: Some("abc".into()),
             behind_since: None,
             renames: None,
+            succeeds: None,
             scanned_at: None,
         }));
         let mut s = State::default();

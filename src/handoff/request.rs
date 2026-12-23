@@ -106,6 +106,21 @@ pub(crate) fn handoff_tell_result(
 ) -> Option<MsgSent> {
     r.replaces.as_deref()?;
     let old = old_agent.rsplit('/').next().unwrap_or(old_agent);
+    // The successor has the name already (#1356): nobody addresses anything anew.
+    if crate::state::is_prev_of(old_agent, &r.agent) {
+        let how = r.why.strip_prefix("handoff: ").unwrap_or(&r.why);
+        return Some(MsgSent {
+            to: lead.to_string(),
+            kind: "HANDOFF".into(),
+            reference: r.name.clone(),
+            text: format!(
+                "{} runs in a fresh session ({how}). Its name, tasks, tells and agents are the same; address it as before.",
+                r.name
+            ),
+            closes: Vec::new(),
+            group: None,
+        });
+    }
     // A handoff's why is `handoff: <old> → <profile> (<extra>)`: say the old name once.
     let how = match r.why.strip_prefix(&format!("handoff: {old} → ")) {
         Some(rest) => format!(", profile {rest}"),
@@ -364,6 +379,7 @@ pub fn handoff_request(
         // the new `handoff` field; the next release writes both.
         replaces: Some(old.agent.clone()),
         handoff: None,
+        takes_name: None,
         in_place: old.in_place,
         // The work still needs them; another program cannot take them by name.
         mcp: match p.kind.as_str() {

@@ -2348,6 +2348,16 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             }
         }
     }
+    // The name goes before the old session does, so a pane that will not close costs no suffix
+    // (#1356). From here the agent is `r.agent` under its new id, and `replaces` the old
+    // session's.
+    let named = if landed && tasks_known && untransferred.is_empty() {
+        host.take_name(r).await
+    } else {
+        None
+    };
+    let sp = named.as_ref().unwrap_or(sp);
+    let r = &sp.request;
     // The old agent closes only once the start is verified and all its work moved; else
     // it stays, and the lead hears why.
     if let Some(replaces) = r.replaces.as_deref() {
@@ -3087,6 +3097,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut rename_failed = std::collections::HashMap::new();
+    let mut successions_failed = std::collections::HashMap::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
     let mut merge_terminal_seen: HashSet<String> = HashSet::new();
     let mut review_warned: HashSet<String> = HashSet::new();
@@ -3182,6 +3193,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         host.restarts_serve().await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
+        host.successions(state, &mut successions_failed).await;
         host.renamed(state, &mut rename_failed).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
@@ -3529,6 +3541,7 @@ pub(crate) mod tests {
             commit: None,
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
             ts: Utc::now(),
             started: None,
@@ -3594,6 +3607,7 @@ pub(crate) mod tests {
             worktree: None,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
             mcp: Vec::new(),
             why: String::new(),
@@ -3883,6 +3897,7 @@ profile = "devin"
             worktree: wt,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
             mcp: Vec::new(),
             why: "t".into(),
@@ -4185,6 +4200,7 @@ profile = "devin"
             crate::handoff::Handoff::Replaced {
                 by: by.into(),
                 old_closed: true,
+                name: Default::default(),
             };
     }
     #[test]
@@ -5097,10 +5113,12 @@ profile = "devin"
         s.spawns.get_mut("e0").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/dv-2".into(),
             old_closed: false,
+            name: Default::default(),
         };
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/s".into(),
             old_closed: false,
+            name: Default::default(),
         };
         for a in ["agent:h/s/dv", "agent:h/s/dv-2", "agent:h/s/s"] {
             s.agents.insert(a.into(), live_agent());

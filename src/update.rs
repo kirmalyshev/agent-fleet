@@ -2498,6 +2498,7 @@ chmod +x "$root/bin/agent-fleet"
                     commit: commit.map(String::from),
                     behind_since: None,
                     renames: false,
+                    succeeds: false,
                     scanned_at: None,
                     ts,
                     started: None,

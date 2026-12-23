@@ -584,7 +584,7 @@ impl State {
 
     /// The agent that runs `agent`'s work now: through renames, and through handoffs.
     pub fn running_now(&self, agent: &str) -> String {
-        let id = self.renamed_to(agent).map_or(agent, String::as_str);
+        let id = self.current(agent);
         self.successors.get(id).map_or(id, String::as_str).into()
     }
 

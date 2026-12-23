@@ -780,6 +780,10 @@ pub struct AgentRenamed {
     pub from: Option<String>,
     /// The rule that did it, e.g. `pane-name-memory`.
     pub rule: String,
+    /// Rule `succeed` (#1356): the id an earlier incarnation of `agent` keeps its own session and
+    /// spawn records under. No other rule has it; no writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
 }
 
 /// The conversation that was rung is over: the program changed session in place (`/clear`) or
@@ -843,6 +847,10 @@ pub struct HostHealth {
     /// record of it. Absent from an older host, whose agents the hub does not rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renames: Option<bool>,
+    /// The host follows `agent.renamed` of rule `succeed` (#1356). Absent from an older host,
+    /// whose replica would keep two ids; no writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succeeds: Option<bool>,
     /// When the host's last worktree scan began, sent after that scan's `worktree.state` and
     /// `worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent
     /// from an older host; no writer sends it yet (wire phase 1).
@@ -1781,6 +1789,10 @@ pub struct SpawnRequested {
     /// before #640.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<crate::handoff::Why>,
+    /// `Some(true)`: once it runs, the new agent takes the name of the one it `replaces`
+    /// (#1356); until then it works under `agent`. No writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takes_name: Option<bool>,
     /// How long the task is expected to stay open; fixed here so a later config or profile
     /// change does not rewrite history.
     #[serde(default, skip_serializing_if = "Option::is_none")]

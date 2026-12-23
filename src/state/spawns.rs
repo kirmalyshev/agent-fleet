@@ -861,6 +861,10 @@ impl State {
             agent: d.agent.clone(),
             ok: d.ok,
             error: d.error.clone(),
+            takes_name: self
+                .spawns
+                .get(replacement)
+                .is_some_and(|s| s.request.takes_name == Some(true)),
             at,
         };
         let mut replaced = false;
@@ -1940,16 +1944,19 @@ mod tests {
         first.handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/b".into(),
             old_closed: true,
+            name: Default::default(),
         };
         let mut second = spawn(b, now + chrono::Duration::minutes(1), "/main");
         second.handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/c".into(),
             old_closed: true,
+            name: Default::default(),
         };
         let mut third = spawn(c, now + chrono::Duration::minutes(2), "/main");
         third.handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/moved".into(),
             old_closed: true,
+            name: Default::default(),
         };
         s.spawns.insert("e1".into(), first);
         s.spawns.insert("e2".into(), second);
@@ -2226,6 +2233,7 @@ mod tests {
         s.spawns.get_mut(&respawn.id).unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/c".into(),
             old_closed: false,
+            name: Default::default(),
         };
         assert_eq!(s.refuses_handoff_request(&request), None);
     }

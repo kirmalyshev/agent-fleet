@@ -218,6 +218,10 @@ impl Host {
                 let Some(to) = view.state.recipient(&msg.to) else {
                     continue;
                 };
+                // Its successor is about to take the name: the tell waits for that one (#1356).
+                if view.state.rings_held(to, now) {
+                    continue;
+                }
                 // A pane outside the fleet tree is rung for its tell once, never again
                 // on the fleet's own initiative.
                 if again && view.state.outside_tree(to) {
@@ -234,6 +238,13 @@ impl Host {
                         .find(|(_, l)| l.agent == to)
                         .map(|(p, l)| (p.clone(), l.state, l.working, l.name.clone()))
                 };
+                // This host has not followed a succession yet: that pane is the earlier session's.
+                if target
+                    .as_ref()
+                    .is_some_and(|(pane, ..)| view.state.earlier_pane(to, pane))
+                {
+                    continue;
+                }
                 // A restart's pane takes no doorbell: it rings once the agent is back.
                 if target
                     .as_ref()

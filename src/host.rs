@@ -33,6 +33,7 @@ mod presence;
 mod quota;
 mod restart;
 mod retire;
+mod succession;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -854,6 +855,8 @@ impl Host {
                 // Free to read, and the hub replaces the whole record: without it `rename`
                 // is refused until the first full report.
                 renames: Some(self.cfg.mux.renames()),
+                // Wire phase 1 (#1356): read, not sent, until every host reads it.
+                succeeds: None,
                 scanned_at: None,
             }))))
             .await;
@@ -960,6 +963,8 @@ impl Host {
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(self.cfg.mux.renames()),
+                // Wire phase 1 (#1356): read, not sent, until every host reads it.
+                succeeds: None,
                 scanned_at,
             }))))
             .await;
@@ -4556,6 +4561,7 @@ pub(crate) mod tests {
                     commit: None,
                     behind_since: None,
                     renames: None,
+                    succeeds: None,
                     scanned_at: None,
                 })),
             )

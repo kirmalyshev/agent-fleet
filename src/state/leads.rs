@@ -817,9 +817,9 @@ impl State {
                     }
                 })
             }
-            // Rule `rename` moved every record that names the agent already (`State::rename`),
+            // The rules `rename` and `succeed` moved every record that names the agent already (`State::rename`),
             // or was refused.
-            Known::AgentRenamed(d) if d.rule != org::RENAME => {
+            Known::AgentRenamed(d) if d.rule != org::RENAME && d.rule != SUCCEED => {
                 let from = d.from.as_deref()?;
                 let awaited =
                     matches!(&slot.phase, LeadPhase::HandingOver { to, .. } if to == from);

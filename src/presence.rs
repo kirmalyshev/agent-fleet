@@ -444,6 +444,11 @@ impl Agents {
         }
     }
 
+    /// Nothing of `agent`, which is not up, is remembered.
+    pub(crate) fn forget(&mut self, agent: &str) {
+        self.0.remove(agent);
+    }
+
     /// `rename` (#711): the presence of `from`, up or away, is `to`'s now.
     pub(crate) fn rename(&mut self, from: &str, to: &str) {
         if let Some(p) = self.0.remove(from) {

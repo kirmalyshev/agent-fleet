@@ -1696,6 +1696,7 @@ mod tests {
             worktree: None,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
             mcp: Vec::new(),
             why: String::new(),
@@ -1778,6 +1779,7 @@ mod tests {
                 worktree: None,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 in_place: false,
                 mcp: Vec::new(),
                 why: String::new(),
@@ -2348,6 +2350,7 @@ mod tests {
                 commit: None,
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
             })),
         ))
