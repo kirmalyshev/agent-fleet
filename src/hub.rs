@@ -536,6 +536,7 @@ impl Hub {
             .refuses_rename(&raw_event)
             .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
+            .or_else(|| self.state.refuses_adoption(&raw_event))
         {
             return Err(Reject::Conflict(why));
         }

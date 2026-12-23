@@ -49,6 +49,8 @@ export function agentRows({state: s, findings, worktree_of = {}}: Board, filter:
     const owner = taskOwner(task);
     if (owner && !isOver(task)) owned[owner] = id;
   }
+  // Started by hand: the fleet does not retire these (#1382).
+  const adopted = new Set(Object.values(s.spawns ?? {}).filter(sp => sp.adopted).map(sp => sp.request.agent));
   const rank = (state?: string) => AGENT_ORDER.indexOf(state ?? 'unknown');
   return Object.entries(agents)
     .filter(([id, a]) => matches(filter, id, a.host ?? '', a.state ?? '', owned[id] ?? '', worktree_of[id] ?? '', s.roles?.[id]?.level ?? '', s.roles?.[id]?.domain ?? ''))
@@ -63,7 +65,7 @@ export function agentRows({state: s, findings, worktree_of = {}}: Board, filter:
         since: a.since,
         usage: a.usage,
         task: owned[id] ?? '',
-        role: role ? [role.level, role.domain].filter(Boolean).join(' · ') : '',
+        role: [role?.level, role?.domain, adopted.has(id) ? 'adopted' : ''].filter(Boolean).join(' · '),
         lead: role?.lead ?? '',
         branch: worktree ? (worktree.state.branch ?? 'detached HEAD') : '',
         host: a.host ?? '',
