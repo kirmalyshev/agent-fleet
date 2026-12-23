@@ -2,7 +2,6 @@ import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
 import {proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age, taskState, TERMINAL} from '../board.ts';
@@ -12,6 +11,7 @@ import {webUrl} from '../inbox.ts';
 import {Page} from '../Page.tsx';
 import {gateRows, taskRows, type GateRow, type TaskRow} from '../tables.ts';
 import type {TabProps} from './tab.ts';
+import {Out} from './marks.tsx';
 
 type Row = TaskRow & Record<string, unknown>;
 type Run = GateRow & Record<string, unknown>;
@@ -22,9 +22,7 @@ const code = (t: Row) => t.id.replace(/^task:/, '');
 const titleOf = (t: Row) =>
   webUrl(t.url) ? (
     <Text display="block" wordBreak="break-word">
-      <Link href={t.url!} isExternalLink>
-        {t.title}
-      </Link>
+      <Out href={t.url!}>{t.title}</Out>
     </Text>
   ) : (
     <Cell>{t.title}</Cell>

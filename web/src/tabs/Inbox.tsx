@@ -27,6 +27,7 @@ import {
 } from '../inbox.ts';
 import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
+import {ANYWHERE, Out} from './marks.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -61,9 +62,9 @@ function Linked({children}: {children: string}) {
     <>
       {linkify(children).map((part, i) =>
         part.url ? (
-          <Link key={i} href={part.url} isExternalLink tooltip={hostOf(part.url)} type="inherit">
+          <Out key={i} href={part.url} tooltip={hostOf(part.url)} type="inherit">
             {part.text}
-          </Link>
+          </Out>
         ) : (
           <Fragment key={i}>{part.text}</Fragment>
         ),
@@ -78,7 +79,7 @@ export function Context({text}: {text?: string | null}) {
       {paragraphs(text).map((lines, p) => (
         <VStack key={p} gap={0}>
           {lines.map((line, i) => (
-            <Text key={i} display="block" wordBreak="break-word">
+            <Text key={i} display="block" wordBreak="break-word" style={ANYWHERE}>
               <Linked>{line}</Linked>
             </Text>
           ))}
@@ -152,9 +153,9 @@ function Who({item, board}: {item: Item; board: Board}) {
           {link && (
             <>
               {title && ' · '}
-              <Link type="supporting" href={link} isExternalLink tooltip={hostOf(link)}>
+              <Out type="supporting" href={link} tooltip={hostOf(link)}>
                 {lead?.reference ?? refLabel(link)}
-              </Link>
+              </Out>
             </>
           )}
         </Text>
@@ -197,9 +198,9 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
       {links.map(({url, number}) => (
         <Text key={`${number} ${url}`} type="supporting" color="secondary" wordBreak="break-all">
           {`${number}: `}
-          <Link type="supporting" href={url} isExternalLink tooltip={hostOf(url)}>
+          <Out type="supporting" href={url} tooltip={hostOf(url)}>
             {url}
-          </Link>
+          </Out>
         </Text>
       ))}
       {item.ask.recommendation && recommended < 0 && (
@@ -305,7 +306,7 @@ function Folded({item, status, dot, action, isUnderQuestion}: {item: Item; statu
         <StatusDot variant={dot} label={dot === 'accent' ? 'Sending' : 'Answered'} isPulsing={dot === 'accent'} />
         <StackItem size="fill" style={{minWidth: 0}}>
           <VStack gap={0.5}>
-            {!isUnderQuestion && <Text display="block" wordBreak="break-word">{item.ask.question}</Text>}
+            {!isUnderQuestion && <Text display="block" wordBreak="break-word" style={ANYWHERE}>{item.ask.question}</Text>}
             <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">
               {status}
             </Text>
@@ -372,9 +373,9 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
         {late && <Text wordBreak="break-word">{late}</Text>}
         {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
         {urlsIn(ask.question).map(url => (
-          <Link key={url} href={url} isExternalLink>
+          <Out key={url} href={url}>
             {url}
-          </Link>
+          </Out>
         ))}
         {ask.context && <Context text={ask.context} />}
         {shots.length > 0 && (

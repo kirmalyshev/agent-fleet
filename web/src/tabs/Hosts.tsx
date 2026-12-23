@@ -5,6 +5,7 @@ import {Page} from '../Page.tsx';
 import {hostRows, hubFacts, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
+import {Failures} from './Failures.tsx';
 import {Hint} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
@@ -52,16 +53,21 @@ const COLUMNS: Column<Row>[] = [
   {key: 'rings', header: 'Rings', width: 90, end: true, cell: h => (
     <HStack gap={1} vAlign="center" hAlign="end" wrap="wrap">
       <Plain>{h.rings}</Plain>
-      {!!h.ringFailures && <Hint color="orange" label={`${h.ringFailures} failed`} />}
+      {!!h.ringFailures && <Failures host={h} of="rings" labels={[{label: `${h.ringFailures} failed`, isWrong: h.isRingWrong}]} />}
     </HStack>
   )},
-  {key: 'errors', header: 'Errors', width: 110, end: true, cell: h => (
-    <VStack gap={0.5} hAlign="end">
-      {!!h.herdrErrors && <Hint color="orange" label={`${h.herdrErrors} herdr`} />}
-      {!!h.spooled && <Hint color="orange" label={`${h.spooled} spooled`} />}
-      {h.herdrErrors === 0 && h.spooled === 0 && <Dim>0</Dim>}
-    </VStack>
-  )},
+  {key: 'errors', header: 'Errors', width: 110, end: true, cell: h => {
+    const labels = [
+      ...(h.herdrErrors ? [{label: `${h.herdrErrors} herdr`, isWrong: h.isHerdrWrong}] : []),
+      ...(h.spooled ? [{label: `${h.spooled} spooled`}] : []),
+      ...(h.writeFailures ? [{label: `${h.writeFailures} unwritten`, isWrong: h.isWriteWrong}] : []),
+    ];
+    return (
+      <VStack gap={0.5} hAlign="end">
+        {labels.length ? <Failures host={h} of="errors" labels={labels} /> : h.herdrErrors === 0 && <Dim>0</Dim>}
+      </VStack>
+    );
+  }},
 ];
 
 export function HostsTab({title, board, filter, onFilter, token}: TabProps) {

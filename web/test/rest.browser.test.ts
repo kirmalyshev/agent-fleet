@@ -122,3 +122,31 @@ for (const [hash, width, names] of NAMES) {
     });
   });
 }
+
+for (const width of [390, 1440]) {
+  test(`Hosts: a count opens from the keyboard and says what it is at ${width} px`, () =>
+    open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
+      await tab.getByRole('button', {name: '2 failed'}).press('Enter');
+      const dialog = tab.getByRole('dialog');
+      await dialog.getByText('2 doorbells of 57 did not go through', {exact: false}).waitFor();
+      await dialog.getByText('This host reports only the counts', {exact: false}).waitFor();
+      assert.deepEqual(await overflow(tab), []);
+      await tab.keyboard.press('Escape');
+      await dialog.waitFor({state: 'hidden'});
+    }));
+
+  test(`Doorbells: a long tell folds after 3 lines and opens at ${width} px`, () => {
+    data.state.mail.m2.text = `${'The sandbox key arrived, and the run is queued. '.repeat(20)}https://example.com/${'a'.repeat(90)}`;
+    return open('#tab=doorbells&token=good', {viewport: {width, height: 900}}, async tab => {
+      const tell = tab.getByRole('button', {name: /^The sandbox key arrived/}).filter({visible: true});
+      const folded = (await tell.boundingBox())!.height;
+      assert.equal(await tell.getAttribute('aria-expanded'), 'false');
+      await tell.press('Enter');
+      assert.equal(await tell.getAttribute('aria-expanded'), 'true');
+      assert.ok((await tell.boundingBox())!.height > folded);
+      assert.deepEqual(await overflow(tab), []);
+      await tell.click();
+      assert.equal(await tell.getAttribute('aria-expanded'), 'false');
+    });
+  });
+}

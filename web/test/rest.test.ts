@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {doorbellFacts, doorbellRows, dur, flowFacts, hostRows, hubFacts, lostRows, resourceRows} from '../src/rest.ts';
+import {doorbellFacts, doorbellRows, dur, flowFacts, hostRows, hubFacts, lostRows, resourceRows, toDo} from '../src/rest.ts';
 import {FLOW, rest, STATS} from './fleetFixture.ts';
 
 test('durations read in minutes, hours and days', () => {
@@ -37,4 +37,18 @@ test('a host stands out for a late report, load over 2 per core, and under 5 GB 
   assert.deepEqual([studio.isLoaded, studio.isFull, studio.isLate], [true, true, false]);
   assert.deepEqual([mini.isLoaded, mini.isFull, mini.isLate, mini.load], [false, false, true, '']);
   assert.deepEqual(hostRows(rest(), null, 'mini').map(h => h.key), ['mini']);
+});
+
+test('only a failure not ended well since is wrong now, and it says what to do', () => {
+  const at = '2026-01-01T00:00:00Z';
+  const last = {...STATS.log!.hosts!.studio.last!, recent: [
+    {at, kind: 'ring', subject: 'w', text: 't'},
+    {at, kind: 'herdr', subject: 'agent.list', text: 't', recovered_at: at},
+  ]};
+  const [studio] = hostRows(rest(), {log: {hosts: {studio: {last}}}}, 'studio');
+  assert.deepEqual([studio.isRingWrong, studio.isHerdrWrong, studio.recent.map(e => e.kind)], [true, false, ['herdr', 'ring']]);
+  // A count with no list behind it is not known to be wrong now.
+  assert.equal(hostRows(rest(), STATS, 'studio')[0].isRingWrong, false);
+  assert.equal(toDo(studio.recent[0]), 'Nothing to do.');
+  assert.match(toDo(studio.recent[1]), /pane/);
 });

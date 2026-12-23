@@ -431,3 +431,21 @@ test('line 12: one highlighted number, and it counts what waits; a phone has one
     {width: 390},
   );
 });
+
+for (const width of [390, 1440]) {
+  test(`a long link wraps inside its card, its new-tab mark at its end, at ${width} px (#1363)`, () =>
+    open(async (page, hub) => {
+      const url = `https://example.com/${'a'.repeat(width === 390 ? 90 : 300)}`;
+      hub.change(() => {
+        hub.item('first')!.ask.context = `See ${url} first.`;
+      });
+      const link = card(page, 'first').locator(`a[href="${url}"]`);
+      await link.waitFor();
+      const box = (await card(page, 'first').boundingBox())!;
+      const lines = await link.evaluate(a => [...a.getClientRects()].map(r => ({left: r.left, right: r.right, bottom: r.bottom})));
+      const mark = (await link.locator('svg').boundingBox())!;
+      for (const line of lines) assert.ok(line.left >= box.x && line.right <= box.x + box.width, `${line.right} past ${box.x + box.width}`);
+      assert.ok(mark.x + mark.width <= box.x + box.width);
+      assert.ok(mark.y + mark.height > lines.at(-1)!.bottom - 24, 'the mark is on the last line');
+    }, {width}));
+}
