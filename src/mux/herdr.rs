@@ -69,7 +69,18 @@ impl NotTaken {
 /// A herdr that accepts and never replies must not outlast a caller's deadline (#420); the
 /// timeout is not `NotTaken`, since the request may have been acted on.
 async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> {
-    send_within(sock, method, params, super::CALL_TIMEOUT).await
+    send_within(sock, method, params, limit(method)).await
+}
+
+/// How long herdr may take to answer `method`. It answers `worktree.create` only once the tree
+/// is checked out, which on a loaded host takes minutes: given up on, the spawn fails and the
+/// tree still lands (#1387).
+fn limit(method: &str) -> std::time::Duration {
+    if method == "worktree.create" {
+        std::time::Duration::from_secs(5 * 60)
+    } else {
+        super::CALL_TIMEOUT
+    }
 }
 
 async fn send_within(
@@ -159,6 +170,31 @@ mod tests {
         .unwrap();
         assert!(e.to_string().contains("did not reply to agent.get"), "{e}");
         assert!(!mux_gone(&e, &[""]), "a stalled call is not a refusal");
+    }
+
+    /// #1387: a create answered well after the ordinary limit is the spawn's tree; any other
+    /// call that slow is still given up on.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_worktree_create_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let _req = BufReader::new(rd).lines().next_line().await;
+                    tokio::time::sleep(super::super::CALL_TIMEOUT * 3).await;
+                    let _ = wr.write_all(b"{\"result\":{\"made\":true}}\n").await;
+                });
+            }
+        });
+        let mux = Mux::herdr(sock);
+        let got = herdr_call(&mux, "worktree.create", json!({})).await;
+        assert_eq!(got.unwrap()["made"], true);
+        let e = herdr_call(&mux, "agent.get", json!({})).await.unwrap_err();
+        assert!(e.to_string().contains("did not reply to agent.get"), "{e}");
     }
 
     #[test]
