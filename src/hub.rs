@@ -78,6 +78,10 @@ type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
 const FLOW_FRESH: Duration = Duration::from_secs(60);
 const STATS_FRESH: Duration = Duration::from_secs(25);
 
+/// The longest question `agent-fleet ask` raises (#1415): facts go in `--context`, choices in
+/// `--option`. Only the CLI refuses; the hub and the reducer take what an older host sends.
+pub const MAX_ASK_QUESTION: usize = 300;
+
 /// The most pictures one ask carries, and the largest picture the hub keeps (#761).
 pub const MAX_ASK_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 5 << 20;
@@ -942,24 +946,12 @@ impl Hub {
                     return None;
                 }
                 let by = a.ask.by.as_str();
-                let spawned = s.tree_lead(by);
-                let next = s
-                    .chain(by)
-                    .into_iter()
-                    .chain(spawned.as_deref())
-                    .filter_map(|l| s.recipient(l))
-                    .chain(s.coordinator())
-                    .find(|to| {
-                        *to != by
-                            && s.agents.contains_key(to)
-                            && !s.stopped_on_account(to)
-                            && tells.iter().all(|(_, m)| m.to != *to)
-                    })?;
+                let next = s.next_up(by, |to| tells.iter().any(|(_, m)| m.to == to))?;
                 let e = board_event(
                     &a.ask,
                     now,
                     Known::MsgSent(event::MsgSent {
-                        to: next.into(),
+                        to: next,
                         kind: first.kind.clone(),
                         reference: ask.clone(),
                         text: format!(

@@ -22,7 +22,7 @@ import {PencilLine, Search} from 'lucide-react';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {
-  currentIndex, deurl, hostOf, inboxItems, inboxOrder, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
+  currentIndex, deurl, headingOf, hostOf, inboxItems, inboxOrder, isShort, layout, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
   type Item,
 } from '../inbox.ts';
 import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
@@ -72,10 +72,10 @@ function Linked({children}: {children: string}) {
   );
 }
 
-export function Context({text}: {text?: string | null}) {
+function Paragraphs({of}: {of: string[][]}) {
   return (
-    <VStack gap={2}>
-      {paragraphs(text).map((lines, p) => (
+    <>
+      {of.map((lines, p) => (
         <VStack key={p} gap={0}>
           {lines.map((line, i) => (
             <Text key={i} display="block" wordBreak="break-word">
@@ -84,7 +84,43 @@ export function Context({text}: {text?: string | null}) {
           ))}
         </VStack>
       ))}
+    </>
+  );
+}
+
+export function Context({text}: {text?: string | null}) {
+  return (
+    <VStack gap={2}>
+      <Paragraphs of={paragraphs(text)} />
     </VStack>
+  );
+}
+
+/** A long question as text to read (#1415), with what it asks set apart. */
+export function QuestionBody({text}: {text: string}) {
+  const {body, asks} = layout(text);
+  return (
+    <VStack gap={3} style={{maxWidth: '70ch'}}>
+      <Paragraphs of={body} />
+      {asks && (
+        <Text display="block" weight="bold" wordBreak="break-word">
+          <Linked>{asks}</Linked>
+        </Text>
+      )}
+    </VStack>
+  );
+}
+
+/** Who gets the answer to a question whose asker is gone (#1415). */
+function GoneNote({gone, board}: {gone: NonNullable<Item['gone']>; board: Board}) {
+  const {to, finished} = gone;
+  const roles = board.state.roles ?? {};
+  const who = to && `${roles[to]?.level === 'root-coordinator' ? 'The coordinator' : 'The lead'} ${short(to)}`;
+  return (
+    <Text display="block" wordBreak="break-word">
+      {who ? `${who} gets your answer.` : 'No lead or coordinator is up: your answer waits for a coordinator.'}
+      {finished && ' The task is finished.'}
+    </Text>
   );
 }
 
@@ -125,11 +161,13 @@ export function Name({children}: {children: string}) {
 }
 
 /** Who leads the work, how old the question is, and the work itself. */
-function Who({item, board}: {item: Item; board: Board}) {
+function Who({item, board, heading}: {item: Item; board: Board; heading: string}) {
   const {lead} = item;
   // With no lead named, the asker and the asker's task are what is known.
   const task = item.ask.task ? (board.state.tasks[item.ask.task] as {title?: string; url?: string | null} | undefined) : undefined;
-  const title = lead ? lead.title : (task?.title ?? item.ask.task?.replace(/^task:/, ''));
+  const work = lead ? lead.title : (task?.title ?? item.ask.task?.replace(/^task:/, ''));
+  // A long question's heading says the title already.
+  const title = work === heading ? undefined : work;
   const url = lead ? lead.url : task?.url;
   const link = url && webUrl(url) ? url : undefined;
   return (
@@ -265,13 +303,13 @@ function TimeLeft({until, skew}: {until: string; skew: number}) {
 }
 
 /** What a folded card says about the answer on its way, and what can still be done about it. */
-export function OnTheWay({item, mine, skew, answer, isUnderQuestion}: {
+export function OnTheWay({item, mine, skew, answer, heading}: {
   item: Item;
   mine?: Answer;
   skew: number;
   answer: NonNullable<ReturnType<typeof folded>>;
-  /** The question already stands above the line, so it is not said again. */
-  isUnderQuestion?: boolean;
+  /** Left out when the question already stands above the line. */
+  heading?: string;
 }) {
   const {held, until} = answer;
   const isWithdrawing = mine?.phase === 'withdrawing';
@@ -286,7 +324,7 @@ export function OnTheWay({item, mine, skew, answer, isUnderQuestion}: {
       item={item}
       dot="accent"
       status={status}
-      isUnderQuestion={isUnderQuestion}
+      heading={heading}
       action={held && !isWithdrawing && <Button label="Undo" size="sm" onClick={() => answers.undo(item.id, answer)} />}
     />
   );
@@ -295,8 +333,8 @@ export function OnTheWay({item, mine, skew, answer, isUnderQuestion}: {
 /** What an Undo that lost the race says, in the Inbox and on a Kanban card. */
 export const lateLine = (mine?: Answer) => (mine?.phase === 'late' ? `Undo came too late: “${mine.answer}” was already sent.` : null);
 
-/** A card folded to one line: the question, then what became of the answer. */
-function Folded({item, status, dot, action, isUnderQuestion}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode; isUnderQuestion?: boolean}) {
+/** A card folded to one line: the heading, then what became of the answer. */
+function Folded({item, status, dot, action, heading}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode; heading?: string}) {
   // While something can still be done, a line below the view stays at its foot: the focus may have gone up.
   const stays = dot === 'accent' && action ? ({position: 'sticky', bottom: 'var(--spacing-3)', zIndex: 1} as const) : undefined;
   return (
@@ -305,7 +343,7 @@ function Folded({item, status, dot, action, isUnderQuestion}: {item: Item; statu
         <StatusDot variant={dot} label={dot === 'accent' ? 'Sending' : 'Answered'} isPulsing={dot === 'accent'} />
         <StackItem size="fill" style={{minWidth: 0}}>
           <VStack gap={0.5}>
-            {!isUnderQuestion && <Text display="block" wordBreak="break-word">{item.ask.question}</Text>}
+            {heading && <Text display="block" wordBreak="break-word">{heading}</Text>}
             <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">
               {status}
             </Text>
@@ -329,14 +367,16 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
 }) {
   const {id, ask, answer} = item;
   const holder = short(item.holder ?? ask.by);
+  const heading = headingOf(id, ask, board.state.tasks);
   const going = folded(item, mine);
-  if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} />;
+  if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} heading={heading} />;
   const late = lateLine(mine);
   // A change that was not saved opens the card again, to say so.
   if (answer && !kept.isChanging && mine?.phase !== 'failed') {
     return (
       <Folded
         item={item}
+        heading={heading}
         dot="success"
         status={`${late ?? `${answer.approve ? 'Approved' : 'Answered'}: ${answer.answer}${/[.?!…]$/.test(answer.answer) ? '' : '.'}`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}`}
         action={<Button label="Change" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: true})} />}
@@ -364,18 +404,23 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
         <VStack gap={2}>
           <Heading level={2}>
             <Link href={`#inbox/${encodeURIComponent(id)}`} type="inherit" weight="semibold" color="primary">
-              {ask.question}
+              {heading}
             </Link>
           </Heading>
-          <Who item={item} board={board} />
+          <Who item={item} board={board} heading={heading} />
         </VStack>
         {late && <Text wordBreak="break-word">{late}</Text>}
         {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
-        {urlsIn(ask.question).map(url => (
-          <Link key={url} href={url} isExternalLink>
-            {url}
-          </Link>
-        ))}
+        {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
+        {isShort(ask.question) ? (
+          urlsIn(ask.question).map(url => (
+            <Link key={url} href={url} isExternalLink>
+              {url}
+            </Link>
+          ))
+        ) : (
+          <QuestionBody text={ask.question} />
+        )}
         {ask.context && <Context text={ask.context} />}
         {shots.length > 0 && (
           <VStack gap={3}>
@@ -541,7 +586,7 @@ export function InboxTab({board, token, skew, askedAt, address}: {board: Board; 
   }, []);
 
   const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
-  const {now, later} = inboxOrder(live);
+  const {now, later, gone} = inboxOrder(live);
   const waiting = live.filter(i => !folded(i, mine[i.id])).length;
   const cards = (items: Item[]) =>
     items.map(item => (
@@ -580,6 +625,7 @@ export function InboxTab({board, token, skew, askedAt, address}: {board: Board; 
           {cards(now)}
           {section('Not urgent', later)}
           {section('Answered', sent)}
+          {section('The agent that asked is gone', gone)}
         </VStack>
       )}
     </VStack>

@@ -333,6 +333,7 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
         task: Option<String>,
+        /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
