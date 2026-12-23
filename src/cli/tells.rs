@@ -144,7 +144,7 @@ pub(crate) async fn broadcast(ctx: &Ctx) -> Result<()> {
             bail!("name exactly one audience: --all, --repo, --holders [--host], --host or --leads")
         }
     };
-    let (state, replica) = ctx.snapshot_state().await?;
+    let (state, replica) = ctx.snapshot_to_send().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
     }
@@ -292,7 +292,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     if TellKind::parse(kind).is_report() {
         ack_shown(ctx, &ctx.me().await?).await?;
     }
-    let (state, replica) = ctx.snapshot_state().await?;
+    let (state, replica) = ctx.snapshot_to_send().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
     }

@@ -881,8 +881,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 Some(l) => Some(ctx.resolve_agent(l).await?),
                 None => None,
             };
-            let (lead, reference) = match ctx.state().await {
-                Ok(s) => {
+            let (lead, reference) = match ctx.snapshot_to_send().await {
+                Ok((s, _)) => {
                     let me = ctx.me().await?.id;
                     let (lead, reference, fallback) =
                         s.ask_names(&me, &ctx.task_id(task), lead, reference.clone());

@@ -5,7 +5,8 @@ pub(crate) use crate::agent_id::short;
 use crate::*;
 
 /// How long a command waits for the state of a hub that took its connection.
-const SLOW_HUB: std::time::Duration = std::time::Duration::from_secs(60);
+const SLOW_HUB: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 
 impl tui::Fleet for Ctx {
     async fn snapshot(&self) -> Result<(State, Option<String>)> {
@@ -261,26 +262,32 @@ impl Ctx {
 
     /// The hub's state, or the local replica's with a note saying so when the hub is unreachable.
     pub(crate) async fn snapshot_state(&self) -> Result<(State, Option<String>)> {
-        self.snapshot_state_within(SLOW_HUB).await
+        self.hub_or_replica(false).await
     }
 
-    async fn snapshot_state_within(
-        &self,
-        limit: std::time::Duration,
-    ) -> Result<(State, Option<String>)> {
+    /// `snapshot_state`, for a command that sends something: a hub that is up but does not answer
+    /// counts as unreachable once waited for, so the message reaches the spool and is not lost.
+    pub(crate) async fn snapshot_to_send(&self) -> Result<(State, Option<String>)> {
+        self.hub_or_replica(true).await
+    }
+
+    async fn hub_or_replica(&self, sends: bool) -> Result<(State, Option<String>)> {
         let failed = |err: &anyhow::Error, how: fn(&reqwest::Error) -> bool| {
             err.downcast_ref::<reqwest::Error>().is_some_and(how)
         };
-        let unreachable = |err: &anyhow::Error| failed(err, reqwest::Error::is_connect);
-        match self.client()?.state_within(limit).await {
+        let slow = |err: &anyhow::Error| {
+            failed(err, reqwest::Error::is_timeout) && !failed(err, reqwest::Error::is_connect)
+        };
+        let unreachable =
+            |err: &anyhow::Error| failed(err, reqwest::Error::is_connect) || (sends && slow(err));
+        match self.client()?.state_within(SLOW_HUB).await {
             Ok(s) => Ok((s, None)),
             // It took the connection, so it is up: busy, or folding its log after a restart. A
             // fold of the replica here costs minutes of a core and slows it further (#1374).
-            Err(err) if !unreachable(&err) && failed(&err, reqwest::Error::is_timeout) => Err(err
-                .context(format!(
-                    "the hub is up but did not answer within {} s; try again",
-                    limit.as_secs()
-                ))),
+            Err(err) if slow(&err) && !unreachable(&err) => Err(err.context(format!(
+                "the hub is up but did not answer within {} s; try again",
+                SLOW_HUB.as_secs()
+            ))),
             // Only an unreachable hub falls back; a 401 or a 500 is a problem to see, not hide.
             Err(err) if unreachable(&err) && self.paths.replica().exists() => {
                 let s = State::fold(&self.replica_events()?);
@@ -322,12 +329,12 @@ impl Ctx {
         // A pane id (`w1:p2`) has a colon too; only `agent:` makes a full id.
         if name.starts_with("agent:") {
             // With no hub to ask, the id as given: the hub rewrites a replaced one itself.
-            return Ok(match self.state().await {
-                Ok(s) => s.current(name).to_string(),
+            return Ok(match self.snapshot_to_send().await {
+                Ok((s, _)) => s.current(name).to_string(),
                 Err(_) => name.to_string(),
             });
         }
-        up_named(&self.state().await?, name)
+        up_named(&self.snapshot_to_send().await?.0, name)
     }
 
     /// `me`, a full `agent:` id, or the short name of an agent that is up. A role can be
@@ -597,14 +604,65 @@ mod tests {
                 dir: dir.path().to_path_buf(),
             },
         };
-        let limit = std::time::Duration::from_millis(300);
         let up = ctx(format!("http://{}", slow.local_addr().unwrap()));
         Store::open(&up.paths.replica()).unwrap();
-        let err = up.snapshot_state_within(limit).await.unwrap_err();
+        let err = up.snapshot_state().await.unwrap_err();
         assert!(format!("{err:#}").contains("the hub is up"), "{err:#}");
         let down = ctx("http://127.0.0.1:1".into());
-        let (_, note) = down.snapshot_state_within(limit).await.unwrap();
+        let (_, note) = down.snapshot_state().await.unwrap();
         assert!(note.unwrap().starts_with("hub unreachable"));
+    }
+
+    /// An agent seldom repeats a tell that failed: a hub that hangs must not lose it (#1374).
+    #[tokio::test]
+    async fn a_tell_to_a_hub_that_never_answers_is_spooled() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", slow.local_addr().unwrap());
+        let ctx = Ctx {
+            cli: Cli::try_parse_from([
+                "agent-fleet",
+                "--hub",
+                hub.as_str(),
+                "--token-file",
+                token.to_str().unwrap(),
+                "--as",
+                "agent:h/s/a",
+                "tell",
+                "b",
+                "FYI",
+                "o/r#1",
+                "kept",
+            ])
+            .unwrap(),
+            paths: Paths {
+                dir: dir.path().to_path_buf(),
+            },
+        };
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/b".into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            }),
+        );
+        let replica = Store::open(&ctx.paths.replica()).unwrap();
+        replica.append(&up.into_event()).unwrap();
+        crate::cli::tells::tell(&ctx).await.unwrap();
+        let spool = std::fs::read_to_string(ctx.paths.spool()).unwrap();
+        assert!(
+            spool.contains("agent:h/s/b") && spool.contains("kept"),
+            "{spool}"
+        );
     }
 
     #[tokio::test]
