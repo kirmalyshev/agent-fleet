@@ -272,7 +272,9 @@ news; uncommitted or unpushed work, a stopped rebase and commits no branch or re
 protects are news whatever their size. A tree kept
 because a live agent holds it, or only because its dead-tree dwell has not passed yet, is
 never in it. A broken sweep configuration, a failed repo clean or cache prune is one
-BLOCKED tell per episode; an unreadable path inside a tree instead raises one ask naming
+BLOCKED tell per episode, and so is a uv cache that another process holds: it is not pruned,
+the tell names the holders (pid, agent when known, since when) and the next sweep tries again.
+An unreadable path inside a tree instead raises one ask naming
 the path, its owner uid when proven and the repo retire hook that can make it removable.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
