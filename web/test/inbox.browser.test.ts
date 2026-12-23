@@ -1,7 +1,7 @@
 // The Inbox in a real browser, one test or more for each line of the acceptance list (#1253).
 import assert from 'node:assert/strict';
 import {after, before, test} from 'node:test';
-import {chromium, type Browser, type BrowserContext, type Locator, type Page} from 'playwright';
+import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
 import {fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
@@ -26,8 +26,8 @@ async function open(run: Run, {hash = '', width = 1440, height = 900, holdMs = 1
     const page = await context.newPage();
     await page.goto(`${hub.url}#tab=inbox&token=good`);
     await page.getByRole('heading', {level: 1, name: 'Inbox'}).waitFor();
-    // The heading is there before the board is; the cards and the counts come with it.
-    await page.locator('[data-card]').first().waitFor();
+    // The heading is there before the board is; the cards (a phone: the rows) come with it.
+    await page.locator('[data-card], a[href^="#inbox/"]').first().waitFor();
     if (hash) await page.goto(hub.url + hash);
     await run(page, hub, context);
     assert.deepEqual(problems, []);
@@ -55,7 +55,7 @@ test('line 1: only decisions, each once, with no finding and no warning', () =>
     assert.equal(await page.getByRole('alert').count(), 0);
   }));
 
-for (const width of [390, 1440, 2529]) {
+for (const width of [1440, 2529]) {
   test(`lines 2 and 13: one column and nothing over an edge at ${width} px`, () =>
     open(
       async page => {
@@ -86,7 +86,7 @@ for (const width of [390, 1440, 2529]) {
     ));
 }
 
-for (const width of [390, 1440]) {
+for (const width of [1440]) {
   test(`a long link wraps inside its card, its mark beside its end, at ${width} px (#1363)`, () =>
     open(
       async (page, hub) => {
@@ -155,39 +155,6 @@ test('line 5: the focus goes to the next open card, and stays after the deadline
       await inView(page, 'second');
     },
     {holdMs: 10_000, height: 500},
-  ));
-
-/** The Undo button is on screen and nothing, the phone's header included, lies over it. */
-const reachable = async (page: Page, id: string) => {
-  const undo = card(page, id).getByRole('button', {name: 'Undo'});
-  await undo.waitFor();
-  await page.waitForTimeout(200);
-  assert.ok(
-    await undo.evaluate(button => {
-      const box = button.getBoundingClientRect();
-      return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
-    }),
-    `Undo of ${id} is out of reach`,
-  );
-};
-
-test('lines 5 and 7: on a phone the Undo stays in view above the next card, and when the focus goes up', () =>
-  open(
-    async page => {
-      await option(page, 'first', 'Yearly first').click();
-      await reachable(page, 'first');
-      assert.equal(await focused(page), 'second');
-      const above = (await card(page, 'first').boundingBox())!;
-      const next = (await card(page, 'second').boundingBox())!;
-      assert.ok(above.y >= 0 && next.y > above.y && next.y < 422, `${above.y}, ${next.y}`);
-      await card(page, 'first').getByRole('button', {name: 'Undo'}).click();
-      await option(page, 'first', 'Yearly first').waitFor();
-      await settle(page);
-      await option(page, 'third', 'Publish').click();
-      assert.equal(await focused(page), 'first');
-      await reachable(page, 'third');
-    },
-    {width: 390, height: 844},
   ));
 
 test('line 7: a failed Undo does not leave the card on its way for good', () =>
@@ -454,7 +421,7 @@ test("line 10: each tab's scroll comes back, on Back and on reload", () =>
     {height: 500},
   ));
 
-test('line 12: one highlighted number, and it counts what waits; a phone counts it in its bar', async () => {
+test('line 12: one highlighted number, and it counts what waits', async () => {
   await open(async page => {
     const inbox = page.getByRole('link', {name: /^Inbox/});
     await inbox.filter({hasText: '3'}).waitFor();
@@ -462,34 +429,6 @@ test('line 12: one highlighted number, and it counts what waits; a phone counts 
     await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
     await inbox.filter({hasText: '2'}).waitFor();
   });
-  await open(
-    async page => {
-      const title = (await page.getByRole('heading', {level: 1}).boundingBox())!;
-      assert.ok(title.y < 32, `the title starts at ${title.y}`);
-      const count = page.getByRole('navigation', {name: 'Views'}).getByRole('link', {name: 'Inbox: 3 waiting'});
-      await count.filter({hasText: '3'}).waitFor();
-      assert.equal(await count.getAttribute('href'), '#inbox');
-      // A tag is read, not tapped: small, not as high as a control.
-      const tag = (await card(page, 'first').getByText('Blocks work').locator('xpath=ancestor-or-self::*[contains(@class, "astryx-token")][1]').boundingBox())!;
-      assert.equal(tag.height, 20);
-      // The task field and its button are a finger high, under the light or dark button, and
-      // the first question is still on the first screen.
-      const box = async (l: Locator) => (await l.boundingBox())!;
-      const toggle = await box(page.getByRole('button', {name: /^Switch to/}));
-      for (const part of [await box(page.locator('[data-give-task] .astryx-text-area-control')), await box(sendTask(page))]) {
-        assert.ok(part.height >= 44, `${part.height} px to tap`);
-        assert.ok(part.y >= toggle.y + toggle.height, `${part.y} is under the button`);
-      }
-      assert.ok((await box(card(page, 'first').getByRole('heading').first())).y < 844 / 2);
-      const rows = await card(page, 'first').evaluate(c => {
-        const boxes = ['Lead', 'son-lead'].map(t => [...c.querySelectorAll('span')].find(s => s.textContent === t)!.getBoundingClientRect());
-        const age = [...c.querySelectorAll('span')].find(s => /^· .* ago$/.test(s.textContent!))!.getBoundingClientRect();
-        return [...boxes, age].map(b => Math.round(b.top + b.height / 2));
-      });
-      assert.ok(Math.max(...rows) - Math.min(...rows) <= 4, `lead, name and age are on rows ${rows}`);
-    },
-    {width: 390},
-  );
 });
 
 const LONG = `${'The import job keeps every old file, and the disk fills up. '.repeat(12)}Two ways: (1) keep them (2) drop them. Options: A) keep B) drop. Implement B?`;
@@ -533,7 +472,7 @@ for (const width of [390, 1280]) {
       async (page, hub) => {
         const small = await height(page);
         const top = (await field(page).boundingBox())!.y;
-        assert.ok(top < (await card(page, 'first').boundingBox())!.y, 'above the questions');
+        assert.ok(top < (await page.locator('[data-card="first"], a[href="#inbox/first"]').first().boundingBox())!.y, 'above the questions');
         assert.ok(await sendTask(page).isDisabled(), 'nothing to send');
         await field(page).click();
         assert.ok((await height(page)) > small, 'grows with focus');
@@ -618,7 +557,7 @@ test('#1496: a click on an answer while the empty field has the focus answers wh
       await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')!.rows === 1);
     },
     // Tall, so nothing scrolls: scroll anchoring would hide a moving card.
-    {width: 390, height: 2400},
+    {width: 1440, height: 2400},
   ));
 
 // Like the card that asked for it (#1498): a list, a written reference and long addresses.
@@ -638,6 +577,8 @@ for (const width of [390, 1280]) {
     open(
       async (page, hub) => {
         hub.change(() => void Object.assign(hub.item('first')!.ask, WALL));
+        // A phone reads it on the question's own screen (#1504).
+        if (width < 768) await page.locator('a[href="#inbox/first"]').click();
         const first = card(page, 'first');
         const link = (name: string) => first.getByRole('link', {name: new RegExp(`^${name} ?\\(opens`)});
         // One repository on the card: its number is enough.
