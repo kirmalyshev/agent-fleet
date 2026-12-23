@@ -1,5 +1,8 @@
 # agent-fleet guide
 
+New here? Read [your first day](FIRST-DAY.md): when you need the fleet, what to say to it and
+where you decide.
+
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
 Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
 few. With five or ten of them at work, it is hard to keep track: which agent works on which
@@ -112,6 +115,24 @@ talk through `agent-fleet tell` and `spawn`, so check that those skills do not t
 into each other's panes. Edit the two files, then start the hub and the host as in the quick
 start below.
 
+Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
+`coordinator.md` with the old text. To take the new text and keep your edits, install the new
+binary, have it write fresh copies into an empty dir, and compare:
+
+```sh
+new=$(mktemp -d)
+AGENT_FLEET_CONFIG_DIR="$new" agent-fleet init
+dir=~/.config/agent-fleet              # your config dir (see above)
+diff -u "$dir/brief.md" "$new/brief.md"
+diff -u "$dir/coordinator.md" "$new/coordinator.md"
+```
+
+Copy the new lines into your files (a file you never edited can simply be replaced with the new
+one), then delete the `$new` directory.
+Agents started from then on get the new text; a running coordinator gets it when you restart or
+rotate it. Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a standing lead's
+`brief`) are not shipped texts: add a new rule to them by hand.
+
 ## Quick start
 
 On one machine, with herdr running:
@@ -160,6 +181,19 @@ agent-fleet hub --listen 127.0.0.1:7799 &       # later commands find this hub t
 
 An agent's CLI reads its pane shell's environment, not yours: export the same two variables in
 that shell before you start the agent, or its commands go to your other fleet.
+
+## Sessions you started yourself
+
+An agent you already run in your own terminal, your own tmux server included, is not a fleet
+agent, but the host sees it. `agent-fleet ps`, the Agents tab of `agent-fleet tui` and the Agents
+tab of `agent-fleet ui` list it under `Running outside the fleet`: program, folder, host and for
+how long. The fleet sees these, but cannot message, steer or retire them; new work started with
+`agent-fleet spawn` is managed.
+
+Detected: a `claude`, `devin`, `codex`, `agy` or `omp` process that no pane of the fleet's
+multiplexer holds (the folder is known on Linux only; macOS shows `?`). The host scans 10 s after
+it starts and then every 5 minutes, so a session can take a few minutes to appear, and as long to
+go once it exits.
 
 ## Connect a repository
 
@@ -342,6 +376,10 @@ A host started by hand stays down after an update. The hub follows a replaced bi
 (same pid), so it needs a supervisor only to start at login and to recover from a crash. The new hub
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
+
+An update that is due goes before the next merge gate: the gates that run end, the next
+`agent-fleet merge` waits at its gate until the host has updated (at most 30 min, then it starts
+whether or not it has).
 
 To hold updates on one machine (say a release must not reach it until a fix is merged), hold
 the update lock of the clone its binary was built from. One update runs per clone, under an
@@ -764,8 +802,13 @@ What differs from the terminal:
 - Only panes on the hub's own machine, and only herdr. A lead on another host, or on tmux or
   Orca, is listed with the reason and no terminal.
 - No mouse.
-- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through.
+- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through, by wheel
+  or by finger.
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
+
+On a touch screen a row of keys under the terminal sends what a phone keyboard lacks: Esc,
+Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
+buttons; a refusal and a lost connection still show.
 
 The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
 run as the user whose herdr holds the panes.
@@ -776,17 +819,39 @@ and tasks, and the Inbox where you answer agents' questions. An Inbox card shows
 apart), its
 context with its links, the options (each its own button, `label — detail` with the detail under
 the label, the recommended one highlighted), and any pictures the asker attached
-(`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick.
+(`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
+⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
 `Approve…` signs off on the exact question text, never an option. A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
-most 300 characters: put the facts in `--context` and the choices in `--option`. The
+most 300 characters: put the facts in `--context` and the choices in `--option`. It refuses a
+`--context` line over 280 characters (links not counted) or with two links: write one item per line
+with `- `, the link inside its item. The card shows a GitHub pull request or issue address as `#n`
+(`owner/repo#n` when the card names more than one repository) and another address as its host and a
+short path; the tooltip has all of it. `owner/repo#n` written like that is a link too. The
 hub prints the Inbox address for each new ask, and with `[hub] open_asks = true` in its machine's
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
+
+The field above the questions, "What should the fleet do?", gives the fleet new work: what you
+send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides who
+does it. ⌘/Ctrl+Enter sends, Enter makes a new line. Under the field the last three show whether
+each was delivered and read; a day after it was read it leaves the list. One not delivered in 10
+minutes says so. With no coordinator up the field says so and keeps your text.
+
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
+More. More lists the other tabs with their counts, then sign out and the live status; light or
+dark is the button on the page's title line. A phone also has its own look: neutral greys, the
+system font and larger controls.
+
+The Inbox on a phone is a list: the task field, then "Needs you" (a row per question), "Working"
+(three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
+at the card's address `#inbox/<id>`, with one large button per option at the bottom, the
+recommended one first, and a field for a note or your own answer. After an answer the list says
+what you chose, with Undo. The list has no filter.
 
 ## Configuration
 
@@ -795,7 +860,7 @@ Flags or environment:
 | Variable | Flag | What |
 |---|---|---|
 | `AGENT_FLEET_INSTANCE` | `--instance` | Which fleet (default: in a herdr pane, the instance named after the session if it has a `hub` file; else `default`). |
-| `AGENT_FLEET_HUB` | `--hub` | The hub's URL (default: the one this instance's hub wrote, else `http://127.0.0.1:7710`). |
+| `AGENT_FLEET_HUB` | `--hub` | The hub's URL, or several of the same hub, comma-separated: the first that takes the token is used. An older binary reads a list as one broken URL: set a list only on a machine whose binary has it, and go back to one URL before a rollback (default: the one this instance's hub wrote, else `http://127.0.0.1:7710`). |
 | `AGENT_FLEET_HOME` | | The instance's data directory: hub log, token, spool, replica. |
 | `AGENT_FLEET_TOKEN_FILE` | `--token-file` | The bearer token (default `<data dir>/token`). |
 | `AGENT_FLEET_AGENT` | `--as` | Who is writing, `agent:<host>/<session>/<name>`. Derived inside an agent's herdr pane; set by the spawn in an Orca pane. |
@@ -824,6 +889,10 @@ instance (`--instance <name>`).
 loopback (`--listen 127.0.0.1:7710 --listen <address>:7710`); it refuses `0.0.0.0`. On each other
 machine run a host with `AGENT_FLEET_HUB=http://<address>:7710` and a token file: a copy of the
 shared token, or better a token minted for that host (see [SECURITY.md](../SECURITY.md)).
+If the hub machine's address can change, give every address it may have, comma-separated
+(`AGENT_FLEET_HUB=http://<address>:7710,http://<other address>:7710`): the host and the commands
+use the first that answers with their token, and look again when it fails. The token is sent to
+every address in the list, so list only addresses of your own hub.
 
 ### Run on Orca
 

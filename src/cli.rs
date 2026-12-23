@@ -28,7 +28,8 @@ pub(crate) struct Cli {
         hide_default_value = true
     )]
     pub(crate) instance: String,
-    /// Hub URL [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
+    /// Hub URL, or a comma-separated list of the same hub's URLs: the first that answers is used
+    /// until it fails [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
     #[arg(long, global = true, env = "AGENT_FLEET_HUB")]
     pub(crate) hub: Option<String>,
     /// Bearer token file [default: <data dir>/token].
@@ -350,9 +351,17 @@ pub(crate) enum Cmd {
         /// primary button.
         #[arg(long = "rec")]
         recommendation: Option<String>,
-        /// Context shown under the question; its http(s) URLs become links, and a
-        /// "Label: <url>" line becomes an "Open <label>" link.
-        #[arg(long)]
+        /// Context shown under the question. A line holds at most 280 characters (links not
+        /// counted) and one link. http(s) URLs and owner/repo#n become links, and a
+        /// "Label: <url>" line becomes an "Open <label>" link. Write one item per line:
+        ///
+        /// - owner/repo#101 developer tool: also deletes old test databases
+        /// - owner/repo#102 two-way sync: users edit fields, the other side gets the change
+        /// All are green and need one approval. This only asks for reviews; nothing merges.
+        #[arg(long, verbatim_doc_comment, allow_hyphen_values = true)]
+        // a list starts "- "
+        // The example is as `ask` takes it: its last line stands right under the list.
+        #[allow(clippy::doc_lazy_continuation)]
         context: Option<String>,
         /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask
         /// is then sent, never spooled: its pictures go up right after it.

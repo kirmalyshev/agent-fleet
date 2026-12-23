@@ -12,8 +12,8 @@ Three rules carry the design:
    be lost. So the message is an event first (`msg.sent`), and delivery is a second event
    (`msg.delivered`). A lost doorbell is visible as sent and not delivered, and it is retried.
 3. **Humans are authenticated, agents do not speak for them.** An event whose actor is a human
-   may only enter through a human-only channel. The one channel is the board's answer routes,
-   `POST /board/answer` and `POST /board/undo`, behind the shared hub token; `POST /events` refuses `actor.kind = human` outright.
+   may only enter through a human-only channel. The one channel is the board's routes,
+   `POST /board/answer`, `POST /board/undo` and `POST /board/task`, behind the shared hub token; `POST /events` refuses `actor.kind = human` outright.
 
 ## Topology
 
@@ -88,7 +88,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down, but a scoped token's is refused (#574); one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
 | | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell), so the tells rung to it have had no ring; written by its host | | host |
 | | `agent.renamed` | agent, pane, from?, rule, prev? (rule `succeed` only, see "A successor takes the name") — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`; `rename`: `agent-fleet rename <agent> <new-name>` (#711), see below); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
-| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home and its connected repositories, absent otherwise; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude review profiles (a profile another names as its `review`), or whose fleet.toml does not load: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse; a report with no `repos` and no `claude_untrusted` does not know its repositories, as the one a host sends while it starts: the fold keeps both as reported before, and from that start report, which has no `disk` or `stats` either, the agent count too, #1332), stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute), renames? (`true`: the host follows `agent-fleet rename`, #711; absent from older hosts, whose agents the hub does not rename), succeeds? (`true`: the host follows a successor that takes a name, #1356), scanned_at? (when its last worktree scan began; sent after that scan's `worktree.state`/`worktree.gone` events, so a tree missing from the fold is gone: #801. Sent by every host that scans; absent only when no scan has had every repository answer) | | host |
+| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home and its connected repositories, absent otherwise; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude review profiles (a profile another names as its `review`), or whose fleet.toml does not load: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse; a report with no `repos` and no `claude_untrusted` does not know its repositories, as the one a host sends while it starts: the fold keeps both as reported before, and from that start report, which has no `disk` or `stats` either, the agent count too, #1332), stats? (the host's own vitals and counters since its start; `recent`? lists what failed behind `ring_failures`, `herdr_errors` and `write_failures`: at most 10 `{at, kind, subject, text, recovered_at?}`, newest last, plain words only, never the text of a message, a screen or a multiplexer's answer; no host sends it yet, #1353), commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute), renames? (`true`: the host follows `agent-fleet rename`, #711; absent from older hosts, whose agents the hub does not rename), succeeds? (`true`: the host follows a successor that takes a name, #1356), scanned_at? (when its last worktree scan began; sent after that scan's `worktree.state`/`worktree.gone` events, so a tree missing from the fold is gone: #801. Sent by every host that scans; absent only when no scan has had every repository answer) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd?, session? (the `agent.up` id the sample is of; one naming another session changes nothing, one naming none is folded), context_tokens?, context_session? (#458: the program's live context size and its own session id; a taken sample with them sets `State.context[agent]`. The size is one incarnation's: a re-up of the same life (a host restart) keeps it; a new life (another pane or program, or an up after a down), an `agent.cleared` and the agent going drop it, and for the snapshot freshness (10 min) and a minute (`State.context_dropped[agent]`; #855: a session Claude keeps across `--resume` is no longer refused) a sample whose `context_session` is the dropped size's is not taken. The host sends both from the agent's statusline snapshot, the file `<data dir>/claude-context/<agent id>.json`, if written in the last 10 min; that file is keyed by agent id, not by session, so after a handoff or `/clear` it can still hold the predecessor's size until the fresh session's first statusline, which is what the refusal covers. `ps` (a `CONTEXT` section) and `doctor` (a `context` finding past the machine's `rotate_at_tokens`) also read this host's fresh snapshot of an agent the wire has no size for, unless its session is the dropped one) (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
@@ -141,7 +141,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. One with no `commit` is of a PR found closed: its end is a close, not a merge, and `flow` counts no lead time for it (#1223). The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change. A merge is for good: a READY after it changes nothing | | agent, host |
 | | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`), at_head? — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment (it names the writer and, when the verdict rests on another agent's review logged at that sha, that reviewer, #1268); `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included) while the PR's author is known, the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule, or the reviewer a lead or root named before it (`review.named`); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work. While no implementer is bound, each lead or root that sent a READY tell on the PR is its author (`lead_authors`; not an agent spawned as its reviewer), so is whoever a successful handoff put in its place, and their verdicts are refused; once a worker's READY binds it as the implementer, a lead's READY tell only passes it on. A PR nobody sent a READY tell on has no known author: a lead's or root's rank does not count there, only the reviewer spawned or named for it, and the refusal says how to get one (#1265). Known limit: tells are the only evidence, so when another lead or a worker sends the READY tell, an author that sent none is not seen. A refused verdict is kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. The newest accepted verdict at the PR's live head decides. The hub reads that head with `gh` as it takes the event and writes `at_head` (true or false) itself, dropping any value the writer sent. When the lookup fails the hub refuses the verdict (409, `hub could not read the PR head: <cause>`); it is absent only on events logged before the field. A verdict at the live head replaces a kept one at another sha, and a verdict the hub saw was not at the live head never does. An unobserved one does not erase a kept verdict at the live head or at the newest READY's sha unless it names the sha of a newer READY. A `changes` at a sha is replaced by a `ready` at that sha only from the same writer, the root, or a reviewer spawned or named for the PR. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The hub refuses (409) a `completed` `task.state` on the task of a requested or running review attempt until this event moved it on (a post of that reviewer kept pending until its spawn result lands counts), so a reviewer stopped on its account, or one that ends without posting, is never done (#460); `canceled` and `failed` stay the lead's call, and an older log replays as written. The PR lifecycle counts it from the reviewer a lead or root named (`review.named`), else only from the reviewer it names for the PR at that sha, and only once that reviewer spawn has answered ok; because replica order is not causal, the fold keeps a post that arrives before that proof and promotes it when the proof lands; `review-posted` then says the post is pending until the spawn result lands and exits 0, and exits non-zero only when the post does not count. That refusal names the reviewer the lifecycle names at the sha, or the sha that reviewer is really reviewing when one exists and the sha moved; when no reviewer exists and the command's fleet.toml for the repository proves the READY writer's profile has no `review`, it says none is owed for that profile, and it says a lead or the root may give the verdict. A fresh READY starts a new attempt, which a prior attempt's post cannot satisfy. The comment remains the human-readable trail. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
-| | `review.named` | repo, pr, reviewer — a lead or the root names the PR's reviewer (`agent-fleet reviewer`, #1265). The fold keeps it only from a lead or the root, never naming the PR's author (its implementer, a predecessor of it, another worker that wrote a READY for it or, with no implementer bound, any READY writer and the replacement of a lead that is one) or the namer itself; a later naming replaces an earlier one. It holds for every later head until the PR ends: that agent's `review.posted` at the sha of the newest READY, written after it, settles a review that is due, requested, running or gone — and on a PR a lead wrote (no implementer, so no attempt), one at the sha of its author's newest READY (#1451) — and its `review.verdict`, written after the naming, counts as a reviewer's, unless it has since become the PR's author. A refused verdict or review names the command (#1268). A hub older than the event refuses it at write time, and does not start on a log that holds it | | agent |
+| | `review.named` | repo, pr, reviewer — a lead or the root names the PR's reviewer (`agent-fleet reviewer`, #1265). The fold keeps it only from a lead or the root, never naming the PR's author (its implementer, a predecessor of it, another worker that wrote a READY for it or, with no implementer bound, any READY writer and the replacement of a lead that is one) or the namer itself; a later naming replaces an earlier one. It holds for every later head until the PR ends: that agent's `review.posted` at the sha of the newest READY, written after it, settles a review that is due, requested, running or gone — and on a PR a lead wrote (no implementer, so no attempt), one at the sha of its author's newest READY (#1451); named after another's review settled that sha, its post there written after the naming replaces that review (#1493) — and its `review.verdict`, written after the naming, counts as a reviewer's, unless it has since become the PR's author. A refused verdict or review names the command (#1268). A hub older than the event refuses it at write time, and does not start on a log that holds it | | agent |
 | | `review.handoff` | repo, pr, sha, reviewer, spawn, task — a host hands a PR's new sha to the reviewer that already reviewed the PR and is still up (#454), so it reviews the delta instead of a cold spawn. Host only. The lifecycle moves a `Due` review at `sha` to `Running` naming `reviewer` when `reviewer` is the PR's `last_reviewer` (the reviewer of the attempt the newest READY replaced, cleared when that attempt was `Gone` or the reviewer retired), is independent of the implementer, and the newest READY names the worker and `sha`; any other handoff changes nothing, and the review stays `Due` for the ordinary spawn. `spawn` and `task` are the reviewer's earlier spawn and task; that ok spawn proves the reviewer's `review.verdict` at the new sha, for that agent alone. Written by the host's review pass, on the host of the PR's worker, after a `REVIEW` tell to `reviewer` naming the old and new sha (`git diff <old> <new>`), when the review is `Due` at a new sha and the PR's `last_reviewer` is up on that host (idle, working or done; not blocked, no retire asked) and its earlier spawn is still on record; the cold reviewer spawn is skipped for that PR in the same pass. Otherwise nothing is written and the ordinary spawn runs. The tell goes first: a lost event repeats the tell, never loses it | | host |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since?, started? — no `program` clears the report; a clear naming `started` touches only the record of that process attempt (no `started`, or a matching one) and a report older than the record folds nothing; only `host:<host>` may write or clear it | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — one proof state keyed `<host>:<pid>`, with `started` the process-attempt id and `since` that attempt's first proof. A positive proof without `started` folds nothing; `stray in a live worktree` and a `why` starting `left behind (report only): ` are the report-only state, every other proof the killable `Orphan` state. A `why` starting `left behind` is a gone agent's leftover (#1371): the agent and how it is known, what is gone, the command, its CPU and the deleted files it holds (added after another rule's own `why` when that one stands). No `why` is the scan's clear: it touches no keep, nor the service state of its own attempt, and, for this or a newer attempt, leaves an `Unproved` tombstone even with no record yet, so a proof it superseded, folded late, is refused. While a keep stands, a proof of any attempt of that pid is refused. Only `host:<host>` may write or clear it. A write of an older process attempt, or a stale write of the same attempt, is refused. `kill` accepts the proof only from the `Orphan` state and only while the live process's start time is the recorded `started` exactly and the live table still shows it reparented, or under a reparented proof root (#547) | | host |
@@ -625,9 +625,10 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
 | `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
 | `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
+| `POST` | `/board/task` | `{text, press}`: the operator gives the fleet work (#1496); shared token only. The hub writes `msg.sent` from `human:board` to `coordinator`, kind `TASK`, `ref` `press:<press>` (1 to 64 characters), `project` the coordinator's session: `200 {id, duplicate, now}`. The same `press` again writes nothing (`duplicate: true`; `id` is empty once the fold has dropped the tell). `400` for an empty text or an event over 64 KiB, `409` when no coordinator is up |
 | `GET` | `/board/panes` | `{panes: [{agent, role, domain, host, life, state, reason}]}`: the root coordinator, then the domain leads that are up, by declared role (#1397). `reason` says why one has no terminal (another host, no herdr session of that name here), or is null; no pane id is sent. Shared token only |
 | `GET` | `/board/pane?agent=<id>` | a WebSocket onto that agent's pane (#1397). No `Authorization` header: the client offers the subprotocols `agent-fleet.pane` and `token.<the shared token in hex>`; the hub answers with the first. Refused before the upgrade: `403` without an `Origin` naming the request's own `Host`, `401` for a missing or wrong token, `403` for a scoped one or an agent `/board/panes` does not list, `409` with the reason for one with no terminal. Hub to client, JSON text: herdr's own `terminal.frame` lines (`bytes` in base64, `width` and `height` the pane's), `{"type":"history","text"}`, `{"type":"refused","reason"}` for input not typed, and `{"type":"gone","reason"}` before the close when the pane closed or the agent left it. Client to hub: `{"type":"text","text"}` (bytes as typed), `{"type":"paste","text"}`, `{"type":"key","key":"up"\|"down"\|"left"\|"right"}`, `{"type":"history"}` (herdr's last 2000 lines), `{"type":"fit","cols","rows"}` (hold the pane at that size with `herdr terminal session control`, without takeover; clamped to 20–500 and 5–200) and `{"type":"release"}`; anything else is ignored. The hub answers both with `{"type":"fit","on"}`, and sends `on: false` and a `refused` with herdr's reason when herdr ends the hold. The hold also ends with the socket. The hub pings every 30 s and ends a socket silent for two of those. Nothing typed or shown is logged |
 | `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open Inbox ask; `200 {"name"}`, `400` (not a picture, not a canonical ask id, no such ask), `403` (a token that may not post as the asker, or an ask outside the Inbox), `409` (closed, already 8, or all pictures at 512 MiB), `413` (a body over 5 MiB) |
@@ -1394,7 +1395,7 @@ how many worktrees may hold any of a set of resources at once.
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 2 hours, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 75 min after it was asked (the wait for another update's lock, 35 min, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
-| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long |
+| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
@@ -1827,6 +1828,16 @@ the host re-reads it each minute.
   with its reason in the report.
   `doctor` lists each scratchpad of 100 MB or more as a `scratchpad` finding with its size and
   `owner gone` or the pids holding it.
+  Before the scratchpads, when a filesystem is under the disk floor or a temp dir in memory
+  (tmpfs) is over half full, which is disk pressure too, the sweep takes what ended agents left
+  directly under `/tmp`, and on Linux `$TMPDIR` unless that is under `/var/folders` (#1477). Only the host user's files and folders: never a
+  socket, pipe, device or link, a folder holding one or another user's file, Claude's scratch
+  root, or a folder that is or holds the home, a connected checkout, a spawn's tree, herdr's
+  worktree dir or a dir of the fleet. Only what is plainly an agent's goes: it holds a git
+  clone or worktree, its name carries an issue or PR number or `agent-fleet`, or an
+  `agent-fleet` file is in it. One goes once nothing in it was written for 4 days and no
+  process holds it; its git repositories must hold no unique work, as in a scratchpad, or it
+  stays at any age. A file named `keep` at its top holds it. Each kept one is reported with why.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, or (#903)
   a `worktree.state` record on this host, under herdr's worktree dir and not the main
@@ -2217,6 +2228,19 @@ refuses, killing nothing, when any pid is:
 - inside another agent's process tree, unless a `proc.hung` report names it and `kill`'s own
   look at the process agrees (below).
 
+The caller's own fleet scratch dir (`<cache dir>/agent-fleet/tmp/<session>/<name>`, of an agent
+spawned on this host) counts as a worktree it holds, a process with an empty environment there
+included (#1440). The dir is taken only resolved and with no link below the scratch base;
+another agent's, the base itself and an unreadable cwd stay refused.
+
+The fleet also stops what an agent leaves in that dir, reparented processes and what runs under
+them: at its retire and when its pane's close deletes the dir (a cwd, program file or
+`AGENT_FLEET_HOME` in it), and, on later scans, once an earlier delete left them there (a cwd or
+program file the kernel marks deleted, which only Linux reports, once the dir itself is gone and
+its agent is retired or gone: down past the window, not away for a moment). An `agent-fleet` process there goes only as a proven test daemon or the agent's own
+CLI call. A kept one, one marked as a live agent's, a login shell and whatever `kill` never
+signals stay; a retire ends the retiring agent's own keeps, as for its other processes.
+
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
 main checkout), still in that directory where the proof is cwd-backed; a cwd that cannot
@@ -2371,7 +2395,11 @@ a program's own infrastructure — an `app-server` or `daemon` in the subcommand
 first argument; a `daemon` inside a `-p` prompt is no daemon), as in `codex app-server
 daemon` or `claude daemon`, and everything under such a process; the
 process's directory is known on Linux only), re-sent without `program` once the process is gone;
-`agent-fleet doctor` shows them as `unmanaged` findings.
+`agent-fleet doctor` shows them as `unmanaged` findings, and `ps`, the `tui`'s Agents tab and the
+board's Agents tab list them in a group of their own, `Running outside the fleet`: program,
+folder, host and how long (since the process started, else since a scan first saw it). The group
+is absent when there are none, its sessions are counted as no fleet agent, and nothing acts on
+them.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
@@ -2414,6 +2442,13 @@ tree's `modules/`), or any embedded `.git`, each needing a clean status and no c
 remote, reflogs and stash included. Each taken one goes by `git worktree remove --force` and
 `git worktree prune`, run in its own clone. The retire line names what was taken, with the bytes
 freed, and each one left with the reason (a tree in use names its pids; nothing is killed).
+
+A retired agent of a `devin` profile loses its Devin sessions (#1452): every session the
+CLI's database records in the agent's own tree since its spawn is deleted with `devin rm`,
+after the pane closed; an in-place spawn's and a session no spawn accounts for stay. The
+retire does not wait for it: each delete gets 30 s with no stdin, and how it ended is logged. The sweep removes every installed Devin version
+that `current` does not name, no process runs from and that is over an hour old. The database
+file is not shrunk.
 
 With `[retire] transcripts = "delete"` in the fleet.toml that routed the agent (default
 `"keep"`), a claude agent's retire also takes its Claude Code transcript leftovers: the folder
@@ -2741,7 +2776,15 @@ takes ignored files, and a repository in an ignored dir with them), every reposi
 tree (submodules nested or deinited, any embedded `.git`) must be clean with no commit off a
 remote, reflogs included; a refusal names up to three of the commits by sha and subject, and for
 commits only a reflog holds says to check them, put what is needed on a branch and push it, and
-drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing). Before
+drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing).
+Where no `retire` hook judges the tree, the retire reads who is in it before any pane closes
+(#1444): a process outside the closing panes' own trees that it may not stop itself refuses
+with every pane up, as does a process table it cannot read; one that leaves within 5 s does
+not count. A retire a rule asked closes, with the agent's pane and before it, a bare shell pane
+(no agent in it) of the same workspace whose shell is in the tree, idle (the sweep's proof) and
+at an empty prompt (its last line ends in `$`, `%`, `#` or `❯`), only when such panes hold all
+of those processes. What `git worktree remove` would refuse on (a locked tree, work only the
+tree holds) is read at the same point. Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and the provable test
 daemons leaked into the tree with them (an `agent-fleet hub`/`host` on an instance and data
@@ -3128,8 +3171,14 @@ entries of those names, outside any checkout:
 `<cache dir>/agent-fleet/tmp/<session>/<name>` (`~/.cache/agent-fleet/tmp/...` on Linux,
 `~/Library/Caches/agent-fleet/tmp/...` on macOS), created by the same confirmed line. The host removes it when the agent's pane or workspace closes (not when
 the agent only leaves its pane, nor when a pane it left closes later), so `agent-fleet retire`,
-which closes the pane, removes it too; and when its spawn fails. A retire itself never touches it: it may end minutes after the close,
-when a respawn under the same name already uses the dir. Best effort — a pane that
+which closes the pane, removes it too; and when its spawn fails.
+A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
+`.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
+disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The retire
+that removes the tree stops what runs from the dir (#1440), then removes it; until then those
+processes are left with it; a new spawn under the name removes the hold first, so an
+older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
+the dir of an agent gone for good. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
 host, in a worktree with a `Cargo.toml`, when no config cargo reads sets `split-debuginfo` (the
 worktree's `Cargo.toml`, each `.cargo/config(.toml)` from the worktree up to `/`, and
@@ -3320,9 +3369,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `merge` refuses naming its writer, as it does a kept
    `changes`, no verdict at all, or a hub it cannot read. A READY at another sha still counts —
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
-   clean two-parent merge: the other parent an ancestor of `origin/<base>` and the merge's tree
-   equal to `git merge-tree --write-tree`'s own answer, so the verdict covered exactly this
-   content. Up to 50 merges, proved in this machine's checkout (step 8's); anything else
+   two-parent merge with nothing hand-edited in: the other parent an ancestor of `origin/<base>`
+   and the merge's tree equal to `git merge-tree --write-tree`'s own answer, or to the rebuilt
+   merge of step 7 (built again to prove it), so the verdict covered exactly this content. Up to
+   50 merges, proved in this machine's checkout (step 8's); anything else
    refuses.
 5. When the worker's profile names `review`, the independent review at the READY's sha must be
    accounted for in the PR lifecycle before the merge. The lifecycle enters that evidence on the
@@ -3360,7 +3410,19 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    base's. A pin off GitHub, missing on the base branch, or one compare cannot prove is refused
    like a rewind; `--allow-pin-rewind=<reason>` lets it through with the reason printed.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
-   GitHub refuses a conflicting merge itself).
+   GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
+   rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:
+   `--list` prints the committed files a build writes, one per line; without arguments it builds
+   them. The base branch's copy runs with `sh`, like a gate: in a scratch worktree of the merge
+   (`merge-gate.base.*`, removed after the run or by the next one), under the gate's lock, in its
+   own process group, 60 min. It runs the PR's code. The merge is pushed only when every conflict
+   is in a listed file, the build wrote every listed file it had and changed no other, and the
+   PR's changed lines outside the listed files are the same against the base before and after.
+   The push is a plain one of a two-parent merge (PR head, base tip) to the PR's own branch,
+   refused when the branch moved or lives in another repository. The merge then goes on at the
+   new head: the verdict carries over it (step 4), the gate runs on it and its required checks are
+   waited for (30 min; none yet is waited on for 3 min). A refusal after the push names the new
+   head to ask with again. Any other conflict refuses with `CONFLICTS with <base>`.
 8. With a `gate`: this machine's checkout (the connected one, `agent-fleet repo add`, else the
    current one, or a host's `--repo`, when its `origin` is the repository) is only the source of
    the repository's objects and locks. When that checkout is itself on `<base>`, it must be at a
@@ -3372,7 +3434,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    checkout is read); a
    gate must leave the checkout where it found it. `<base tree>/<gate> <head sha>` runs there with
    `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>`, `AGENT_FLEET_MERGE_BASE=<sha of the fetched origin/<base>>` (#1084) and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
-   own process group; exit 0 passes, 60 min kills the group. Without a gate: `gh pr checks
+   own process group; exit 0 passes, 60 min kills the group. Its exit status is the verdict: output a process it left still holds is read for 5 s more, then that process is named, and the group is killed only when one of them is still in it (#1487; the rebuild script the same). Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
    one must pass; anything else refuses. One exception (#320): a required check in the `cancel`
    bucket whose job record shows no step ever ran (cancelled in the runner queue or while the
@@ -3404,6 +3466,21 @@ A host starts no update, neither its timer's nor a person's, while a `merge.requ
 unanswered and at most 75 min old, or a merge or a merge gate (also one run by hand in a
 connected checkout) runs on it (#1285): the request waits for the next tick. A gate that runs
 when the build ends is waited out as below.
+
+A due update goes before the next merge gate (#1468), decided on the host, since several leads
+send merges to it. One value in the host's run state says who goes first: `open`, `update next`
+(since) or `gave up` (since). It becomes `update next` when the timer finds the host behind
+with a merge under way, and when an update is requested of the host, held or started. In
+`update next` the host holds `agent-fleet-merge-update.lock` in the git dir of each connected
+checkout. A gate that has just got the gate lock and finds that one held gives the gate lock
+back and waits, whether the host or `agent-fleet merge` in a process of its own runs it; then
+its merge starts over. Running gates are not cut, and a merge with no gate does not wait. A
+`merge.requested` not yet at its gate no longer holds the update; only a running merge or gate
+does, and the timer asks as soon as it ends. The restart lets the lock go, as does the host's
+death. An update that ends with no restart (`current`, `skipped`, `failed`), a host no longer
+behind, or one not asking because of its load, makes it `open`. One that has not got through
+30 min after it went first is `gave up`: gates start again, the host logs it, and it can go
+first again 30 min later.
 `agent-fleet self-update` skips such a host and says why; `--host` asks one.
 
 `agent-fleet self-update` writes `update.requested`. Each host that sees it within 15 min and
@@ -3646,8 +3723,18 @@ One machine can run several fleets, one per project or product. `--instance <nam
 replica, and its own config directory, so its own `fleet.toml`, brief and connected repos.
 `agent-fleet hub` writes its URL into the instance's directory, and every other command of that
 instance finds its hub there, unless `AGENT_FLEET_HUB` says otherwise. An instance whose hub runs
-on another machine gets that file by hand: its one line is the hub's URL. Two hubs on one machine
-need two `--listen` ports. A host agent serves one instance and one herdr session.
+on another machine gets that file by hand: its one line is the hub's URL.
+
+`AGENT_FLEET_HUB`, `--hub` and that file take one URL or a comma-separated list of one hub's URLs
+(#1427). With a list, a client asks each for `GET /schema` with its token, 250 ms apart in the
+list's order, and uses the first that accepts it. It keeps that one until a request to it fails or
+gets a `401` (a hub is there, but another one), also when an earlier one comes back. Then it looks
+again, and a request that never connected or got the `401` is sent to the new one at once. When
+every URL refuses the token, the first is used and the error says `every hub refused our token`. It
+logs the URL when that changes. A single URL is never probed.
+
+Two hubs on one machine need two `--listen` ports. A host agent serves one instance and one herdr
+session.
 `agent-fleet instances` lists them.
 
 With neither `--instance` nor `AGENT_FLEET_INSTANCE`, a command run in a herdr pane (`HERDR_SESSION`

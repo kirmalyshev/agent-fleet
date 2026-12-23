@@ -16,8 +16,10 @@ use crate::scan::Probe;
 use crate::state::State;
 
 mod scratchpad;
+mod tmp;
 pub(crate) use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
+pub use tmp::{in_memory, memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
@@ -2584,6 +2586,9 @@ pub fn retired_tmp_since(
             std::iter::once(a).chain(olds.map(|(old, _)| old.as_str()))
         })
         .filter_map(|a| Some((crate::tmpdir::dir(a)?, s.agents.away_since(a))))
+        // A retire of it did not remove its tree: its scratch may be all that is left of the
+        // run (#1444).
+        .filter(|(d, _)| !crate::tmpdir::held(d))
         .collect();
     d.sort();
     d.dedup();
@@ -6190,6 +6195,40 @@ mod tests {
             "a removal that failed half way is a candidate again: {order:?}"
         );
         assert_eq!(order[3], dead, "retired scratch after build output");
+    }
+
+    /// #1444: the floor takes a gone agent's scratch, not one a retire still holds.
+    #[test]
+    fn a_held_scratch_is_no_candidate_of_the_floor() {
+        let id = "agent:h/s/floor-held";
+        let scratch = crate::tmpdir::dir(id).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let tree = tmp("t1444");
+        let mut s = State::default();
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "floor-held", "agent": id, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "", "why": "t"
+        }))
+        .unwrap();
+        let now = chrono::Utc::now() - chrono::Duration::hours(3);
+        let spawn = crate::state::Spawn::requested(req, "x".into(), "p".into(), now)
+            .with_answer_for_test(
+                Some(crate::event::SpawnResult {
+                    branch: None,
+                    agent: id.into(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+                None,
+            );
+        s.spawns.insert("e".into(), spawn);
+        s.agents.insert_away(id.into(), now);
+        assert_eq!(retired_tmp_dirs(&s, "h"), std::slice::from_ref(&scratch));
+        crate::tmpdir::hold(id, tree.to_str().unwrap());
+        assert!(retired_tmp_dirs(&s, "h").is_empty());
+        crate::tmpdir::remove(&scratch).unwrap();
     }
 
     #[test]

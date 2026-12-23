@@ -2,11 +2,12 @@ import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {age} from '../board.ts';
 import {Cell, State, Tag} from '../Cells.tsx';
 import {shortId} from '../findings.ts';
 import {Page} from '../Page.tsx';
-import {agentRows, megabytes, type AgentRow} from '../tables.ts';
+import {agentRows, megabytes, outsideRows, type AgentRow, type OutsideRow} from '../tables.ts';
 import {TaskList} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -64,7 +65,17 @@ const PHONE_COLUMNS: TableColumn<Row>[] = [
       </VStack>
     ),
   },
-  ...COLUMNS.filter(c => !['id', 'task', 'branch', 'host'].includes(c.key)),
+  // A phone's system font can be wider than the page's own: the longest tag gets more room.
+  ...COLUMNS.filter(c => !['id', 'task', 'branch', 'host'].includes(c.key)).map(c => (c.key === 'findings' ? {...c, width: pixel(184)} : c)),
+];
+
+type Outside = OutsideRow & Record<string, unknown>;
+
+const OUTSIDE_COLUMNS: TableColumn<Outside>[] = [
+  {key: 'program', header: 'Program', width: pixel(96), renderCell: u => <Cell>{u.program}</Cell>},
+  {key: 'folder', header: 'Folder', width: proportional(1, {minWidth: 120}), renderCell: u => <Cell isCode>{u.folder}</Cell>},
+  {key: 'host', header: 'Host', width: pixel(96), renderCell: u => <Cell>{u.host}</Cell>},
+  {key: 'since', header: 'For', align: 'end', width: pixel(88), renderCell: u => age(Date.now() - Date.parse(u.since))},
 ];
 
 export function Agents({title, board, filter, onFilter}: TabProps) {
@@ -73,14 +84,22 @@ export function Agents({title, board, filter, onFilter}: TabProps) {
   const agents = Object.values(board.state.agents) as {state?: string}[];
   const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
   const summary = `${agents.length} up: ${count('working')} working, ${count('idle', 'done')} idle, ${count('blocked')} blocked.`;
+  const outside = outsideRows(board, filter) as Outside[];
   return (
     <Page title={title} summary={summary} filter={filter} onFilter={onFilter}>
       {!agents.length ? (
         <EmptyState headingLevel={2} title="No agents up" description="Agents appear here as soon as a host agent sees them in herdr." />
       ) : !rows.length ? (
-        <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see everything." />
+        !outside.length && <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see everything." />
       ) : (
         <Table density="compact" hasHover idKey="id" data={rows} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+      )}
+      {!!outside.length && (
+        <VStack gap={2}>
+          <Heading level={2}>Running outside the fleet</Heading>
+          <Text color="secondary">The fleet sees these, but cannot message, steer or retire them; new work started with agent-fleet spawn is managed.</Text>
+          <Table density="compact" idKey="id" data={outside} columns={OUTSIDE_COLUMNS} verticalAlign="top" />
+        </VStack>
       )}
     </Page>
   );

@@ -228,6 +228,26 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
   }
 });
 
+test('Agents lists the sessions outside the fleet in their own group, absent without any', async () => {
+  const unmanaged = {'studio:7': {host: 'studio', pid: 7, program: 'claude', cwd: '/src/shop', since: '2026-01-01T00:00:00Z'}};
+  try {
+    await open('#tab=agents&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+      await saw(tab, 'Agents');
+      assert.equal(await tab.getByRole('heading', {name: 'Running outside the fleet'}).count(), 0);
+    });
+    serve({...BOARD, state: {...BOARD.state, agents: {}, unmanaged}});
+    await open('#tab=agents&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+      await tab.getByRole('heading', {level: 2, name: 'Running outside the fleet'}).waitFor();
+      await tab.getByText('/src/shop').waitFor();
+      await tab.getByText(/cannot message, steer or retire them/).waitFor();
+      await tab.getByRole('heading', {name: 'No agents up'}).waitFor();
+      assert.ok(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    });
+  } finally {
+    serve(BOARD);
+  }
+});
+
 test('each address of the board sends back only its own ETag', async () => {
   serve(TABLES);
   asked.length = 0;

@@ -7,6 +7,7 @@ mod chores;
 mod cli;
 mod client;
 mod dev;
+mod devin;
 mod doctor;
 mod event;
 mod fleet_config;
@@ -806,6 +807,15 @@ async fn main() -> Result<()> {
                 .transpose()?
                 .unwrap_or_default();
             let mut f = doctor::findings_with(&state, now, heavy);
+            // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                for checkout in setup::registered(&d)?.into_values() {
+                    if merge::gate_running(&checkout).await {
+                        doctor::waits_for_merge(&mut f, &state, &ctx.host_name(), now);
+                        break;
+                    }
+                }
+            }
             if let Some(t) = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::coordinator_rotate_at_tokens(&d).ok().flatten())
             {
@@ -1012,7 +1022,11 @@ async fn main() -> Result<()> {
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
         Cmd::Ui { url, .. } => {
-            let hub = tui::Fleet::hub(&ctx);
+            let mut hub = tui::Fleet::hub(&ctx);
+            // A browser takes one address: of a list, the one that answers.
+            if hub.contains(',') {
+                hub = ctx.client()?.hub_url().await.to_string();
+            }
             if *url {
                 println!("{hub}/");
             } else {

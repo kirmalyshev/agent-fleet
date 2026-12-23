@@ -210,6 +210,17 @@ pub async fn stop_identified_guarded(
     grace: std::time::Duration,
     protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) -> Result<String, String> {
+    stop_identified_proven(them, grace, protected, &HashSet::new()).await
+}
+
+/// `stop_identified_guarded`, where the proof also covers the `agent-fleet` processes in
+/// `proven` (test daemons, `retire::scratch_leaks`): they are not fleet-owned.
+pub async fn stop_identified_proven(
+    them: &[Leftover],
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
+    proven: &HashSet<u32>,
+) -> Result<String, String> {
     if them.is_empty() {
         return Err("no processes named".into());
     }
@@ -226,7 +237,10 @@ pub async fn stop_identified_guarded(
             .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
     };
     let now = read().await?;
-    let guarded = fleet_pids(&now);
+    let mut guarded = fleet_pids(&now);
+    guarded.retain(|pid| {
+        !(proven.contains(pid) && now.0.get(pid).is_some_and(|p| p.name == "agent-fleet"))
+    });
     for l in them {
         if now.0.contains_key(&l.pid)
             && (guarded.contains(&l.pid) || now.under_any(l.pid, &guarded))
