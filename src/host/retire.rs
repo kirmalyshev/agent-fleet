@@ -1884,7 +1884,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::tests::{a_listed, host_on_fake, logged, put, put_at, repo_tree, role_of};
+    use crate::host::tests::{host_on_fake, logged, put, put_at, repo_tree, role_of};
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.
     fn stale_state(after: Vec<Known>) -> (State, DateTime<Utc>) {
