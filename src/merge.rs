@@ -1382,7 +1382,7 @@ async fn run_gate(
     )
     .await
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
-    let lock = PathBuf::from(common).join("agent-fleet-merge.lock");
+    let lock = PathBuf::from(common).join(GATE_LOCK);
     let _held = crate::retire::lock_file(&lock, GATE_MAX, "another merge gate").await?;
     let (tree, at) = gate_tree(&checkout, base, gate)
         .await
@@ -1456,6 +1456,22 @@ async fn run_gate(
         bail!("#{}: MERGE GATE FAILED ({}){step}", a.pr, out.status);
     }
     Ok(())
+}
+
+/// The lock a gate run holds, in its checkout's git common dir.
+const GATE_LOCK: &str = "agent-fleet-merge.lock";
+
+/// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
+pub(crate) async fn gate_running(checkout: &Path) -> bool {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let Ok(common) = git(checkout, &args).await else {
+        return false;
+    };
+    let lock = PathBuf::from(common).join(GATE_LOCK);
+    lock.exists()
+        && crate::retire::lock_file(&lock, Duration::ZERO, "a merge gate")
+            .await
+            .is_err()
 }
 
 /// How long a gate may run, and wait for another gate on this machine.

@@ -3335,8 +3335,9 @@ after the crate version, and `doctor` reports `build` when live hosts disagree, 
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
 A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is
-unanswered and at most 75 min old, or a merge runs on it (#1285): the request waits for the next
-tick. A merge that arrives while the build runs is waited out past the 10 min drain limit.
+unanswered and at most 75 min old, or a merge or a merge gate (also one run by hand in a
+connected checkout) runs on it (#1285): the request waits for the next tick. A gate that starts
+while the build runs is waited out past the 10 min drain limit, at most 3 h, and the host logs it.
 `agent-fleet self-update` skips such a host and says why; `--host` asks one.
 
 `agent-fleet self-update` writes `update.requested`. Each host that sees it within 15 min and
