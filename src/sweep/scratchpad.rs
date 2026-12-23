@@ -808,4 +808,44 @@ mod tests {
             "{rep:?}"
         );
     }
+
+    /// A nested submodule deinited inside an embedded one: its only copy is under that one's
+    /// own `.git/modules`, and both sweeps keep the clone for it.
+    #[tokio::test]
+    async fn a_deinited_submodule_of_an_embedded_one_keeps_the_clone() {
+        let r = rig();
+        let clone = with_submodule(&r);
+        let inner = clone.join("s");
+        std::fs::remove_file(inner.join(".git")).unwrap();
+        std::fs::rename(clone.join(".git/modules/s"), inner.join(".git")).unwrap();
+        let unset = [
+            "config",
+            "--file",
+            "s/.git/config",
+            "--unset",
+            "core.worktree",
+        ];
+        sh(&clone, &unset);
+        let leaf = r.root.parent().unwrap().join("leaf");
+        clone_at(&leaf);
+        let allow = "protocol.file.allow=always";
+        let add = ["submodule", "add", "-q", leaf.to_str().unwrap(), "n"];
+        sh(&inner, &[&["-c", allow][..], &add].concat());
+        // `s` and the clone record it, and both commits are on a remote ref.
+        for dir in [&inner, &clone] {
+            sh(dir, &["commit", "-qam", "n"]);
+            sh(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        }
+        sh(
+            &inner.join("n"),
+            &["commit", "-q", "--allow-empty", "-m", "only here"],
+        );
+        sh(&inner, &["submodule", "deinit", "-q", "-f", "n"]);
+        age(&r.pad);
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(clone.exists(), "{rep:?}");
+        let rep = run(&r, idle()).await;
+        assert!(clone.exists(), "{rep:?}");
+    }
 }
