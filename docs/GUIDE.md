@@ -889,8 +889,16 @@ ios = true
 `ios` adds the iOS caches (`~/.maestro`, `~/Library/Caches/ms-playwright`,
 `~/Library/Developer/Xcode/DerivedData`, `~/Library/Developer/CoreSimulator/Devices`, headless
 Chrome profiles) to the disk breakdown, and makes `xcodebuild`, `maestro`, `simctl`, `idb`,
-`xctest`, the WebDriverAgent runner, `log stream` and Maestro's `java` device tools: working while
-they run, and orphans once their session or device is gone.
+`xctest`, `ios-deploy`, the libimobiledevice `idevice*` tools, the WebDriverAgent runner,
+`log stream` and Maestro's `java` device tools: working while they run, and orphans once their
+session or device is gone. `ios-deploy` and `idevice*` are the exception to the second: a person
+runs them too, so one is reported or stopped only as a gone agent's (below).
+
+A process an agent started and left behind is reported whatever it runs: it has no parent, is 10
+minutes old and its agent is gone. `doctor` shows its command, CPU, age and the deleted files it
+holds. The host stops it itself only when it is known by more than `AGENT_FLEET_AGENT` and its
+cwd or the folder of a file it writes is gone; otherwise the line gives the `kill <pid>` a person
+runs. `keep` silences it.
 
 ## How it works
 
