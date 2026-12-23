@@ -112,6 +112,24 @@ talk through `agent-fleet tell` and `spawn`, so check that those skills do not t
 into each other's panes. Edit the two files, then start the hub and the host as in the quick
 start below.
 
+Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
+`coordinator.md` with the old text. To take the new text and keep your edits, install the new
+binary, have it write fresh copies into an empty dir, and compare:
+
+```sh
+new=$(mktemp -d)
+AGENT_FLEET_CONFIG_DIR="$new" agent-fleet init
+dir=~/.config/agent-fleet              # your config dir (see above)
+diff -u "$dir/brief.md" "$new/brief.md"
+diff -u "$dir/coordinator.md" "$new/coordinator.md"
+```
+
+Copy the new lines into your files (a file you never edited can simply be replaced with the new
+one), then delete the `$new` directory.
+Agents started from then on get the new text; a running coordinator gets it when you restart or
+rotate it. Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a standing lead's
+`brief`) are not shipped texts: add a new rule to them by hand.
+
 ## Quick start
 
 On one machine, with herdr running:
@@ -160,6 +178,19 @@ agent-fleet hub --listen 127.0.0.1:7799 &       # later commands find this hub t
 
 An agent's CLI reads its pane shell's environment, not yours: export the same two variables in
 that shell before you start the agent, or its commands go to your other fleet.
+
+## Sessions you started yourself
+
+An agent you already run in your own terminal, your own tmux server included, is not a fleet
+agent, but the host sees it. `agent-fleet ps`, the Agents tab of `agent-fleet tui` and the Agents
+tab of `agent-fleet ui` list it under `Running outside the fleet`: program, folder, host and for
+how long. The fleet sees these, but cannot message, steer or retire them; new work started with
+`agent-fleet spawn` is managed.
+
+Detected: a `claude`, `devin`, `codex`, `agy` or `omp` process that no pane of the fleet's
+multiplexer holds (the folder is known on Linux only; macOS shows `?`). The host scans 10 s after
+it starts and then every 5 minutes, so a session can take a few minutes to appear, and as long to
+go once it exits.
 
 ## Connect a repository
 
@@ -795,7 +826,7 @@ Flags or environment:
 | Variable | Flag | What |
 |---|---|---|
 | `AGENT_FLEET_INSTANCE` | `--instance` | Which fleet (default: in a herdr pane, the instance named after the session if it has a `hub` file; else `default`). |
-| `AGENT_FLEET_HUB` | `--hub` | The hub's URL (default: the one this instance's hub wrote, else `http://127.0.0.1:7710`). |
+| `AGENT_FLEET_HUB` | `--hub` | The hub's URL, or several of the same hub, comma-separated: the first that takes the token is used. An older binary reads a list as one broken URL: set a list only on a machine whose binary has it, and go back to one URL before a rollback (default: the one this instance's hub wrote, else `http://127.0.0.1:7710`). |
 | `AGENT_FLEET_HOME` | | The instance's data directory: hub log, token, spool, replica. |
 | `AGENT_FLEET_TOKEN_FILE` | `--token-file` | The bearer token (default `<data dir>/token`). |
 | `AGENT_FLEET_AGENT` | `--as` | Who is writing, `agent:<host>/<session>/<name>`. Derived inside an agent's herdr pane; set by the spawn in an Orca pane. |
@@ -824,6 +855,10 @@ instance (`--instance <name>`).
 loopback (`--listen 127.0.0.1:7710 --listen <address>:7710`); it refuses `0.0.0.0`. On each other
 machine run a host with `AGENT_FLEET_HUB=http://<address>:7710` and a token file: a copy of the
 shared token, or better a token minted for that host (see [SECURITY.md](../SECURITY.md)).
+If the hub machine's address can change, give every address it may have, comma-separated
+(`AGENT_FLEET_HUB=http://<address>:7710,http://<other address>:7710`): the host and the commands
+use the first that answers with their token, and look again when it fails. The token is sent to
+every address in the list, so list only addresses of your own hub.
 
 ### Run on Orca
 
