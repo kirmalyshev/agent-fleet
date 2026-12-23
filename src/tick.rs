@@ -951,7 +951,7 @@ pub fn changes_rings(
                         "{from}, after your CHANGES: no new reader starts; read it again, and if it is fixed run `agent-fleet verdict {key} READY {sha}`"
                     );
                     owed.push((*by, lead, sha, text));
-                } else if let Some(to) = ready.lead.as_deref().filter(|a| s.agents.contains_key(*a))
+                } else if let Some(to) = ready.lead.as_deref().filter(|a| s.agents.contains_key(a))
                 {
                     let text = format!(
                         "{from}, after the CHANGES of {by}, who is gone: no new reader starts; start one with `agent-fleet spawn <owner/repo> --reviews {key}`, or judge it yourself"
