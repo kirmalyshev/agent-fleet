@@ -178,6 +178,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
+| `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
@@ -221,7 +222,9 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 - **The board in `web/` is built and committed.** `cargo build` embeds `src/board-next.html` and
   needs no Node. After a change in `web/`, run `npm ci && npm run build && npm test` there (Node 22;
   the browser tests want `npx playwright install chromium` once) and commit the built file with it.
-  Never merge that file by hand: on a conflict take either side and build again. `npm run dev`
+  Never merge that file by hand: on a conflict take either side and build again (`agent-fleet
+  merge` does this itself for an approved PR whose only conflicts are the files
+  `.agent-fleet/rebuild.sh --list` names). `npm run dev`
   serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
   components and theme tokens, no CSS of our own; `npx astryx component <Name>` prints a
   component's props.
