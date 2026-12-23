@@ -224,17 +224,7 @@ pub fn handoff_request(
     );
     // A longer prefix than the old one pushes a 32-character name over herdr's limit: cut the
     // suffix (not an issue number) to fit.
-    // A domain lead's name says its job, not its profile: it moves to any profile as it is (#1356).
-    let leads = old.level == Some(Level::DomainLead)
-        || state
-            .roles
-            .get(&old.agent)
-            .is_some_and(|r| r.level == Level::DomainLead);
-    let mut name = if leads {
-        old.name.clone()
-    } else {
-        format!("{}{}", p.prefix, suffix)
-    };
+    let mut name = format!("{}{}", p.prefix, suffix);
     let cut = name.len() > 32 && name.is_ascii();
     if cut {
         name.truncate(32);
@@ -1668,41 +1658,6 @@ mod tests {
             .unwrap()
             .name;
         assert_eq!(n2, "dv-directory-sort-new-options-2");
-    }
-
-    /// #1356: a domain lead's name says its job, so another profile's prefix never gets into it.
-    #[test]
-    fn a_lead_handed_to_another_profile_keeps_its_name_unprefixed() {
-        let c = cfg(CFG).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("b.md"), "@@NAME@@").unwrap();
-        let mut r = req(Some("/w".into()));
-        r.name = "ui-lead".into();
-        r.agent = "agent:h/s/ui-lead".into();
-        let name = |s: &State, r: &SpawnRequested| {
-            let sp = spawn_of(r.clone());
-            handoff_request(s, &c, dir.path(), &sp, "sonnet", "", "", None)
-                .unwrap()
-                .name
-        };
-        let mut s = State::default();
-        assert_eq!(name(&s, &r), "s-7", "an implementer is named by its issue");
-        // Still up under the name while its successor starts: the next free one.
-        r.level = Some(Level::DomainLead);
-        assert_eq!(name(&s, &r), "ui-lead-2");
-        // Made a lead after its spawn.
-        r.level = Some(Level::Implementer);
-        s.roles.insert(
-            r.agent.clone(),
-            crate::state::Role {
-                level: Level::DomainLead,
-                lead: None,
-                domain: None,
-                by: "agent:h/s/me".into(),
-                since: Utc::now(),
-            },
-        );
-        assert_eq!(name(&s, &r), "ui-lead-2");
     }
 
     /// #1271: the successor does the same work, so it needs the servers named for it. A program

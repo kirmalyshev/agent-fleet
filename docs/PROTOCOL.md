@@ -2888,9 +2888,9 @@ pass herdr's rule — a lowercase letter first, then only lowercase letters, dig
 1-32 characters — or the spawn is refused with the rule and an example (`r-1154, not r-1.1.54`)
 instead of failing at the host's `agent.start` (#338). A handoff (CLI, quota or stuck) checks
 its new name the same way; without an issue that name is the new profile's prefix plus the old
-name less the old profile's prefix (`dv-x` to `s-` is `s-x`). A domain lead's name says its job, so
-it has no profile prefix (#1356): the default is the title's words, with an issue too, and a handoff
-to another profile keeps the name (while the old session holds it, the next free `<name>-N`).
+name less the old profile's prefix (`dv-x` to `s-` is `s-x`). A domain lead spawned
+without `--name` is named for its job (#1356): the title's words, with an issue too, and no profile
+prefix.
 
 `spawn --expect 30m` (also `s`, `h` or `d`) fixes how long the task is expected to stay open. The
 request stores it as `expect: {seconds, source}`; without the flag the CLI reads the profile's p90
