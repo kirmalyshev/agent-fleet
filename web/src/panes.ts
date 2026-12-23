@@ -1,0 +1,83 @@
+// The Panes tab's logic (#1397): who is shown where, what a key sends, and one socket's state.
+
+export type Seat = {
+  agent: string;
+  role: 'root-coordinator' | 'domain-lead';
+  domain: string | null;
+  host: string;
+  /** The incarnation: it changes when the agent is replaced under the same name. */
+  life: string;
+  /** Why there is no terminal for it, if there is none. */
+  reason: string | null;
+};
+
+/** A place on the screen: the coordinator's, or one domain's lead. It outlives who fills it. */
+export type Slot = {key: string; seat: Seat; isGone: boolean; replaced: string | null};
+
+const keyOf = (seat: Seat) => (seat.role === 'root-coordinator' ? 'coordinator' : `lead ${seat.domain ?? seat.agent}`);
+
+/** The roster over what was shown: a seat that left stays, marked, and a new occupant is named. */
+export function fill(before: Slot[], roster: Seat[]): Slot[] {
+  const next = new Map(roster.map(seat => [keyOf(seat), seat]));
+  const kept = before.map(slot => {
+    const seat = next.get(slot.key);
+    next.delete(slot.key);
+    if (!seat) return {...slot, isGone: true};
+    const isNew = seat.agent !== slot.seat.agent || seat.life !== slot.seat.life;
+    return {key: slot.key, seat, isGone: false, replaced: isNew ? slot.seat.agent : slot.replaced};
+  });
+  const added = [...next].map(([key, seat]) => ({key, seat, isGone: false, replaced: null}));
+  // The coordinator is first, wherever it was first seen.
+  return [...kept, ...added].sort((a, b) => Number(b.key === 'coordinator') - Number(a.key === 'coordinator'));
+}
+
+/** The slot shown large: the one asked for while it is there, else the first. */
+export const largeOf = (slots: Slot[], asked: string | null) => slots.find(s => s.key === asked) ?? slots[0];
+
+export type Input = {type: 'text'; text: string} | {type: 'paste'; text: string} | {type: 'key'; key: 'up' | 'down' | 'left' | 'right'} | {type: 'history'};
+
+const ARROWS = {A: 'up', B: 'down', C: 'right', D: 'left'} as const;
+
+/**
+ * What xterm says was typed. An arrow goes by name: the frames do not say which cursor-key mode
+ * the program in the pane is in, and herdr knows it.
+ */
+export function typed(data: string): Input {
+  const arrow = /^\x1b[[O]([ABCD])$/.exec(data);
+  return arrow ? {type: 'key', key: ARROWS[arrow[1] as keyof typeof ARROWS]} : {type: 'text', text: data};
+}
+
+/** A terminal sends a pasted line break as Enter's byte; herdr brackets the whole when asked to. */
+export const pasted = (text: string): Input => ({type: 'paste', text: text.replace(/\r\n|\n/g, '\r')});
+
+/** The token beside the subprotocol, in hex: a WebSocket takes no header, and no URL holds it. */
+export const protocols = (token: string) => [
+  'agent-fleet.pane',
+  `token.${Array.from(new TextEncoder().encode(token), b => b.toString(16).padStart(2, '0')).join('')}`,
+];
+
+export const paneUrl = (page: {protocol: string; host: string}, agent: string) =>
+  `${page.protocol === 'https:' ? 'wss' : 'ws'}://${page.host}/board/pane?agent=${encodeURIComponent(agent)}`;
+
+/** One socket's state. */
+export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string} | {state: 'lost'};
+
+export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string} | {type: 'gone'; why: string};
+
+/** One message from the hub: herdr's own frame line, or the hub's word. */
+export function heard(text: string): Heard | null {
+  const m = JSON.parse(text);
+  if (m.type === 'terminal.frame') return {type: 'frame', bytes: Uint8Array.from(atob(m.bytes), c => c.charCodeAt(0)), cols: m.width, rows: m.height};
+  if (m.type === 'history') return {type: 'history', text: m.text ?? ''};
+  if (m.type === 'refused' || m.type === 'gone') return {type: m.type, why: m.reason};
+  return null;
+}
+
+/** A closed socket: the reason the hub gave stands, else the connection was lost. */
+export const closed = (link: Link): Link => (link.state === 'gone' ? link : {state: 'lost'});
+
+/** The font size at which `cols` × `rows` fit the box; below the smallest the box scrolls. */
+export function fontFor(box: {width: number; height: number}, cols: number, rows: number) {
+  const fits = Math.min(box.width / (cols * 0.61), box.height / (rows * 1.2));
+  return Math.max(6, Math.min(15, Math.floor(fits * 2) / 2));
+}

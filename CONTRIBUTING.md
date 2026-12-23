@@ -104,6 +104,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/store.rs` | The append-only SQLite log. |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
+| `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, the `herdr terminal session observe` child of each socket (the one herdr-only read), and input over the mux port, refused once the agent left its pane. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
 | `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
@@ -183,7 +184,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
 | `src/ui.rs` | Text views. |
-| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. |
+| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. The Panes: `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket. |
 | `src/tui.rs` | The operator's screen. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |

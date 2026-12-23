@@ -721,6 +721,28 @@ the command line from the selected row, for you to finish and run.
 
 ![The help screen](images/tui-help.png)
 
+The board's **Panes** tab (#1397) shows the root coordinator's pane, large, and the domain
+leads' beside it, as real terminals: give the coordinator a task there and it spreads it across
+the leads. Click a pane to type into it; the others only update. `Enlarge` swaps which is large,
+and a narrow screen shows one at a time. Opening the view resizes nothing and takes nothing over:
+the hub reads each pane with `herdr terminal session observe` at the pane's own size and types
+through herdr's socket, and never uses `terminal session control`, which resizes the pane in
+herdr's own window.
+
+![The Panes tab: the coordinator's terminal, large, and the domain leads' beside it](images/board-panes.png)
+
+What differs from the terminal:
+
+- Only panes on the hub's own machine, and only herdr. A lead on another host, or on tmux or
+  Orca, is listed with the reason and no terminal.
+- The size is the pane's own; the page scales its font to fit.
+- No mouse.
+- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through.
+- The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
+
+The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
+run as the user whose herdr holds the panes.
+
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question, its
 context with its links, the options (each its own button, `label — detail` with the detail under
