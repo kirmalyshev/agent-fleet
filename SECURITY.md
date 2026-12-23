@@ -26,6 +26,20 @@ a host that has a token of its own. `agent-fleet mint-token` makes scoped tokens
 No actor, whatever its token, may post as a human or as the hub. The only way in for a human's
 answer is the board, behind the shared token.
 
+**The board's panes type into terminals.** `GET /board/pane` streams the root coordinator's and
+the domain leads' panes to the browser and types what it is sent into them, on the hub's machine
+only. On a press it also resizes a pane. Those panes run commands as you, so the shared token is the right to run commands as you.
+The hub takes the shared token only, and checks that the upgrade's `Origin` is its own page, so
+another web page cannot open a pane. The token travels in a header, never in a URL. The client
+names an agent, never a pane or a command, and input is refused once that agent is no longer in
+its pane. Nothing typed or shown is written to the log.
+
+The `Origin` check stops browsers, not programs: any process that holds the shared token can use
+this endpoint. `hook bash` refuses an agent's `herdr` writes into another agent's pane, but it
+does not see this endpoint and does nothing about it. An agent that can read the shared token
+(or herdr's socket, which every agent on the machine can) can type into these panes; as with
+`kill`, the hook guards against slips, not against an agent set on evading it.
+
 **Agents can read their host's token.** The host agent runs as the same Unix user as its agents,
 so an agent can read every token file its host reads and post as that host. The host cannot run
 as a separate user: herdr's socket, `/proc` and `lsof` of the agents' processes, the agents'
