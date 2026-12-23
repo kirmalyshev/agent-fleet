@@ -876,17 +876,40 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
                 lead: evidence.lead.clone(),
                 at: evidence.at,
             });
-            let reopen = match &open.review {
-                ReviewState::NotRequired
-                | ReviewState::Reviewed { .. }
-                | ReviewState::Gone { .. } => true,
-                ReviewState::Due { .. }
-                | ReviewState::Requested { .. }
-                | ReviewState::Running { .. } => {
-                    !(review_matches(&open.review, &sha)
-                        && open.review.worker() == Some(evidence.worker.as_str()))
+            // #1386: a sha already reviewed and judged owes nothing. Back from another sha,
+            // or after a later attempt that posted nothing, its review stands again.
+            let post = settled_review(open, &sha, &evidence.worker);
+            let settled = post.is_some();
+            if let Some(post) = post {
+                let stands = review_matches(&open.review, &sha)
+                    && matches!(
+                        open.review,
+                        ReviewState::Requested { .. }
+                            | ReviewState::Running { .. }
+                            | ReviewState::Reviewed { .. }
+                    );
+                if !stands {
+                    remember_review(open);
+                    open.review = ReviewState::Reviewed {
+                        sha: post.sha,
+                        findings: post.findings,
+                        by: post.by,
+                        at: post.at,
+                    };
                 }
-            };
+            }
+            let reopen = !settled
+                && match &open.review {
+                    ReviewState::NotRequired
+                    | ReviewState::Reviewed { .. }
+                    | ReviewState::Gone { .. } => true,
+                    ReviewState::Due { .. }
+                    | ReviewState::Requested { .. }
+                    | ReviewState::Running { .. } => {
+                        !(review_matches(&open.review, &sha)
+                            && open.review.worker() == Some(evidence.worker.as_str()))
+                    }
+                };
             if reopen {
                 remember_review(open);
                 match &open.review {
@@ -910,6 +933,34 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
         let why = implementer_refusal(key, &evidence.worker);
         refuse_verdict(&mut open.verdict, &evidence.worker, why);
     }
+}
+
+/// The newest independent review of `sha` when an accepted verdict at `sha` stands too.
+fn settled_review(open: &OpenPr, sha: &str, worker: &str) -> Option<ReviewPost> {
+    let (judged, ..) = open.verdict.accepted()?;
+    if !same_sha(judged, sha) {
+        return None;
+    }
+    let current = match &open.review {
+        ReviewState::Reviewed {
+            sha,
+            findings,
+            by,
+            at,
+        } => Some(ReviewPost {
+            sha: sha.clone(),
+            findings: *findings,
+            by: by.clone(),
+            at: *at,
+        }),
+        _ => None,
+    };
+    open.recorded_reviews
+        .iter()
+        .cloned()
+        .chain(current)
+        .filter(|p| same_sha(&p.sha, sha) && independent_reviewer(open, &p.by, worker))
+        .max_by_key(|p| p.at)
 }
 
 /// Whether the open attempt holds a READY, verdict or merge request written after `at`.
@@ -3203,5 +3254,172 @@ mod tests {
         assert_eq!(ready.profile.as_deref(), Some("codex"));
         assert_eq!(ready.repo.as_deref(), Some("o/other"));
         assert_eq!(ready.lead.as_deref(), Some("agent:h/s/new-lead"));
+    }
+
+    /// #1386: a repeated READY in every review state, with and without a verdict, by the
+    /// implementer and by its handoff successor; and at a new sha.
+    #[test]
+    fn a_ready_at_a_reviewed_and_judged_sha_owes_nothing() {
+        const OLD: &str = "agent:h/s/dv";
+        const NEW: &str = "agent:h/s/dv-2";
+        let task = || "task:r/s-rv".to_string();
+        let rv = || "agent:h/s/rv".to_string();
+        let reviews = |worker: &str| {
+            [
+                (
+                    "due",
+                    ReviewState::Due {
+                        sha: SHA.into(),
+                        worker: worker.into(),
+                        since: at(1),
+                    },
+                ),
+                (
+                    "requested",
+                    ReviewState::Requested {
+                        sha: SHA.into(),
+                        worker: worker.into(),
+                        spawn: "sp".into(),
+                        task: task(),
+                        reviewer: rv(),
+                        since: at(1),
+                        down_since: None,
+                    },
+                ),
+                (
+                    "running",
+                    ReviewState::Running {
+                        sha: SHA.into(),
+                        worker: worker.into(),
+                        spawn: "sp".into(),
+                        task: task(),
+                        reviewer: rv(),
+                        since: at(1),
+                        down_since: None,
+                    },
+                ),
+                (
+                    "reviewed",
+                    ReviewState::Reviewed {
+                        sha: SHA.into(),
+                        findings: 0,
+                        by: rv(),
+                        at: at(2),
+                    },
+                ),
+                (
+                    "gone",
+                    ReviewState::Gone {
+                        sha: SHA.into(),
+                        why: "spawn failed".into(),
+                        at: at(2),
+                    },
+                ),
+            ]
+        };
+        let verdicts = || {
+            let (sha, by) = (SHA.to_string(), rv());
+            [
+                ("none", VerdictState::None),
+                (
+                    "ready",
+                    VerdictState::Ready {
+                        sha: sha.clone(),
+                        by: by.clone(),
+                        at: at(3),
+                        at_head: None,
+                    },
+                ),
+                (
+                    "changes",
+                    VerdictState::Changes {
+                        sha: sha.clone(),
+                        by: by.clone(),
+                        at: at(3),
+                        at_head: None,
+                    },
+                ),
+                (
+                    "refused",
+                    VerdictState::Refused {
+                        sha,
+                        by,
+                        why: "not independent".into(),
+                        at: at(3),
+                        at_head: None,
+                    },
+                ),
+            ]
+        };
+        let after = |worker: &str, review: ReviewState, verdict: VerdictState, sha: &str| {
+            let open = OpenPr {
+                implementer: Some(worker.into()),
+                implementer_predecessors: (worker == NEW)
+                    .then(|| OLD.to_string())
+                    .into_iter()
+                    .collect(),
+                review,
+                verdict,
+                ..OpenPr::default()
+            };
+            let state = PrLifecycle::Open(Box::new(open));
+            match next("o/r#7", &state, &ready(worker, sha, 9, true)) {
+                PrLifecycle::Open(open) => *open,
+                PrLifecycle::Ended(_) => panic!("ended"),
+            }
+        };
+        for worker in [OLD, NEW] {
+            for (name, review) in reviews(worker) {
+                for (judged, verdict) in verdicts() {
+                    let case = format!("{worker}, {name}, verdict {judged}");
+                    let open = after(worker, review.clone(), verdict.clone(), SHA);
+                    let reopens = match name {
+                        "gone" => true,
+                        "reviewed" => !matches!(judged, "ready" | "changes"),
+                        _ => false,
+                    };
+                    if reopens {
+                        assert!(matches!(open.review, ReviewState::Due { .. }), "{case}");
+                    } else {
+                        assert_eq!(open.review, review, "{case}");
+                    }
+                    assert_eq!(open.verdict, verdict, "{case}");
+
+                    let open = after(worker, review.clone(), verdict, OTHER);
+                    assert!(
+                        matches!(&open.review, ReviewState::Due { sha, .. } if sha == OTHER),
+                        "{case}, new sha: {:?}",
+                        open.review
+                    );
+                }
+            }
+        }
+        // Back from another sha, the judged one's review stands again.
+        let [_, (_, ready_verdict), ..] = verdicts();
+        let open = OpenPr {
+            implementer: Some(OLD.into()),
+            review: ReviewState::Due {
+                sha: OTHER.into(),
+                worker: OLD.into(),
+                since: at(4),
+            },
+            verdict: ready_verdict,
+            recorded_reviews: vec![ReviewPost {
+                sha: SHA.into(),
+                findings: 0,
+                by: rv(),
+                at: at(2),
+            }],
+            ..OpenPr::default()
+        };
+        let state = PrLifecycle::Open(Box::new(open));
+        let PrLifecycle::Open(open) = next("o/r#7", &state, &ready(OLD, SHA, 9, true)) else {
+            panic!("open")
+        };
+        assert!(
+            matches!(&open.review, ReviewState::Reviewed { sha, .. } if sha == SHA),
+            "{:?}",
+            open.review
+        );
     }
 }
