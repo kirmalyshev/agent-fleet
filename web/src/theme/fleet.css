@@ -400,6 +400,10 @@
     line-height: var(--text-display-3-leading);
   }
 
+  .astryx-text {
+    overflow-wrap: anywhere;
+  }
+
   .astryx-text[data-type="wordmark"] {
     font-family: var(--font-family-code);
     letter-spacing: -0.04em;
@@ -712,25 +716,40 @@
     text-shadow: -0.035em -0.014000000000000002em 0 light-dark(#3fc8e6cc, #ff4f78), 0.035em -0.014000000000000002em 0 light-dark(#e85ad4cc, #6a78ff), 0 0.0245em 0 light-dark(#f0c850cc, #3fdcae);
   }
 
+  .astryx-link {
+    display: inline;
+    overflow-wrap: anywhere;
+  }
+
   .astryx-text[data-color="primary"] { color: var(--color-text-primary); }
 
   .astryx-heading[data-color="primary"] { color: var(--color-text-primary); }
+
+  .astryx-link[data-color="primary"] { color: var(--color-text-primary); }
 
   .astryx-text[data-color="secondary"] { color: var(--color-text-secondary); }
 
   .astryx-heading[data-color="secondary"] { color: var(--color-text-secondary); }
 
+  .astryx-link[data-color="secondary"] { color: var(--color-text-secondary); }
+
   .astryx-text[data-color="disabled"] { color: var(--color-text-disabled); }
 
   .astryx-heading[data-color="disabled"] { color: var(--color-text-disabled); }
+
+  .astryx-link[data-color="disabled"] { color: var(--color-text-disabled); }
 
   .astryx-text[data-color="placeholder"] { color: var(--color-text-secondary); }
 
   .astryx-heading[data-color="placeholder"] { color: var(--color-text-secondary); }
 
+  .astryx-link[data-color="placeholder"] { color: var(--color-text-secondary); }
+
   .astryx-text[data-color="accent"] { color: var(--color-text-accent); }
 
   .astryx-heading[data-color="accent"] { color: var(--color-text-accent); }
+
+  .astryx-link[data-color="accent"] { color: var(--color-text-accent); }
 
   .astryx-text[data-size="4xs"] { font-size: var(--font-size-4xs); }
 

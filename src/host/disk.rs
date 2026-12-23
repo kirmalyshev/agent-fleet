@@ -405,6 +405,8 @@ struct SweepJob {
     /// The claude `projects` dirs the transcript sweep scans (#443): the default's plus each
     /// claude profile's resolved config dir across the served checkouts.
     transcript_dirs: Vec<PathBuf>,
+    /// The config dirs whose sessions may own a scratchpad, or why they are unproven (#1402).
+    claude_configs: Result<Vec<PathBuf>, String>,
     /// Roots beyond the fleet roots where fleet worktrees grew (#443): herdr's
     /// worktree dir and the parents of every recorded spawn tree.
     transcript_roots: Vec<PathBuf>,
@@ -744,9 +746,15 @@ impl Host {
         if gone.is_empty() && why.is_none() {
             return;
         }
-        let checkouts: Vec<(String, PathBuf)> = self
-            .cfg
-            .checkouts_now()
+        let registered = self.cfg.checkouts_now();
+        let claude_configs = crate::transcripts::config_dirs_here(
+            registered
+                .as_ref()
+                .map(|c| c.values().cloned().collect())
+                .map_err(|e| format!("connected repos: {e:#}")),
+            self.cfg.config_dir.as_deref(),
+        );
+        let checkouts: Vec<(String, PathBuf)> = registered
             .map(|c| c.into_iter().collect())
             .unwrap_or_else(|e| {
                 eprintln!("agent-fleet host: disk sweep: connected repos: {e:#}");
@@ -844,6 +852,7 @@ impl Host {
             ),
             transcript_roots,
             transcript_claimed,
+            claude_configs,
             short,
             floor_short,
             retired_tmp,
@@ -915,6 +924,24 @@ impl Host {
             }
         }
         if let Some(why) = job.why {
+            // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
+            // and what they free may spare the caches below.
+            let mut pads = crate::sweep::Report::default();
+            match &job.claude_configs {
+                Ok(configs) => {
+                    crate::sweep::sweep_scratchpads(
+                        &crate::transcripts::scratch_root(),
+                        configs,
+                        probe,
+                        crate::sweep::real_pr_head,
+                        &mut pads,
+                    )
+                    .await;
+                }
+                Err(e) => pads
+                    .kept
+                    .push(("scratchpads".into(), 0, format!("unproven: {e}"))),
+            }
             let mut trees = Vec::new();
             let mut made = Vec::new();
             for repo in &job.repos {
@@ -1049,8 +1076,13 @@ impl Host {
                 )
                 .await;
             }
-            rep.freed += trep.freed;
+            rep.freed += pads.freed + trep.freed;
+            rep.removed.extend(pads.removed);
             rep.removed.extend(trep.removed);
+            // The clone pass below may name a repository the scratchpad pass already kept.
+            let named: BTreeSet<String> = pads.kept.iter().map(|k| k.0.clone()).collect();
+            trep.kept.retain(|k| !named.contains(&k.0));
+            rep.kept.extend(pads.kept);
             rep.kept.extend(trep.kept);
             let mut dead_lead_full = crate::sweep::Report::default();
             // Dead agents' own worktrees the fleet made (#438): the same due sweep retires
@@ -1459,6 +1491,7 @@ mod tests {
             why: None,
             target_cfg: Err("unused".into()),
             transcript_dirs: Vec::new(),
+            claude_configs: Ok(Vec::new()),
             transcript_roots: Vec::new(),
             transcript_claimed: HashSet::new(),
             short: Vec::new(),

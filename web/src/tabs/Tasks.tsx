@@ -2,11 +2,11 @@ import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
 import {proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age, taskState, TERMINAL} from '../board.ts';
 import {Cell, State, Tag} from '../Cells.tsx';
+import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
 import {webUrl} from '../inbox.ts';
 import {Page} from '../Page.tsx';
@@ -22,9 +22,9 @@ const code = (t: Row) => t.id.replace(/^task:/, '');
 const titleOf = (t: Row) =>
   webUrl(t.url) ? (
     <Text display="block" wordBreak="break-word">
-      <Link href={t.url!} isExternalLink>
+      <ExtLink href={t.url!}>
         {t.title}
-      </Link>
+      </ExtLink>
     </Text>
   ) : (
     <Cell>{t.title}</Cell>
