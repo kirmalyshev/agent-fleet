@@ -2225,8 +2225,8 @@ another agent's, the base itself and an unreadable cwd stay refused.
 The fleet also stops what an agent leaves in that dir, reparented processes and what runs under
 them: at its retire and when its pane's close deletes the dir (a cwd, program file or
 `AGENT_FLEET_HOME` in it), and, on later scans, once an earlier delete left them there (a cwd or
-program file the kernel marks deleted, which only Linux reports, of an agent the log saw go and
-none live). An `agent-fleet` process there goes only as a proven test daemon or the agent's own
+program file the kernel marks deleted, which only Linux reports, once the dir itself is gone and
+its agent is retired or gone: down past the window, not away for a moment). An `agent-fleet` process there goes only as a proven test daemon or the agent's own
 CLI call. A kept one, one marked as a live agent's, a login shell and whatever `kill` never
 signals stay; a retire ends the retiring agent's own keeps, as for its other processes.
 
