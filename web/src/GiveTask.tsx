@@ -1,14 +1,16 @@
-// The task field at the top of the Inbox (#1496). A press is one of the Inbox's presses
-// (`answers.ts`): its id, the retry and the kept text are theirs.
+// The prompt for a new task (#1496), in Start new's dialog and in an empty Inbox (#1535), and the
+// tasks sent from it. A press is one of the Inbox's presses (`answers.ts`): its id, the retry and
+// the kept text are theirs.
 import {useEffect, useRef, useState, type FocusEvent} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {pressId} from './answers.ts';
 import {age, type Board, type Given} from './board.ts';
-import {NEW_TASK, answers, setCard, useAnswers, useKept} from './inboxStore.ts';
+import type {Item} from './inbox.ts';
+import {NEW_TASK, answers, setCard, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {useSendKey} from './SendKey.tsx';
 import {sendFromField} from './tabs/Inbox.tsx';
 
@@ -45,7 +47,25 @@ function useHeldFocus() {
   return {isFocused, onFocus: () => setFocused(true), onBlur};
 }
 
-export function GiveTask({given, skew}: {given: NonNullable<Board['given']>; skew: number}) {
+/**
+ * What the hub's board says settles the task's press, on whichever tab it was sent from: a task
+ * whose reply was lost is on the board all the same.
+ */
+export function useTaskTruth(board: Board | null, askedAt: number) {
+  const mine = useAnswers()[NEW_TASK];
+  useEffect(() => {
+    if (!board) return;
+    const arrived = mine && board.given?.sent.some(g => g.press === mine.press) ? {answer: mine.answer} : undefined;
+    if (arrived) taskArrived(arrived.answer);
+    answers.seen([{id: NEW_TASK, answer: arrived} as Item], askedAt);
+  }, [board, mine, askedAt]);
+}
+
+/**
+ * Without `isPrompt`, only what was sent and what did not go through. A field that has the focus
+ * stays, so none is taken from under the person typing.
+ */
+export function GiveTask({given, skew, isPrompt, isDialog}: {given: NonNullable<Board['given']>; skew: number; isPrompt: boolean; isDialog?: boolean}) {
   const draft = useKept().cards[NEW_TASK]?.draft ?? '';
   const mine = useAnswers()[NEW_TASK];
   const {isFocused, onFocus, onBlur} = useHeldFocus();
@@ -54,6 +74,7 @@ export function GiveTask({given, skew}: {given: NonNullable<Board['given']>; ske
   const isUp = given.coordinator !== null;
   const canSend = text !== '' && isUp && !isSending;
   const sendKey = useSendKey();
+  const hasField = isPrompt || isFocused;
 
   const send = () => {
     if (!canSend) return;
@@ -64,13 +85,17 @@ export function GiveTask({given, skew}: {given: NonNullable<Board['given']>; ske
   // Until the board lists it.
   const onItsWay = isSending ? 'Sending…' : mine?.phase === 'sent' && !given.sent.some(g => g.press === mine.press) ? SAID.sent : null;
 
+  const isFailed = mine?.phase === 'failed' && mine.answer === text;
+  if (!hasField && !isFailed && !onItsWay && given.sent.length === 0) return null;
+
   return (
     <VStack gap={2} data-give-task="">
-      <HStack gap={2} vAlign="end">
+      {hasField && <HStack gap={2} vAlign="end">
         <StackItem size="fill" style={{minWidth: 0}} onKeyDown={sendFromField(send)}>
           <TextArea
             label="What should the fleet do?"
-            rows={isFocused || draft ? 4 : 1}
+            rows={isDialog || isFocused || draft ? 4 : 1}
+            hasAutoFocus={isDialog}
             width="100%"
             value={draft}
             isReadOnly={isSending}
@@ -82,15 +107,17 @@ export function GiveTask({given, skew}: {given: NonNullable<Board['given']>; ske
         <StackItem style={{flexShrink: 0}}>
           <Button label="Send" variant="primary" endContent={sendKey} isDisabled={!canSend} onClick={send} />
         </StackItem>
-      </HStack>
-      {!isUp && (
+      </HStack>}
+      {hasField && !isUp && (
         <Text type="supporting" display="block" wordBreak="break-word">
           No coordinator is up. Start one on a connected machine with <Text type="code">agent-fleet coordinator claude</Text>. What you type here is kept.
         </Text>
       )}
-      {mine?.phase === 'failed' && mine.answer === text && <Banner status="error" title={`Not sent: ${mine.error}`} description="Your text is kept. Send tries again." />}
+      {isFailed && <Banner status="error" title={`Not sent: ${mine.error}`} description={`Your text is kept. ${hasField ? 'Send' : 'Start new, then Send,'} tries again.`} />}
       {(onItsWay || given.sent.length > 0) && (
         <VStack gap={1} aria-live="polite">
+          {/* Without the field above, the lines say what they are. */}
+          {!hasField && <Heading level={5} accessibilityLevel={2} color="secondary">Sent to the coordinator</Heading>}
           {onItsWay && <Text type="supporting" color="secondary" display="block">{onItsWay}</Text>}
           {given.sent.map(g => (
             <VStack key={g.id} gap={0} data-given={g.state}>

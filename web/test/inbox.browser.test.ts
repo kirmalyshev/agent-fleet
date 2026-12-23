@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
+import {TABS} from '../src/address.ts';
 import {fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
@@ -465,20 +466,30 @@ test("a gone asker's question goes under its own last heading unless it blocks w
 const field = (page: Page) => page.getByRole('textbox', {name: 'What should the fleet do?'});
 const sendTask = (page: Page) => page.locator('[data-give-task]').getByRole('button', {name: 'Send'});
 const height = async (page: Page) => (await field(page).boundingBox())!.height;
+const dialog = (page: Page) => page.getByRole('dialog', {name: 'Start new'});
+const startNew = async (page: Page) => {
+  await page.getByRole('button', {name: 'Start new'}).click();
+  await field(page).waitFor();
+};
 
 for (const width of [390, 1280]) {
-  test(`#1496: a task is written, sent with Ctrl+Enter and followed to read at ${width} px`, () =>
+  test(`#1535: Start new is on every tab, takes the focus, and the task is followed to read at ${width} px`, () =>
     open(
       async (page, hub) => {
-        const small = await height(page);
-        const top = (await field(page).boundingBox())!.y;
-        assert.ok(top < (await page.locator('[data-card="first"], a[href="#inbox/first"]').first().boundingBox())!.y, 'above the questions');
+        assert.equal(await field(page).count(), 0, 'an Inbox with questions has no field of its own');
+        for (const tab of TABS.filter(t => t !== 'more' || width < 768)) {
+          await page.goto(`${hub.url}#${tab}`);
+          await startNew(page);
+          await page.waitForFunction(() => document.activeElement?.tagName === 'TEXTAREA');
+          await page.keyboard.press('Escape');
+          await dialog(page).waitFor({state: 'detached'});
+        }
+        await page.goto(`${hub.url}#tree`);
+        await startNew(page);
         assert.ok(await sendTask(page).isDisabled(), 'nothing to send');
-        await field(page).click();
-        assert.ok((await height(page)) > small, 'grows with focus');
-        await field(page).press('1');
-        await field(page).press('Enter');
-        await field(page).pressSequentially('and the second line');
+        await page.keyboard.type('1');
+        await page.keyboard.press('Enter');
+        await page.keyboard.type('and the second line');
         assert.equal(hub.tasks.length, 0, 'Enter makes a new line');
         assert.equal(hub.posts.length, 0, 'a digit answers no question');
         await field(page).press('Control+Enter');
@@ -486,34 +497,60 @@ for (const width of [390, 1280]) {
         await sent.getByText('Sent. Not delivered yet.').waitFor();
         assert.deepEqual(hub.tasks.map(t => t.text), ['1\nand the second line']);
         assert.equal(await field(page).inputValue(), '');
-        await page.getByRole('heading', {level: 1, name: 'Inbox'}).click();
-        await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')!.rows === 1);
-        assert.equal(await height(page), small, 'small again');
-        for (const [state, line] of [['late', 'longer than a doorbell takes'], ['delivered', 'Delivered to the coordinator.'], ['read', 'Read by the coordinator.']] as const) {
+        for (const [state, line] of [['late', 'longer than a doorbell takes'], ['delivered', 'Delivered to the coordinator.']] as const) {
           hub.given(g => void (g.sent[0].state = state));
           await sent.getByText(new RegExp(line)).waitFor();
         }
+        await page.keyboard.press('Escape');
+        await page.goto(`${hub.url}#inbox`);
+        await page.getByRole('heading', {name: 'Sent to the coordinator'}).waitFor();
+        hub.given(g => void (g.sent[0].state = 'read'));
+        await sent.getByText(/Read by the coordinator/).waitFor();
+        assert.equal(await field(page).count(), 0);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       },
       {width},
     ));
 
-  test(`#1496: with no coordinator the field says so and keeps the text at ${width} px`, () =>
+  test(`#1535: an empty Inbox shows the prompt, and keeps it under the person typing at ${width} px`, () =>
+    open(
+      async (page, hub) => {
+        const items = [1, 2, 3].map((_, i) => hub.item(['first', 'second', 'third'][i])!);
+        hub.change(() => []);
+        await field(page).waitFor();
+        const small = await height(page);
+        await field(page).click();
+        assert.ok((await height(page)) > small, 'grows with focus');
+        await page.keyboard.type('tidy the');
+        hub.change(() => items);
+        await page.locator('[data-card="first"], a[href="#inbox/first"]').first().waitFor();
+        await page.keyboard.type(' release notes');
+        assert.equal(await field(page).inputValue(), 'tidy the release notes');
+        await page.getByRole('heading', {level: 1, name: 'Inbox'}).click();
+        await field(page).waitFor({state: 'detached'});
+        await startNew(page);
+        assert.equal(await field(page).inputValue(), 'tidy the release notes', 'the same kept text');
+      },
+      {width},
+    ));
+
+  test(`#1496: with no coordinator the prompt says so and keeps the text at ${width} px`, () =>
     open(
       async (page, hub) => {
         hub.given(g => void (g.coordinator = null));
+        await startNew(page);
         await page.getByText('No coordinator is up.').waitFor();
         await field(page).fill('tidy the release notes');
         assert.ok(await sendTask(page).isDisabled());
         await field(page).press('Meta+Enter');
         await page.reload();
-        await field(page).waitFor();
+        await startNew(page);
         assert.equal(await field(page).inputValue(), 'tidy the release notes');
         assert.equal(hub.tasks.length, 0);
         hub.given(g => void (g.coordinator = 'agent:studio/acme/coordinator'));
         await page.getByText('No coordinator is up.').waitFor({state: 'detached'});
         await sendTask(page).click();
-        await page.locator('[data-given]').waitFor();
+        await dialog(page).locator('[data-given]').waitFor();
       },
       {width},
     ));
@@ -522,22 +559,27 @@ for (const width of [390, 1280]) {
 test('#1496: a failed send keeps the text over a reload, and the retry is the same press', () =>
   open(async (page, hub) => {
     hub.unreachable = true;
+    await startNew(page);
     await field(page).fill('fix the flaky test');
     await sendTask(page).click();
-    await page.getByText('Not sent: The hub is unreachable.').waitFor();
+    await dialog(page).getByText('Not sent: The hub is unreachable.').waitFor();
     await page.reload();
+    // The Inbox says so with the dialog closed.
     await page.getByText('Not sent: The hub is unreachable.').waitFor();
+    await startNew(page);
     assert.equal(await field(page).inputValue(), 'fix the flaky test');
     hub.unreachable = false;
     await sendTask(page).click();
-    await page.locator('[data-given]').waitFor();
+    await dialog(page).locator('[data-given]').waitFor();
     assert.equal(await field(page).inputValue(), '');
     assert.equal(await page.getByText(/Not sent/).count(), 0);
   }));
 
-test('#1496: a task the hub took but whose reply was lost clears itself once the board lists it', () =>
+test('#1496: a task the hub took but whose reply was lost clears itself once the board lists it, away from the Inbox', () =>
   open(async (page, hub) => {
+    await page.goto(`${hub.url}#tree`);
     hub.replyLost = true;
+    await startNew(page);
     await field(page).fill('update the changelog');
     await sendTask(page).click();
     await page.locator('[data-given]').waitFor();
@@ -549,12 +591,16 @@ test('#1496: a task the hub took but whose reply was lost clears itself once the
 test('#1496: a click on an answer while the empty field has the focus answers what was clicked', () =>
   open(
     async (page, hub) => {
-      const target = option(page, 'first', 'Monthly first');
+      const items = ['first', 'second', 'third'].map(id => hub.item(id)!);
+      hub.change(() => []);
       await field(page).click();
+      // The questions arrive under a field that has the focus: it stays until the focus leaves.
+      hub.change(() => items);
+      const target = option(page, 'first', 'Monthly first');
       await target.click();
       await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
       assert.deepEqual(hub.posts.map(p => p.answer), ['Monthly first — keep it as it is today']);
-      await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')!.rows === 1);
+      await field(page).waitFor({state: 'detached'});
     },
     // Tall, so nothing scrolls: scroll anchoring would hide a moving card.
     {width: 1440, height: 2400},

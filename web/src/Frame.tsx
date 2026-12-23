@@ -5,7 +5,7 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
-import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
+import {HStack, Layout, LayoutContent, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
@@ -34,6 +34,8 @@ import {
 import {TABS, type Address, type Tab} from './address.ts';
 import {Alerts} from './Alerts.tsx';
 import {age, tabCounts} from './board.ts';
+import {useTaskTruth} from './GiveTask.tsx';
+import {StartNew} from './StartNew.tsx';
 import {DoorbellsTab} from './tabs/Doorbells.tsx';
 import {FlowTab} from './tabs/Flow.tsx';
 import {HostsTab} from './tabs/Hosts.tsx';
@@ -156,7 +158,10 @@ function View({
 /** The column each tab's content is held to. */
 const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' ? undefined : TAB_VIEWS[tab].width);
 
-/** The tab under the shell. A phone has its bar below and the light or dark button on the title's line. */
+/**
+ * The tab under the shell, with Start new above it. A phone has its bar below, and Start new and the
+ * light or dark button on the title's line.
+ */
 function Body({
   tab,
   card,
@@ -165,6 +170,7 @@ function Body({
   waiting,
   alerts,
   onAppearance,
+  startNew,
   children,
 }: {
   tab: Tab;
@@ -176,6 +182,7 @@ function Body({
   waiting: number;
   alerts: ReactNode;
   onAppearance: (mode: 'light' | 'dark') => void;
+  startNew: ReactNode;
   children: ReactNode;
 }) {
   const {isMobile} = useAppShellMobile();
@@ -187,6 +194,13 @@ function Body({
     <Layout
       height="fill"
       contentWidth={widthOf(tab)}
+      header={
+        isMobile || !startNew ? undefined : (
+          <LayoutHeader padding={2}>
+            <HStack hAlign="end">{startNew}</HStack>
+          </LayoutHeader>
+        )
+      }
       content={
         <LayoutContent ref={scroller} padding={4}>
           <VStack gap={6}>
@@ -197,7 +211,10 @@ function Body({
               {isMobile && (
                 // Centred on the title's line, over the corner no title reaches.
                 <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
-                  <AppearanceToggle onChoose={onAppearance} size="md" />
+                  <HStack gap={1} vAlign="center">
+                    {startNew}
+                    <AppearanceToggle onChoose={onAppearance} size="md" />
+                  </HStack>
                 </div>
               )}
             </div>
@@ -233,6 +250,7 @@ export function Frame({
   const live = useBoard(token, path, onRefused);
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
   const mine = useAnswers();
+  useTaskTruth(live.data, live.askedAt);
   const counts = live.data ? tabCounts(live.data) : {};
   // A question with an answer on its way no longer waits for the person.
   const open = (live.data?.inbox ?? []).filter(i => !i.answer);
@@ -298,6 +316,8 @@ export function Frame({
         }
         waiting={counts.inbox ?? 0}
         onAppearance={onAppearance}
+        // Keyed, so a change of tab closes its dialog.
+        startNew={live.data?.given && <StartNew key={tab} given={live.data.given} skew={live.skew} />}
         alerts={
           live.data && (
             <>

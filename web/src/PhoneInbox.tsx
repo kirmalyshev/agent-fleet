@@ -135,7 +135,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
   return (
     <VStack gap={5}>
       <Heading level={1}>Inbox</Heading>
-      {board.given && <GiveTask given={board.given} skew={skew} />}
+      {board.given && <GiveTask given={board.given} skew={skew} isPrompt={!live.length && !sent.length} />}
       {/* What was just chosen, with its Undo, and what did not go through. */}
       {all.map(item => {
         const answer = mine[item.id];
