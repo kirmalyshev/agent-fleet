@@ -1,0 +1,368 @@
+//! The git lock on a worktree an agent has (#1544): `git worktree remove` from outside the
+//! fleet refuses it, also with one `--force`, and says why. The host's scan puts it on (`keep`);
+//! every removal of the fleet's own lifts it for that one removal (`lift`), after its proofs.
+//! Only a lock with the fleet's reason is ever touched.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::SystemTime;
+
+use chrono::{DateTime, Utc};
+
+use crate::presence::Life;
+use crate::state::State;
+
+const PREFIX: &str = "agent-fleet: ";
+const SUFFIX: &str = " is up";
+
+pub fn reason(agent: &str) -> String {
+    format!("{PREFIX}{agent}{SUFFIX}")
+}
+
+/// The agent a lock with this reason is for; `None` for a lock somebody else made.
+pub fn agent_of(reason: &str) -> Option<&str> {
+    reason.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn lock(repo: &Path, tree: &str, reason: &str) {
+    let _ = git(repo, &["worktree", "lock", "--reason", reason, tree]);
+}
+
+fn unlock(repo: &Path, tree: &str) -> bool {
+    git(repo, &["worktree", "unlock", tree]).is_some()
+}
+
+/// The lock reason of the tree at `tree`, which is on disk.
+fn read(tree: &Path) -> Option<String> {
+    let admin = crate::scan::worktree_gitdir(&tree.to_string_lossy())?;
+    let text = std::fs::read_to_string(admin.join("locked")).ok()?;
+    Some(text.trim().to_string())
+}
+
+/// Whether `tree` carries the fleet's lock.
+pub fn ours(tree: &Path) -> bool {
+    read(tree).is_some_and(|r| agent_of(&r).is_some())
+}
+
+/// The fleet's lock off a tree for one removal; dropped, it goes back on a tree still there.
+#[must_use]
+pub struct Lifted(Option<(PathBuf, String)>);
+
+/// Takes the fleet's lock off the tree at `tree`, if it has one. Call it only past every proof
+/// the removal needs.
+pub fn lift(tree: &Path) -> Lifted {
+    let lifted = read(tree)
+        .filter(|r| agent_of(r).is_some())
+        .filter(|_| unlock(tree, &tree.to_string_lossy()));
+    Lifted(lifted.map(|r| (tree.to_path_buf(), r)))
+}
+
+impl Drop for Lifted {
+    fn drop(&mut self) {
+        if let Some((tree, reason)) = self.0.take()
+            && tree.join(".git").exists()
+        {
+            lock(&tree, &tree.to_string_lossy(), &reason);
+        }
+    }
+}
+
+/// One `git worktree list --porcelain` entry, the main checkout left out: path and lock reason.
+fn linked(list: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    list.split("\n\n").skip(1).filter_map(|block| {
+        let path = block.lines().find_map(|l| l.strip_prefix("worktree "))?;
+        let lock = block
+            .lines()
+            .find_map(|l| (l == "locked").then_some("").or(l.strip_prefix("locked ")));
+        Some((path, lock))
+    })
+}
+
+fn missing(tree: &str) -> bool {
+    matches!(Path::new(tree).join(".git").try_exists(), Ok(false))
+}
+
+/// The fleet's lock off a tree that is gone from disk, so `git worktree prune` can drop its
+/// entry: for a caller about to reuse the tree's branch or path.
+pub fn release_gone(repo: &Path, tree: &str) {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    let fleets = linked(&list).any(|(p, r)| p == tree && r.and_then(agent_of).is_some());
+    if fleets && missing(tree) {
+        unlock(repo, tree);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Move {
+    Lock(String),
+    Relock(String),
+    Unlock,
+}
+
+/// What the scan does to one tree's lock. `holders` are the agents up or held in it; `gone`
+/// is whether the agent a lock names is proven gone. A tree the fleet made keeps a gone agent's
+/// lock until a removal proves it may go and lifts it; any other tree has no such removal.
+fn decide(
+    lock: Option<&str>,
+    holders: &[&str],
+    missing: bool,
+    fleet_made: bool,
+    gone: impl Fn(&str) -> bool,
+) -> Option<Move> {
+    let holder = holders.first().map(|h| h.to_string());
+    let Some(reason) = lock else {
+        return holder.filter(|_| !missing).map(Move::Lock);
+    };
+    let named = agent_of(reason)?;
+    if holders.contains(&named) || !gone(named) {
+        return None;
+    }
+    match holder {
+        Some(h) => Some(Move::Relock(h)),
+        None => (missing || !fleet_made).then_some(Move::Unlock),
+    }
+}
+
+/// Up or held, and no retire of it under way: a retire lifts the lock, and must find it off.
+fn holds(s: &State, agent: &str, now: DateTime<Utc>) -> bool {
+    (s.agents.contains_key(agent) || crate::doctor::held(s, agent).is_some())
+        && !matches!(s.life(agent, now), Life::Retiring | Life::Retired)
+}
+
+/// Dead on the proof a retire of its tree needs (`tree::may_retire`); an agent the state has
+/// forgotten only once its lock is older than the state remembers a spawn.
+fn gone(s: &State, agent: &str, locked_at: Option<SystemTime>, now: DateTime<Utc>) -> bool {
+    if s.agents.contains_key(agent) {
+        return false;
+    }
+    let tree = crate::tree::tree_of(s, &[agent.to_string()], now);
+    if crate::tree::may_retire(&tree, now, crate::tree::DEAD_AFTER) {
+        return true;
+    }
+    let forgotten =
+        s.agents.away_since(agent).is_none() && crate::spawn::find_spawn(s, agent).is_none();
+    let keep = crate::state::SPAWN_KEPT + crate::worktree::MARK_MARGIN;
+    forgotten && locked_at.is_some_and(|t| now - DateTime::<Utc>::from(t) > keep)
+}
+
+/// When the lock on `tree` was made; read from the repository, so a gone tree has one too.
+fn locked_at(repo: &Path, tree: &str) -> Option<SystemTime> {
+    let common = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let back = Path::new(tree).join(".git");
+    std::fs::read_dir(Path::new(common.trim()).join("worktrees"))
+        .ok()?
+        .flatten()
+        .find(|e| {
+            std::fs::read_to_string(e.path().join("gitdir"))
+                .is_ok_and(|g| Path::new(g.trim()) == back)
+        })
+        .and_then(|e| e.path().join("locked").metadata().ok()?.modified().ok())
+}
+
+/// Puts the lock of every tree of `repos` right: on for a tree an agent of `host` has, off where
+/// nothing else would ever take a gone agent's off. `trees` pairs an agent with a directory it
+/// has: its assigned or spawned tree, or one inside it.
+pub fn keep(
+    s: &State,
+    host: &str,
+    repos: &[String],
+    trees: &[(String, String)],
+    now: DateTime<Utc>,
+) {
+    for repo in repos {
+        let repo = Path::new(repo);
+        let Some(list) = git(repo, &["worktree", "list", "--porcelain"]) else {
+            continue;
+        };
+        let listed: Vec<(&str, Option<&str>, String)> = linked(&list)
+            .map(|(p, r)| (p, r, crate::scan::real(p)))
+            .collect();
+        for (path, reason, real) in &listed {
+            if s.retiring
+                .contains_key(&crate::state::worktree_key(host, path))
+            {
+                continue;
+            }
+            let mut holders: Vec<&str> = trees
+                .iter()
+                .filter(|(a, dir)| {
+                    // The innermost listed tree the directory is in.
+                    listed
+                        .iter()
+                        .map(|(.., r)| r)
+                        .filter(|r| crate::scan::inside(dir, r))
+                        .max_by_key(|r| r.len())
+                        == Some(real)
+                        && holds(s, a, now)
+                })
+                .map(|(a, _)| a.as_str())
+                .collect();
+            holders.sort();
+            let fleet_made = trees_made(s, host, real)
+                || crate::scan::fleet_marked(path, Some(&repo.to_string_lossy()));
+            let step = decide(*reason, &holders, missing(path), fleet_made, |a| {
+                gone(s, a, locked_at(repo, path), now)
+            });
+            match step {
+                Some(Move::Lock(a)) => lock(repo, path, &self::reason(&a)),
+                Some(Move::Relock(a)) => {
+                    if unlock(repo, path) {
+                        lock(repo, path, &self::reason(&a));
+                    }
+                }
+                Some(Move::Unlock) => {
+                    unlock(repo, path);
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Whether a spawn record says the fleet made this tree (an adopted agent's is a person's).
+fn trees_made(s: &State, host: &str, real: &str) -> bool {
+    s.spawns
+        .values()
+        .filter(|sp| sp.request.host == host && !sp.adopted)
+        .filter_map(|sp| sp.result()?.worktree.as_deref())
+        .any(|w| crate::scan::real(w) == real)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: &str = "agent:h/s/a";
+
+    fn sh(dir: &Path, args: &[&str]) -> (bool, String) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn repo() -> (tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let co = dir.path().canonicalize().unwrap().join("co");
+        std::fs::create_dir(&co).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let wt = co.with_file_name("wt").to_string_lossy().into_owned();
+        assert!(sh(&co, &["worktree", "add", "-q", &wt, "-b", "feat"]).0);
+        (dir, co, wt)
+    }
+
+    fn up() -> State {
+        let mut s = State::default();
+        crate::spawn::tests::up_in(&mut s, ME, "p1", Path::new("/nowhere"));
+        s
+    }
+
+    fn scan(s: &State, co: &Path, wt: &str, now: DateTime<Utc>) {
+        let repos = [co.to_string_lossy().into_owned()];
+        keep(s, "h", &repos, &[(ME.into(), wt.into())], now);
+    }
+
+    #[test]
+    fn an_up_agents_tree_refuses_removal_from_outside_and_lift_lets_the_fleet_remove_it() {
+        let (_d, co, wt) = repo();
+        scan(&up(), &co, &wt, Utc::now());
+        assert!(ours(Path::new(&wt)));
+        for args in [
+            &["worktree", "remove", &wt][..],
+            &["worktree", "remove", "--force", &wt][..],
+        ] {
+            let (ok, err) = sh(&co, args);
+            assert!(!ok && err.contains(&reason(ME)), "{err}");
+        }
+        // Dropped with the tree still there, the lock goes back.
+        drop(lift(Path::new(&wt)));
+        assert!(ours(Path::new(&wt)));
+        let lifted = lift(Path::new(&wt));
+        assert!(sh(&co, &["worktree", "remove", &wt]).0);
+        drop(lifted);
+    }
+
+    #[test]
+    fn a_foreign_lock_stays_and_an_unheld_tree_gets_none() {
+        let (_d, co, wt) = repo();
+        scan(&State::default(), &co, &wt, Utc::now());
+        assert_eq!(read(Path::new(&wt)), None);
+        sh(&co, &["worktree", "lock", "--reason", "mine", &wt]);
+        scan(&up(), &co, &wt, Utc::now());
+        drop(lift(Path::new(&wt)));
+        assert_eq!(read(Path::new(&wt)).as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_gone_agents_lock_goes_from_a_tree_the_fleet_did_not_make_or_that_is_gone() {
+        let (_d, co, wt) = repo();
+        scan(&up(), &co, &wt, Utc::now());
+        // Forgotten, but the lock is new: not proven gone.
+        scan(&State::default(), &co, &wt, Utc::now());
+        assert!(ours(Path::new(&wt)));
+        let later = Utc::now() + chrono::Duration::days(3);
+        scan(&State::default(), &co, &wt, later);
+        assert_eq!(read(Path::new(&wt)), None);
+
+        scan(&up(), &co, &wt, Utc::now());
+        std::fs::remove_dir_all(&wt).unwrap();
+        scan(&State::default(), &co, &wt, later);
+        sh(&co, &["worktree", "prune"]);
+        assert!(sh(&co, &["branch", "-D", "feat"]).0, "the entry is gone");
+    }
+
+    #[test]
+    fn the_scan_leaves_a_fleet_trees_lock_to_its_removal_and_renames_after_a_handoff() {
+        let dead = |_: &str| true;
+        let mine = reason(ME);
+        assert_eq!(decide(Some(&mine), &[], false, true, dead), None);
+        assert_eq!(
+            decide(Some(&mine), &[], false, false, dead),
+            Some(Move::Unlock)
+        );
+        assert_eq!(
+            decide(Some(&mine), &[], true, true, dead),
+            Some(Move::Unlock)
+        );
+        assert_eq!(decide(Some(&mine), &[], true, true, |_| false), None);
+        assert_eq!(
+            decide(Some(&mine), &["b"], false, true, dead),
+            Some(Move::Relock("b".into()))
+        );
+        assert_eq!(decide(Some(&mine), &[ME], false, false, dead), None);
+        assert_eq!(decide(Some(""), &["b"], false, false, dead), None);
+        assert_eq!(decide(None, &["b"], true, false, dead), None);
+    }
+}

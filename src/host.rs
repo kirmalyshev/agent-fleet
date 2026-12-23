@@ -392,6 +392,56 @@ fn unmanaged_wire(
 /// How often the host samples agents' processes and the worktrees.
 pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
 
+/// An agent up here whose tree is gone from disk (#1544).
+struct Vanished {
+    agent: String,
+    path: String,
+    repo: String,
+    issue: Option<u64>,
+}
+
+/// The scanned trees of `host` that are gone from disk under an agent that is up, and that no
+/// retire of that agent or of the tree explains.
+fn vanished_trees(s: &State, host: &str) -> Vec<Vanished> {
+    let assigned = s.assigned_worktrees(host);
+    let mut out = Vec::new();
+    for (key, w) in &s.worktrees {
+        let w = &w.state;
+        if w.host != host
+            || w.path == w.repo
+            || s.retiring.contains_key(key)
+            || !matches!(Path::new(&w.path).join(".git").try_exists(), Ok(false))
+        {
+            continue;
+        }
+        for (agent, tree) in &assigned {
+            let here = tree.as_deref().is_some_and(|t| scan::inside(t, &w.path));
+            let retired = s
+                .retires
+                .values()
+                .any(|r| r.request.agent == *agent && (r.open() || r.removed()));
+            if !here || retired || !s.agents.contains_key(agent) {
+                continue;
+            }
+            let spawn = crate::spawn::find_spawn(s, agent);
+            out.push(Vanished {
+                agent: agent.clone(),
+                path: w.path.clone(),
+                repo: spawn.map_or_else(
+                    || crate::spawn::slug_of(Path::new(&w.repo)).unwrap_or_default(),
+                    |sp| sp.request.repo.clone(),
+                ),
+                issue: spawn.and_then(|sp| sp.request.issue),
+            });
+        }
+    }
+    out
+}
+
+/// How often the trees of the agents up here are looked for, so a lead hears of a vanished
+/// one at once rather than at the next scan (#1544).
+const VANISHED_EVERY: Duration = Duration::from_secs(15);
+
 fn backoff(d: Duration) -> Duration {
     (d * 2).min(Duration::from_secs(60))
 }
@@ -899,7 +949,7 @@ impl Host {
             ))
             .await
         {
-            eprintln!("agent-fleet host: the lead was not told about {agent}'s retire");
+            eprintln!("agent-fleet host: the lead was not told about {agent}");
         }
     }
 
@@ -1089,13 +1139,16 @@ impl Host {
         let start = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut tick = tokio::time::interval_at(start, SCAN_EVERY);
         let mut qt = tokio::time::interval_at(start, QUOTA_EVERY);
+        let mut vt = tokio::time::interval_at(start, VANISHED_EVERY);
+        let mut vanished = HashSet::new();
         loop {
             tokio::select! {
+                _ = vt.tick() => self.tell_vanished(&mut vanished).await,
                 _ = tick.tick() => {
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
                     }
-                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps).await {
+                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps, &mut vanished).await {
                         bump(&self.n.herdr_errors);
                         eprintln!("agent-fleet host: scan: {err:#}");
                     }
@@ -1105,6 +1158,61 @@ impl Host {
                     self.rotate_once(&mut rotate_cfg_warned).await;
                 }
             }
+        }
+    }
+
+    /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
+    async fn lock_trees(
+        &self,
+        view: &Arc<View>,
+        repos: &[String],
+        all: &[(String, bool)],
+        owners: &HashMap<String, Vec<String>>,
+    ) {
+        let host = self.cfg.host.clone();
+        let mut trees: Vec<(String, String)> = view
+            .state
+            .assigned_worktrees(&host)
+            .into_iter()
+            .filter_map(|(agent, t)| Some((agent, scan::real(&t?))))
+            .collect();
+        for (path, agents) in owners {
+            trees.extend(agents.iter().map(|a| (a.clone(), path.clone())));
+        }
+        for (path, _) in all.iter().filter(|(_, linked)| *linked) {
+            trees.extend(scan::marked_agent(path).map(|a| (a, path.clone())));
+        }
+        let (view, repos) = (view.clone(), repos.to_vec());
+        let done = tokio::task::spawn_blocking(move || {
+            crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
+        });
+        if let Err(e) = done.await {
+            eprintln!("agent-fleet host: worktree locks: {e}");
+        }
+    }
+
+    /// A tree of an agent that is up here, gone from disk and not by a retire: its lead is told
+    /// once, and `worktree.gone` written, which takes the tree out of the next round (#1544).
+    async fn tell_vanished(&self, told: &mut HashSet<String>) {
+        let Ok(view) = self.view() else { return };
+        let gone = vanished_trees(&view.state, &self.cfg.host);
+        let key = |v: &Vanished| format!("{}\n{}", v.agent, v.path);
+        // One back on disk, or out of the state, may vanish and be told again.
+        told.retain(|k| gone.iter().any(|v| key(v) == *k));
+        for v in gone {
+            if !told.insert(key(&v)) {
+                continue;
+            }
+            let text = format!(
+                "the worktree of {}, which is up, is gone from disk: {}. No retire of the fleet removed it.",
+                v.agent, v.path
+            );
+            self.tell_lead(&v.agent, &v.repo, v.issue, &text).await;
+            self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
+                host: self.cfg.host.clone(),
+                path: v.path,
+            })))
+            .await;
         }
     }
 
@@ -1126,6 +1234,7 @@ impl Host {
         hogwatch: &mut crate::hog::Watch,
         clones: &mut CloneScan,
         sweeps: &mut Sweeps,
+        vanished: &mut HashSet<String>,
     ) -> Result<()> {
         // The pane records before the list answers: a replacement meanwhile gets none of a
         // sample taken across it.
@@ -1175,6 +1284,8 @@ impl Host {
         let known = &state.worktrees;
         let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
         let scan_began = Utc::now();
+        // Before the scan, whose own `worktree.gone` would take a vanished tree out of the state.
+        self.tell_vanished(vanished).await;
         let (repo_list, all, named, unanswered, herdr) =
             self.scan_worktrees(repos, state, known, mine, clones).await;
         // A repo that did not answer proves none of its trees gone: the time stands still.
@@ -1189,6 +1300,7 @@ impl Host {
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
             self.dead_trees(state, known, mine, &all, &herdr, &unanswered);
+        self.lock_trees(&view, &repo_list, &all, &owners).await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -4332,6 +4444,48 @@ pub(crate) mod tests {
         assert_eq!(orphans(&host), 1, "told once");
     }
 
+    /// #1544: a tree gone under an up agent is named; a tree on disk, a down agent's and one a
+    /// retire owns are not.
+    #[test]
+    fn a_tree_gone_under_an_up_agent_is_vanished() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("wt");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join(".git"), "gitdir: x").unwrap();
+        let path = tree.to_string_lossy().into_owned();
+        let mut s = State::default();
+        crate::spawn::tests::up_in(&mut s, "agent:h/s/a", "w:1", &tree);
+        s.first_cwd.insert("agent:h/s/a".into(), path.clone());
+        s.worktrees.insert(
+            crate::state::worktree_key("h", &path),
+            crate::state::Worktree {
+                state: WorktreeState {
+                    host: "h".into(),
+                    path: path.clone(),
+                    repo: "/r".into(),
+                    branch: None,
+                    head: "abc".into(),
+                    unpushed: 0,
+                    dirty: 0,
+                    dirty_submodules: 0,
+                    files: Vec::new(),
+                    last_commit: Utc::now(),
+                    in_main: true,
+                    herdr: false,
+                },
+                since: Utc::now(),
+                orphaned: None,
+            },
+        );
+        assert!(vanished_trees(&s, "h").is_empty(), "on disk");
+        std::fs::remove_dir_all(&tree).unwrap();
+        let gone = vanished_trees(&s, "h");
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].agent, "agent:h/s/a");
+        s.agents.clear();
+        assert!(vanished_trees(&s, "h").is_empty(), "nobody up");
+    }
+
     /// #455: a `working` heartbeat is a `working` sighting the dedupe scans keep.
     #[test]
     fn the_dedupe_scans_keep_a_working_agent_seen() {
@@ -4406,6 +4560,7 @@ pub(crate) mod tests {
             &mut Default::default(),
             &mut Default::default(),
             &mut Sweeps::load(dir.path()),
+            &mut Default::default(),
         )
         .await
         .unwrap();
@@ -4433,6 +4588,7 @@ pub(crate) mod tests {
             &mut Default::default(),
             &mut Default::default(),
             &mut Sweeps::load(dir.path()),
+            &mut Default::default(),
         )
         .await
         .unwrap();
@@ -4484,6 +4640,7 @@ pub(crate) mod tests {
                 &mut Default::default(),
                 &mut Default::default(),
                 &mut Sweeps::load(dir.path()),
+                &mut Default::default(),
             )
             .await
             .unwrap()
@@ -4514,6 +4671,7 @@ pub(crate) mod tests {
                 &mut Default::default(),
                 &mut Default::default(),
                 &mut Sweeps::load(&path),
+                &mut Default::default(),
             )
             .await
         });
