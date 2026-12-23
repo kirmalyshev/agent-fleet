@@ -511,3 +511,43 @@ test("a gone asker's question goes under its own last heading unless it blocks w
     await card(page, 'second').getByText('your answer waits for a coordinator. The task is finished.', {exact: false}).waitFor();
     await page.getByText('3 questions wait').waitFor();
   }));
+
+// Like the card that asked for it (#1498): a list, a written reference and long addresses.
+const WALL = {
+  question: 'Ask for reviews of these pull requests?',
+  context: [
+    '- acme/storefront-and-checkout#101 developer tool: also deletes old test databases',
+    '- https://github.com/acme/storefront-and-checkout/pull/102 two-way sync: users edit fields, the other side gets the change',
+    '- Build log: https://example.com/builds/storefront-and-checkout/2026/12/23/run-000000000001',
+    'All are green and need one approval. This only asks for reviews; nothing merges.',
+  ].join('\n'),
+  options: ['Ask — both https://github.com/acme/storefront-and-checkout/pull/101', 'Wait'],
+};
+
+for (const width of [390, 1280]) {
+  test(`a card's links read short, its list stands under its marks, nothing over the edge at ${width} px (#1498)`, () =>
+    open(
+      async (page, hub) => {
+        hub.change(() => void Object.assign(hub.item('first')!.ask, WALL));
+        const first = card(page, 'first');
+        const link = (name: string) => first.getByRole('link', {name: new RegExp(`^${name} ?\\(opens`)});
+        // One repository on the card: its number is enough.
+        await link('#102').waitFor();
+        assert.equal(await link('#102').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/102');
+        assert.equal(await link('acme/storefront-and-checkout#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/101');
+        assert.equal(await link('Open build log').count(), 1);
+        assert.equal(await link('#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/101');
+        assert.doesNotMatch(await first.innerText(), /https:/);
+        await link('#102').hover();
+        await page.getByRole('tooltip').getByText('https://github.com/acme/storefront-and-checkout/pull/102').waitFor();
+        const marks = await first.getByText('-', {exact: true}).evaluateAll(all => all.map(mark => mark.getBoundingClientRect().x));
+        assert.equal(marks.length, 3);
+        assert.equal(new Set(marks).size, 1);
+        assert.ok(await first.evaluate(c => c.scrollWidth <= c.clientWidth && c.getBoundingClientRect().right <= innerWidth));
+        // A second repository: each number says which.
+        hub.change(() => void (hub.item('first')!.ask.context += '\nThe other side is acme/data#7.'));
+        await link('acme/storefront-and-checkout#102').waitFor();
+      },
+      {width},
+    ));
+}

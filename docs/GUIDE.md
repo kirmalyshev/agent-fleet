@@ -819,7 +819,11 @@ when no lead is known it names the asker.
 `Approve…` signs off on the exact question text, never an option. A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
-most 300 characters: put the facts in `--context` and the choices in `--option`. The
+most 300 characters: put the facts in `--context` and the choices in `--option`. It refuses a
+`--context` line over 280 characters (links not counted) or with two links: write one item per line
+with `- `, the link inside its item. The card shows a GitHub pull request or issue address as `#n`
+(`owner/repo#n` when the card names more than one repository) and another address as its host and a
+short path; the tooltip has all of it. `owner/repo#n` written like that is a link too. The
 hub prints the Inbox address for each new ask, and with `[hub] open_asks = true` in its machine's
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so

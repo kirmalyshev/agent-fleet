@@ -112,6 +112,15 @@ at once. A repeated question whose card is still open needs no second card.
 
 Use one decisions surface: `agent-fleet ask <task> "<question>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
+In `--context`, write one item per line with `- `, the link inside its item, and the consequence on
+a last line of its own; a line over 280 characters (links not counted) or with two links is refused:
+
+```
+- owner/repo#101 developer tool: also deletes old test databases
+- owner/repo#102 two-way sync: users edit fields, the other side gets the change
+All are green and need one approval. This only asks for reviews; nothing merges.
+```
+
 `--lead` is the lead who runs the work the question is about, never you; the card names them.
 One card per question, with options and your recommendation. An option's text is the button
 the human clicks: write each self-contained ("push the branch", not "b") and never restate the

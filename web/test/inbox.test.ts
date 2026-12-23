@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, webUrl, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, webUrl, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -102,7 +102,7 @@ test('no answer right after the focus moved on, nor from a held key', () => {
 });
 
 test('only http(s) becomes a link, and a labelled line reads as one', () => {
-  assert.deepEqual(linkify('see https://example.com/a(b). now'), [{text: 'see '}, {text: 'https://example.com/a(b)', url: 'https://example.com/a(b)'}, {text: '. now'}]);
+  assert.deepEqual(linkify('see https://example.com/a(b). now'), [{text: 'see '}, {text: 'example.com/a(b)', url: 'https://example.com/a(b)'}, {text: '. now'}]);
   assert.deepEqual(linkify('Preview: https://example.com/x'), [{text: 'Open preview', url: 'https://example.com/x'}]);
   assert.deepEqual(linkify('javascript:alert(1) data:text/html,x'), [{text: 'javascript:alert(1) data:text/html,x'}]);
   assert.ok(!webUrl('javascript:alert(1)') && !webUrl('data:x') && webUrl('HTTPS://example.com'));
@@ -173,4 +173,39 @@ test('a list gets a gap before it, and the advice after its last item one of its
   });
   assert.deepEqual(listItem('(2) drop it'), {mark: '(2)', text: 'drop it'});
   assert.equal(listItem('Options:'), null);
+});
+
+test('an address reads short; a repository is named when a card names more than one (#1498)', () => {
+  const pull = 'https://github.com/acme/site/pull/88';
+  assert.equal(shortUrl(pull), '#88');
+  assert.equal(shortUrl(`${pull}/files#diff-1`, true), 'acme/site#88');
+  assert.equal(shortUrl('https://example.com/docs/setup/?q=1'), 'example.com/docs/setup');
+  assert.equal(shortUrl('https://example.com/acme/site/actions/runs/123456789/job/42'), 'example.com/…/42');
+  assert.equal(shortUrl(`https://example.com/${'a'.repeat(60)}`), `example.com/${'a'.repeat(23)}…`);
+  // Only GitHub's own address is a number: another host, or one hidden behind a user name, shows.
+  assert.equal(shortUrl('https://git.example.com/acme/site/pull/8'), 'git.example.com/acme/site/pull/8');
+  assert.equal(shortUrl('https://github.com@example.com/a/b/pull/8'), 'example.com/a/b/pull/8');
+  assert.equal(shortUrl('https://['), 'https://[');
+  assert.equal(shortText(`Ship ${pull}, or wait?`), 'Ship #88, or wait?');
+
+  assert.ok(!namesManyRepos([pull, 'and Acme/Site#90', null, 'docs/GUIDE.md and https://example.com/a/b#3']));
+  assert.ok(namesManyRepos([pull, 'see acme/api#3']));
+  assert.ok(namesManyRepos([`(${pull}).`, 'https://github.com/acme/api/issues/3']));
+});
+
+test('owner/repo#n becomes a link; a path or an anchor does not (#1498)', () => {
+  assert.deepEqual(linkify('- (acme/site#101): done'), [
+    {text: '- ('},
+    {text: 'acme/site#101', url: 'https://github.com/acme/site/issues/101'},
+    {text: '): done'},
+  ]);
+  for (const not of ['src/a/b#1', './a/b#1', 'a/b#1x', 'task:a/1', '#12']) assert.deepEqual(linkify(not), [{text: not}], not);
+  assert.deepEqual(linksIn('a/b#1 and https://example.com/x\na/b#1').map(l => l.text), ['a/b#1', 'example.com/x']);
+});
+
+test('a dash list keeps its items; no advice is split out of one (#1498)', () => {
+  assert.deepEqual(listItem('- ship it'), {mark: '-', text: 'ship it'});
+  assert.equal(listItem('-5 degrees'), null);
+  const text = 'Two are ready:\n- one\n- two. I recommend both.\n- Ship them?';
+  assert.deepEqual(layout(text), {body: [text.split('\n')], asks: null});
 });
