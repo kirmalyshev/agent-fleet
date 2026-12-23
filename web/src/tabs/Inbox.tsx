@@ -25,7 +25,7 @@ import {age, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, urlsIn, webUrl,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, urlsIn, webUrl,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
@@ -671,8 +671,8 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
 
   const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const {now, later, gone} = inboxOrder(live);
-  // With nothing in it, whatever the filter says, the Inbox shows the prompt.
-  const whole = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
+  // With nothing in it the prompt is the page; a hub without the prompt has the empty state.
+  const isEmpty = !!board.given && isEmptyInbox(all, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const waiting = live.filter(i => !folded(i, mine[i.id])).length;
   const cards = (items: Item[]) =>
     items.map(item => (
@@ -692,15 +692,26 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
         <StackItem size="fill">
           <VStack gap={1}>
             <Heading level={1}>Inbox</Heading>
-            <Text color="secondary">
-              {waiting === 1 ? '1 question waits' : `${waiting} questions wait`} for your answer. What blocks work comes first.
-            </Text>
+            {!isEmpty && (
+              <Text color="secondary">
+                {waiting === 1 ? '1 question waits' : `${waiting} questions wait`} for your answer. What blocks work comes first.
+              </Text>
+            )}
           </VStack>
         </StackItem>
-        <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={kept.filter} onChange={setFilter} />
+        {!isEmpty && <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={kept.filter} onChange={setFilter} />}
       </HStack>
-      {board.given && <GiveTask given={board.given} skew={skew} isPrompt={!whole.live.length && !whole.sent.length} />}
-      {!live.length && !sent.length ? (
+      {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
+      {board.given && (
+        <div style={{width: '100%', maxWidth: 680, marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
+          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
+        </div>
+      )}
+      {isEmpty ? (
+        <Text type="supporting" color="secondary" display="block" justify="center">
+          No questions for you right now.
+        </Text>
+      ) : !live.length && !sent.length ? (
         kept.filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (

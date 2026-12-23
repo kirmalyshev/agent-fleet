@@ -43,6 +43,7 @@ import {ResourcesTab} from './tabs/Resources.tsx';
 import {TreeTab} from './tabs/Tree.tsx';
 import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
+import {isEmptyInbox} from './inbox.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {More, TabBar} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
@@ -171,6 +172,7 @@ function Body({
   alerts,
   onAppearance,
   startNew,
+  hasBar,
   children,
 }: {
   tab: Tab;
@@ -183,6 +185,8 @@ function Body({
   alerts: ReactNode;
   onAppearance: (mode: 'light' | 'dark') => void;
   startNew: ReactNode;
+  /** A computer's bar above the tab, with Start new. */
+  hasBar: boolean;
   children: ReactNode;
 }) {
   const {isMobile} = useAppShellMobile();
@@ -195,7 +199,7 @@ function Body({
       height="fill"
       contentWidth={widthOf(tab)}
       header={
-        isMobile || !startNew ? undefined : (
+        isMobile || !startNew || !hasBar ? undefined : (
           <LayoutHeader padding={2}>
             <HStack hAlign="end">{startNew}</HStack>
           </LayoutHeader>
@@ -256,7 +260,9 @@ export function Frame({
   const open = (live.data?.inbox ?? []).filter(i => !i.answer);
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
-  const {filter} = useKept();
+  const {filter, cards} = useKept();
+  const isPromptPage =
+    tab === 'inbox' && !!live.data && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
   const {label} = VIEWS[tab];
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
@@ -317,7 +323,12 @@ export function Frame({
         waiting={counts.inbox ?? 0}
         onAppearance={onAppearance}
         // Keyed, so a change of tab closes its dialog.
-        startNew={live.data?.given && <StartNew key={tab} given={live.data.given} skew={live.skew} />}
+        startNew={
+          live.data?.given && (
+            <StartNew key={tab} given={live.data.given} skew={live.skew} isHidden={isPromptPage} />
+          )
+        }
+        hasBar={!isPromptPage}
         alerts={
           live.data && (
             <>

@@ -1,5 +1,6 @@
 // Start new (#1535): the button on every tab, and the prompt it opens.
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -8,15 +9,26 @@ import {Plus} from 'lucide-react';
 import type {Board} from './board.ts';
 import {GiveTask} from './GiveTask.tsx';
 
-export function StartNew({given, skew}: {given: NonNullable<Board['given']>; skew: number}) {
+let opener: (() => void) | undefined;
+/** Opens Start new's window, for a key press; nothing before the board is there. */
+export const openStartNew = () => opener?.();
+
+/** `isHidden`: the page is the prompt already. A dialog that is open stays. */
+export function StartNew({given, skew, isHidden}: {given: NonNullable<Board['given']>; skew: number; isHidden: boolean}) {
+  const {isMobile} = useAppShellMobile();
   const [isOpen, setOpen] = useState(false);
+  useEffect(() => {
+    opener = () => setOpen(true);
+    return () => void (opener = undefined);
+  }, []);
   return (
     <>
-      <Button label="Start new" variant="primary" icon={<Icon icon={Plus} />} onClick={() => setOpen(true)} />
+      {!isHidden && <Button label="Start new" variant="primary" icon={<Icon icon={Plus} />} onClick={() => setOpen(true)} />}
       {isOpen && (
-        <Dialog isOpen purpose="form" onOpenChange={setOpen} width={560}>
+        // A phone's keyboard covers the lower half: the dialog stands at the top, Send in reach.
+        <Dialog isOpen purpose="form" onOpenChange={setOpen} width={720} position={isMobile ? {top: 8} : undefined}>
           <Layout
-            header={<DialogHeader title="Start new" onOpenChange={setOpen} />}
+            header={<DialogHeader title="What should the fleet do?" onOpenChange={setOpen} />}
             content={
               <LayoutContent>
                 <GiveTask given={given} skew={skew} isPrompt isDialog />

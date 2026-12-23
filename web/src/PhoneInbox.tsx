@@ -112,6 +112,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
   const {live, sent} = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const heading = (item: Item) => headingFor(item, board).heading;
   const {now, later, gone} = inboxOrder(live);
+  const isEmpty = !!board.given && !live.length && !sent.length;
   const open = (items: Item[]) => items.filter(i => !folded(i, mine[i.id]));
   const waiting = open(live).length;
   const rows = (items: Item[]) =>
@@ -135,7 +136,11 @@ export function PhoneList({board, skew, askedAt}: Props) {
   return (
     <VStack gap={5}>
       <Heading level={1}>Inbox</Heading>
-      {board.given && <GiveTask given={board.given} skew={skew} isPrompt={!live.length && !sent.length} />}
+      {board.given && (
+        <div style={{marginTop: isEmpty ? '10vh' : 0}}>
+          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
+        </div>
+      )}
       {/* What was just chosen, with its Undo, and what did not go through. */}
       {all.map(item => {
         const answer = mine[item.id];
@@ -167,7 +172,11 @@ export function PhoneList({board, skew, askedAt}: Props) {
             }}
           />
         ))}
-      {!waiting && <Text color="secondary">Nothing is waiting for you.</Text>}
+      {isEmpty ? (
+        <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
+      ) : (
+        !waiting && <Text color="secondary">Nothing is waiting for you.</Text>
+      )}
       {groups.map(
         ([title, items, mark]) =>
           items.length > 0 && (
