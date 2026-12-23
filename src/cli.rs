@@ -148,8 +148,13 @@ pub(crate) enum Cmd {
     Top,
     /// Every host that is up pulls `main` in the clone its binary was built from, rebuilds and
     /// restarts when the pulled commits change the binary, and prints the commit each one then
-    /// runs. A dirty clone or one not on `main` refuses.
-    SelfUpdate,
+    /// runs. A dirty clone or one not on `main` refuses. A host with a merge under way is
+    /// skipped, and named.
+    SelfUpdate {
+        /// Only this host.
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
     /// its own, past its timers and pressure triggers (stale target caches go even with room;
     /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
