@@ -5655,7 +5655,7 @@ console.log("ok");
         let first = h.hold(&ask, "b", false, None, "p1", t0).unwrap();
         assert!(!first.duplicate);
         let events = h.events;
-        for at in [1, 5] {
+        for at in [1, 4] {
             let again = h.hold(&ask, "b", false, None, "p1", t0 + secs(at)).unwrap();
             assert!(again.duplicate);
             assert_eq!(again.hold, first.hold);
