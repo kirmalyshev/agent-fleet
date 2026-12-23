@@ -259,3 +259,8 @@ macOS runners; a running `main` run is not cancelled, though GitHub replaces a q
 newer push. The `web`
 job builds the page from `web/`, fails if the committed file differs, and runs its tests.
 CI must be green before a PR merges.
+
+On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
+arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
+two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
+A commit whose run was dropped or not green has no build; a later one holds its changes.
