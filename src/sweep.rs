@@ -24,6 +24,15 @@ const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
 /// An orphan cargo target must be older than this.
 const TARGET_IDLE: Duration = Duration::from_secs(3600);
 const UV_LIMIT: Duration = Duration::from_secs(120);
+/// How long uv itself waits for the cache lock. A `uv run` holds it for as long as it lives, so
+/// waiting longer only delays the sweep (#1396).
+const UV_LOCK_WAIT_S: &str = "5";
+/// uv's message when `UV_LOCK_TIMEOUT` ran out: the cache is in use, the prune did not fail.
+const UV_LOCKED: &str = "when waiting for lock on";
+/// How the kept line of a held uv cache starts; what follows changes with the holders.
+const UV_IN_USE: &str = "cache in use";
+/// The most holders of the uv cache lock one kept line names.
+const UV_HOLDERS_NAMED: usize = 5;
 const TARGET_PREFIX: &str = "agent-fleet-target-";
 /// How long a sent sweep key suppresses its repeat. The cap keeps the store finite and lets a
 /// fixed problem that later returns be heard as a new episode.
@@ -789,6 +798,9 @@ fn stable_reason(path: &str, why: &str) -> String {
             return "spawn error".into();
         }
     }
+    if path == "uv cache" && core.starts_with(UV_IN_USE) {
+        return UV_IN_USE.into();
+    }
     let command_output = path == "docker"
         || (path == "uv cache" && core.starts_with("prune "))
         || (path.starts_with("clean ")
@@ -1296,7 +1308,7 @@ pub async fn sweep_orphans(
             reap_target(&d, probe, Some(TARGET_IDLE), &mut rep).await;
         }
     }
-    uv_prune(&mut rep).await;
+    uv_prune(probe, &mut rep).await;
     rep
 }
 
@@ -2239,35 +2251,93 @@ async fn run_repo_clean_with(
     }
 }
 
-async fn uv_prune(rep: &mut Report) {
+async fn uv_prune(probe: Prober, rep: &mut Report) {
     // A test's sweep never prunes the real uv cache: it can wait on a lock another agent
-    // holds, and the sweep job never finishes (#599).
+    // holds, and the sweep job never finishes (#599). Its tests run `uv_prune_with` on a stub.
     if cfg!(test) {
         return;
     }
-    let mut c = tokio::process::Command::new("uv");
-    c.args(["cache", "prune"]);
-    match crate::kill::limited(c, UV_LIMIT).await {
-        // What it freed is not measured: a success is only logged, not a report line.
-        Ok(o) if o.status.success() => eprintln!("agent-fleet host: uv cache pruned"),
-        Ok(o) => rep.kept.push((
-            "uv cache".into(),
-            0,
-            format!(
-                "prune {}: {}",
-                o.status,
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
-        )),
+    if let Some(removed) = uv_prune_with(Path::new("uv"), probe, rep).await {
+        eprintln!("agent-fleet host: uv cache pruned: {removed}");
+    }
+}
+
+/// `uv cache prune` with the uv at `uv`. `Some`: it pruned, and what uv said it removed — the
+/// bytes are not measured, so a success is only logged. Never `--force`, which removes files
+/// another uv is using (#902), and the holder of the lock is never stopped.
+async fn uv_prune_with(uv: &Path, probe: Prober, rep: &mut Report) -> Option<String> {
+    let mut c = tokio::process::Command::new(uv);
+    c.args(["cache", "prune"])
+        .env("UV_LOCK_TIMEOUT", UV_LOCK_WAIT_S);
+    let why = match crate::kill::limited(c, UV_LIMIT).await {
+        Ok(o) if o.status.success() => {
+            let said = String::from_utf8_lossy(&o.stderr);
+            return Some(
+                said.lines()
+                    .find(|l| l.starts_with("Removed ") || l.starts_with("No unused "))
+                    .unwrap_or("uv did not say what it removed")
+                    .to_string(),
+            );
+        }
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if stderr.contains(UV_LOCKED) {
+                uv_in_use(uv, probe).await
+            } else {
+                format!("prune {}: {}", o.status, stderr.trim())
+            }
+        }
         Err(e)
             if e.chain().any(|c| {
                 c.downcast_ref::<std::io::Error>()
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            }) => {}
-        Err(e) => rep
-            .kept
-            .push(("uv cache".into(), 0, format!("skipped: {e}"))),
+            }) =>
+        {
+            return None;
+        }
+        Err(e) => format!("skipped: {e}"),
+    };
+    rep.kept.push(("uv cache".into(), 0, why));
+    None
+}
+
+/// The kept line of a held uv cache: who has its lock file open, each one's agent when its
+/// environment names one, and since when it runs. No path: the line goes into a tell.
+async fn uv_in_use(uv: &Path, probe: Prober) -> String {
+    let mut c = tokio::process::Command::new(uv);
+    c.args(["cache", "dir"]);
+    let holders = match crate::kill::limited(c, UV_LIMIT).await {
+        Ok(o) if o.status.success() => {
+            let dir = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+            probe(&dir.join(".lock")).await.ok().map(|p| p.holders)
+        }
+        _ => None,
     }
+    .unwrap_or_default();
+    let mut named: Vec<String> = holders
+        .iter()
+        .take(UV_HOLDERS_NAMED)
+        .map(|&pid| {
+            let agent = ["AGENT_FLEET_JOB", "AGENT_FLEET_AGENT"]
+                .iter()
+                .find_map(|k| crate::scan::env_value(pid, k))
+                .filter(|a| a.starts_with("agent:"))
+                .map_or_else(String::new, |a| format!(" {a}"));
+            let since = crate::scan::started_of(pid).map_or_else(String::new, |t| {
+                format!(" since {}", t.format("%Y-%m-%d %H:%M UTC"))
+            });
+            format!("pid {pid}{agent}{since}")
+        })
+        .collect();
+    if holders.len() > UV_HOLDERS_NAMED {
+        named.push(format!("{} more", holders.len() - UV_HOLDERS_NAMED));
+    }
+    let who = if named.is_empty() {
+        "a process that could not be found".to_string()
+    } else {
+        named.join(", ")
+    };
+    format!("{UV_IN_USE}: {who}; not pruned, the next sweep tries again")
 }
 
 /// How long `agent` has been dead at `now` (#438): its `agent.down` (`gone`), or — never
@@ -2829,6 +2899,88 @@ mod tests {
     }
 
     use super::*;
+
+    /// A stub `uv` in `dir`: `cache dir` prints `dir`; `cache prune` notes the lock timeout
+    /// it got, then runs `prune`.
+    fn stub_uv(dir: &Path, prune: &str) -> PathBuf {
+        let uv = dir.join("uv");
+        let d = dir.display();
+        crate::write_script(
+            &uv,
+            &format!(
+                "#!/bin/sh\n[ \"$2\" = dir ] && {{ echo '{d}'; exit 0; }}\n\
+                 echo \"$* $UV_LOCK_TIMEOUT\" > '{d}/ran'\n{prune}\n"
+            ),
+        );
+        uv
+    }
+
+    const STUB_HELD: &str = "echo 'error: Timeout (5s) when waiting for lock on `/c` at `/c/.lock`, \
+                             is another uv process running?' >&2; exit 2";
+
+    #[tokio::test]
+    async fn a_free_uv_cache_is_pruned_and_says_what_was_removed() {
+        let d = tmp("uvfree");
+        let uv = stub_uv(
+            &d,
+            "echo 'Pruning cache at: /c' >&2; echo 'Removed 3 files (1.0KiB)' >&2",
+        );
+        let mut rep = Report::default();
+        let got = uv_prune_with(&uv, holders_only_probe, &mut rep).await;
+        assert_eq!(got.as_deref(), Some("Removed 3 files (1.0KiB)"));
+        assert!(rep.kept.is_empty(), "{:?}", rep.kept);
+        let ran = std::fs::read_to_string(d.join("ran")).unwrap();
+        assert_eq!(ran.trim(), "cache prune 5");
+    }
+
+    #[tokio::test]
+    async fn a_held_uv_cache_names_its_holder_under_one_stable_key() {
+        let d = tmp("uvheld");
+        let lock = std::fs::File::create(d.join(".lock")).unwrap();
+        let mut holder = std::process::Command::new("sleep")
+            .arg("60")
+            .env("AGENT_FLEET_JOB", "agent:h/s/holder")
+            .stdin(lock)
+            .spawn()
+            .unwrap();
+        let mut rep = Report::default();
+        let got = uv_prune_with(&stub_uv(&d, STUB_HELD), holders_only_probe, &mut rep).await;
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert_eq!(got, None);
+        let [(path, 0, why)] = &rep.kept[..] else {
+            panic!("{:?}", rep.kept)
+        };
+        let named = format!("cache in use: pid {} agent:h/s/holder since ", holder.id());
+        assert!(why.starts_with(&named), "{why}");
+        assert!(why.ends_with("the next sweep tries again"), "{why}");
+        assert!(!why.contains(&d.display().to_string()), "{why}");
+        assert_eq!(
+            kept_key(path, why),
+            kept_key(path, "cache in use: a process that could not be found")
+        );
+        assert!(problem_keep(path, why));
+    }
+
+    #[tokio::test]
+    async fn a_uv_prune_that_fails_otherwise_is_a_failure_and_a_missing_uv_is_nothing() {
+        let d = tmp("uvfail");
+        let uv = stub_uv(&d, "echo 'error: disk on fire' >&2; exit 1");
+        let mut rep = Report::default();
+        assert_eq!(uv_prune_with(&uv, holders_only_probe, &mut rep).await, None);
+        let [(_, _, why)] = &rep.kept[..] else {
+            panic!("{:?}", rep.kept)
+        };
+        assert_eq!(why, "prune exit status: 1: error: disk on fire");
+
+        let mut rep = Report::default();
+        let none = d.join("no-uv");
+        assert_eq!(
+            uv_prune_with(&none, holders_only_probe, &mut rep).await,
+            None
+        );
+        assert!(rep.kept.is_empty(), "{:?}", rep.kept);
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         // Test trees must not take the machine's umask: `private_dir` refuses group-writable dirs (#740).

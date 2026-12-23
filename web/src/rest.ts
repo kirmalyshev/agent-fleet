@@ -20,9 +20,10 @@ export type Host = {
   disk?: {breakdown?: {path: string; bytes: number}[]} | null;
 };
 type Percentiles = {p50?: number | null; p90?: number | null};
+export type LostTell = {id: string; from: string; to: string; kind: string; text: string; since: string; why: string};
 export type Stats = {
   log?: {
-    doorbells?: {sent: number; delivered: number; read_unrung: number; pending: number; lost: number; retried: number; total_ms: Percentiles; react_ms: Percentiles};
+    doorbells?: {sent: number; delivered: number; read_unrung: number; pending: number; lost: number; closed?: number; lost_tells?: LostTell[]; retried: number; total_ms: Percentiles; react_ms: Percentiles};
     hosts?: Record<string, {last?: {uptime_s: number; max_rss_kb: number; rings: number; ring_failures: number; herdr_errors: number; spooled: number} | null}>;
   };
   hub?: {uptime_s: number; max_rss_kb: number; events: number; followers: number; post_us: {p50: number}};
@@ -70,6 +71,11 @@ export function doorbellRows({state}: Rest, filter: string) {
   };
 }
 
+/** The tells `stats` counts as lost, the oldest first. */
+export function lostRows(stats: Stats | null, filter: string) {
+  return (stats?.log?.doorbells?.lost_tells ?? []).map(t => ({key: t.id, ...t})).filter(t => matches(filter, t.from, t.to, t.kind, t.text, t.why));
+}
+
 export type Fact = {label: string; value: string; standsOut?: 'red' | 'orange'};
 
 export function doorbellFacts(stats: Stats | null): Fact[] {
@@ -81,6 +87,7 @@ export function doorbellFacts(stats: Stats | null): Fact[] {
     {label: 'read before a ring', value: `${d.read_unrung}`},
     {label: 'waiting now', value: `${d.pending}`},
     {label: 'lost, undelivered > 10 min', value: `${d.lost}`, standsOut: d.lost > 0 ? 'red' : undefined},
+    ...(d.closed == null ? [] : [{label: 'recipient closed', value: `${d.closed}`}]),
     {label: 'send → working, median', value: dur(d.total_ms.p50)},
     {label: 'p90, includes busy agents', value: dur(d.total_ms.p90)},
     {label: 'ring → working, median', value: dur(d.react_ms.p50)},
