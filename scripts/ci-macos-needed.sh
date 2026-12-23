@@ -16,6 +16,7 @@ while IFS= read -r path || [ -n "$path" ]; do
     src/kill/* | src/retire/* | src/sweep/* | src/scan/* | src/spawn/* | src/mux/* | src/merge/*) needed=true ;;
     src/worktree.rs | src/tmpdir.rs | src/cache.rs | src/transcripts.rs) needed=true ;;
     src/heavy.rs | src/dev.rs | src/update.rs | src/hostseal.rs | src/merge.rs | src/rotate.rs) needed=true ;;
+    src/job.rs) needed=true ;;
     src/host/retire.rs | src/host/disk.rs | src/host/delivery.rs) needed=true ;;
     src/host/presence.rs | src/host/restart.rs | src/host/quota.rs) needed=true ;;
     src/cli/kill.rs | src/cli/teardown.rs | src/tui.rs) needed=true ;;

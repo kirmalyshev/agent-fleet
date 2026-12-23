@@ -263,6 +263,7 @@ fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
         "src/worktree.rs",
         "src/update.rs",
         "src/merge.rs",
+        "src/job.rs",
         "src/host/disk.rs",
         "src/cli/teardown.rs",
         // Code under a macOS `cfg`, outside the list.
