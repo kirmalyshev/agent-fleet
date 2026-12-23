@@ -453,7 +453,7 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions) => {
   };
 };
 
-function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
+export function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   item: Item;
   board: Board;
   token: string;

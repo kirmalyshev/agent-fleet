@@ -56,7 +56,7 @@ import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
-  panes: {label: 'Panes', icon: SquareTerminal},
+  panes: {label: 'Talk', icon: SquareTerminal},
   kanban: {label: 'Kanban', icon: KanbanSquare},
   tree: {label: 'Tree', icon: ListTree},
   agents: {label: 'Agents', icon: Bot},
@@ -71,9 +71,8 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   more: {label: 'More', icon: Ellipsis},
 };
 
-/** Each tab but Inbox, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
-  panes: {View: PanesTab},
+/** Each tab but Inbox, Talk, Kanban and More, which take other props, with the width of its column. */
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
   tree: {View: TreeTab},
   agents: {View: Agents},
   worktrees: {View: WorktreesTab},
@@ -148,13 +147,14 @@ function View({
     );
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
+  if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
   if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
   const {View: TabView} = TAB_VIEWS[tab];
   return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} />;
 }
 
 /** The column each tab's content is held to. */
-const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' ? undefined : TAB_VIEWS[tab].width);
+const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' || tab === 'panes' ? undefined : TAB_VIEWS[tab].width);
 
 /** The tab under the shell. A phone has its bar below and the light or dark button on the title's line. */
 function Body({
@@ -183,6 +183,23 @@ function Body({
   // Not while a question is up: the tab's place is kept for the way back.
   const scroller = useTabScroll(tab, isReady && !isAlone, card !== null);
   if (isAlone) return question;
+  // Talk fills the window; a phone's agent screen has no bar under it, as a question has none.
+  if (tab === 'panes') {
+    return (
+      <Layout
+        height="fill"
+        content={
+          <LayoutContent padding={0}>
+            <div style={{display: 'flex', flexDirection: 'column', height: '100%'}}>
+              {alerts}
+              <div style={{flex: 1, minHeight: 0}}>{children}</div>
+            </div>
+          </LayoutContent>
+        }
+        footer={isMobile && card === null ? <TabBar tab={tab} waiting={waiting} /> : undefined}
+      />
+    );
+  }
   return (
     <Layout
       height="fill"
@@ -240,6 +257,9 @@ export function Frame({
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
   const {filter} = useKept();
   const {label} = VIEWS[tab];
+  // On Talk the board's own menu folds to icons, until the person says otherwise.
+  const [folds, setFolds] = useState<{talk?: boolean; other?: boolean}>({});
+  const place = tab === 'panes' ? 'talk' : 'other';
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
   }, [label]);
@@ -251,7 +271,7 @@ export function Frame({
       mobileNav={false}
       sideNav={
         <SideNav
-          collapsible
+          collapsible={{isCollapsed: folds[place] ?? place === 'talk', onCollapsedChange: next => setFolds(was => ({...was, [place]: next}))}}
           resizable={{defaultWidth: 240, minWidth: 200, maxWidth: 360}}
           header={<SideNavHeading heading="agent-fleet" headingHref="#inbox" icon={<Icon icon={Ship} size="lg" />} />}
           footerIcons={
@@ -309,7 +329,7 @@ export function Frame({
         {tab === 'more' ? (
           <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} />
         ) : (
-          <VStack gap={6}>
+          <VStack gap={6} height={tab === 'panes' ? '100%' : undefined}>
             {/* A tab draws its own header, once there is a board to draw. */}
             {!live.data && <Heading level={1}>{label}</Heading>}
             <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />

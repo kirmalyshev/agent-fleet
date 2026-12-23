@@ -790,10 +790,30 @@ the command line from the selected row, for you to finish and run.
 
 ![The help screen](images/tui-help.png)
 
-The board's **Panes** tab (#1397) shows the root coordinator's and the domain leads' panes as
-real terminals: give the coordinator a task there and it spreads it across the leads. One pane at
-a time has the whole width; the others are a row to pick from, with each agent's name and state.
-Click the terminal to type into it.
+The board's **Talk** tab (#1397, #1465) shows the root coordinator's and the domain leads' panes
+as real terminals: give the coordinator a task there and it spreads it across the leads. The
+agents are a list on the left, one large pane on the right, and the board's own menu folds to
+icons. Click the terminal to type into it.
+
+A row has a state mark, the name, how long ago this browser saw it change, and its open question,
+or its domain and host. Unread (bold, a blue dot) is a change since this browser last showed that
+agent. The coordinator is first, then who needs you, unread done, working and the rest; rows keep
+their places while the pointer or focus is in the list. A question that agent asked is under its
+terminal, the Inbox's own card with its Undo.
+
+| Keys | Does |
+|---|---|
+| Alt+1…9 | Agent by row |
+| Alt+J | Next agent that waits for you |
+| Alt+Backquote | Back to the previous agent |
+| ⌘+K (Ctrl+K off a Mac) | Jump to an agent by name |
+| Alt+T | Focus the terminal |
+| Alt+/ | Show the keys |
+
+These chords are the board's; every other one reaches the pane.
+
+In the light theme the terminal is light: the colours programs send are rewritten for a light
+background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 
 Opening the view resizes nothing and takes nothing over: the hub reads the pane with `herdr
 terminal session observe` at the pane's own size and types through herdr's socket. A wide pane
@@ -801,8 +821,6 @@ gets a small font. **Fit to this screen**, off until you press it, gives the pan
 reads well here, through `herdr terminal session control`: **the pane has that size in herdr's own
 window too** until you press `Release size`, pick another pane, leave the tab or lose the
 connection. It never takes over a pane another client controls.
-
-![The Panes tab: the coordinator's terminal over the whole width, the leads in a row above it](images/board-panes.png)
 
 What differs from the terminal:
 
@@ -814,8 +832,9 @@ What differs from the terminal:
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
 
 On a touch screen a row of keys under the terminal sends what a phone keyboard lacks: Esc,
-Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
-buttons; a refusal and a lost connection still show.
+Ctrl+C, Tab and the arrows. On a phone the tab opens on the list, with what needs you and its
+answer buttons first; a row opens that agent on a screen of its own, and the hint beside the
+buttons is left out, though a refusal and a lost connection still show.
 
 The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
 run as the user whose herdr holds the panes.
@@ -849,7 +868,7 @@ does it. ⌘/Ctrl+Enter sends, Enter makes a new line. Under the field the last 
 each was delivered and read; a day after it was read it leaves the list. One not delivered in 10
 minutes says so. With no coordinator up the field says so and keeps your text.
 
-On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Talk, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
 dark is the button on the page's title line. A phone also has its own look: neutral greys, the
 system font and larger controls.

@@ -7,10 +7,15 @@ import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
+import {useTheme} from '@astryxdesign/core/theme';
 import {PHONE_KEYS, closed, fontFor, heard, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
+import {LIGHT_THEME, LightColours} from './termColors.ts';
 
 const RETRY_MS = 2000;
-const LOOK = {fontFamily: "'JetBrains Mono Variable', monospace", theme: {background: '#16161a'}};
+const FONT = "'JetBrains Mono Variable', monospace";
+/** The terminal follows the board's theme: the light one has its own colours, the dark one shows them as sent. */
+const LOOKS = {dark: {fontFamily: FONT, theme: {background: '#16161a'}}, light: {fontFamily: FONT, theme: LIGHT_THEME}};
+type Mode = keyof typeof LOOKS;
 
 const ARROW_ICONS: Record<string, typeof ArrowUp> = {Up: ArrowUp, Down: ArrowDown, Left: ArrowLeft, Right: ArrowRight};
 
@@ -18,19 +23,19 @@ const said = (link: Link) =>
   link.state === 'gone' ? `${link.why[0]?.toUpperCase()}${link.why.slice(1)}. Reconnecting.` : link.state === 'lost' ? 'Connection lost. Reconnecting.' : link.state === 'connecting' ? 'Connecting.' : null;
 
 /** herdr's recent output, read once and scrolled here; the live screen has no scrollback of its own. */
-function History({text, cols, rows, fontSize}: {text: string; cols: number; rows: number; fontSize: number}) {
+function History({text, cols, rows, fontSize, mode}: {text: string; cols: number; rows: number; fontSize: number; mode: Mode}) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const term = new Terminal({...LOOK, cols, rows, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
+    const term = new Terminal({...LOOKS[mode], cols, rows, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
     term.open(host.current!);
-    term.write(text, () => {
+    term.write(mode === 'light' ? new LightColours().write(text) : text, () => {
       // As tall as what it holds, so the box around it scrolls it: xterm 6 does not scroll by finger.
       term.resize(cols, term.buffer.active.length);
       const box = host.current!.parentElement!;
       box.scrollTop = box.scrollHeight;
     });
     return () => term.dispose();
-  }, [text, cols, rows, fontSize]);
+  }, [text, cols, rows, fontSize, mode]);
   return <div ref={host} />;
 }
 
@@ -46,9 +51,11 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
   const [isFitted, setFitted] = useState(false);
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const isTouch = useMediaQuery('(any-pointer: coarse)');
+  const mode: Mode = useTheme().mode === 'light' ? 'light' : 'dark';
 
   useEffect(() => {
-    const term = new Terminal({...LOOK, cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
+    const term = new Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
+    const colours = mode === 'light' ? new LightColours() : null;
     term.open(host.current!);
     let socket: WebSocket;
     let retry: ReturnType<typeof setTimeout>;
@@ -73,9 +80,10 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
             // xterm 6 without scrollback can keep the screen scrolled by one row over a resize. The
             // reset is queued like a write, so it follows what is still unwritten; the frame redraws.
             term.write('\x1bc');
+            colours?.reset();
             fit();
           }
-          term.write(message.bytes);
+          term.write(colours ? colours.write(message.bytes) : message.bytes);
         } else if (message.type === 'history') setHistory(message.text);
         else if (message.type === 'fit') setFitted(message.on);
         else if (message.type === 'refused') setRefused(message.why);
@@ -124,7 +132,7 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
       socket.close();
       term.dispose();
     };
-  }, [agent, token]);
+  }, [agent, token, mode]);
 
   const note = said(link);
   const fit = () => {
@@ -155,9 +163,9 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
         ref={box}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOK.theme.background, padding: 4, borderRadius: 6, outline: isFocused ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
+        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
         <div ref={host} data-pane={agent} style={{display: history === null ? 'block' : 'none'}} />
-        {history !== null && <History text={history} {...size} />}
+        {history !== null && <History text={history} {...size} mode={mode} />}
       </div>
       {isTouch && history === null && (
         // No press takes the focus from the terminal, so the on-screen keyboard stays open.
