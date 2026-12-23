@@ -245,6 +245,31 @@ fn void(state: &crate::state::State, id: &str) -> Option<String> {
     }
 }
 
+/// The host's last question before a pane closes: `void`, and for a retire an idle rule asked,
+/// whether an open PR keeps the agent (#1444). The review rule's reviewer ends with its PR open.
+fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
+    let view = match host.view() {
+        Ok(v) => v,
+        Err(e) => return Some(format!("the fleet state cannot be read: {e:#}")),
+    };
+    let open = host.open_heads.lock().unwrap().clone();
+    void(&view.state, id).or_else(|| kept_by_pr(&view.state, id, open.as_ref()))
+}
+
+/// `open_pr_keeps` for the retire `id`, when an idle rule asked for it.
+fn kept_by_pr(
+    state: &crate::state::State,
+    id: &str,
+    open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
+) -> Option<String> {
+    let r = &state.retire(id)?.request;
+    matches!(
+        r.rule.as_deref(),
+        Some(crate::state::TASK_ENDED_RULE | crate::idle::AUTO_RETIRE_RULE)
+    )
+    .then(|| super::open_pr_keeps(state, &r.agent, open))?
+}
+
 fn expired(r: &crate::retire_state::Retire, now: chrono::DateTime<chrono::Utc>) -> bool {
     now - r.since > crate::spawn::REQUEST_MAX_AGE
 }
@@ -552,10 +577,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .and_then(|d| d.parse::<Decide>().ok());
                 match unrecorded(state, &req.request.agent, &host.cfg.host) {
                     Ok(Some(u)) => {
-                        let recheck = || match host.view() {
-                            Ok(v) => void(&v.state, &id),
-                            Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
-                        };
+                        let recheck = || before_close(host, &id);
                         let args = PathArgs {
                             state,
                             wt: u.tree.as_deref().unwrap_or_default(),
@@ -614,10 +636,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .decide
                     .as_deref()
                     .and_then(|d| d.parse::<Decide>().ok());
-                let recheck = || match host.view() {
-                    Ok(v) => void(&v.state, &id),
-                    Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
-                };
+                let recheck = || before_close(host, &id);
                 let here = Here {
                     recheck: Some(&recheck),
                     state,
@@ -990,6 +1009,37 @@ mod tests {
             ),
         );
         assert!(stale(&s, &review_rule_ask(id, now, Some("up-1"))).is_some());
+    }
+
+    /// #1444: the host asks GitHub again before a pane closes for a retire a task-ended rule
+    /// asked; a review rule's reviewer ends with the PR open, and a person's ask is theirs.
+    #[test]
+    fn an_open_pr_is_looked_up_again_before_a_task_ended_close() {
+        let down = |_: &str| anyhow::bail!("gh is down");
+        for (rule, refused) in [
+            (Some(crate::state::TASK_ENDED_RULE), true),
+            (Some(crate::review::RECORDED_RETIRE_RULE), false),
+            (None, false),
+        ] {
+            let mut s = crate::state::State::default();
+            let spawn: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "p", "brief": "", "why": "t"
+            }))
+            .unwrap();
+            let now = chrono::Utc::now();
+            let spawn = crate::state::Spawn::requested(spawn, "x".into(), "p".into(), now);
+            s.spawns.insert("sp".into(), spawn);
+            let req: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
+                "agent": "agent:h/s/a", "host": "h", "rule": rule
+            }))
+            .unwrap();
+            let ask =
+                crate::retire_state::Retire::requested(req, "x".into(), "p".into(), now, None);
+            s.retires.insert("e".into(), ask);
+            let why = kept_by_pr(&s, "e", &down);
+            assert_eq!(why.is_some(), refused, "{rule:?}: {why:?}");
+        }
     }
 
     /// #903: the task.ended rule voids its own ask on work since it was written, and on a
