@@ -1081,7 +1081,8 @@ name, an overlapping name, a live agent no spawn proves, a spawn in flight) is a
 stays unowned, and so does a name without a `-` (`go`, `uv`: a shared tool cache), a
 well-known tool cache whatever an agent is called (`ms-playwright`, `go-build`, `node-gyp`,
 `pre-commit`, `google-chrome*`, `cargo`, `pip`, `uv`, `agent-fleet`, ...) and the fleet's own
-scratch base. `AGENT_FLEET_CACHE_ROOT`, when set, replaces `~/.cache` as the root read here,
+scratch base. `AGENT_FLEET_SCRATCH_ROOT`, when set, replaces `/tmp/claude-<uid>` as Claude's scratch root.
+`AGENT_FLEET_CACHE_ROOT`, when set, replaces `~/.cache` as the root read here,
 by `doctor` and by `retire`. One breakdown spends at most 10 s,
 measuring roots one at a time, never-measured first; a root it does not reach keeps its last
 size, and one that cannot finish even with the whole 10 s is tried last. Swap is

@@ -2637,6 +2637,8 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         cfg.replica.display(),
         replica.len()?
     );
+    let scratch = crate::transcripts::scratch_root();
+    eprintln!("agent-fleet host: scratch root {}", scratch.display());
     let host = Arc::new(Host::new(cfg, client, replica));
     if let Err(why) = warm_up(&host, FOLD_STALL).await {
         // As the health watchdog: no `bail!`, which waits for the blocking fold (#1246).

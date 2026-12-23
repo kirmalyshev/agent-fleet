@@ -236,21 +236,21 @@ pub(crate) async fn can_survive() -> bool {
 /// stops a whole cgroup, its own scope. A scope, unlike a service unit, keeps this process's
 /// environment without putting it on a command line.
 pub(crate) fn start(dir: &Path, survives: bool) -> Result<Child> {
+    start_with(&[], dir, survives)
+}
+
+/// `start`, with what precedes `job-run` on its command line.
+fn start_with(lead: &[&str], dir: &Path, survives: bool) -> Result<Child> {
     // The file at this binary's path, a self-update's new one too. Not `/proc/<pid>/exe`: a
     // host makes itself undumpable, so no child of it may follow that link.
     let exe = crate::update::this_exe().context("the agent-fleet binary")?;
-    start_with(&exe, &[], dir, survives)
-}
-
-/// `start`, with the binary and what precedes `job-run` on its command line.
-fn start_with(exe: &Path, lead: &[&str], dir: &Path, survives: bool) -> Result<Child> {
     let mut cmd = if survives && cfg!(target_os = "linux") {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "--quiet", "--collect", "--"]);
-        c.arg(exe);
+        c.arg(&exe);
         c
     } else {
-        Command::new(exe)
+        Command::new(&exe)
     };
     let log = std::fs::File::create(dir.join(LOG)).context("the job's log")?;
     cmd.args(lead)
@@ -377,7 +377,7 @@ mod tests {
     }
 
     /// The whole path, no stand-in for the job: a host as undumpable as a real one (#547)
-    /// starts `job-run`, which runs the repository's gate and answers.
+    /// starts `job-run`, which runs the repository's gate and answers, green or red.
     #[tokio::test]
     async fn an_undumpable_host_starts_a_job_that_runs_the_gate() {
         const HOST: &str = "job::tests::an_undumpable_host_starts_a_job_that_runs_the_gate";
@@ -390,11 +390,18 @@ mod tests {
                 libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
             }
             let spec: Spec = read(&data.join(SPEC)).unwrap();
-            let exe = crate::update::this_exe().unwrap();
-            let start = |d: &Path| start_with(&exe, &[JOB, "--exact"], d, false);
-            run(&data, &spec, &start, &|_| {}, POLL).await.unwrap();
+            let start = |d: &Path| start_with(&[JOB, "--exact"], d, false);
+            let ran = run(&data, &spec, &start, &|_| {}, POLL).await;
+            println!("JOB {:?}", ran.map_err(|e| format!("{e:#}")));
             return;
         }
+        for (exit, answer) in [(0, "JOB Ok(())"), (1, "MERGE GATE FAILED")] {
+            end_to_end(HOST, exit, answer);
+        }
+    }
+
+    /// A repository whose gate exits `exit`, run by the host side of the test `host`.
+    fn end_to_end(host: &str, exit: u8, answer: &str) {
         let tmp = tempfile::tempdir().unwrap();
         let (origin, repo) = (tmp.path().join("origin.git"), tmp.path().join("repo"));
         let ran = tmp.path().join("ran");
@@ -409,7 +416,10 @@ mod tests {
         let gate = repo.join("gate.sh");
         std::fs::write(
             &gate,
-            format!("#!/bin/sh\necho \"$1\" > '{}'\n", ran.display()),
+            format!(
+                "#!/bin/sh\necho \"$1\" > '{}'\nexit {exit}\n",
+                ran.display()
+            ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -426,13 +436,14 @@ mod tests {
         };
         write(&tmp.path().join(SPEC), &spec).unwrap();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([HOST, "--exact", "--nocapture"])
+            .args([host, "--exact", "--nocapture"])
             .env("AGENT_FLEET_TEST_JOB_HOST", tmp.path())
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{said}{err}");
+        assert!(said.contains(answer), "{said}{err}");
         assert_eq!(std::fs::read_to_string(&ran).unwrap().trim(), head);
     }
 }
