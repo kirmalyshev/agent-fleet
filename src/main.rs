@@ -508,7 +508,7 @@ async fn main() -> Result<()> {
             let checkouts = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::registered(&d).ok())
                 .unwrap_or_default();
-            let mut s = ctx.state().await?;
+            let mut s = ctx.state_to_show().await?;
             s.context = rotate::context_sizes(&s, &ctx.host_name(), &ctx.paths.dir, now);
             // Detached jobs beyond the records: the reparented roots this host's
             // attribution gives to a live agent show under their owner too (#449).
@@ -542,7 +542,10 @@ async fn main() -> Result<()> {
             }
             print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
         }
-        Cmd::Top => print!("{}", top::run(&ctx.state().await?, &ctx.host_name())),
+        Cmd::Top => print!(
+            "{}",
+            top::run(&ctx.state_to_show().await?, &ctx.host_name())
+        ),
         Cmd::SelfUpdate => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.

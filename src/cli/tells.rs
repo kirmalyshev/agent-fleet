@@ -89,7 +89,7 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     };
     let me = ctx.me().await?;
     ack_shown(ctx, &me).await?;
-    let state = ctx.state().await?;
+    let state = ctx.state_to_show().await?;
     let now = chrono::Utc::now();
     let mail = state.unread_for(&me.id, now);
     if mail.is_empty() {
@@ -109,7 +109,7 @@ pub(crate) async fn sent(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     let me = ctx.me().await?;
-    let state = ctx.state().await?;
+    let state = ctx.state_to_show().await?;
     print!("{}", ui::outbox(&state, &me.id, chrono::Utc::now()));
     Ok(())
 }
