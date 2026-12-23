@@ -3639,9 +3639,11 @@ on another machine gets that file by hand: its one line is the hub's URL.
 
 `AGENT_FLEET_HUB`, `--hub` and that file take one URL or a comma-separated list of one hub's URLs
 (#1427). With a list, a client asks each for `GET /schema` with its token, 250 ms apart in the
-list's order, and uses the first that accepts it. It keeps that one until a request to it fails
-or is refused its token (`401`), also when an earlier one comes back, then looks again; a request that never connected is sent to
-the new one at once. It logs the URL when that changes. A single URL is never probed.
+list's order, and uses the first that accepts it. It keeps that one until a request to it fails or
+gets a `401` (a hub is there, but another one), also when an earlier one comes back. Then it looks
+again, and a request that never connected or got the `401` is sent to the new one at once. When
+every URL refuses the token, the first is used and the error says `every hub refused our token`. It
+logs the URL when that changes. A single URL is never probed.
 
 Two hubs on one machine need two `--listen` ports. A host agent serves one instance and one herdr
 session.

@@ -422,40 +422,40 @@ impl Client {
 
     /// The hub URL requests go to now.
     pub(crate) async fn hub_url(&self) -> &str {
-        &self.hubs.urls[self.hub().await]
+        &self.hubs.urls[self.hub().await.0]
     }
 
-    /// The URL in use, else the first of the list that answers with this token. With none, one
-    /// that answered at all, else the first: the caller's own request then says what is wrong.
-    async fn hub(&self) -> usize {
+    /// The URL in use, else the first of the list that answers with this token. With none, the
+    /// first that answered at all, else the first: the caller's own request then says what is
+    /// wrong. True when every URL of the list refused the token.
+    async fn hub(&self) -> (usize, bool) {
         if self.hubs.urls.len() == 1 {
-            return 0;
+            return (0, false);
         }
         let now = self.hubs.pick.lock().unwrap().now;
         if let Some(i) = now {
-            return i;
+            return (i, false);
         }
         let mut probes: futures_util::stream::FuturesUnordered<_> =
             (0..self.hubs.urls.len()).map(|i| self.probe(i)).collect();
-        let mut refused = None;
-        while let Some((i, answer)) = probes.next().await {
-            match answer {
-                Some(true) => {
-                    if let Some(line) = self.hubs.picked(i) {
-                        eprintln!("agent-fleet: {line}");
-                    }
-                    return i;
+        let (mut answered, mut refused) = (None, 0);
+        while let Some((i, status)) = probes.next().await {
+            let Some(status) = status else { continue };
+            if status.is_success() {
+                if let Some(line) = self.hubs.picked(i) {
+                    eprintln!("agent-fleet: {line}");
                 }
-                Some(false) => refused = refused.or(Some(i)),
-                None => {}
+                return (i, false);
             }
+            answered = Some(answered.map_or(i, |a: usize| a.min(i)));
+            refused += usize::from(status == StatusCode::UNAUTHORIZED);
         }
-        refused.unwrap_or(0)
+        (answered.unwrap_or(0), refused == self.hubs.urls.len())
     }
 
-    /// Whether URL `i` takes this token; `None` without an answer. `/schema` because every hub
+    /// What URL `i` says to this token; `None` without an answer. `/schema` because every hub
     /// has it, behind the token, and answers it without its log's lock.
-    async fn probe(&self, i: usize) -> (usize, Option<bool>) {
+    async fn probe(&self, i: usize) -> (usize, Option<StatusCode>) {
         tokio::time::sleep(NEXT_HUB_AFTER * i as u32).await;
         let res = self
             .http
@@ -464,43 +464,42 @@ impl Client {
             .timeout(Duration::from_secs(10))
             .send()
             .await;
-        (i, res.ok().map(|r| r.status().is_success()))
+        (i, res.ok().map(|r| r.status()))
     }
 
-    /// Sends the request `build` makes for a hub URL. With a list, a failure or a refused
-    /// token leaves that URL, and a request that never connected, so no hub has it, goes to the
-    /// next one that answers.
+    /// Sends the request `build` makes for a hub URL. With a list, a failure or a `401` (a hub is
+    /// there, but another one) leaves that URL. A request no hub took, refused so or never
+    /// connected, goes to the next URL that takes the token.
     async fn send(
         &self,
         build: impl Fn(&str) -> reqwest::RequestBuilder,
     ) -> reqwest::Result<reqwest::Response> {
-        let i = self.hub().await;
-        let res = build(&self.hubs.urls[i])
-            .bearer_auth(&self.token)
-            .send()
-            .await;
-        let unsent = match &res {
-            // The address may be another hub's by now.
-            Ok(r) if r.status() == StatusCode::UNAUTHORIZED => false,
+        let to = |i: usize| build(&self.hubs.urls[i]).bearer_auth(&self.token).send();
+        let (i, mut all_refused) = self.hub().await;
+        let mut res = to(i).await;
+        let untaken = match &res {
+            Ok(r) if r.status() == StatusCode::UNAUTHORIZED => true,
             Ok(_) => return res,
             Err(e) => e.is_connect(),
         };
         self.hubs.failed(i);
-        if !unsent || self.hubs.urls.len() == 1 {
+        if !untaken || self.hubs.urls.len() == 1 {
             return res;
         }
-        let next = self.hub().await;
-        if next == i {
-            return res;
+        if !all_refused {
+            let next;
+            (next, all_refused) = self.hub().await;
+            if next != i {
+                res = to(next).await;
+                if res.is_err() {
+                    self.hubs.failed(next);
+                }
+            }
         }
-        let res = build(&self.hubs.urls[next])
-            .bearer_auth(&self.token)
-            .send()
-            .await;
-        if res.is_err() {
-            self.hubs.failed(next);
+        match res {
+            Ok(r) if all_refused && r.status() == StatusCode::UNAUTHORIZED => Ok(every_refused(&r)),
+            res => res,
         }
-        res
     }
 
     async fn post(&self, event: &Value) -> Post {
@@ -1044,6 +1043,17 @@ impl Client {
     }
 }
 
+/// The hub's `401`, `r`, saying that no URL of the list took the token.
+fn every_refused(r: &reqwest::Response) -> reqwest::Response {
+    use reqwest::ResponseBuilderExt;
+    axum::http::Response::builder()
+        .status(r.status())
+        .url(r.url().clone())
+        .body(serde_json::json!({ "error": "every hub refused our token" }).to_string())
+        .expect("a status and a body")
+        .into()
+}
+
 /// Removes every complete SSE frame from `buf` and returns its `data`. Works on bytes, so a
 /// UTF-8 character split across network chunks is decoded whole.
 fn take_frames(buf: &mut Vec<u8>) -> Result<Vec<String>> {
@@ -1286,16 +1296,21 @@ mod tests {
         );
         assert_eq!(c.hub_url().await, base);
 
-        // The address in use is another hub's by now: one refusal, then the right one.
+        // The address in use is another hub's by now: the request that finds out moves on.
         let c = Client::new(
             &format!("{foreign},{base}"),
             "tok".into(),
             dir.path().join("spool.jsonl"),
         );
         c.hubs.picked(0);
-        assert!(c.events_after(None).await.is_err());
         assert_eq!(c.events_after(None).await.unwrap().len(), 2);
         assert_eq!(c.hub_url().await, base);
+        c.hubs.picked(0);
+        assert_eq!(
+            c.write(&block(3)).await.unwrap(),
+            Sent::Accepted { duplicate: false },
+            "a write moves on too"
+        );
 
         // Only a hub that refuses the token answers: its 401 is the error, not the dead URL's.
         let c = Client::new(
@@ -1306,6 +1321,21 @@ mod tests {
         let err = c.events_after(None).await.unwrap_err();
         let refused = err.downcast_ref::<Refused>().unwrap();
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.message, "missing or wrong bearer token");
+
+        // Every one refuses it: the first is kept, and the error says so. A write is not lost.
+        let spool = dir.path().join("refused.jsonl");
+        let c = Client::new(&format!("{base},{foreign}"), "wrong".into(), spool.clone());
+        let err = c.events_after(None).await.unwrap_err();
+        let refused = err.downcast_ref::<Refused>().unwrap();
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.message, "every hub refused our token");
+        assert_eq!(c.hub_url().await, base);
+        match c.write(&block(4)).await.unwrap() {
+            Sent::Spooled(why) => assert!(why.contains("every hub refused our token"), "{why}"),
+            sent => panic!("{sent:?}"),
+        }
+        assert!(spool.exists());
         hub.abort();
         other.abort();
     }
