@@ -53,6 +53,7 @@ The reference example is not product code. These are:
 | One restart of an agent's program | `Phase` in `src/restart.rs`: `Waiting`, `Exiting`, `AtShell`, `Starting`, `Proving`, `Restarted`, `Refused`, `Failed` | `Phase::next`, called by `Host::restart_move` | `the_restart_table_lists_every_legal_move_and_no_other` |
 | Whose name a handoff's successor runs under (#1356) | `NameMove` in `src/handoff.rs`: `Own`, `Due`, `Taken`, on `Handoff::Replaced` | `handoff::next`, with the rest of the handoff | `the_table_lists_every_legal_move_and_refuses_the_rest`; a take of another successor is refused by its id |
 | A standing lead (#1265) | `LeadPhase` in `src/state/leads.rs`: `Missing`, `Starting`, `Up`, `HandingOver`, `Retiring`, `Stopped` | `LeadPhase::next`, called by `LeadSlot::step` | `the_lead_table_lists_every_legal_move_and_no_other` |
+| Who goes first on a host, a due update or a new merge gate (#1468) | `MergeOrder` in `src/run_mode.rs`: `Open`, `UpdateNext`, `GaveUp` | `MergeOrder::next`, called by `Run::order` | `every_order_event_pair_is_the_written_table` |
 | A detached job (#1412) | `JobPhase` in `src/state/jobs.rs`: `Running`, `Ended`, `Lost` | `JobPhase::next`, called by `State::fold_jobs` | `the_job_table_lists_every_legal_move_and_no_other` |
 
 The attempt is the sha. A READY at a new sha starts the next attempt from any state (`Due`), and

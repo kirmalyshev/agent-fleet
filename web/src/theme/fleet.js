@@ -334,6 +334,9 @@ export const fleetTheme = {
       "variant:destructive": {
         "backgroundColor": "var(--color-background-red)",
         "color": "var(--color-text-red)"
+      },
+      "variant:primary": {
+        "--color-text-primary": "var(--color-on-accent)"
       }
     },
     "badge": {
