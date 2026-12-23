@@ -91,8 +91,7 @@ pub async fn open_in(dir: &Path) -> Result<Probe, String> {
             .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?
             .map_err(|e| format!("open-file probe of {}: {e}", dir.display()));
     }
-    let mut cmd = tokio::process::Command::new(lsof_path());
-    cmd.args(["-w", "-Fpn"]);
+    let cmd = lsof_table();
     // Tests run in parallel and each reads the whole system table: on a loaded runner the
     // concurrent lsofs outlast BLOCK_MAX. One at a time keeps every probe's own 30s enough.
     #[cfg(test)]
@@ -122,6 +121,15 @@ pub async fn open_in(dir: &Path) -> Result<Probe, String> {
         unseen: Vec::new(),
     })
     .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))
+}
+
+/// The `lsof` that lists every open file. `-n -P` keep socket addresses and ports numeric:
+/// otherwise each peer address is a reverse DNS lookup, and a resolver that does not answer
+/// held one probe for 180 s on a macOS runner (0.7 s with the flags; #1367).
+fn lsof_table() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(lsof_path());
+    cmd.args(["-w", "-n", "-P", "-Fpn"]);
+    cmd
 }
 
 /// The pids other than `me` with a file under `dir` in an `lsof -Fpn` table. A table that
@@ -380,6 +388,19 @@ mod tests {
             !blob_names_dir(b"x\0--dir=/h/.cache/dv-1-shots-2\0", dir),
             "a sibling is not the dir"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_open_file_table_looks_up_no_host_or_port_name() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cmd = lsof_table();
+        // This process's sockets only: the flags are under test, not the machine's table.
+        cmd.args(["-a", "-iTCP", "-p", &std::process::id().to_string()]);
+        let out = cmd.output().await.unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(out.contains(&format!("n127.0.0.1:{port}\n")), "{out}");
     }
 
     #[test]
