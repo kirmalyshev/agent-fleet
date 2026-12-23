@@ -3359,12 +3359,14 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    from the base branch's: GitHub's compare says the PR's pin is `ahead` of (or `identical` to) the
    base's. A pin off GitHub, missing on the base branch, or one compare cannot prove is refused
    like a rewind; `--allow-pin-rewind=<reason>` lets it through with the reason printed.
-   Before the gate, and again right before the merge, the base branch is not red (#1433): the
+   With a `gate` in the effective `[merge]` (step 1: CI a merge did not wait for then runs on
+   the base after it): before the gate, and again right before the merge, the base branch is not red (#1433): the
    newest finished push run of each workflow that also runs on pull requests did not fail
    (`gh run list`; a run going, cancelled or skipped says nothing, and only the last 50 are
    read). While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
-   list that cannot be read refuses. The coordinator tick (with `prs` on) reads the same of each
-   connected repository's default branch and sends the root and its up leads one `CHECKS` naming
+   list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
+   (with `prs` on) reads the same of the default branch of each connected repository whose
+   effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
    the last green and the failed commit, again only for a new episode or once the tell has left
    the mail.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:

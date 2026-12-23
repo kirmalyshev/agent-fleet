@@ -130,13 +130,27 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Vec<Red>> {
     Ok(judge(&push, &pulls))
 }
 
-/// The red workflows of `repo`'s default branch, with its name.
-pub async fn read_default(bin: &str, repo: &str) -> Result<(String, Vec<Red>)> {
+/// The red workflows of `repo`'s default branch, with its name; nothing for a repository whose
+/// effective `[merge]` (`machine` is this machine's) has no gate, as `agent-fleet merge` judges.
+pub async fn read_gated(
+    bin: &str,
+    repo: &str,
+    machine: &crate::merge::Config,
+) -> Result<Option<(String, Vec<Red>)>> {
     let path = format!("repos/{repo}");
     let branch = gh(bin, &["api", &path, "--jq", ".default_branch"]).await?;
     let branch = branch.trim().to_string();
     let reds = read(bin, repo, &branch).await?;
-    Ok((branch, reds))
+    // The config is read only for a red branch.
+    if reds.is_empty()
+        || crate::merge::config(bin, repo, &branch, machine)
+            .await?
+            .gate
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((branch, reds)))
 }
 
 /// Whether a PR body names itself the fix: a line `Fixes-main: <sha>` whose sha (7 hex digits
@@ -329,5 +343,41 @@ mod tests {
         );
         again[0].green = Some("eeeeeeeeee".into());
         assert_eq!(rings(&s, "o/r", "main", &again, &got).len(), 2, "a new one");
+    }
+
+    #[tokio::test]
+    async fn only_a_gated_repository_has_a_red_branch_to_tell() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fleet.toml");
+        let gh = dir.path().join("gh");
+        crate::write_script(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api repos/o/r --jq .default_branch") echo main ;;
+  *"--event push"*) echo '[{{"workflowName":"ci","conclusion":"failure","headSha":"cccccccccc","databaseId":3}}]' ;;
+  *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
+  *contents*) cat {} 2>/dev/null || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
+  *) exit 3 ;;
+esac
+"#,
+                file.display()
+            ),
+        );
+        let gh = gh.to_str().unwrap();
+        let gated = crate::merge::Config {
+            gate: Some("gate.sh".into()),
+            ..Default::default()
+        };
+        let open = crate::merge::Config::default();
+        assert_eq!(read_gated(gh, "o/r", &open).await.unwrap(), None);
+        let (branch, reds) = read_gated(gh, "o/r", &gated).await.unwrap().unwrap();
+        assert_eq!((branch.as_str(), reds.len()), ("main", 1));
+        // The repository's own file wins wholesale over the machine's.
+        std::fs::write(&file, "[merge]\n").unwrap();
+        assert_eq!(read_gated(gh, "o/r", &gated).await.unwrap(), None);
+        std::fs::write(&file, "[merge]\ngate = \"gate.sh\"\n").unwrap();
+        assert!(read_gated(gh, "o/r", &open).await.unwrap().is_some());
     }
 }

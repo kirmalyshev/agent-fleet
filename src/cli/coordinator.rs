@@ -505,17 +505,24 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         rings = tick::checks_rings(&state, results, &spooled);
         // #1433: a red default branch, asked for all repositories at once.
         let reds = futures_util::future::join_all(results.iter().map(|(slug, _)| {
-            let gh = &gh;
-            async move { (slug, red_main::read_default(gh, slug).await) }
+            let (gh, dir) = (&gh, &dir);
+            async move {
+                let read = async {
+                    let machine = merge::machine_config(Some(dir), slug)?;
+                    red_main::read_gated(gh, slug, &machine).await
+                };
+                (slug, read.await)
+            }
         }))
         .await;
         for (slug, read) in reds {
             match read {
-                Ok((branch, reds)) => {
+                Ok(Some((branch, reds))) => {
                     rings.extend(red_main::rings(&state, slug, &branch, &reds, &spooled));
                 }
+                Ok(None) => {}
                 Err(e) => {
-                    eprintln!("agent-fleet: tick: CI of {slug}'s default branch unknown: {e:#}")
+                    eprintln!("agent-fleet: tick: CI of {slug}'s default branch unknown: {e:#}");
                 }
             }
         }

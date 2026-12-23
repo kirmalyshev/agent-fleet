@@ -1477,11 +1477,9 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
 /// How long a gate may run, and wait for another gate on this machine.
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
-/// The required checks, waited on while they run.
-///
-/// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
-/// checks merges on the gate alone; without a gate, none refuses.
 /// While `base` is red only its fix merges (#1433); CI that cannot be read proves nothing.
+/// Asked only for a repository with a `[merge] gate`: there a merge goes ahead on the gate and
+/// CI it did not wait for runs on the base after.
 async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let n = a.pr;
     let reds = crate::red_main::read(a.gh, a.repo, base)
@@ -1510,6 +1508,10 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
     )
 }
 
+/// The required checks, waited on while they run.
+///
+/// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
+/// checks merges on the gate alone; without a gate, none refuses.
 async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let n = a.pr.to_string();
     let args = [
@@ -1820,7 +1822,10 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
-    main_gate(a, &pr.base, say).await?;
+    let gated = cfg.merge.gate.is_some();
+    if gated {
+        main_gate(a, &pr.base, say).await?;
+    }
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
         if mergeable != "UNKNOWN" {
@@ -1877,7 +1882,9 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     };
     let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
-    main_gate(a, &pr.base, say).await?;
+    if gated {
+        main_gate(a, &pr.base, say).await?;
+    }
     let nn = n.to_string();
     gh(
         a.gh,
@@ -2139,6 +2146,9 @@ esac
         }
         fn put(&self, name: &str, body: &str) {
             std::fs::write(self.dir.path().join(name), body).unwrap();
+        }
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(name)).unwrap()
         }
         fn calls(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
@@ -2484,8 +2494,7 @@ esac
     }
 
     #[tokio::test]
-    async fn a_red_base_merges_only_the_pr_named_as_its_fix() {
-        let f = Fake::new();
+    async fn a_red_base_stops_every_merge_but_its_fix_where_a_gate_is_set() {
         let run = |c: &str, sha: &str| {
             format!(
                 r#"{{"workflowName":"ci","conclusion":"{c}","headSha":"{sha}","databaseId":9}}"#
@@ -2495,6 +2504,18 @@ esac
             "[{},{}]",
             run("failure", "cccccccccc"),
             run("success", "aaaaaaaaaa")
+        );
+        // No gate: the merge waited for its checks, so the base's runs are not even read.
+        let f = Fake::new();
+        f.put("push_runs", &red);
+        let (out, _) = f.run(H, None).await;
+        out.unwrap();
+        assert!(!f.calls().contains("run list"), "{}", f.calls());
+
+        let f = Fake::new();
+        f.put(
+            "fleet.toml",
+            &format!("[merge]\ngate = \"gate.sh\"\n{}", f.read("fleet.toml")),
         );
         f.put("push_runs", &red);
         let (out, _) = f.run(H, None).await;
@@ -2508,10 +2529,12 @@ esac
         let (out, _) = f.run(H, None).await;
         let e = format!("{:#}", out.unwrap_err());
         assert!(e.contains("cannot tell whether main is red"), "{e}");
+        // The fix gets past to the gate, which has no checkout here.
         f.put("push_runs", &red);
         f.put("body", "Fixes-main: cccccccc\n");
         let (out, said) = f.run(H, None).await;
-        out.unwrap();
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
         assert!(
             said.iter().any(|l| l.contains("merging as its fix")),
             "{said:?}"
