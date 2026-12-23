@@ -170,7 +170,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
 asker's doorbell, so an answer is never recorded without its message. `msg` names that send, and
-the host's `msg.delivered` for it is the ack: the Inbox item reads *sent*, then *acked*. `approve`
+the host's `msg.delivered` for it, or the asker's `msg.read` when it reads it before any ring, is
+the ack. `approve`
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
 question text it applies to. Every ask from an agent with a declared role is in the Inbox and
 answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
@@ -178,12 +179,21 @@ tells its lead (`msg.sent`, kind `FYI`, `ref` = the ask). An implementer's ask t
 a second, different one is `409`; a repeat of it is a duplicate. An agent with no declared role
 is not in the Inbox.
 
+**Until it is taken** (#1350). An answered card leaves the Inbox when the Undo time is over and an
+agent has acked the answer; until then it is one folded line with what was chosen and who has it
+(`holder` on the `/board` item). An answer nobody takes for 3 minutes is handed on by the hub: a
+`msg.sent` from `human:board`, the same kind and `ref`, to the next agent up that is up (the
+asker's leads, nearest first, then the coordinator), its text saying it is the operator's answer
+relayed from the asker, who did not take it. Each gets it once, 3 minutes apart; the hub decides
+from the log alone, so a restart sends no duplicate. An ack of any of these tells acks the answer,
+and a later one changes nothing. An answer to the coordinator itself has no one above it.
+
 Answering an already-answered ask is a re-answer: the fold replaces the answer, its `msg` and
 its time, and the ack restarts on the new tell (a late `msg.delivered` of the replaced tell
 folds nothing). The new `msg.sent` says what it replaces ("(replaces: <old answer>)"). A
 withdrawn ask still refuses one.
 
-**A held answer** (#1269). With `hold: true` an answer is saved at the press and sent 10 seconds
+**A held answer** (#1269). With `hold: true` an answer is saved at the press and sent 5 seconds
 later, so a reload, a closed page or a lost connection loses nothing and the operator can still
 take it back. An ask is one `AskState`; `AskState::next` is its only transition table:
 
@@ -196,7 +206,7 @@ take it back. An ask is one `AskState`; `AskState::next` is its only transition 
 | pending | `ask.withdrawn` | withdrawn; nothing is sent at the deadline |
 | pending (a change) | `msg.delivered` of the earlier answer's tell | pending, the earlier answer acked |
 | answered | `answer.held` whose `replaces` names the answer | pending |
-| answered | `ask.answered`, or `msg.delivered` of its tell | answered |
+| answered | `ask.answered`, or `msg.delivered` / `msg.read` of a tell that carries it | answered |
 
 Everything else is refused: another press while one is pending (the first device wins), a late
 Undo, an Undo of another press. The asker is told only at the send; until then the ask counts as

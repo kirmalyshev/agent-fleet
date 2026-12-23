@@ -108,6 +108,12 @@ pub fn queues_input(kind: Option<&str>) -> bool {
 }
 
 impl Msg {
+    /// Whether this doorbell carries an answer of the operator's: the asker's, or one handed on.
+    pub fn carries_answer(&self) -> bool {
+        self.from == crate::event::BOARD_ACTOR
+            && ["ANSWER", "APPROVED"].contains(&self.kind.as_str())
+    }
+
     /// Why ringing this doorbell now would be a false alarm, if it would: a status report that
     /// waited out a host reconnect. Questions and instructions (`ASK`, `BLOCKED`, ...) never go
     /// stale; past `MSG_EXPIRE` a tell goes to the coordinator (`dead_letters`) or, a quiet

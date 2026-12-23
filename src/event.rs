@@ -33,6 +33,9 @@ pub struct Actor {
     pub id: String,
 }
 
+/// Who the hub writes the operator's answers as.
+pub const BOARD_ACTOR: &str = "human:board";
+
 /// An agent's lifecycle state, as the terminal multiplexer reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
