@@ -328,6 +328,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   actions: Actions;
 }) {
   const {id, ask, answer} = item;
+  const holder = short(item.holder ?? ask.by);
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} />;
   const late = lateLine(mine);
@@ -337,12 +338,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
       <Folded
         item={item}
         dot="success"
-        status={
-          <>
-            {late ?? `${answer.approve ? 'Approved' : 'Answered'}: ${answer.answer}`}{' '}
-            <Token size="sm" color={answer.acked ? 'green' : 'orange'} label={answer.acked ? 'acked' : 'sent'} description={answer.acked ? 'the agent took it' : 'waiting for the agent to read it'} />
-          </>
-        }
+        status={`${late ?? `${answer.approve ? 'Approved' : 'Answered'}: ${answer.answer}${/[.?!…]$/.test(answer.answer) ? '' : '.'}`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}`}
         action={<Button label="Change" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: true})} />}
       />
     );
@@ -544,7 +540,7 @@ export function InboxTab({board, token, skew, askedAt, address}: {board: Board; 
     };
   }, []);
 
-  const {live, sent} = inboxItems(all, kept.filter, Date.now());
+  const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const {now, later} = inboxOrder(live);
   const waiting = live.filter(i => !folded(i, mine[i.id])).length;
   const cards = (items: Item[]) =>

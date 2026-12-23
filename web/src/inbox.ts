@@ -15,18 +15,29 @@ export type Ask = {
 export type Pending = {answer: string; approve: boolean; held: string; until: string};
 /** The agent running the work the question is about, and that work (#1252). */
 export type Lead = {agent: string; title?: string | null; url?: string | null; reference?: string | null};
-export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: {answer: string; approve?: boolean; acked?: string | null} | null; pending?: Pending | null};
+export type Answered = {answer: string; approve?: boolean; acked?: string | null; at?: string; hold?: {until: string} | null};
+/** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
+export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null};
 
-/** An answered card stays listed until this long after the asker took the answer. */
-const OPEN_ACKED_MS = 10 * 60 * 1000;
+/** The hub's Undo time, for an answer it sent without holding it. */
+const UNDO_MS = 5000;
 
-/** The cards the filter leaves: the open ones, and the answered ones still shown. */
-export function inboxItems(inbox: Item[], filter: string, now: number): {live: Item[]; sent: Item[]} {
+/** An answered card leaves when the Undo time is over and an agent has taken the answer (#1350). */
+function isOver({answer, pending}: Item, now: number): boolean {
+  if (!answer?.acked || pending) return false;
+  return now >= (answer.hold ? Date.parse(answer.hold.until) : Date.parse(answer.at ?? answer.acked) + UNDO_MS);
+}
+
+/**
+ * The cards the filter leaves: the open ones, and the answered ones still shown. `now` is the
+ * hub's clock. `busy` keeps a card this page still has something to say or do about.
+ */
+export function inboxItems(inbox: Item[], filter: string, now: number, busy: (id: string) => boolean = () => false): {live: Item[]; sent: Item[]} {
   const wanted = filter.trim().toLowerCase();
   const items = inbox.filter(i => !wanted || [i.ask.by, i.ask.question, i.ask.task].join(' ').toLowerCase().includes(wanted));
   return {
     live: items.filter(i => !i.answer),
-    sent: items.filter(i => i.answer && (!i.answer.acked || now - Date.parse(i.answer.acked) < OPEN_ACKED_MS)),
+    sent: items.filter(i => i.answer && (!isOver(i, now) || busy(i.id))),
   };
 }
 

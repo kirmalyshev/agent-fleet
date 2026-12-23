@@ -69,11 +69,20 @@ test('what blocks work comes first, then the oldest; not urgent apart', () => {
   assert.deepEqual(later.map(i => i.id), ['later']);
 });
 
-test('the filter matches asker, question and task; an answer leaves ten minutes after it was taken', () => {
+test('the filter matches asker, question and task; an answered card leaves 5 s on and acked, not before', () => {
   const now = Date.parse('2026-01-01T12:00:00Z');
-  const answered = (id: string, acked: string | null) => item(id, '2026-01-01T00:00:00Z', {answer: {answer: 'y', acked}});
-  const all = [item('Cart', '2026-01-01T00:00:00Z'), answered('fresh', '2026-01-01T11:55:00Z'), answered('unread', null), answered('gone', '2026-01-01T11:00:00Z')];
-  assert.deepEqual(inboxItems(all, '', now).sent.map(i => i.id), ['fresh', 'unread']);
+  const answered = (id: string, acked: string | null, at: string, extra: Partial<Item> = {}) =>
+    item(id, '2026-01-01T00:00:00Z', {answer: {answer: 'y', acked, at}, ...extra});
+  const taken = '2026-01-01T11:59:59Z';
+  const all = [
+    item('Cart', '2026-01-01T00:00:00Z'),
+    answered('over', taken, '2026-01-01T11:59:55Z'),
+    answered('young', taken, '2026-01-01T11:59:58Z'),
+    answered('unread', null, '2026-01-01T11:00:00Z'),
+    answered('changing', taken, '2026-01-01T11:00:00Z', {pending: {answer: 'n', approve: false, held: 'h', until: taken}}),
+  ];
+  assert.deepEqual(inboxItems(all, '', now).sent.map(i => i.id), ['young', 'unread', 'changing']);
+  assert.deepEqual(inboxItems(all, '', now, id => id === 'over').sent.map(i => i.id), ['over', 'young', 'unread', 'changing']);
   assert.deepEqual(inboxItems(all, ' cart ', now).live.map(i => i.id), ['Cart']);
   assert.equal(inboxItems(all, 'nothing', now).live.length, 0);
 });
