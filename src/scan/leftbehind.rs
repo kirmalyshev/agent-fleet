@@ -19,6 +19,12 @@ pub const LEFT: &str = "left behind: ";
 /// The `why` prefix of a leftover the fleet reports and never stops.
 pub const LEFT_REPORT: &str = "left behind (report only): ";
 
+/// `stray`'s two proofs of a tool a person runs by hand: a report, never a stop.
+pub const HAND_LEADER_DEAD: &str = "left behind (report only): group leader dead; the fleet will \
+     not stop it: a person may have left it running";
+pub const HAND_DEVICE_GONE: &str = "left behind (report only): device gone; the fleet will not \
+     stop it: a person may have left it running";
+
 /// Whether a proof's `why` is one the fleet never signals on its own.
 pub fn report_only(why: &str) -> bool {
     why == LIVE_WHY || why.starts_with(LEFT_REPORT)

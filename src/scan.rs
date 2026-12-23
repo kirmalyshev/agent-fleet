@@ -589,23 +589,42 @@ pub fn stray(
         return None;
     }
     let age = now - p.started?;
+    // A person leaves these capturing too: neither proof may stop one. Only a fleet origin
+    // does (`judge`); otherwise it is reported for them.
+    let persons = hand_run(p);
     if age >= STRAY_LEADER_MIN
-        && p.pgid
-            .is_some_and(|g| g != pid && !procs.0.contains_key(&g) && !group_has_live_job(procs, g))
+        && p.pgid.is_some_and(|g| {
+            g != pid && !procs.0.contains_key(&g) && !group_has_live_job(procs, g, persons)
+        })
     {
-        return Some("group leader dead");
+        return Some(if persons {
+            HAND_LEADER_DEAD
+        } else {
+            "group leader dead"
+        });
     }
     let dev = p.args.as_deref().and_then(device_of)?;
-    (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
+    (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some(if persons {
+        HAND_DEVICE_GONE
+    } else {
+        "device gone"
+    })
+}
+
+/// The device tools a person runs by hand as much as an agent does: libimobiledevice's and
+/// `ios-deploy`.
+fn hand_run(p: &Proc) -> bool {
+    p.name.starts_with("idevice") || p.name == "ios-deploy"
 }
 
 /// A live non-tool member of group `g` (a `make`, a script): the group's job still runs, its
-/// leader was only a `nohup` shell that exited (#157).
-fn group_has_live_job(procs: &Procs, g: u32) -> bool {
+/// leader was only a `nohup` shell that exited (#157). A hand-run tool is a job to the other
+/// tools' proof; judging one of its own (`hand`), it is not.
+fn group_has_live_job(procs: &Procs, g: u32, hand: bool) -> bool {
     procs
         .0
         .values()
-        .any(|m| m.pgid == Some(g) && !m.zombie && !device_tool(m))
+        .any(|m| m.pgid == Some(g) && !m.zombie && (!device_tool(m) || (!hand && hand_run(m))))
 }
 
 /// An ssh ControlMaster: one ControlPersist backgrounded (ssh retitles it `ssh: <ControlPath>
@@ -2002,6 +2021,23 @@ pub(crate) mod tests {
             keep_protected_except(&own, &t, "h", 61, now, ""),
             "a tree cleanup that retires no agent honors the same keep"
         );
+    }
+
+    /// A person's own capture, its shell long closed, and no fleet origin: reported for them,
+    /// never stopped. `xcodebuild` in the same shape is proved as before.
+    #[test]
+    fn an_orphaned_idevicesyslog_is_reported_and_not_stopped() {
+        let now = Utc::now();
+        let mut t = procs(&[(70, 1, 69, "idevicesyslog"), (80, 1, 79, "xcodebuild")]);
+        for p in t.0.values_mut() {
+            p.started = Some(now - chrono::Duration::hours(1));
+        }
+        let why = stray(&t, 70, None, now).unwrap();
+        assert!(report_only(why), "{why}");
+        assert_eq!(stray(&t, 80, None, now), Some("group leader dead"));
+        // In one group with it, it still counts as that group's live job, as it did.
+        t.0.get_mut(&70).unwrap().pgid = Some(79);
+        assert_eq!(stray(&t, 80, None, now), None);
     }
 
     #[test]
