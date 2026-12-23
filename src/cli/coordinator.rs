@@ -635,6 +635,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     }
     woke?;
+    // Last, so a tick that failed above does not count; a quiet one does.
+    if !*dry_run
+        && let Err(e) = tick::write_completed(&tick::completed_path(&dir), chrono::Utc::now())
+    {
+        eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
+    }
     Ok(())
 }
 

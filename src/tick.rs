@@ -498,6 +498,33 @@ pub fn write_observed(path: &Path, observed: &Continuity) -> Result<()> {
     Ok(())
 }
 
+/// When the last tick on this machine ran to its end: `doctor`'s proof that a scheduler runs it.
+/// Its own file, not the observations above: those are written before the wake is sent.
+pub fn completed_path(dir: &Path) -> PathBuf {
+    dir.join("coordinator-tick-completed")
+}
+
+/// Temporary file and rename, so `doctor` never reads a half-written time.
+pub fn write_completed(path: &Path, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, at.to_rfc3339()).context("write temporary tick time")?;
+    std::fs::rename(&tmp, path).context("replace coordinator tick time")?;
+    Ok(())
+}
+
+/// `None` when no tick ever completed here; an error when that cannot be told.
+pub fn read_completed(path: &Path) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(
+            chrono::DateTime::parse_from_rfc3339(text.trim())
+                .context("parse coordinator tick time")?
+                .into(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("read coordinator tick time"),
+    }
+}
+
 /// One tick at a time per machine config. Probes and GitHub calls have timeouts, but several of
 /// them can still outlive a short scheduler interval; overlap must never write two wakes.
 pub fn try_lock(dir: &Path) -> Result<Option<crate::client::Held>> {

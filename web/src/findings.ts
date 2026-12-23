@@ -54,6 +54,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   "fleet-toml": ["the repository's lead", "This checkout's fleet.toml lags the default branch, and the host reads the checkout: pull it."],
   hooks: ["the machine's owner", "A hook agent-fleet needs is missing; the detail names the file and the line to add."],
   rotate: ["the coordinator, then you", "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.", true],
+  tick: ["you", "No scheduler completes `coordinator tick` on the coordinator's host, so red or conflicting PRs wake nobody; the detail has the scheduler line.", true],
   bug: ["you", "agent-fleet caught a bug in itself: please file an issue with this line.", true],
 };
 
