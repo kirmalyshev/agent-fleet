@@ -512,6 +512,104 @@ test("a gone asker's question goes under its own last heading unless it blocks w
     await page.getByText('3 questions wait').waitFor();
   }));
 
+const field = (page: Page) => page.getByRole('textbox', {name: 'What should the fleet do?'});
+const sendTask = (page: Page) => page.locator('[data-give-task]').getByRole('button', {name: 'Send'});
+const height = async (page: Page) => (await field(page).boundingBox())!.height;
+
+for (const width of [390, 1280]) {
+  test(`#1496: a task is written, sent with Ctrl+Enter and followed to read at ${width} px`, () =>
+    open(
+      async (page, hub) => {
+        const small = await height(page);
+        const top = (await field(page).boundingBox())!.y;
+        assert.ok(top < (await card(page, 'first').boundingBox())!.y, 'above the questions');
+        assert.ok(await sendTask(page).isDisabled(), 'nothing to send');
+        await field(page).click();
+        assert.ok((await height(page)) > small, 'grows with focus');
+        await field(page).press('1');
+        await field(page).press('Enter');
+        await field(page).pressSequentially('and the second line');
+        assert.equal(hub.tasks.length, 0, 'Enter makes a new line');
+        assert.equal(hub.posts.length, 0, 'a digit answers no question');
+        await field(page).press('Control+Enter');
+        const sent = page.locator('[data-given]');
+        await sent.getByText('Sent. Not delivered yet.').waitFor();
+        assert.deepEqual(hub.tasks.map(t => t.text), ['1\nand the second line']);
+        assert.equal(await field(page).inputValue(), '');
+        await page.getByRole('heading', {level: 1, name: 'Inbox'}).click();
+        await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')!.rows === 1);
+        assert.equal(await height(page), small, 'small again');
+        for (const [state, line] of [['late', 'longer than a doorbell takes'], ['delivered', 'Delivered to the coordinator.'], ['read', 'Read by the coordinator.']] as const) {
+          hub.given(g => void (g.sent[0].state = state));
+          await sent.getByText(new RegExp(line)).waitFor();
+        }
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      },
+      {width},
+    ));
+
+  test(`#1496: with no coordinator the field says so and keeps the text at ${width} px`, () =>
+    open(
+      async (page, hub) => {
+        hub.given(g => void (g.coordinator = null));
+        await page.getByText('No coordinator is up.').waitFor();
+        await field(page).fill('tidy the release notes');
+        assert.ok(await sendTask(page).isDisabled());
+        await field(page).press('Meta+Enter');
+        await page.reload();
+        await field(page).waitFor();
+        assert.equal(await field(page).inputValue(), 'tidy the release notes');
+        assert.equal(hub.tasks.length, 0);
+        hub.given(g => void (g.coordinator = 'agent:studio/acme/coordinator'));
+        await page.getByText('No coordinator is up.').waitFor({state: 'detached'});
+        await sendTask(page).click();
+        await page.locator('[data-given]').waitFor();
+      },
+      {width},
+    ));
+}
+
+test('#1496: a failed send keeps the text over a reload, and the retry is the same press', () =>
+  open(async (page, hub) => {
+    hub.unreachable = true;
+    await field(page).fill('fix the flaky test');
+    await sendTask(page).click();
+    await page.getByText('Not sent: The hub is unreachable.').waitFor();
+    await page.reload();
+    await page.getByText('Not sent: The hub is unreachable.').waitFor();
+    assert.equal(await field(page).inputValue(), 'fix the flaky test');
+    hub.unreachable = false;
+    await sendTask(page).click();
+    await page.locator('[data-given]').waitFor();
+    assert.equal(await field(page).inputValue(), '');
+    assert.equal(await page.getByText(/Not sent/).count(), 0);
+  }));
+
+test('#1496: a task the hub took but whose reply was lost clears itself once the board lists it', () =>
+  open(async (page, hub) => {
+    hub.replyLost = true;
+    await field(page).fill('update the changelog');
+    await sendTask(page).click();
+    await page.locator('[data-given]').waitFor();
+    await page.getByText(/Not sent/).waitFor({state: 'detached'});
+    assert.equal(await field(page).inputValue(), '');
+    assert.equal(new Set(hub.tasks.map(t => t.press)).size, 1);
+  }));
+
+test('#1496: a click on an answer while the empty field has the focus answers what was clicked', () =>
+  open(
+    async (page, hub) => {
+      const target = option(page, 'first', 'Monthly first');
+      await field(page).click();
+      await target.click();
+      await card(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+      assert.deepEqual(hub.posts.map(p => p.answer), ['Monthly first — keep it as it is today']);
+      await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')!.rows === 1);
+    },
+    // Tall, so nothing scrolls: scroll anchoring would hide a moving card.
+    {width: 390, height: 2400},
+  ));
+
 // Like the card that asked for it (#1498): a list, a written reference and long addresses.
 const WALL = {
   question: 'Ask for reviews of these pull requests?',

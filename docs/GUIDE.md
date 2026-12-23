@@ -1,5 +1,8 @@
 # agent-fleet guide
 
+New here? Read [your first day](FIRST-DAY.md): when you need the fleet, what to say to it and
+where you decide.
+
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
 Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
 few. With five or ten of them at work, it is hard to keep track: which agent works on which
@@ -373,6 +376,10 @@ A host started by hand stays down after an update. The hub follows a replaced bi
 (same pid), so it needs a supervisor only to start at login and to recover from a crash. The new hub
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
+
+An update that is due goes before the next merge gate: the gates that run end, the next
+`agent-fleet merge` waits at its gate until the host has updated (at most 30 min, then it starts
+whether or not it has).
 
 To hold updates on one machine (say a release must not reach it until a fix is merged), hold
 the update lock of the clone its binary was built from. One update runs per clone, under an
@@ -828,6 +835,12 @@ hub prints the Inbox address for each new ask, and with `[hub] open_asks = true`
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
+
+The field above the questions, "What should the fleet do?", gives the fleet new work: what you
+send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides who
+does it. ⌘/Ctrl+Enter sends, Enter makes a new line. Under the field the last three show whether
+each was delivered and read; a day after it was read it leaves the list. One not delivered in 10
+minutes says so. With no coordinator up the field says so and keeps your text.
 
 ## Configuration
 
