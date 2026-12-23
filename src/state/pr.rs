@@ -316,6 +316,25 @@ impl State {
             .collect()
     }
 
+    /// The writers of `<repo>#<pr>`'s posted reviews that are not up (#1386).
+    fn gone_reviewers(&self, repo: &str, pr: u64) -> Vec<String> {
+        use crate::pr_lifecycle::ReviewState;
+        let Some(open) = self.open_pr(repo, pr) else {
+            return Vec::new();
+        };
+        let current = match &open.review {
+            ReviewState::Reviewed { by, .. } => Some(by),
+            _ => None,
+        };
+        open.recorded_reviews
+            .iter()
+            .map(|post| &post.by)
+            .chain(current)
+            .filter(|by| !self.agents.contains_key(by))
+            .cloned()
+            .collect()
+    }
+
     /// Whether `agent` is the PR's named reviewer (#1265), at any head after its naming, and still
     /// independent of the PR's author.
     fn named_reviewer_before(&self, repo: &str, pr: u64, agent: &str, at: DateTime<Utc>) -> bool {
@@ -536,6 +555,7 @@ impl State {
                             repo,
                             lead,
                             at: ts,
+                            gone: self.gone_reviewers(&slug, pr),
                         },
                     ));
                     // A lead or the root never binds as implementer; its tell makes it the author
@@ -882,6 +902,12 @@ impl State {
                         repo: enriched.repo.clone(),
                         lead: enriched.lead.clone(),
                         at: enriched.at,
+                        gone: key
+                            .rsplit_once('#')
+                            .and_then(|(repo, pr)| {
+                                Some(self.gone_reviewers(repo, pr.parse().ok()?))
+                            })
+                            .unwrap_or_default(),
                     },
                 );
                 if after != before {
@@ -963,6 +989,12 @@ impl State {
                             profile,
                             repo,
                             lead,
+                            gone: key
+                                .rsplit_once('#')
+                                .and_then(|(repo, pr)| {
+                                    Some(self.gone_reviewers(repo, pr.parse().ok()?))
+                                })
+                                .unwrap_or_default(),
                         },
                     );
                     if after != before {
@@ -2913,6 +2945,64 @@ mod tests {
             old.open_pr("o/r", 7)
                 .is_some_and(|o| o.other_changes.is_empty())
         );
+    }
+
+    /// #1386: a posted review settles its sha while its writer is up or its verdict stands.
+    #[test]
+    fn a_posted_review_settles_while_its_writer_is_up_or_has_judged() {
+        use crate::pr_lifecycle::ReviewState;
+        const V: &str = "agent:h/s/v";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let after = |up: bool, judged: bool| {
+            let mut s = State::default();
+            s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+            s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+            if up {
+                let v = AgentUp {
+                    agent: V.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: None,
+                };
+                s.apply(&ev(ActorKind::Host, Known::AgentUp(v)).into_event());
+            }
+            let mut named = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: V.into(),
+                }),
+            );
+            named.actor.id = "agent:h/s/root".into();
+            s.apply(&named.into_event());
+            let mut post = ev(
+                ActorKind::Agent,
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            );
+            post.actor.id = V.into();
+            s.apply(&post.into_event());
+            if judged {
+                s.apply(&verdict_by(V, crate::event::Verdict::Ready, sha));
+            }
+            s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+            s.open_pr("o/r", 7).expect("open").review.clone()
+        };
+        for (up, judged) in [(true, false), (true, true), (false, true)] {
+            let review = after(up, judged);
+            assert!(
+                matches!(review, ReviewState::Reviewed { .. }),
+                "up {up}, judged {judged}: {review:?}"
+            );
+        }
+        let review = after(false, false);
+        assert!(matches!(review, ReviewState::Due { .. }), "{review:?}");
     }
 
     #[test]

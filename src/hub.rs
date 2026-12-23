@@ -2411,16 +2411,17 @@ fn stats_response(hub: &Shared, log: Value) -> Response {
 /// a file-backed store, so it never sits inside the lock; a store with no file (tests) reads
 /// the live one under it.
 fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
-    let db = {
+    let (db, state) = {
         let mut h = hub.lock().unwrap();
         h.stats_folds += 1;
-        h.db.clone()
+        (h.db.clone(), h.state.clone())
     };
     match db {
         Some(db) => {
             let store = Store::open_readonly(&db)?;
             Ok(json!(stats::compute(
                 &store.all_with_arrival()?,
+                &state,
                 chrono::Utc::now(),
                 window,
             )))
@@ -2429,6 +2430,7 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
             let h = hub.lock().unwrap();
             Ok(json!(stats::compute(
                 &h.store.all_with_arrival()?,
+                &state,
                 chrono::Utc::now(),
                 window,
             )))

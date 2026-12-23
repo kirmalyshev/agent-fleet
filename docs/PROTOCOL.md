@@ -931,7 +931,7 @@ review lifecycle or a naming names) as well: its `ready` does not lift it. Each 
 at a sha stays open (`other_changes` beside the kept verdict) until a `ready` lifts it or the head
 moves: a writer lifts its own, the root any, and the reviewer any that is not a hold. Each needs the sha to be the one the implementer's newest READY names, and
 is sent once per kind, recipient and sha (a hold: per writer too; a same-kind tell naming the sha in
-the recipient's mail or this host's spool stops it). It needs no `gh`. The root coordinator is never told.
+the recipient's mail or this host's spool stops it). A `READY` written after an open `changes` at its sha is passed to that verdict's writer too (`READY again <time> from <implementer> at <sha>: ...`, #1386): no new reader starts, so the writer reads again; a writer that is gone leaves it to the `READY`'s lead, which is told instead. It needs no `gh`. The root coordinator is never told.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
@@ -1244,6 +1244,11 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
 The log is the record, so most numbers are read off it; the hub stamps each event's arrival
 time, and the host agent reports its own vitals in `host.health.stats`. `agent-fleet stats --log`
 shows them, `GET /stats` returns them as JSON.
+
+A tell a host digest stands for (`closes`) is delivered when the digest is, and read when the
+digest is read; the latencies time the digest's ring only. A tell still undelivered whose recipient is down now counts as `closed`. `lost` is
+the rest after 10 minutes, each listed in `lost_tells` with why; a `msg.sent` the fold refused is
+no doorbell.
 
 `agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
 per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
@@ -1866,7 +1871,8 @@ the host re-reads it each minute.
   yet, is never in it. The INFO goes out when the sweep freed at least 0.1 GB or it has such
   a keep to name. A broken sweep or retire configuration, a failed repo clean or cache prune,
   or an unreadable free-space probe is one BLOCKED tell instead: it has no tree size, so the
-  floor must not silence it. A tree kept because a path inside it cannot be read during the
+  floor must not silence it. A uv cache that another process holds is not pruned and is told the
+  same way, naming the holders; the next sweep tries again. A tree kept because a path inside it cannot be read during the
   unique-work proof raises one BLOCKED ask instead, naming the path, its owner uid when
   proven and the repo retire hook that can make it removable. Each kept tree or problem is
   told once per path and reason within 24 hours; after that its key expires, so a later
@@ -2769,7 +2775,7 @@ reports the review missing ("no reviewer host") only when the placement is refus
 and trust cases above — or when the worker's host is not live (no report within one liveness
 window, or none past it since the READY), so that no writer is left that can owe the spawn. It has no issue (the
 worker keeps its task) and the worker's lead as lead. An existing task, agent or spawn of that name holds off a duplicate. A
-new `READY` at the same sha does nothing while that review is still due, requested or running; once it is posted or gone, a fresh `READY` asks the next attempt, and a `READY` at a new sha always starts a new reviewer. A `READY`
+new `READY` at the same sha does nothing while that review is still due, requested or running; once it is gone, a fresh `READY` asks the next attempt; a sha with a posted independent review owes no other while an accepted verdict stands there or the review's writer is still up (#1386), and the verdict stands; and a `READY` at a new sha always starts a new reviewer. A `READY`
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
 spawn the hub refused is asked again next tick, and a spawn whose task write did not land has only that deterministic task and assignment retried. Since replica order is not causal, a reviewer spawn or result that folds before its READY is replayed from the canonical spawn table when the READY lands, and a result that folds before its request applies when that request lands; one written before a fresh same-sha READY remains the prior attempt's evidence. Replayed spawns are tried in request order, so one the independence rule refuses does not starve a later independent spawn. The reviewer is independent of the work: the current implementer and every replaced predecessor are refused as reviewers, and a handoff that would make the active reviewer the implementer does not move the work. The generic
 brief's `@@TREE@@` paragraph names the form. In a borrowed tree the reviewer checks that `git rev-parse HEAD` is the sha (else post a `not reviewed`
