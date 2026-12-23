@@ -34,8 +34,16 @@ pub fn config_dir(
 }
 
 /// The per-uid scratch root claude names its per-directory scratch dirs under:
-/// `/tmp/claude-<uid>`.
+/// `/tmp/claude-<uid>`, or `AGENT_FLEET_SCRATCH_ROOT` when set: a throwaway host must not
+/// sweep the real one.
 pub fn scratch_root() -> PathBuf {
+    scratch_root_from(std::env::var_os("AGENT_FLEET_SCRATCH_ROOT"))
+}
+
+fn scratch_root_from(env: Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(r) = env.filter(|r| !r.is_empty()) {
+        return PathBuf::from(r);
+    }
     if cfg!(test) {
         // A test's sweep never reads, much less removes, the real scratchpads.
         return std::env::temp_dir()
@@ -342,6 +350,15 @@ pub fn sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scratch_root_can_be_moved() {
+        assert_eq!(
+            scratch_root_from(Some("/x/scratch".into())),
+            PathBuf::from("/x/scratch")
+        );
+        assert_eq!(scratch_root_from(Some("".into())), scratch_root_from(None));
+    }
     use tempfile::tempdir;
 
     /// `p` with the symlinks of its deepest existing ancestor resolved, the rest rejoined —

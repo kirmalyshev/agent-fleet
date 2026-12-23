@@ -6,9 +6,13 @@ Build the binary in a detached worktree (`git worktree add --detach`), so the th
 host cannot update itself. Nothing real is touched: a throwaway hub on a spare port, a
 data, config, HOME and temp directory under $TMPDIR (else /tmp), a throwaway repository,
 stubs for gh, herdr, docker and cargo, and a transient user service for the host. All of it is
-removed at the end. The throwaway host's disk sweep is marked as just run and checked not to
-have run: it reads the real /tmp/claude-<uid> scratchpads, and with a fake HOME it cannot tell
-which sessions there are live.
+removed at the end.
+
+The throwaway host must not clean up this machine: it gets an empty environment but for what is
+set here (so HOME, caches, herdr and Claude paths are all the fake ones), its own scratch root
+in place of /tmp/claude-<uid>, and a herdr socket that does not exist. Every host scan asks
+herdr first and stops there, so no disk sweep, floor pass or process reaper can run. The sweep
+is marked as just run besides.
 
 A  restart the host's service while the gate runs: the new host adopts the job and the
    merge is answered ok, the gate having run once.
@@ -101,6 +105,9 @@ def main():
     if len(sys.argv) != 2 or not sys.platform.startswith("linux"):
         raise SystemExit(__doc__)
     exe = os.path.realpath(sys.argv[1])
+    with open(exe, "rb") as f:
+        if b"AGENT_FLEET_SCRATCH_ROOT" not in f.read():
+            raise SystemExit(f"{exe} cannot move its scratch root; not run")
     tree = os.path.dirname(os.path.dirname(os.path.dirname(exe)))
     branch = subprocess.run(["git", "-C", tree, "symbolic-ref", "-q", "--short", "HEAD"],
                             capture_output=True, text=True).stdout.strip()
@@ -116,9 +123,9 @@ def main():
             raise SystemExit(f"under {MIN_FREE_GB} GB free on {where}; not run")
 
     root = tempfile.mkdtemp(prefix="proof-1416-", dir=base)
-    bin_dir, home, data, config, tmp = (
-        os.path.join(root, d) for d in ("bin", "home", "data", "config", "tmp"))
-    for d in (bin_dir, home, data, config, tmp):
+    bin_dir, home, data, config, tmp, scratch = (
+        os.path.join(root, d) for d in ("bin", "home", "data", "config", "tmp", "scratch"))
+    for d in (bin_dir, home, data, config, tmp, scratch):
         os.mkdir(d)
     # Every sweep timer as if it had just fired, so none is due while this runs.
     swept = int(time.time())
@@ -145,6 +152,7 @@ def main():
         "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
         "HOME": home,
         "TMPDIR": tmp,
+        "AGENT_FLEET_SCRATCH_ROOT": scratch,
         "SHELL": "/bin/false",
         "PROOF_ROOT": root,
         "AGENT_FLEET_HOME": data,
@@ -205,6 +213,9 @@ def main():
     def main_pid():
         return sh("systemctl", "--user", "show", "-p", "MainPID", "--value", UNIT, quiet=True)
 
+    def log():
+        return sh("journalctl", "--user", "-u", UNIT, "--no-pager", "-o", "cat", quiet=True)
+
     def journal():
         sh("journalctl", "--user", "-u", UNIT, "--no-pager", "-o", "cat", "-n", "40", check=False)
 
@@ -246,11 +257,15 @@ def main():
         post(IMPL)
         sh(exe, "--as", LEAD, "role", LEAD, "root-coordinator", env=env)
 
-        setenv = [f"--setenv={k}={v}" for k, v in env.items()]
-        sh("systemd-run", "--user", f"--unit={UNIT}", *setenv, "--",
-           exe, "host", "--session", "proof", f"--repo=o/r={repo}")
+        # `env -i`: nothing of the user manager's environment reaches the host.
+        only = [f"{k}={v}" for k, v in env.items()]
+        sh("systemd-run", "--user", f"--unit={UNIT}", "--", "/usr/bin/env", "-i", *only,
+           exe, "host", "--session", "proof", f"--repo=o/r={repo}",
+           f"--herdr-socket={os.path.join(root, 'no-herdr.sock')}")
         started = True
-        time.sleep(5)
+        wait_for("host's own scratch root in its log",
+                 lambda: f"agent-fleet host: scratch root {scratch}\n" in log() + "\n", 30)
+        wait_for("scan stopped at the missing herdr", lambda: "agent-fleet host: scan:" in log(), 60)
         sh("systemctl", "--user", "is-active", UNIT)
 
         for n in ("1", "2"):

@@ -773,8 +773,7 @@ impl Host {
                 host.run_repo_cleans(dirs, w, told).await
             });
         }
-        // SAFETY: getuid only reads the process's real user id.
-        let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
+        let scratch = crate::transcripts::scratch_root();
         let leads: BTreeMap<String, String> = gone
             .iter()
             .map(|a| {
