@@ -979,6 +979,10 @@ pub(crate) enum HookCmd {
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
     /// passes its stdout through. Always exits 0.
     Statusline {
+        /// Print the fleet's own short line (context used, the 5 hour and week limits) when
+        /// there is no command, or it fails or takes over 5 s. A spawned claude runs with it.
+        #[arg(long)]
+        line: bool,
         /// The status line to wrap, as `-- <cmd> <args>…`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,

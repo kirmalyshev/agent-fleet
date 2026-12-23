@@ -264,7 +264,7 @@ fn fleet_hooks(config_root: &Path) -> Value {
     );
     json!({
         "hooks": hooks,
-        "statusLine": { "type": "command", "command": guard("agent-fleet hook statusline"), "refreshInterval": 60 },
+        "statusLine": status_line(&Value::Null),
         "skipDangerousModePermissionPrompt": true,
         // Each of these is a one-time notice or dialog that parks an unattended claude as blocked.
         "skipAutoPermissionPrompt": true,
@@ -280,16 +280,32 @@ fn fleet_hooks(config_root: &Path) -> Value {
     })
 }
 
-/// What a lean claude may do stays what the operator's own settings say (#1162): their
-/// `permissions` (allow, deny, ask, defaultMode) and `autoMode` rules, read at each spawn from
-/// `<config_root>/.claude/settings.json` (home) or `<config_root>/settings.json`
-/// (`CLAUDE_CONFIG_DIR`). No file carries nothing; one that does not parse fails the spawn,
-/// as the deny list is a safety net.
-/// Second, the `SessionStart` hook herdr installed there: it alone tells herdr the session id,
-/// which a restart, a resume and a rename match agents by (#1271).
-fn user_policy(config_root: &Path) -> Result<(serde_json::Map<String, Value>, Vec<Value>)> {
-    let mut out = serde_json::Map::new();
-    let mut herdr = Vec::new();
+/// The seconds between runs of a lean claude's status line: the context size the host reads off
+/// it goes stale (`rotate::running_session`), so never more, whatever the operator's says.
+const STATUS_REFRESH: u64 = 60;
+
+/// A lean claude's `statusLine` (#1502): `hook statusline` around the command of the operator's
+/// own, `theirs`, run by `/bin/sh` as written. One that is absent or not a command leaves the
+/// fleet's plain line.
+fn status_line(theirs: &Value) -> Value {
+    let own = theirs["command"]
+        .as_str()
+        .filter(|c| theirs["type"] == "command" && !c.trim().is_empty() && !c.contains('\0'));
+    let wrapped = own.map(|c| format!(" -- /bin/sh -c {}", crate::rotate::sh_quote(c)));
+    let every = own
+        .and(theirs["refreshInterval"].as_u64())
+        .filter(|n| *n > 0)
+        .map_or(STATUS_REFRESH, |n| n.min(STATUS_REFRESH));
+    let command = format!(
+        "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook statusline --line{}",
+        wrapped.unwrap_or_default()
+    );
+    json!({ "type": "command", "command": command, "refreshInterval": every })
+}
+
+/// The operator's user settings under `config_root`: `.claude/settings.json` (home), else
+/// `settings.json` (`CLAUDE_CONFIG_DIR`). `Null` without one.
+fn user_settings(config_root: &Path) -> Result<Value> {
     for file in [
         config_root.join(".claude/settings.json"),
         config_root.join("settings.json"),
@@ -299,26 +315,59 @@ fn user_policy(config_root: &Path) -> Result<(serde_json::Map<String, Value>, Ve
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
         };
-        let v: Value =
-            serde_json::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
-        for k in ["permissions", "autoMode"] {
-            if !v[k].is_null() {
-                out.insert(k.into(), v[k].clone());
+        return serde_json::from_str(&text).with_context(|| format!("parse {}", file.display()));
+    }
+    Ok(Value::Null)
+}
+
+/// Writes the operator's status line as it is now into the fleet's settings `file`, for a
+/// restart (#1502): claude reads the file only as it starts. The config root is the one the
+/// file's `claudeMdExcludes` was built from.
+pub(crate) fn refresh_status_line(file: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
+    let mut v: Value =
+        serde_json::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
+    let root = v["claudeMdExcludes"][1]
+        .as_str()
+        .and_then(|p| Path::new(p).parent())
+        .with_context(|| format!("{} names no config root", file.display()))?;
+    v["statusLine"] = status_line(&user_settings(root)?["statusLine"]);
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, v.to_string()).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, file).with_context(|| format!("write {}", file.display()))
+}
+
+/// What a lean claude may do stays what the operator's own settings say (#1162): their
+/// `permissions` (allow, deny, ask, defaultMode) and `autoMode` rules, read at each spawn from
+/// `<config_root>/.claude/settings.json` (home) or `<config_root>/settings.json`
+/// (`CLAUDE_CONFIG_DIR`). No file carries nothing; one that does not parse fails the spawn,
+/// as the deny list is a safety net.
+/// Second, the `SessionStart` hook herdr installed there: it alone tells herdr the session id,
+/// which a restart, a resume and a rename match agents by (#1271).
+/// Third, their status line, as `status_line` wraps it.
+fn user_policy(config_root: &Path) -> Result<(serde_json::Map<String, Value>, Vec<Value>)> {
+    let mut out = serde_json::Map::new();
+    let mut herdr = Vec::new();
+    let v = user_settings(config_root)?;
+    for k in ["permissions", "autoMode"] {
+        if !v[k].is_null() {
+            out.insert(k.into(), v[k].clone());
+        }
+    }
+    for group in v["hooks"]["SessionStart"].as_array().into_iter().flatten() {
+        let mut group = group.clone();
+        if let Some(hooks) = group["hooks"].as_array_mut() {
+            hooks.retain(|h| {
+                let c = h["command"].as_str();
+                c.is_some_and(|c| c.contains("herdr-agent-state"))
+            });
+            if !hooks.is_empty() {
+                herdr.push(group);
             }
         }
-        for group in v["hooks"]["SessionStart"].as_array().into_iter().flatten() {
-            let mut group = group.clone();
-            if let Some(hooks) = group["hooks"].as_array_mut() {
-                hooks.retain(|h| {
-                    let c = h["command"].as_str();
-                    c.is_some_and(|c| c.contains("herdr-agent-state"))
-                });
-                if !hooks.is_empty() {
-                    herdr.push(group);
-                }
-            }
-        }
-        break;
+    }
+    if !v["statusLine"].is_null() {
+        out.insert("statusLine".into(), status_line(&v["statusLine"]));
     }
     Ok((out, herdr))
 }
@@ -1320,6 +1369,75 @@ mod tests {
             )
         );
         assert_eq!(fleet["env"]["BASH_DEFAULT_TIMEOUT_MS"], "600000");
+    }
+
+    #[test]
+    fn the_operators_status_line_is_wrapped_as_written() {
+        let home = browser_home();
+        let scratch = home.path().join("s");
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        let user = home.path().join(".claude/settings.json");
+        let got = |settings: Value| -> Value {
+            std::fs::write(&user, settings.to_string()).unwrap();
+            browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
+            let file = scratch.join("fleet-settings.json");
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            v["statusLine"].clone()
+        };
+        // A stand-in `agent-fleet` that runs what follows `hook statusline --line --`.
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        crate::write_script(
+            &bin.join("agent-fleet"),
+            "#!/bin/sh\nshift 4\nexec \"$@\"\n",
+        );
+        let run = |line: &Value| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", line["command"].as_str().unwrap()])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let own = "x='a b'; printf '%s|' \"$x\" 'it'\\''s' \"$((1+1))\"\necho end | tr a-z A-Z";
+        let line = got(
+            json!({ "statusLine": { "type": "command", "command": own, "refreshInterval": 5 } }),
+        );
+        assert_eq!(line["refreshInterval"], 5);
+        assert_eq!(run(&line), "a b|it's|2|END\n");
+        // One that already wraps `hook statusline` is carried as it is: the inner run stores
+        // nothing (`quota::WRAPPED`).
+        let wrapping = "agent-fleet hook statusline -- ~/line.sh";
+        let line = got(json!({ "statusLine": { "type": "command", "command": wrapping } }));
+        assert_eq!(
+            line["command"].as_str().unwrap().matches(wrapping).count(),
+            1
+        );
+        assert_eq!(line["refreshInterval"], 60);
+        let line = got(json!({ "statusLine": {
+            "type": "command", "command": "true", "refreshInterval": 600 } }));
+        assert_eq!(
+            line["refreshInterval"], 60,
+            "never slower than the host reads"
+        );
+        let plain = status_line(&Value::Null);
+        assert!(
+            plain["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("statusline --line")
+        );
+        for broken in [
+            json!({}),
+            json!({ "statusLine": null }),
+            json!({ "statusLine": "line.sh" }),
+            json!({ "statusLine": { "type": "command" } }),
+            json!({ "statusLine": { "type": "command", "command": " " } }),
+            json!({ "statusLine": { "type": "command", "command": 7 } }),
+            json!({ "statusLine": { "type": "text", "command": "x", "refreshInterval": 1 } }),
+        ] {
+            assert_eq!(got(broken.clone()), plain, "{broken}");
+        }
     }
 
     #[test]

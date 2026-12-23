@@ -565,6 +565,12 @@ show each tell twice.
   for a worn-out context; `doctor`, run on that host, says so.
 - `hook statusline` records Claude's rate limits for the host to publish as the agent's quota.
   To keep your own status line, wrap it: `agent-fleet hook statusline -- <your command>`.
+- A spawned claude and the coordinator do not read your user settings, so the fleet gives them
+  their status line: your `statusLine` command from `~/.claude/settings.json` (or
+  `$CLAUDE_CONFIG_DIR/settings.json`) run by `/bin/sh`, with your `refreshInterval` up to 60 s.
+  Without one, or when it fails or takes over 5 s, they show context used and the 5 hour and
+  week limits with their reset times. It is read when the agent starts; for one already running,
+  `agent-fleet restart` reads it again.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)

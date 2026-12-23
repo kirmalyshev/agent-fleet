@@ -695,6 +695,23 @@ fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
+pub(crate) fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
+    let own = [
+        crate::tmpdir::dir(agent),
+        host.cfg.config_dir.as_ref().map(|d| d.join("lean")),
+    ];
+    let own: Vec<PathBuf> = own
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("fleet-settings.json"))
+        .collect();
+    args.windows(2)
+        .filter(|w| w[0] == "--settings")
+        .map(|w| PathBuf::from(&w[1]))
+        .find(|f| own.contains(f))
+}
+
 /// What a restart gives an agent that runs with `args` so that it has the MCP servers its
 /// profile and its spawn `r` name now, and the ones `asked` for (#1271): its own `mcp.json` and
 /// that file's new servers. `None` with nothing to add. Nothing is written here.
