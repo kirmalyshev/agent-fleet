@@ -8,7 +8,13 @@ fn workflow() -> String {
 }
 
 fn macos_job(text: &str) -> &str {
-    let at = text.find("\n  build-macos:\n").expect("build-macos job");
+    job(text, "build-macos")
+}
+
+fn job<'a>(text: &'a str, name: &str) -> &'a str {
+    let at = text
+        .find(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("{name} job"));
     let rest = &text[at + 1..];
     let end = rest
         .match_indices('\n')
@@ -93,4 +99,39 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     );
     // Homebrew builds tmux from source on Intel macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
+}
+
+/// #1370: a machine runs the published binary with its agents' rights.
+#[test]
+fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
+    let text = workflow();
+    let publish = job(&text, "publish");
+    for line in [
+        "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'",
+        "    needs: [build, build-macos, web, host-install, binary]",
+    ] {
+        assert!(publish.lines().any(|l| l == line), "publish lacks {line:?}");
+    }
+    assert_eq!(
+        text.matches(": write").count(),
+        publish.matches(": write").count(),
+        "another job may write"
+    );
+    let binary = job(&text, "binary");
+    assert!(
+        binary.contains("run: cargo install --locked --path . --root out\n"),
+        "built as a host builds it (src/update.rs)"
+    );
+    // A moved tag must not reach a binary the machines run, nor a poisoned cache.
+    for j in [binary, publish] {
+        for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
+            let (name, rev) = uses.1.split_once('@').expect("a pinned action");
+            let rev = rev.split(' ').next().unwrap();
+            assert!(name.starts_with("actions/"), "{name} is not GitHub's own");
+            assert!(
+                rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{name} is pinned to a full commit, not {rev}"
+            );
+        }
+    }
 }

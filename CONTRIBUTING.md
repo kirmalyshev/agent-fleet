@@ -247,3 +247,7 @@ the same PR cancels the superseded one so stale runs do not compete for macOS ru
 `main` are not cancelled, so a newer main push never erases the proof of an older one. The `web`
 job builds the page from `web/`, fails if the committed file differs, and runs its tests.
 CI must be green before a PR merges.
+
+On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
+arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
+two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
