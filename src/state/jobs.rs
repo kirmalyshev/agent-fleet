@@ -3,7 +3,8 @@
 
 use super::*;
 
-/// How many jobs the state remembers; the oldest goes first (the key is a ULID).
+/// How many jobs the state remembers. Over it, the oldest finished one goes first (the key is a
+/// ULID); a running job is never dropped, or no host could adopt it.
 pub const MAX_JOBS: usize = 64;
 
 /// Where a job is. `Ended` and `Lost` are final.
@@ -75,7 +76,11 @@ impl State {
                     phase: JobPhase::Running,
                 });
                 while self.jobs.len() > MAX_JOBS {
-                    self.jobs.pop_first();
+                    let done = self.jobs.iter().find(|(_, j)| j.phase != JobPhase::Running);
+                    let Some(id) = done.map(|(id, _)| id.clone()) else {
+                        break;
+                    };
+                    self.jobs.remove(&id);
                 }
             }
             Known::JobEnded(d) => {
@@ -162,6 +167,49 @@ mod tests {
         let second = started(&mut s);
         end(&mut s, "host:h", &first, Some(1));
         assert_eq!(s.jobs[&second].phase, JobPhase::Running);
+    }
+
+    #[test]
+    fn the_cap_drops_the_oldest_finished_job_and_never_a_running_one() {
+        let mut s = State::default();
+        let running = started(&mut s);
+        let mut ended = Vec::new();
+        for _ in 0..MAX_JOBS {
+            let id = started(&mut s);
+            end(&mut s, "host:h", &id, Some(0));
+            ended.push(id);
+        }
+        assert_eq!(s.jobs.len(), MAX_JOBS);
+        assert_eq!(s.jobs[&running].phase, JobPhase::Running);
+        let oldest = ended.iter().min().unwrap();
+        assert!(!s.jobs.contains_key(oldest));
+    }
+
+    #[test]
+    fn only_a_host_writes_job_events_and_an_end_names_its_job() {
+        let parse = |e: Envelope<Known>| parse_strict(&serde_json::to_value(e).unwrap());
+        let ended = || Known::JobEnded(JobEnded { code: Some(0) });
+        let re = new_id();
+        assert!(parse(from("host:h", ended()).re(&re)).is_ok());
+        assert!(matches!(
+            parse(from("host:h", ended())),
+            Err(Reject::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse(from("agent:h/s/a", ended()).re(&re)),
+            Err(Reject::Forbidden(_))
+        ));
+        let started = Known::JobStarted(JobStarted {
+            kind: "gate".into(),
+            target: "o/r#7".into(),
+            pid: 42,
+            started: Utc::now(),
+            output: "gate.log".into(),
+        });
+        assert!(matches!(
+            parse(from("agent:h/s/a", started)),
+            Err(Reject::Forbidden(_))
+        ));
     }
 
     #[test]
