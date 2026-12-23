@@ -3501,7 +3501,12 @@ replaced (a new device or inode at its path). The same new file must be seen on 
 - `<binary> hub --check` (the hub's own arguments, plus `--check`) exits 0: it opens the log
   read-only and folds it, and parses the token table, the two things a new hub does before it
   listens that can stop it from starting and leave none (an event this binary cannot read, a
-  table line it rejects). Nothing is written, and a missing log is not created.
+  table line it rejects). Neither is written, and a missing log is not created. The folded state
+  is saved beside the log (`hub.state.json`), so the start that follows folds only newer events.
+
+A hub start uses the saved state only when the same binary wrote it (its content and commit) and
+its last event stands in this log at the same place under the same id; otherwise, or when the file
+cannot be read, it folds the whole log. It logs which, and why. Deleting the file is always safe.
 
 A replacement that fails any of them is not followed: the hub keeps running and logs why. When
 the failure is definite (an older or unrelated build, a log or table the binary cannot read, a
@@ -3648,7 +3653,7 @@ hub, with nothing set in their environment.
 
 Everything of an instance lives in one data directory: `AGENT_FLEET_HOME`, or the platform data
 directory (`directories` crate) for the default instance and `instances/<name>` under it for
-the others: `hub.db`, `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
+the others: `hub.db`, `hub.state.json` (the hub's saved state), `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
 `hub-tokens` (the hub's scoped tokens), `hub` (the
 hub's URL, written by `agent-fleet hub` unless `--db` names another db), and the lock files `spool.lock` and `spool.flush`. `AGENT_FLEET_TOKEN_FILE` and `agent-fleet hub --db` move
 the token and the hub database elsewhere.

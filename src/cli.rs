@@ -64,7 +64,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         db: Option<PathBuf>,
         /// Read the log and fold it, read-only, and exit 0 when this binary can run it. A hub
-        /// follows a replaced binary only after this passes.
+        /// follows a replaced binary only after this passes. The folded state is saved beside the
+        /// log (`hub.state.json`), so the start that follows is short.
         #[arg(long)]
         check: bool,
     },

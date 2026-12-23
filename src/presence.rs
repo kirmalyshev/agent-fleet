@@ -444,6 +444,21 @@ impl Agents {
         }
     }
 
+    /// The last session of each away agent: `Wire` leaves it out, `set_ended` puts it back.
+    pub(crate) fn ended(&self) -> BTreeMap<String, String> {
+        let away = self.not_up_ids();
+        away.filter_map(|id| Some((id.clone(), self.last_session(id)?.to_string())))
+            .collect()
+    }
+
+    pub(crate) fn set_ended(&mut self, ended: BTreeMap<String, String>) {
+        for (id, session) in ended {
+            if let Some(Presence::Away { last_session, .. }) = self.0.get_mut(&id) {
+                *last_session = session;
+            }
+        }
+    }
+
     /// Nothing of `agent`, which is not up, is remembered.
     pub(crate) fn forget(&mut self, agent: &str) {
         self.0.remove(agent);

@@ -1,0 +1,284 @@
+//! The hub's folded state saved beside its log (`hub.db` -> `hub.state.json`, #1374), so a start
+//! folds only the events after it. A cache, never a source: whatever is wrong with the file, the
+//! whole log is folded instead.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::state::State;
+use crate::store::Store;
+
+/// A start that folded this many events saves the state for the next one.
+const SAVE_AFTER: usize = 10_000;
+/// Events read from the log at a time.
+const PAGE: usize = 10_000;
+
+/// What the saved state holds good for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Key {
+    /// The binary that folded it (`this_build`): another one may fold the same log differently.
+    build: String,
+    /// The last event in it: its place in the log and its id.
+    seq: i64,
+    id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved<S> {
+    key: Key,
+    /// The last session of each agent that is not up, which `State`'s own JSON leaves out.
+    ended: BTreeMap<String, String>,
+    state: S,
+}
+
+/// The state of the whole log in `store`: the saved one and the events after it, or a fold of
+/// every event. Says on stderr which it was and why.
+pub fn state_of(store: &Store) -> Result<State> {
+    restore(store, this_build, SAVE_AFTER)
+}
+
+/// The content of this binary's file, hashed, and its commit. The commit is compiled in, so a
+/// file replaced under a running process never passes for the build that runs.
+fn this_build() -> Result<String> {
+    let exe = std::fs::read(crate::update::this_exe()?)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&exe, &mut h);
+    let commit = crate::update::COMMIT.unwrap_or("unknown");
+    Ok(format!("{commit} {:016x}", std::hash::Hasher::finish(&h)))
+}
+
+fn restore(store: &Store, build: impl Fn() -> Result<String>, save_after: usize) -> Result<State> {
+    let file = store.path().map(|p| p.with_extension("state.json"));
+    let loaded = file.as_ref().map(|f| load(f, store, &build));
+    let (mut state, mut last) = match loaded {
+        Some(Ok((state, id))) => {
+            eprintln!("agent-fleet hub: starts from the saved state at {id}");
+            (state, Some(id))
+        }
+        Some(Err(e)) => {
+            eprintln!("agent-fleet hub: folds the whole log: {e:#}");
+            (State::default(), None)
+        }
+        None => (State::default(), None),
+    };
+    let mut folded = 0;
+    loop {
+        let page = store.after(last.as_deref(), PAGE)?;
+        let Some(end) = page.last() else { break };
+        last = Some(end.id.clone());
+        folded += page.len();
+        for e in &page {
+            state.apply(e);
+        }
+    }
+    // The hub only ever appends events it validated: one it cannot fold now means the binary and
+    // the log drifted apart, and a skipped `task.assigned` would let a task be granted twice.
+    if state.unknown > 0 {
+        bail!(
+            "the log holds {} events this hub cannot read; run the build that wrote them",
+            state.unknown
+        );
+    }
+    if let (Some(file), Some(id)) = (file, last)
+        && folded >= save_after
+    {
+        match save(&file, store, &build, id, &state) {
+            Ok(()) => eprintln!("agent-fleet hub: folded {folded} events and saved the state"),
+            Err(e) => eprintln!("agent-fleet hub: folded {folded} events; not saved: {e:#}"),
+        }
+    }
+    Ok(state)
+}
+
+/// The saved state and the id of its last event, if this build made it from this very log.
+fn load(file: &Path, store: &Store, build: impl Fn() -> Result<String>) -> Result<(State, String)> {
+    #[derive(Deserialize)]
+    struct Head {
+        key: Key,
+    }
+    let json = match std::fs::read(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("no saved state"),
+        r => r.context("the saved state cannot be read")?,
+    };
+    let key = serde_json::from_slice::<Head>(&json)
+        .context("the saved state cannot be read")?
+        .key;
+    ensure!(key.build == build()?, "another build saved the state");
+    ensure!(
+        store.seq_of(&key.id)? == Some(key.seq),
+        "the saved state is of another log"
+    );
+    Ok((parse(&json)?, key.id))
+}
+
+fn parse(json: &[u8]) -> Result<State> {
+    let saved: Saved<State> =
+        serde_json::from_slice(json).context("the saved state cannot be read")?;
+    let mut state = saved.state;
+    state.read_starts();
+    state.agents.set_ended(saved.ended);
+    Ok(state)
+}
+
+/// Replaces `file` in one step, and only with a file that reads back as `state`.
+fn save(
+    file: &Path,
+    store: &Store,
+    build: impl Fn() -> Result<String>,
+    id: String,
+    state: &State,
+) -> Result<()> {
+    let saved = Saved {
+        key: Key {
+            build: build()?,
+            seq: store
+                .seq_of(&id)?
+                .context("the last event is not in the log")?,
+            id,
+        },
+        ended: state.agents.ended(),
+        state,
+    };
+    let dir = file.parent().context("no directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&serde_json::to_vec(&saved)?)?;
+    tmp.as_file().sync_all()?;
+    ensure!(
+        parse(&std::fs::read(tmp.path())?)? == *state,
+        "it reads back as another state"
+    );
+    tmp.persist(file)?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::Event;
+    use serde_json::{Value, json};
+
+    fn ev(n: u64, ty: &str, data: Value) -> Event {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(60);
+        let ts = at + chrono::Duration::seconds(n as i64);
+        serde_json::from_value(json!({
+            "id": ulid::Ulid::from_parts(ts.timestamp_millis() as u64, 1).to_string(),
+            "v": 1, "ts": ts, "actor": { "kind": "host", "id": "host:h" }, "project": "p",
+            "type": ty, "data": data,
+        }))
+        .unwrap()
+    }
+
+    fn up(n: u64, agent: &str) -> Event {
+        let data = json!({ "agent": agent, "host": "h", "state": "idle", "pane": "w1:p1" });
+        ev(n, "agent.up", data)
+    }
+
+    fn build(name: &'static str) -> impl Fn() -> Result<String> {
+        move || Ok(name.to_string())
+    }
+
+    const GONE: &str = "agent:h/s/gone";
+
+    /// A log whose last event is the down of `GONE`, and an older `agent.up` of it, still to come.
+    fn log(dir: &Path) -> (Store, Event) {
+        let store = Store::open(&dir.join("hub.db")).unwrap();
+        let late = up(1, GONE);
+        store.append(&up(2, "agent:h/s/a")).unwrap();
+        store.append(&up(3, GONE)).unwrap();
+        let load = json!({ "load1": 0.1, "load5": 7.300000000000001, "load15": 1e-7,
+            "cores": 8, "memory_used": 3, "memory_total": 9 });
+        let health = json!({ "host": "h", "disk_free": 1, "disk_total": 2, "agents": 2,
+            "machine": load });
+        store.append(&ev(4, "host.health", health)).unwrap();
+        store
+            .append(&ev(5, "agent.down", json!({ "agent": GONE })))
+            .unwrap();
+        (store, late)
+    }
+
+    fn whole(store: &Store) -> State {
+        State::fold(&store.all().unwrap())
+    }
+
+    fn saved_file(dir: &Path) -> std::path::PathBuf {
+        dir.join("hub.state.json")
+    }
+
+    #[test]
+    fn a_saved_state_and_the_rest_of_the_log_fold_as_the_whole_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, late) = log(dir.path());
+        restore(&store, build("b"), 1).unwrap();
+        let (saved, _) = load(&saved_file(dir.path()), &store, build("b")).unwrap();
+        assert_eq!(saved, whole(&store));
+        // Refused only by a state that still knows which session of the agent ended.
+        store.append(&late).unwrap();
+        store.append(&up(6, "agent:h/s/b")).unwrap();
+        let s = restore(&store, build("b"), usize::MAX).unwrap();
+        assert!(!s.agents.contains_key(GONE) && s.agents.contains_key("agent:h/s/b"));
+        assert_eq!(s, whole(&store));
+    }
+
+    #[test]
+    fn a_file_of_another_build_or_log_or_a_broken_one_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = log(dir.path());
+        restore(&store, build("b"), 1).unwrap();
+        let file = saved_file(dir.path());
+        let why = |store: &Store, b| load(&file, store, build(b)).unwrap_err().to_string();
+        assert!(why(&store, "c").contains("another build"));
+
+        // The same last event at another place in the log.
+        let other = tempfile::tempdir().unwrap();
+        let moved = Store::open(&other.path().join("hub.db")).unwrap();
+        moved.append(store.all().unwrap().last().unwrap()).unwrap();
+        assert!(why(&moved, "b").contains("another log"));
+        // Another event at the same place.
+        let other = tempfile::tempdir().unwrap();
+        let replaced = Store::open(&other.path().join("hub.db")).unwrap();
+        for n in 11..15 {
+            replaced.append(&up(n, "agent:h/s/x")).unwrap();
+        }
+        assert!(why(&replaced, "b").contains("another log"));
+
+        let json = std::fs::read(&file).unwrap();
+        for bad in [&b""[..], b"{}", &json[..json.len() / 2]] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(why(&store, "b").contains("cannot be read"));
+            assert_eq!(restore(&store, build("b"), 1).unwrap(), whole(&store));
+            load(&file, &store, build("b")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_saved_still_starts_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = log(dir.path());
+        std::fs::create_dir(saved_file(dir.path())).unwrap();
+        assert_eq!(restore(&store, build("b"), 1).unwrap(), whole(&store));
+        // Nothing is left beside the log but the log and what was there.
+        let left = std::fs::read_dir(dir.path()).unwrap().flatten();
+        assert!(
+            left.map(|e| e.file_name())
+                .all(|n| n.to_string_lossy().starts_with("hub."))
+        );
+    }
+
+    #[test]
+    fn a_short_start_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = log(dir.path());
+        restore(&store, build("b"), 5).unwrap();
+        assert!(!saved_file(dir.path()).exists());
+    }
+
+    #[test]
+    fn this_build_names_the_binary_it_runs_from() {
+        assert_eq!(this_build().unwrap(), this_build().unwrap());
+    }
+}
