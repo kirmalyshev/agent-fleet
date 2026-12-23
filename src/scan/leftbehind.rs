@@ -437,6 +437,65 @@ mod tests {
     }
 
     #[test]
+    fn a_live_agents_leftover_is_no_candidate() {
+        use crate::event::{Actor, ActorKind, AgentDown, AgentState, AgentUp, Envelope, Known};
+        let now = Utc::now();
+        let apply = |s: &mut crate::state::State, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            s.apply(&Envelope::new(actor, "p", body).into_event());
+        };
+        let found = |s: &crate::state::State| {
+            candidates(
+                &syslog(now),
+                &fleet(s, &[]),
+                &spawn_env,
+                &HashSet::new(),
+                now,
+            )
+        };
+        let up = Known::AgentUp(AgentUp {
+            agent: GONE.into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: None,
+        });
+        let down = |reason: Option<&str>| {
+            Known::AgentDown(AgentDown {
+                agent: GONE.into(),
+                reason: reason.map(str::to_string),
+                session: None,
+            })
+        };
+
+        let mut s = crate::state::State::default();
+        assert_eq!(found(&s).len(), 1, "no such agent: gone");
+        apply(&mut s, up.clone());
+        assert!(found(&s).is_empty(), "up");
+        apply(&mut s, down(Some("agent left the pane")));
+        assert!(s.agents.returning(GONE));
+        assert!(found(&s).is_empty(), "returning");
+
+        let mut s = crate::state::State::default();
+        apply(&mut s, up);
+        apply(&mut s, down(None));
+        assert_eq!(found(&s).len(), 1, "down for good");
+
+        let mut s = crate::state::State::default();
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "h-1", "agent": GONE, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "", "why": "",
+        }))
+        .unwrap();
+        apply(&mut s, Known::SpawnRequested(request));
+        assert_eq!(s.spawns.len(), 1);
+        assert!(found(&s).is_empty(), "being spawned");
+    }
+
+    #[test]
     fn a_kept_leftover_is_not_flagged() {
         let now = Utc::now();
         let started = now - chrono::Duration::hours(60);
