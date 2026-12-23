@@ -2812,12 +2812,44 @@ mod tests {
             e.actor.id = by.into();
             e.into_event()
         };
-        // Who is named at 20 (or at 2, before A's review), and who posts when.
-        let after = |named: &str, named_at: i64, poster: &str, posted_at: i64| {
+        // A as the host started it for the READY, under the name its spawn gives it.
+        let why = format!(
+            "agent:h/s/x READY o/r#7 at {}; profile p has review = \"r\"",
+            &sha[..8]
+        );
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": A, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "a", "profile": "r", "brief": "", "why": why
+        }))
+        .unwrap();
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        spawn.actor.id = "host:h".into();
+        let spawn = spawn.into_event();
+        let spawned = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: A.into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        // A is host-spawned or named. B is named (at 20 after A's review, at 3 before it), and
+        // someone posts.
+        let after = |hosted: bool, named: &str, named_at: i64, poster: &str, posted_at: i64| {
             let mut s = State::default();
             s.apply(&at(role(ROOT, Level::RootCoordinator), 0));
             s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 1));
-            s.apply(&at(naming(A), 2));
+            if hosted {
+                s.apply(&at(spawn.clone(), 2));
+                s.apply(&at(spawned.clone(), 3));
+            } else {
+                s.apply(&at(naming(A), 2));
+            }
             s.apply(&at(post(A, 1), 4));
             s.apply(&at(verdict_by(A, Changes, sha), 5));
             s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 10));
@@ -2829,32 +2861,42 @@ mod tests {
             ReviewState::Reviewed { by, .. } => by.clone(),
             other => panic!("{other:?}"),
         };
-        let mut s = after(B, 20, B, 25);
-        assert_eq!(reviewed_by(&s), B);
-        s.apply(&at(verdict_by(B, Ready, sha), 30));
-        let kept = s.verdict_of("o/r", 7);
-        assert!(
-            matches!(
-                kept,
-                Some(crate::pr_lifecycle::VerdictState::Ready { by, .. }) if by == B
-            ),
-            "{kept:?}"
-        );
-        // The author's next READY at that sha keeps B's review.
-        s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 40));
-        assert_eq!(reviewed_by(&s), B);
-        assert_eq!(
-            reviewed_by(&after(B, 20, B, 15)),
-            A,
-            "posted before the naming"
-        );
-        assert_eq!(
-            reviewed_by(&after(B, 3, B, 25)),
-            A,
-            "named before A's review"
-        );
-        assert_eq!(reviewed_by(&after(B, 20, "agent:h/s/c", 25)), A, "unnamed");
-        assert_eq!(reviewed_by(&after(A, 20, A, 25)), A, "the same reviewer");
+        for hosted in [false, true] {
+            let mut s = after(hosted, B, 20, B, 25);
+            assert_eq!(reviewed_by(&s), B);
+            s.apply(&at(verdict_by(B, Ready, sha), 30));
+            let kept = s.verdict_of("o/r", 7);
+            assert!(
+                matches!(
+                    kept,
+                    Some(crate::pr_lifecycle::VerdictState::Ready { by, .. }) if by == B
+                ),
+                "{kept:?}"
+            );
+            // The author's next READY at that sha keeps B's review.
+            s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 40));
+            assert_eq!(reviewed_by(&s), B);
+            assert_eq!(
+                reviewed_by(&after(hosted, B, 20, B, 15)),
+                A,
+                "posted before the naming"
+            );
+            assert_eq!(
+                reviewed_by(&after(hosted, B, 3, B, 25)),
+                A,
+                "named before A's review"
+            );
+            assert_eq!(
+                reviewed_by(&after(hosted, B, 20, "agent:h/s/c", 25)),
+                A,
+                "unnamed"
+            );
+            assert_eq!(
+                reviewed_by(&after(hosted, A, 20, A, 25)),
+                A,
+                "the same reviewer"
+            );
+        }
     }
 
     /// #1268: a naming counts for a verdict written after it, in whichever order the two fold; a
