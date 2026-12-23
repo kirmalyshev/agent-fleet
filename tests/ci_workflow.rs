@@ -225,6 +225,7 @@ fn only_an_explicit_false_skips_the_macos_build() {
 fn macos_needed(paths: &[&str]) -> String {
     let mut child =
         Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-macos-needed.sh"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -241,32 +242,111 @@ fn macos_needed(paths: &[&str]) -> String {
 }
 
 #[test]
-fn a_diff_of_safe_paths_skips_the_macos_build_and_anything_else_runs_it() {
-    let safe = [
+fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
+    let after_merge = [
         "README.md",
-        "docs/GUIDE.md",
-        "docs/images/claim.gif",
-        "web/src/findings.ts",
-        "src/board-next.html",
-        "src/board-next.licenses.md",
-    ];
-    assert_eq!(macos_needed(&safe), "false");
-    for path in [
-        "src/hub.rs",
-        "tests/ci_workflow.rs",
         "Cargo.lock",
-        "build.rs",
-        ".github/workflows/rust.yml",
-        "scripts/lint-agents.sh",
-        "agents/coordinator.md",
-        "docs/brief.example.md",
-        "docs/fleet.example.toml",
-        "schema/agent-fleet.schema.json",
+        "web/src/findings.ts",
+        "src/hub.rs",
+        "src/event.rs",
+        "src/state/mail.rs",
+        "src/host.rs",
+        "tests/ci_workflow.rs",
         "a/new/thing",
+    ];
+    assert_eq!(macos_needed(&after_merge), "false");
+    for path in [
+        "src/kill.rs",
+        "src/kill/groups.rs",
+        "src/mux/tmux.rs",
+        "src/scan/stop.rs",
+        "src/worktree.rs",
+        "src/update.rs",
+        "src/merge.rs",
+        "src/host/disk.rs",
+        "src/cli/teardown.rs",
+        // Code under a macOS `cfg`, outside the list.
+        "src/stats.rs",
+        ".github/workflows/rust.yml",
+        "scripts/ci-macos-needed.sh",
     ] {
         assert_eq!(macos_needed(&["README.md", path]), "true", "{path}");
     }
     assert_eq!(macos_needed(&[]), "true", "an empty diff proves nothing");
+}
+
+/// The lines of `text` that delete or signal, outside its test module.
+fn deletes_or_signals(text: &str) -> usize {
+    let tests = text
+        .match_indices("#[cfg(test)]\n")
+        .find(|(i, m)| {
+            let next = &text[i + m.len()..];
+            next.starts_with("mod ") || next.starts_with("pub(crate) mod ")
+        })
+        .map_or(text.len(), |(i, _)| i);
+    text[..tests]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .filter(|l| {
+            [
+                "remove_dir",
+                "remove_file",
+                "libc::kill",
+                "killpg",
+                ".kill()",
+                "start_kill",
+                "\"worktree\", \"remove\"",
+            ]
+            .iter()
+            .any(|call| l.contains(call))
+        })
+        .count()
+}
+
+fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// The list cannot rot: a delete or a signal outside it is one of these, or the list grows.
+#[test]
+fn no_file_outside_the_macos_list_gains_a_delete_or_a_signal() {
+    // Its own temporary directory; old pictures and part files; its own detached job; its own
+    // small files.
+    let known = [
+        ("src/bench.rs", 1),
+        ("src/hub.rs", 2),
+        ("src/main.rs", 2),
+        ("src/shown.rs", 2),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    sources(&root.join("src"), &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let calls = deletes_or_signals(&std::fs::read_to_string(&file).unwrap());
+        let path = file
+            .strip_prefix(root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        if calls > 0 && macos_needed(&[&path]) == "false" {
+            found.push((path, calls));
+        }
+    }
+    found.sort();
+    let known: Vec<(String, usize)> = known.map(|(p, n)| (p.to_string(), n)).into();
+    assert_eq!(
+        found, known,
+        "add a file that deletes or signals to scripts/ci-macos-needed.sh, or justify it here"
+    );
 }
 
 /// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).
