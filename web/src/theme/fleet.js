@@ -334,6 +334,9 @@ export const fleetTheme = {
       "variant:destructive": {
         "backgroundColor": "var(--color-background-red)",
         "color": "var(--color-text-red)"
+      },
+      "variant:primary": {
+        "--color-text-primary": "var(--color-on-accent)"
       }
     },
     "badge": {
@@ -662,6 +665,283 @@ export const fleetTheme = {
         "value": {
           "tokens": {
             "--font-family-heading": "var(--font-family-code)"
+          }
+        }
+      },
+      {
+        "when": {
+          "width": {
+            "below": "md"
+          }
+        },
+        "value": {
+          "tokens": {
+            "--color-background-body": [
+              "#f5f5f5",
+              "#0a0a0a"
+            ],
+            "--color-background-surface": [
+              "#f5f5f5",
+              "#0a0a0a"
+            ],
+            "--color-background-card": [
+              "#ffffff",
+              "#1c1c1c"
+            ],
+            "--color-background-popover": [
+              "#ffffff",
+              "#1c1c1c"
+            ],
+            "--color-background-muted": [
+              "#e8e8e8",
+              "#2a2a2a"
+            ],
+            "--color-background-inverted": [
+              "#0a0a0a",
+              "#fafafa"
+            ],
+            "--color-text-primary": [
+              "#0a0a0a",
+              "#fafafa"
+            ],
+            "--color-text-secondary": [
+              "#5c5c5c",
+              "#a1a1a1"
+            ],
+            "--color-text-disabled": [
+              "#b0b0b0",
+              "#525252"
+            ],
+            "--color-text-accent": [
+              "#0a0a0a",
+              "#fafafa"
+            ],
+            "--color-icon-primary": [
+              "#0a0a0a",
+              "#fafafa"
+            ],
+            "--color-icon-secondary": [
+              "#5c5c5c",
+              "#a1a1a1"
+            ],
+            "--color-icon-disabled": [
+              "#b0b0b0",
+              "#525252"
+            ],
+            "--color-icon-accent": [
+              "#0a0a0a",
+              "#fafafa"
+            ],
+            "--color-accent": [
+              "#171717",
+              "#fafafa"
+            ],
+            "--color-accent-muted": [
+              "#0a0a0a14",
+              "#fafafa24"
+            ],
+            "--color-on-accent": [
+              "#ffffff",
+              "#0a0a0a"
+            ],
+            "--color-neutral": [
+              "#0a0a0a0f",
+              "#fafafa1a"
+            ],
+            "--color-overlay-hover": [
+              "#0a0a0a0d",
+              "#fafafa0f"
+            ],
+            "--color-overlay-pressed": [
+              "#0a0a0a1a",
+              "#fafafa1f"
+            ],
+            "--color-border": [
+              "#e5e5e5",
+              "#ffffff1a"
+            ],
+            "--color-border-emphasized": [
+              "#737373",
+              "#737373"
+            ],
+            "--color-skeleton": [
+              "#e0e0e0",
+              "#333333"
+            ],
+            "--color-warning": [
+              "#c2410c",
+              "#ff8a3d"
+            ],
+            "--color-on-warning": [
+              "#ffffff",
+              "#0a0a0a"
+            ],
+            "--color-warning-muted": [
+              "#ffedd5",
+              "#3d2010"
+            ],
+            "--color-on-warning-muted": [
+              "#c2410c",
+              "#ff8a3d"
+            ],
+            "--color-text-warning": [
+              "#c2410c",
+              "#ff8a3d"
+            ],
+            "--color-error": [
+              "#c40012",
+              "#ff6467"
+            ],
+            "--color-on-error": [
+              "#ffffff",
+              "#0a0a0a"
+            ],
+            "--color-error-muted": [
+              "#fee2e2",
+              "#3f1416"
+            ],
+            "--color-on-error-muted": [
+              "#c40012",
+              "#ff6467"
+            ],
+            "--color-text-error": [
+              "#c40012",
+              "#ff6467"
+            ],
+            "--color-background-orange": [
+              "#ffedd5",
+              "#3d2010"
+            ],
+            "--color-border-orange": [
+              "#fdba74",
+              "#7c3a14"
+            ],
+            "--color-icon-orange": [
+              "#c2410c",
+              "#ff8a3d"
+            ],
+            "--color-text-orange": [
+              "#c2410c",
+              "#ff8a3d"
+            ],
+            "--color-background-yellow": [
+              "#fef3c7",
+              "#3a2c05"
+            ],
+            "--color-border-yellow": [
+              "#fcd34d",
+              "#6b5208"
+            ],
+            "--color-icon-yellow": [
+              "#8a5a00",
+              "#eab308"
+            ],
+            "--color-text-yellow": [
+              "#8a5a00",
+              "#eab308"
+            ],
+            "--color-background-red": [
+              "#fee2e2",
+              "#3f1416"
+            ],
+            "--color-border-red": [
+              "#fca5a5",
+              "#7f2528"
+            ],
+            "--color-icon-red": [
+              "#c40012",
+              "#ff6467"
+            ],
+            "--color-text-red": [
+              "#c40012",
+              "#ff6467"
+            ],
+            "--color-background-gray": [
+              "#e8e8e8",
+              "#2a2a2a"
+            ],
+            "--color-border-gray": [
+              "#d4d4d4",
+              "#404040"
+            ],
+            "--color-icon-gray": [
+              "#5c5c5c",
+              "#a1a1a1"
+            ],
+            "--color-text-gray": [
+              "#5c5c5c",
+              "#a1a1a1"
+            ],
+            "--color-syntax-background": [
+              "#ebebeb",
+              "#141414"
+            ],
+            "--font-family-body": "system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif",
+            "--font-family-heading": "system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif",
+            "--size-element-sm": "44px",
+            "--size-element-md": "44px",
+            "--size-element-lg": "44px",
+            "--radius-inner": "0.5rem",
+            "--radius-element": "0.75rem",
+            "--radius-container": "1rem",
+            "--radius-page": "1rem"
+          },
+          "components": {
+            "heading": {
+              "base": {
+                "letterSpacing": "-0.01em"
+              },
+              "level:1": {
+                "textShadow": "none"
+              }
+            },
+            "text": {
+              "type:wordmark": {
+                "fontFamily": "system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif",
+                "textShadow": "none"
+              }
+            },
+            "card": {
+              "base": {
+                "borderColor": "transparent"
+              }
+            },
+            "badge": {
+              "variant:error": {
+                "backgroundColor": "var(--color-error)",
+                "color": "var(--color-on-error)"
+              }
+            },
+            "token": {
+              "size:sm": {
+                "height": "1.25rem"
+              },
+              "size:md": {
+                "height": "1.5rem"
+              },
+              "size:lg": {
+                "height": "1.75rem"
+              }
+            },
+            "text-area-control": {
+              "base": {
+                "minHeight": "44px"
+              }
+            },
+            "tab": {
+              "base": {
+                "flexDirection": "column",
+                "justifyContent": "center",
+                "gap": "0.125rem",
+                "height": "3.5rem",
+                "fontSize": "0.6875rem"
+              }
+            },
+            "tab-indicator": {
+              "base": {
+                "display": "none"
+              }
+            }
           }
         }
       }

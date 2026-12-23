@@ -724,6 +724,23 @@ impl Host {
                     false
                 }
             };
+            if done {
+                match host.view() {
+                    Ok(v) => {
+                        let note = crate::retire::delete_held_scratch(
+                            &v.state,
+                            &host.cfg.host,
+                            &agent,
+                            &wt,
+                        )
+                        .await;
+                        if let Some(note) = note {
+                            eprintln!("agent-fleet host: retire {wt}: {note}");
+                        }
+                    }
+                    Err(_) => crate::tmpdir::retired_tree(&agent, &wt),
+                }
+            }
             host.end_retire(&t, attempt, done).await;
             drop(live);
         });
@@ -903,16 +920,12 @@ impl Host {
     /// pane. A failure means none are proved: every tree a holder sits in is kept.
     async fn shell_panes(&self) -> HashMap<u32, ShellPane> {
         let mut out = HashMap::new();
-        // herdr's `agent.list` names only panes an agent runs in; the bare ones are in
-        // `pane.list`. A mux with no `pane.list` lists them in `agent.list`.
-        let (list, key) = match herdr_call(&self.cfg.mux, "pane.list", json!({})).await {
-            Ok(l) => (l, "panes"),
-            Err(_) => match herdr_call(&self.cfg.mux, "agent.list", json!({})).await {
-                Ok(l) => (l, "agents"),
-                Err(_) => return out,
-            },
-        };
-        for a in list[key].as_array().into_iter().flatten() {
+        // herdr's `agent.list` names only panes an agent runs in.
+        for a in crate::retire::pane_rows(&self.cfg.mux)
+            .await
+            .into_iter()
+            .flatten()
+        {
             if !a["agent"].is_null() {
                 continue;
             }

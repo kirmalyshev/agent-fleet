@@ -65,7 +65,8 @@ const PHONE_COLUMNS: TableColumn<Row>[] = [
       </VStack>
     ),
   },
-  ...COLUMNS.filter(c => !['id', 'task', 'branch', 'host'].includes(c.key)),
+  // A phone's system font can be wider than the page's own: the longest tag gets more room.
+  ...COLUMNS.filter(c => !['id', 'task', 'branch', 'host'].includes(c.key)).map(c => (c.key === 'findings' ? {...c, width: pixel(184)} : c)),
 ];
 
 type Outside = OutsideRow & Record<string, unknown>;

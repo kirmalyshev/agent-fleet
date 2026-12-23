@@ -1,5 +1,8 @@
 # agent-fleet guide
 
+New here? Read [your first day](FIRST-DAY.md): when you need the fleet, what to say to it and
+where you decide.
+
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
 Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
 few. With five or ten of them at work, it is hard to keep track: which agent works on which
@@ -373,6 +376,10 @@ A host started by hand stays down after an update. The hub follows a replaced bi
 (same pid), so it needs a supervisor only to start at login and to recover from a crash. The new hub
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
+
+An update that is due goes before the next merge gate: the gates that run end, the next
+`agent-fleet merge` waits at its gate until the host has updated (at most 30 min, then it starts
+whether or not it has).
 
 To hold updates on one machine (say a release must not reach it until a fix is merged), hold
 the update lock of the clone its binary was built from. One update runs per clone, under an
@@ -795,8 +802,13 @@ What differs from the terminal:
 - Only panes on the hub's own machine, and only herdr. A lead on another host, or on tmux or
   Orca, is listed with the reason and no terminal.
 - No mouse.
-- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through.
+- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through, by wheel
+  or by finger.
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
+
+On a touch screen a row of keys under the terminal sends what a phone keyboard lacks: Esc,
+Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
+buttons; a refusal and a lost connection still show.
 
 The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
 run as the user whose herdr holds the panes.
@@ -807,17 +819,33 @@ and tasks, and the Inbox where you answer agents' questions. An Inbox card shows
 apart), its
 context with its links, the options (each its own button, `label — detail` with the detail under
 the label, the recommended one highlighted), and any pictures the asker attached
-(`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick.
+(`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
+⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
 `Approve…` signs off on the exact question text, never an option. A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
-most 300 characters: put the facts in `--context` and the choices in `--option`. The
+most 300 characters: put the facts in `--context` and the choices in `--option`. It refuses a
+`--context` line over 280 characters (links not counted) or with two links: write one item per line
+with `- `, the link inside its item. The card shows a GitHub pull request or issue address as `#n`
+(`owner/repo#n` when the card names more than one repository) and another address as its host and a
+short path; the tooltip has all of it. `owner/repo#n` written like that is a link too. The
 hub prints the Inbox address for each new ask, and with `[hub] open_asks = true` in its machine's
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
+
+The field above the questions, "What should the fleet do?", gives the fleet new work: what you
+send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides who
+does it. ⌘/Ctrl+Enter sends, Enter makes a new line. Under the field the last three show whether
+each was delivered and read; a day after it was read it leaves the list. One not delivered in 10
+minutes says so. With no coordinator up the field says so and keeps your text.
+
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
+More. More lists the other tabs with their counts, then sign out and the live status; light or
+dark is the button on the page's title line. A phone also has its own look: neutral greys, the
+system font and larger controls.
 
 ## Configuration
 

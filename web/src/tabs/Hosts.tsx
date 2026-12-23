@@ -5,6 +5,7 @@ import {Page} from '../Page.tsx';
 import {hostRows, hubFacts, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
+import {Failures} from './Failures.tsx';
 import {Hint} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
@@ -33,7 +34,7 @@ const COLUMNS: Column<Row>[] = [
       <Value standsOut={h.isLate}>{`reported ${ago(h.ts)} ago`}</Value>
     </VStack>
   )},
-  {key: 'agents', header: 'Agents', width: 70, end: true, cell: h => <Plain>{h.agents}</Plain>},
+  {key: 'agents', header: 'Agents', width: 70, phoneWidth: 90, end: true, cell: h => <Plain>{h.agents}</Plain>},
   {key: 'load', header: 'Load 1/5/15', width: 190, end: true, isWideOnly: true, cell: h => <Value standsOut={h.isLoaded}>{h.load}</Value>},
   {key: 'memory', header: 'Memory', width: 110, end: true, cell: h => <Plain>{h.memory}</Plain>},
   {key: 'disk', header: 'Disk free', width: 220, end: true, isWideOnly: true, cell: h => (
@@ -43,7 +44,7 @@ const COLUMNS: Column<Row>[] = [
     </VStack>
   )},
   {key: 'report', header: 'Last report', width: 100, end: true, isWideOnly: true, cell: h => <Value standsOut={h.isLate}>{`${ago(h.ts)} ago`}</Value>},
-  {key: 'process', header: 'Up, memory', width: 110, end: true, cell: h => (
+  {key: 'process', header: 'Up, memory', width: 110, phoneWidth: 140, end: true, cell: h => (
     <VStack gap={0.5} hAlign="end">
       <Plain>{h.up}</Plain>
       <Plain>{h.ownMemory}</Plain>
@@ -52,16 +53,21 @@ const COLUMNS: Column<Row>[] = [
   {key: 'rings', header: 'Rings', width: 90, end: true, cell: h => (
     <HStack gap={1} vAlign="center" hAlign="end" wrap="wrap">
       <Plain>{h.rings}</Plain>
-      {!!h.ringFailures && <Hint color="orange" label={`${h.ringFailures} failed`} />}
+      {!!h.ringFailures && <Failures host={h} of="rings" labels={[{label: `${h.ringFailures} failed`, isWrong: h.isRingWrong}]} />}
     </HStack>
   )},
-  {key: 'errors', header: 'Errors', width: 110, end: true, cell: h => (
-    <VStack gap={0.5} hAlign="end">
-      {!!h.herdrErrors && <Hint color="orange" label={`${h.herdrErrors} herdr`} />}
-      {!!h.spooled && <Hint color="orange" label={`${h.spooled} spooled`} />}
-      {h.herdrErrors === 0 && h.spooled === 0 && <Dim>0</Dim>}
-    </VStack>
-  )},
+  {key: 'errors', header: 'Errors', width: 110, end: true, cell: h => {
+    const labels = [
+      ...(h.herdrErrors ? [{label: `${h.herdrErrors} herdr`, isWrong: h.isHerdrWrong}] : []),
+      ...(h.spooled ? [{label: `${h.spooled} spooled`}] : []),
+      ...(h.writeFailures ? [{label: `${h.writeFailures} unwritten`, isWrong: h.isWriteWrong}] : []),
+    ];
+    return (
+      <VStack gap={0.5} hAlign="end">
+        {labels.length ? <Failures host={h} of="errors" labels={labels} /> : h.herdrErrors === 0 && <Dim>0</Dim>}
+      </VStack>
+    );
+  }},
 ];
 
 export function HostsTab({title, board, filter, onFilter, token}: TabProps) {

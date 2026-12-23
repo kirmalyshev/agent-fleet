@@ -1,11 +1,10 @@
-import {useEffect, useState, type ComponentType} from 'react';
+import {useEffect, useState, type ComponentType, type ReactNode, type Ref} from 'react';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
-import {Link} from '@astryxdesign/core/Link';
 import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
@@ -18,6 +17,7 @@ import {
   Bot,
   Boxes,
   CircleAlert,
+  Ellipsis,
   FolderGit2,
   Inbox,
   KanbanSquare,
@@ -42,6 +42,7 @@ import {TreeTab} from './tabs/Tree.tsx';
 import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
+import {More, TabBar} from './Phone.tsx';
 import {useTabScroll} from './scroll.ts';
 import {Agents} from './tabs/Agents.tsx';
 import {Findings} from './tabs/Findings.tsx';
@@ -65,10 +66,12 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   flow: {label: 'Flow', icon: Activity},
   doorbells: {label: 'Doorbells', icon: Bell},
   hosts: {label: 'Hosts', icon: Server},
+  // A phone's page of the tabs its bar has no room for; the side menu lists them all instead.
+  more: {label: 'More', icon: Ellipsis},
 };
 
-/** Each tab but Inbox and Kanban, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'kanban'>, {View: ComponentType<TabProps>; width?: number}> = {
+/** Each tab but Inbox, Kanban and More, which take other props, with the width of its column. */
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
   panes: {View: PanesTab},
   tree: {View: TreeTab},
   agents: {View: Agents},
@@ -110,11 +113,11 @@ function StaleBanner({loadedAt, error}: {loadedAt: number; error: string}) {
   );
 }
 
-function AppearanceToggle({onChoose}: {onChoose: (mode: 'light' | 'dark') => void}) {
+function AppearanceToggle({onChoose, size = 'sm'}: {onChoose: (mode: 'light' | 'dark') => void; size?: 'sm' | 'md'}) {
   const next = useTheme().mode === 'dark' ? 'light' : 'dark';
   const label = `Switch to ${next} mode`;
   return (
-    <IconButton label={label} tooltip={label} variant="ghost" size="sm" icon={<Icon icon={next === 'dark' ? Moon : Sun} />} onClick={() => onChoose(next)} />
+    <IconButton label={label} tooltip={label} variant="ghost" size={size} icon={<Icon icon={next === 'dark' ? Moon : Sun} />} onClick={() => onChoose(next)} />
   );
 }
 
@@ -126,7 +129,7 @@ function View({
   all,
   live: {data, skew, askedAt, error},
 }: {
-  tab: Tab;
+  tab: Exclude<Tab, 'more'>;
   token: string;
   address: {card: string | null};
   filter: string;
@@ -149,18 +152,58 @@ function View({
   return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} />;
 }
 
-/** A phone hides the menu, so what waits is counted in its one top row. */
-function Waiting({count}: {count: number}) {
+/** The column each tab's content is held to. */
+const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' ? undefined : TAB_VIEWS[tab].width);
+
+/** The tab under the shell. A phone has its bar below and the light or dark button on the title's line. */
+function Body({
+  scroller,
+  tab,
+  waiting,
+  alerts,
+  onAppearance,
+  children,
+}: {
+  scroller: Ref<HTMLDivElement>;
+  tab: Tab;
+  waiting: number;
+  alerts: ReactNode;
+  onAppearance: (mode: 'light' | 'dark') => void;
+  children: ReactNode;
+}) {
   const {isMobile} = useAppShellMobile();
-  if (!isMobile || !count) return null;
   return (
-    <Link href="#inbox" label={`Inbox: ${count} waiting`}>
-      <Badge label={count} variant="warning" />
-    </Link>
+    <Layout
+      height="fill"
+      contentWidth={widthOf(tab)}
+      // The room a jump to a card leaves above it on a phone: the Inbox's next question, under
+      // the line of the one just answered and its Undo.
+      content={
+        <LayoutContent ref={scroller} padding={4} style={isMobile ? {scrollPaddingTop: 48} : undefined}>
+          <VStack gap={6}>
+            {alerts}
+            {/* One element at every width, so a turned phone keeps what a tab holds. */}
+            <div style={{position: 'relative'}}>
+              {children}
+              {isMobile && (
+                // Centred on the title's line, over the corner no title reaches.
+                <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
+                  <AppearanceToggle onChoose={onAppearance} size="md" />
+                </div>
+              )}
+            </div>
+          </VStack>
+        </LayoutContent>
+      }
+      footer={isMobile ? <TabBar tab={tab} waiting={waiting} /> : undefined}
+    />
   );
 }
 
-/** The library's side-nav shell. Every tab is a link, so Back, Forward, reload and Cmd-click work. */
+/**
+ * The library's side-nav shell; on a phone the menu gives way to a bar at the bottom. Every tab is
+ * a link, so Back, Forward, reload and Cmd-click work.
+ */
 export function Frame({
   address,
   token,
@@ -195,6 +238,8 @@ export function Frame({
   return (
     <AppShell
       contentPadding={0}
+      // No drawer and no menu button: a phone has the bar at the bottom.
+      mobileNav={false}
       sideNav={
         <SideNav
           collapsible
@@ -202,14 +247,13 @@ export function Frame({
           header={<SideNavHeading heading="agent-fleet" headingHref="#inbox" icon={<Icon icon={Ship} size="lg" />} />}
           footerIcons={
             <>
-              <Waiting count={counts.inbox ?? 0} />
               <IconButton label="Sign out" tooltip="Sign out: forget the token in this browser" variant="ghost" size="sm" icon={<Icon icon={LogOut} />} onClick={onSignOut} />
               <AppearanceToggle onChoose={onAppearance} />
             </>
           }
           footer={<LiveStatus live={live} />}>
           <SideNavSection title="Views" isHeaderHidden>
-            {TABS.map(id => {
+            {TABS.filter(id => id !== 'more').map(id => {
               const count = counts[id];
               return (
                 <SideNavItem
@@ -225,21 +269,29 @@ export function Frame({
           </SideNavSection>
         </SideNav>
       }>
-      <Layout
-        height="fill"
-        contentWidth={tab === 'inbox' ? 760 : tab === 'kanban' ? undefined : TAB_VIEWS[tab].width}
-        content={
-          <LayoutContent ref={scroller} padding={4}>
-            <VStack gap={6}>
-              {live.data && live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-              {live.data && <Alerts board={live.data} tab={tab} />}
-              {/* A tab draws its own header, once there is a board to draw. */}
-              {!live.data && <Heading level={1}>{label}</Heading>}
-              <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />
-            </VStack>
-          </LayoutContent>
-        }
-      />
+      <Body
+        scroller={scroller}
+        tab={tab}
+        waiting={counts.inbox ?? 0}
+        onAppearance={onAppearance}
+        alerts={
+          live.data && (
+            <>
+              {live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
+              <Alerts board={live.data} tab={tab} />
+            </>
+          )
+        }>
+        {tab === 'more' ? (
+          <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} />
+        ) : (
+          <VStack gap={6}>
+            {/* A tab draws its own header, once there is a board to draw. */}
+            {!live.data && <Heading level={1}>{label}</Heading>}
+            <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />
+          </VStack>
+        )}
+      </Body>
     </AppShell>
   );
 }
