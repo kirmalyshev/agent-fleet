@@ -69,6 +69,8 @@ pub struct Hub {
     stats_folds: u64,
     /// What this machine can show of the leads' panes (#1397).
     local: panes::Local,
+    /// The fleet instance this hub serves: its tmux server holds the panes it may show.
+    instance: Option<String>,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -301,26 +303,13 @@ pub struct Accepted {
     pub duplicate: bool,
 }
 
-/// Folds the whole log. The hub only ever appends events it validated: one it cannot fold now
-/// means the binary and the log drifted apart, and a skipped `task.assigned` would let a task be
-/// granted twice.
-fn fold_log(store: &Store) -> Result<State> {
-    let state = State::fold(&store.all()?);
-    if state.unknown > 0 {
-        bail!(
-            "the log holds {} events this hub cannot read; run the build that wrote them",
-            state.unknown
-        );
-    }
-    Ok(state)
-}
-
 /// `agent-fleet hub --check`: whether this binary can start a hub on the log at `db` and the
-/// token table at `tokens`, reading both and writing neither: the checks `serve` makes before it
-/// listens. Returns how many events the log holds.
+/// token table at `tokens`, writing neither: the checks `serve` makes before it listens. The state
+/// it folded is saved beside the log, so that start need not fold it again (`checkpoint`).
+/// Returns how many events the log holds.
 pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
     let store = Store::open_readonly(db)?;
-    fold_log(&store)?;
+    crate::checkpoint::state_of(&store)?;
     // The shared token is read (or made) by the real start; its table is parsed by this binary.
     Tokens::load(String::new(), tokens)?;
     store.len()
@@ -328,7 +317,7 @@ pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
 
 impl Hub {
     pub fn new(store: Store) -> Result<Self> {
-        let state = fold_log(&store)?;
+        let state = crate::checkpoint::state_of(&store)?;
         let events = store.len()?;
         let db = store.path().map(Path::to_path_buf);
         Ok(Self {
@@ -348,6 +337,7 @@ impl Hub {
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
             local: panes::Local::default(),
+            instance: None,
         })
     }
 
@@ -1686,6 +1676,7 @@ pub async fn serve(
     tokens: Tokens,
     open_asks: bool,
     host: String,
+    instance: String,
 ) -> Result<()> {
     if let Some(a) = listen.iter().find(|a| a.ip().is_unspecified()) {
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
@@ -1727,6 +1718,7 @@ pub async fn serve(
     let images = db.with_file_name("ask-images");
     let mut hub = Hub::new(Store::open(db)?)?.with_images(images);
     hub.local.host = host;
+    hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
     {
@@ -6428,6 +6420,7 @@ console.log("ok");
                 Tokens::new("t".into()),
                 false,
                 "h".into(),
+                "i".into(),
             )
             .await
         });
@@ -6488,6 +6481,7 @@ console.log("ok");
                 Tokens::new("t".into()),
                 false,
                 "h".into(),
+                "i".into(),
             )
             .await
             .unwrap_err();

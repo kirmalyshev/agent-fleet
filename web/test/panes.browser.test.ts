@@ -146,7 +146,10 @@ test('a screen without touch has no key row, and keeps the intro and the hint', 
     await live(page);
     await shows(page, count => count === 30);
     assert.equal(await page.getByRole('button', {name: 'Esc'}).count(), 0);
-    await page.getByText('Only herdr panes').waitFor();
+    await page.getByText('Only panes on the hub’s machine.').waitFor();
+    assert.equal(await page.getByText('No mouse.').count(), 0);
+    await page.getByRole('button', {name: 'Limits'}).click();
+    await page.getByText('an Orca pane has no terminal yet').waitFor();
     await page.getByText('Fitting also changes').waitFor();
   }));
 
@@ -154,7 +157,7 @@ test('a phone hides the intro and the hint, not a refusal or a lost connection',
   hub.open('#tab=kanban&token=good', PHONE, async page => {
     const pane = await live(page);
     await shows(page, count => count === 30);
-    for (const hint of ['Only herdr panes', 'Fitting also changes', 'Watching.']) assert.equal(await page.getByText(hint).count(), 0, hint);
+    for (const hint of ['Only panes on', 'Fitting also changes', 'Watching.']) assert.equal(await page.getByText(hint).count(), 0, hint);
     pane.send(JSON.stringify({type: 'refused', reason: 'another agent is in the pane'}));
     await page.getByText('Not typed: another agent is in the pane.').waitFor();
     pane.send(JSON.stringify({type: 'gone', reason: 'the agent left the pane'}));
