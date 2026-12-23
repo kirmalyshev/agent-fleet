@@ -21,10 +21,13 @@ export type Host = {
 };
 type Percentiles = {p50?: number | null; p90?: number | null};
 export type LostTell = {id: string; from: string; to: string; kind: string; text: string; since: string; why: string};
+/** One failure behind a host's counter; `recovered_at`: a later try ended well. */
+export type HostError = {at: string; kind: string; subject: string; text: string; recovered_at?: string | null};
+export type HostCounts = {uptime_s: number; max_rss_kb: number; rings: number; ring_failures: number; herdr_errors: number; write_failures?: number; spooled: number; recent?: HostError[]};
 export type Stats = {
   log?: {
     doorbells?: {sent: number; delivered: number; read_unrung: number; pending: number; lost: number; closed?: number; lost_tells?: LostTell[]; retried: number; total_ms: Percentiles; react_ms: Percentiles};
-    hosts?: Record<string, {last?: {uptime_s: number; max_rss_kb: number; rings: number; ring_failures: number; herdr_errors: number; spooled: number} | null}>;
+    hosts?: Record<string, {last?: HostCounts | null}>;
   };
   hub?: {uptime_s: number; max_rss_kb: number; events: number; followers: number; post_us: {p50: number}};
 };
@@ -121,6 +124,14 @@ export function flowFacts(f: Flow[string]): Fact[] {
   ];
 }
 
+/** What the reader can do about a failure. */
+export function toDo({kind, recovered_at}: HostError) {
+  if (recovered_at) return 'Nothing to do.';
+  if (kind === 'ring') return 'Open the agent’s pane: a dialog or a hung program stops a doorbell.';
+  if (kind === 'herdr') return 'If it goes on, check that herdr runs on that machine.';
+  return 'Read the host’s log: that event is not in the hub’s record.';
+}
+
 /** A report this old stands out: a host sends one every minute. */
 const LATE_MS = 180_000;
 const gb = (bytes: number) => (bytes / 1e9).toFixed(1);
@@ -131,6 +142,9 @@ export function hostRows({state}: Rest, stats: Stats | null, filter: string, now
     .map(([name, host]) => {
       const m = host.machine;
       const last = stats?.log?.hosts?.[name]?.last;
+      const recent = [...(last?.recent ?? [])].reverse();
+      // Only what has not ended well since is wrong now; a count alone never says that.
+      const isWrong = (kind: string) => recent.some(e => e.kind === kind && !e.recovered_at);
       return {
         key: name, agents: host.agents, ts: host.ts,
         load: m ? `${m.load1.toFixed(1)} / ${m.load5.toFixed(1)} / ${m.load15.toFixed(1)} · ${m.cores}c` : '',
@@ -146,6 +160,11 @@ export function hostRows({state}: Rest, stats: Stats | null, filter: string, now
         ringFailures: last?.ring_failures,
         herdrErrors: last?.herdr_errors,
         spooled: last?.spooled,
+        writeFailures: last?.write_failures,
+        recent,
+        isRingWrong: isWrong('ring'),
+        isHerdrWrong: isWrong('herdr'),
+        isWriteWrong: isWrong('write'),
       };
     });
 }

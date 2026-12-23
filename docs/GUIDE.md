@@ -1,5 +1,8 @@
 # agent-fleet guide
 
+New here? Read [your first day](FIRST-DAY.md): when you need the fleet, what to say to it and
+where you decide.
+
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
 Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
 few. With five or ten of them at work, it is hard to keep track: which agent works on which
