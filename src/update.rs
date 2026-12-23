@@ -557,11 +557,12 @@ pub(crate) fn merge_under_way(s: &State, host: &str, now: chrono::DateTime<Utc>)
     s.merges
         .values()
         .find(|m| {
-            m.request.host == host
-                && m.result.is_none()
-                && (now - m.since)
+            // As `merge::serve::due`: a `since` ahead of this clock is fresh.
+            let fresh = now < m.since
+                || (now - m.since)
                     .to_std()
-                    .is_ok_and(|age| age <= crate::merge::WAIT)
+                    .is_ok_and(|age| age <= crate::merge::WAIT);
+            m.request.host == host && m.result.is_none() && fresh
         })
         .map(|m| {
             format!(
@@ -643,7 +644,7 @@ impl Io for HostIo {
     async fn gate_running(&self) -> Option<String> {
         // The guard `merge::serve` holds, else the lock of a gate run by hand.
         let mut asked = self.0.unparked_work().into_iter();
-        if let Some(w) = asked.find(|w| w.starts_with("merge of ")) {
+        if let Some(w) = asked.find(|w| w.starts_with(crate::merge::MERGE_WORK)) {
             return Some(format!("the {w} is under way"));
         }
         let apart = crate::job::surviving(&self.0.cfg.data_dir);
@@ -809,6 +810,8 @@ impl Step {
 #[derive(Default)]
 struct HostUpdates {
     steps: BTreeMap<String, Step>,
+    /// The requests already logged as held back by a merge: once each, not once a tick.
+    held: std::collections::BTreeSet<String>,
 }
 
 impl HostUpdates {
@@ -888,7 +891,10 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         // Over a merge, no pull or build starts (#1285); the request is looked at again on
         // the next tick. One already satisfied is only answered.
         let satisfied = p.target.is_some() && p.target.as_deref() == c.running;
-        if !satisfied && io.merging().await.is_some() {
+        if !satisfied && let Some(why) = io.merging().await {
+            if updates.held.insert(p.id.clone()) {
+                io.note(format!("update: request {} waits because {why}", p.id));
+            }
             continue;
         }
         if !updates.apply(&p.id, StepEvent::Start { since: p.since }) {
@@ -1897,7 +1903,10 @@ chmod +x "$root/bin/agent-fleet"
         let mut seen = HostUpdates::default();
         let c = ctx(&clone, &exe, None);
         tick(&io, &c, &mut seen).await;
+        tick(&io, &c, &mut seen).await;
         assert!(io.log.borrow().is_empty(), "{:?}", io.log.borrow());
+        let held = |n: &&String| n.contains("request r1 waits because a merge of o/r#7");
+        assert_eq!(io.notes.borrow().iter().filter(held).count(), 1);
         *io.merging.borrow_mut() = None;
         tick(&io, &c, &mut seen).await;
         assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
@@ -2030,6 +2039,7 @@ chmod +x "$root/bin/agent-fleet"
         assert!(!under_way("h", 40, true));
         assert!(!under_way("other", 1, false));
         assert!(!under_way("h", 80, false));
+        assert!(under_way("h", -5, false), "asked by a clock ahead of ours");
     }
 
     #[test]

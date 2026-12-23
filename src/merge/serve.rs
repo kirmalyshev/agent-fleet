@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
+use super::merge_work;
 use super::{
     Ask, Config, Detach, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config,
     merged_line, pr_view, run_detaching, terminal_done,
