@@ -324,7 +324,7 @@ const D = {
 
   'talk-lost': () => frame('pricing-lead', head('pricing-lead', 'asking', 'storefront', 'idle') +
     `<div class="banner">Reconnecting… the screen below is the last one received. Your draft is kept.</div><div class="progress"></div>` +
-    `<div class="col grow" style="opacity:.4">${term(PRICING)}</div>` + composer('Yearly first, and show the saving in the currency of the shop', {off: true, hint: 'Send is off until the hub is back'})),
+    `<div class="col grow" style="background:var(--term)"><div class="col grow" style="opacity:.4">${term(PRICING)}</div></div>` + composer('Yearly first, and show the saving in the currency of the shop', {off: true, hint: 'Send is off until the hub is back'})),
 
   'talk-empty': () => frame('', `<header class="row head"><strong>Talk</strong></header><div class="empty">${mark('idle')}<h2>Nobody to show</h2><p class="dim">No coordinator or lead is up. Start a coordinator:</p><div class="cmd">agent-fleet coordinator claude</div></div>`, []),
 
