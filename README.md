@@ -9,6 +9,8 @@ on that person.
 
 <img width="500" alt="Without a fleet, Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, OpenCode and Devin each wait in their own terminal with a question, a reached limit or a permission prompt. With agent-fleet, Claude Code, Codex, Antigravity, Devin and Oh My Pi agents report to leads, leads to a coordinator, and fewer questions reach you." src="docs/images/bottleneck.gif">
 
+New here? [Start with your first day](docs/FIRST-DAY.md).
+
 ## How the team is set up
 
 | Who | Does |
