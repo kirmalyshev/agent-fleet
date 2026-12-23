@@ -123,7 +123,14 @@ agent-fleet host --herdr-socket <socket> --session <name> &
 ```
 
 Inside a herdr pane, `HERDR_SOCKET_PATH` and `HERDR_SESSION` are set, so there `agent-fleet host`
-needs no flags. Now start an agent in a herdr pane (for example `claude`). The host reports it:
+needs no flags. Open the web board, where you answer agents' questions and talk to the
+coordinator (the TUI, `agent-fleet tui`, is the terminal view of the same fleet):
+
+```sh
+agent-fleet ui                         # signs you in; `agent-fleet ui --url` prints the address
+```
+
+Now start an agent in a herdr pane (for example `claude`). The host reports it:
 
 ```sh
 agent-fleet ps                         # agent:<host>/<session>/<agent name>  idle  claude …
@@ -137,7 +144,6 @@ export AGENT_FLEET_AGENT=agent:laptop/main/me
 agent-fleet task add build-cache --title "Cache the build"     # claim; 409 if someone holds it
 agent-fleet tell <agent> REVIEW task:default/build-cache "ready for a look"
 agent-fleet ui --text                  # agents, tasks, blockers, asks, undelivered doorbells, hosts
-agent-fleet ui                         # the same board in the browser, live
 ```
 
 `tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
