@@ -2384,7 +2384,11 @@ a program's own infrastructure — an `app-server` or `daemon` in the subcommand
 first argument; a `daemon` inside a `-p` prompt is no daemon), as in `codex app-server
 daemon` or `claude daemon`, and everything under such a process; the
 process's directory is known on Linux only), re-sent without `program` once the process is gone;
-`agent-fleet doctor` shows them as `unmanaged` findings.
+`agent-fleet doctor` shows them as `unmanaged` findings, and `ps`, the `tui`'s Agents tab and the
+board's Agents tab list them in a group of their own, `Running outside the fleet`: program,
+folder, host and how long (since the process started, else since a scan first saw it). The group
+is absent when there are none, its sessions are counted as no fleet agent, and nothing acts on
+them.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
