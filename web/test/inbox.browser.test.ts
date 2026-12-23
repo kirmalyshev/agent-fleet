@@ -1,7 +1,7 @@
 // The Inbox in a real browser, one test or more for each line of the acceptance list (#1253).
 import assert from 'node:assert/strict';
 import {after, before, test} from 'node:test';
-import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
+import {chromium, type Browser, type BrowserContext, type Locator, type Page} from 'playwright';
 import {fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
@@ -179,7 +179,7 @@ test('lines 5 and 7: on a phone the Undo stays in view above the next card, and 
       assert.equal(await focused(page), 'second');
       const above = (await card(page, 'first').boundingBox())!;
       const next = (await card(page, 'second').boundingBox())!;
-      assert.ok(above.y >= 48 - 1 && next.y > above.y && next.y < 422, `${above.y}, ${next.y}`);
+      assert.ok(above.y >= 0 && next.y > above.y && next.y < 422, `${above.y}, ${next.y}`);
       await card(page, 'first').getByRole('button', {name: 'Undo'}).click();
       await option(page, 'first', 'Yearly first').waitFor();
       await settle(page);
@@ -454,7 +454,7 @@ test("line 10: each tab's scroll comes back, on Back and on reload", () =>
     {height: 500},
   ));
 
-test('line 12: one highlighted number, and it counts what waits; a phone has one row of header', async () => {
+test('line 12: one highlighted number, and it counts what waits; a phone counts it in its bar', async () => {
   await open(async page => {
     const inbox = page.getByRole('link', {name: /^Inbox/});
     await inbox.filter({hasText: '3'}).waitFor();
@@ -465,11 +465,22 @@ test('line 12: one highlighted number, and it counts what waits; a phone has one
   await open(
     async page => {
       const title = (await page.getByRole('heading', {level: 1}).boundingBox())!;
-      assert.ok(title.y < 48 + 32, `the title starts at ${title.y}`);
-      const count = page.getByRole('link', {name: 'Inbox: 3 waiting'});
-      const box = (await count.boundingBox())!;
-      assert.ok(box.y >= 0 && box.y + box.height <= 48, `the count is at ${box.y}`);
+      assert.ok(title.y < 32, `the title starts at ${title.y}`);
+      const count = page.getByRole('navigation', {name: 'Views'}).getByRole('link', {name: 'Inbox: 3 waiting'});
+      await count.filter({hasText: '3'}).waitFor();
       assert.equal(await count.getAttribute('href'), '#inbox');
+      // A tag is read, not tapped: small, not as high as a control.
+      const tag = (await card(page, 'first').getByText('Blocks work').locator('xpath=ancestor-or-self::*[contains(@class, "astryx-token")][1]').boundingBox())!;
+      assert.equal(tag.height, 20);
+      // The task field and its button are a finger high, under the light or dark button, and
+      // the first question is still on the first screen.
+      const box = async (l: Locator) => (await l.boundingBox())!;
+      const toggle = await box(page.getByRole('button', {name: /^Switch to/}));
+      for (const part of [await box(page.locator('[data-give-task] .astryx-text-area-control')), await box(sendTask(page))]) {
+        assert.ok(part.height >= 44, `${part.height} px to tap`);
+        assert.ok(part.y >= toggle.y + toggle.height, `${part.y} is under the button`);
+      }
+      assert.ok((await box(card(page, 'first').getByRole('heading').first())).y < 844 / 2);
       const rows = await card(page, 'first').evaluate(c => {
         const boxes = ['Lead', 'son-lead'].map(t => [...c.querySelectorAll('span')].find(s => s.textContent === t)!.getBoundingClientRect());
         const age = [...c.querySelectorAll('span')].find(s => /^· .* ago$/.test(s.textContent!))!.getBoundingClientRect();

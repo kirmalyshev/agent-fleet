@@ -126,6 +126,9 @@ for (const [hash, width, names] of NAMES) {
 for (const width of [390, 1440]) {
   test(`Hosts: a count opens from the keyboard and says what it is at ${width} px`, () =>
     open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
+      // A tag that is a button: a finger's height on a phone, the tag's own elsewhere.
+      const token = tab.locator('.astryx-token', {has: tab.getByRole('button', {name: '2 failed'})});
+      assert.equal((await token.boundingBox())!.height, width === 390 ? 44 : 20);
       await tab.getByRole('button', {name: '2 failed'}).press('Enter');
       const dialog = tab.getByRole('dialog');
       await dialog.getByText('2 doorbells of 57 did not go through', {exact: false}).waitFor();

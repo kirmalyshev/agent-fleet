@@ -1,5 +1,6 @@
 // What stands behind a host's Rings and Errors counts: the counts in words, then what failed.
 import {useState} from 'react';
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
@@ -31,10 +32,12 @@ export function Failures({host, of, labels}: {host: Row; of: 'rings' | 'errors';
   const list = host.recent.filter(e => kinds.includes(e.kind));
   const failed = of === 'rings' ? host.ringFailures : (host.herdrErrors ?? 0) + (host.writeFailures ?? 0);
   const title = `${of === 'rings' ? 'Rings' : 'Errors'} on ${host.key}`;
+  const {isMobile} = useAppShellMobile();
   return (
     <>
       {labels.map(({label, isWrong}) => (
-        <Token key={label} size="sm" color={isWrong ? 'orange' : undefined} label={label} onClick={() => setOpen(true)} />
+        // A tag that is a button: 44 px to tap on a phone.
+        <Token key={label} size="sm" color={isWrong ? 'orange' : undefined} label={label} onClick={() => setOpen(true)} style={isMobile ? {height: 44} : undefined} />
       ))}
       {isOpen && (
         <Dialog isOpen onOpenChange={setOpen} width={560}>
