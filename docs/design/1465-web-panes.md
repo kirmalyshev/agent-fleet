@@ -159,6 +159,8 @@ Two screens. **List**: "Needs you" first (questions, answerable there), then the
 **Agent**: a back arrow with the count of others waiting, then **Read** (wrapped recent output,
 the default) or **Screen** (the exact terminal, pan and pinch), the question card, the composer.
 A key row (Esc, Tab, ↑, ↓, Enter, Ctrl+C; also 1 2 3 while the pane is `blocked`) sits above the phone’s keyboard. No splits. This layout is used below 900 px of width.
+On a phone the question card, in the list and above the composer, shows its note field and Send
+only after a tap on "Write a note".
 
 `Fit to this screen` stays, off by default, with its warning: it changes the pane's size in herdr.
 
@@ -213,8 +215,8 @@ visible delay; whether a program takes Enter right after a paste.
    light terminal instead?
 3. Alt chords are taken from the pane. Is one of them needed by a program you use?
 
-## Screens still to draw
+## Screens
 
-Talk at 1440 (one pane; two stacked splits; blocked pane with question card and key row; read-back;
-connection lost; empty), Talk at 390 (list; agent in Read; agent in Screen; blocked with keys),
-Inbox at 1440 and 390 with the shared card. Each in light and dark.
+Drawings of these screens, light and dark, beside Orca and today's board, are in
+[#1475](https://github.com/kirmalyshev/agent-fleet/pull/1475) (`docs/design/1465/screens/`). All
+rows in them are invented, and they use fallback fonts.
