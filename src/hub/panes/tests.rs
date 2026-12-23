@@ -484,3 +484,5 @@ fn ppid(pid: &str) -> String {
         .unwrap();
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
+
+mod tmux;

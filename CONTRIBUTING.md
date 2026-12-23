@@ -104,7 +104,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/store.rs` | The append-only SQLite log. |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
-| `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, the `herdr terminal session observe` process of each socket (the one herdr-only read) and, only on a press, its `session control`; neither stays the hub's child, and input over the mux port, refused once the agent left its pane. |
+| `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
 | `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
@@ -118,6 +118,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca, tmux or T3 Code), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
 | `src/mux/herdr.rs` | The herdr side of the port: the socket transport, `herdr_call` and the subscribe every multiplexer answers, `NotTaken` and `mux_gone`. |
 | `src/mux/orca.rs` | The Orca side of the port: herdr's RPC vocabulary answered through Orca's CLI. |
+| `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a read-only control mode client, paste buffers, `resize-window`); neither's processes stay the hub's children. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |
 | `src/mux/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |

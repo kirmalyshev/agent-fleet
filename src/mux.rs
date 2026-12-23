@@ -20,6 +20,7 @@ mod herdr;
 mod orca;
 mod t3code;
 mod tmux;
+pub(crate) mod view;
 
 pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
