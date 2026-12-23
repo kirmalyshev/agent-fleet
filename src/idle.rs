@@ -315,7 +315,7 @@ pub fn due(
         // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
         let recorded = crate::review::recorded_at(s, id);
         let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
-        if finished && sp.is_some() && pane_idle {
+        if finished && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
             let asks: Vec<_> = s.retires_of(id).collect();
             let open = asks.iter().any(|r| r.open());
             // Once in this idle stretch: work since an earlier ask moves the stretch, and the
@@ -390,7 +390,8 @@ pub fn due(
             && !review_due
             && !is_lead
             && !leads_live
-            && sp.is_some()
+            // Somebody started an adopted agent by hand: only a retire by name closes it (#1382).
+            && sp.is_some_and(|sp| !sp.adopted)
             && pane_idle
             && c.auto_retire
             && ended_keeps(s, id, a, now).is_empty()
@@ -960,6 +961,17 @@ mod tests {
             "sp".into(),
             crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), t0()),
         );
+    }
+
+    /// #1382: somebody started an adopted agent by hand; only a retire by name closes it.
+    #[test]
+    fn an_adopted_agent_whose_task_ended_is_not_retired() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1);
+        s.spawns.get_mut("sp").unwrap().adopted = true;
+        assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
     }
 
     /// #712: the review's end is the reviewer agent's end. One scan asks for its retire, and

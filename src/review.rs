@@ -2522,6 +2522,43 @@ mod tests {
         assert_eq!(e.pr, Some(("o/r".to_string(), 12)), "{e:?}");
     }
 
+    /// #1382: an agent started by hand sent its READY before it was adopted; the adoption still
+    /// starts its reader.
+    #[test]
+    fn an_adopted_agent_s_ready_starts_a_reader() {
+        let mut s = worker("devin");
+        s.spawns.clear();
+        s.roles.clear();
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::AgentRole(crate::event::AgentRole {
+                agent: "agent:h/s/lead".into(),
+                level: Some(crate::event::Level::DomainLead),
+                lead: None,
+                domain: None,
+            }),
+        );
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
+        assert!(format!("{e:?}").contains("repository is unknown"), "{e:?}");
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/dv-7",
+            Known::AgentAdopted(crate::event::AgentAdopted {
+                agent: "agent:h/s/dv-7".into(),
+                repo: "o/r".into(),
+                profile: "devin".into(),
+                worktree: Some("/w/dv-7".into()),
+                branch: Some("dv-7".into()),
+                lead: Some("agent:h/s/lead".into()),
+            }),
+        );
+        assert_eq!(oks(&s, &repos(TOML, None)).len(), 1);
+    }
+
     /// #610: the open check gates every due result. Not open, or not known: nothing is told
     /// and nothing spawns. One answer is cached (open 1 min, not open 1 h), so a stale PR costs
     /// one GitHub call an hour.

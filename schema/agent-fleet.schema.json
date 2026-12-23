@@ -31,6 +31,50 @@
           ],
           "type": "string"
         },
+        "AgentAdopted": {
+          "additionalProperties": false,
+          "description": "An agent somebody started by hand joins the fleet (#1382): what a spawn would have recorded.\nFolds as an answered spawn of its own, so its READY starts a reader and every check sees its\nwork. Its lead, itself, the root coordinator or its host writes it, for an agent that is up\nand that no spawn record describes. The fleet never retires or hands it off on its own, and\nnever removes its worktree.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "branch": {
+              "description": "That worktree's branch.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lead": {
+              "description": "Whom it reports to. Absent when its role names a lead already.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile": {
+              "description": "The profile of that repository's fleet.toml it counts as: it names the reader.",
+              "type": "string"
+            },
+            "repo": {
+              "description": "The repository it works on, `<owner>/<repo>`.",
+              "type": "string"
+            },
+            "worktree": {
+              "description": "The linked worktree it works in, absolute. Absent when it works in the main checkout or\nin none.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "agent",
+            "repo",
+            "profile"
+          ],
+          "type": "object"
+        },
         "AgentCleared": {
           "additionalProperties": false,
           "description": "The conversation that was rung is over: the program changed session in place (`/clear`) or\nits pane is back at a shell. Those tells have had no ring.",
@@ -4682,6 +4726,22 @@
             },
             "type": {
               "const": "tree.claim",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AgentAdopted"
+            },
+            "type": {
+              "const": "agent.adopted",
               "type": "string"
             }
           },
@@ -9607,6 +9667,10 @@
         "Spawn": {
           "description": "A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come\nfrom the request's envelope. The answer's result and time live together on the terminal\nphase, and the host run lives on `Running`: no combination the machine cannot reach is\nrepresentable.",
           "properties": {
+            "adopted": {
+              "description": "The agent was started by hand and adopted (`agent.adopted`, #1382). The fleet never closes\nit on its own, and its worktree is not the fleet's.",
+              "type": "boolean"
+            },
             "answered": {
               "description": "The answering event's `ts`; finished spawns are pruned 24 h after it.",
               "format": "date-time",

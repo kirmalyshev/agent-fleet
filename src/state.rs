@@ -1258,6 +1258,10 @@ impl State {
             hosts: self.hosts.clone(),
             agents,
             roles: cloned_entries(&self.roles, |id, _| visible_roles.contains(id)),
+            // Only to mark an adopted agent (#1382).
+            spawns: cloned_entries(&self.spawns, |_, sp| {
+                sp.adopted && up.contains(&sp.request.agent)
+            }),
             quotas: self.quotas.clone(),
             tasks,
             blockers: self.blockers.clone(),
@@ -2462,7 +2466,8 @@ impl State {
             | Known::SpawnUnqueued(_)
             | Known::SpawnRetry(_)
             | Known::SpawnStarted(_)
-            | Known::SpawnResult(_) => self.fold_spawns(e, k),
+            | Known::SpawnResult(_)
+            | Known::AgentAdopted(_) => self.fold_spawns(e, k),
             // Only its own host may report or clear these: they are kill proof (#506).
             Known::AgentUnmanaged(crate::event::AgentUnmanaged { host, .. })
             | Known::ProcessOrphaned(crate::event::ProcessOrphaned { host, .. })

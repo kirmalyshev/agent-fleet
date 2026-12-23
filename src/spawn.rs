@@ -2220,7 +2220,9 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
     };
     for sp in state.spawns.values() {
         let r = &sp.request;
-        let lost = sp.result().is_some_and(|res| res.ok)
+        // An adoption has no start to finish.
+        let lost = !sp.adopted
+            && sp.result().is_some_and(|res| res.ok)
             && r.host == host.cfg.host
             && r.session == host.cfg.session
             && sp

@@ -1673,7 +1673,8 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
     if crate::spawn::replacement_open(s, id) {
         return None;
     }
-    let sp = s.spawn_of(id)?;
+    // A handoff closes the pane: never one a person opened (#1382).
+    let sp = s.spawn_of(id).filter(|sp| !sp.adopted)?;
     if !crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Quota) {
         return None;
     }
@@ -2115,7 +2116,7 @@ pub fn worn_out<'a>(
                     .get(*id)
                     .is_some_and(|r| r.level == crate::event::Level::Implementer)
                 && s.spawn_of(id).is_some_and(|sp| {
-                    !matches!(
+                    !sp.adopted && !matches!(
                         sp.handoff,
                         crate::handoff::Handoff::Requested { .. }
                             | crate::handoff::Handoff::Replaced { .. }
@@ -2358,6 +2359,8 @@ fn never_started(
         .never_started
         .get(id)
         .is_some_and(crate::stall::NeverStarted::has_started)
+        // Its record began when it was adopted, not when it started.
+        || sp.adopted
         || a.worked.is_some()
         || reached_working(events, id, sp.since)
         || a.state == AgentState::Working
@@ -3116,6 +3119,12 @@ profile = "work"
         assert!(worn(&log).is_empty(), "mid-turn: no work in flight is cut");
         log.push(state(4, a, AgentState::Done));
         assert_eq!(worn(&log), [a]);
+        // #1382: an adopted agent is not handed off: that would close its pane.
+        let mut adopted = State::fold(&log);
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = true;
+        }
+        assert!(worn_out(&adopted, &log, "h", "agent:h/s/", Utc::now()).is_empty());
         // #1221: a running background job is work in flight too.
         let mut busy = State::fold(&log);
         let mut running = busy.agents[a].clone();

@@ -2081,7 +2081,10 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             format!("{agent}: its spawn is not answered yet; nothing closed, retire it once it is"),
         ));
     }
-    if (sp.request.in_place || borrowed || replaced.is_some()) && sp.request.host == h.host {
+    // An adopted agent's tree is whoever started it's (#1382): the pane closes, the tree stays.
+    if (sp.request.in_place || sp.adopted || borrowed || replaced.is_some())
+        && sp.request.host == h.host
+    {
         let up = h.state.agents.contains_key(&sp.request.agent);
         // For a replaced incarnation the live presence pane answers first: the spawn
         // result's pane is what the handoff could not close (#640).
@@ -2146,9 +2149,10 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             {
                 // #699: a downed agent's recorded pane may still be open at a shell — the
                 // same leftover a handoff could not close.
-                closed = close_leftover(&sp.request.agent, p, s, !sp.request.in_place)
-                    .await
-                    .with_context(|| format!("{agent}: pane {p} did not close"))?;
+                closed =
+                    close_leftover(&sp.request.agent, p, s, !sp.request.in_place && !sp.adopted)
+                        .await
+                        .with_context(|| format!("{agent}: pane {p} did not close"))?;
             }
             stopped = stop_detached(h.state, h.host, &sp.request.agent).await;
         }
@@ -3452,6 +3456,55 @@ mod tests {
         let d = run_here(&here).await;
         assert!(d.ok, "{}", d.text);
         assert!(d.text.contains("left alone"));
+    }
+
+    /// #1382: an adopted agent's tree is not the fleet's: retired by name, it leaves the tree.
+    #[tokio::test]
+    async fn retire_of_an_adopted_agent_keeps_its_tree() {
+        let tree = tempfile::tempdir().unwrap();
+        let wt = tree.path().to_string_lossy().into_owned();
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7", "agent": "agent:h/s/dv-7", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "fix", "profile": "p", "brief": "", "worktree": wt, "why": "t"
+        }))
+        .unwrap();
+        let mut sp = crate::state::Spawn::requested(
+            request,
+            "agent:h/s/lead".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
+                branch: None,
+                agent: "agent:h/s/dv-7".into(),
+                ok: true,
+                pane: None,
+                worktree: Some(wt.clone()),
+                error: None,
+            }),
+            None,
+        );
+        sp.adopted = true;
+        let state = crate::state::State::default();
+        let data = std::env::temp_dir();
+        let d = run_here(&Here {
+            state: &state,
+            sp: &sp,
+            host: "h",
+            decide: Some(Decide::Discard),
+            replace_lead: None,
+            machine: None,
+            cwd_checkout: None,
+            data_dir: &data,
+            sock: None,
+            recheck: None,
+            rule: false,
+        })
+        .await;
+        assert!(d.ok, "{}", d.text);
+        assert!(d.text.contains("left alone"), "{}", d.text);
+        assert!(tree.path().exists());
     }
 
     /// #569: a READY reviewer in its author's tree closes its pane and leaves the tree, even
