@@ -641,7 +641,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             ctx.task_event(task, Known::TaskState(TaskStateChanged { state }))
                 .await?;
         }
-        TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state().await?, *all, now)),
+        TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state_to_show().await?, *all, now)),
         TaskCmd::Rename {
             task,
             new_slug,
@@ -845,7 +845,7 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         unreachable!()
     };
     match sub {
-        Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state().await?, now)),
+        Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state_to_show().await?, now)),
         Some(AskCmd::Withdraw { ask, reason }) => {
             let id = ctx.ask_id(ask).await?;
             let e = Envelope::new(
@@ -877,12 +877,13 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             if pictures.len() > hub::MAX_ASK_IMAGES {
                 bail!("an ask carries at most {} pictures", hub::MAX_ASK_IMAGES);
             }
+            let state = ctx.state().await;
             let lead = match lead {
-                Some(l) => Some(ctx.resolve_agent(l).await?),
+                Some(l) => Some(crate::cli::ctx::resolve_in(&state, l)?),
                 None => None,
             };
-            let (lead, reference) = match ctx.snapshot_to_send().await {
-                Ok((s, _)) => {
+            let (lead, reference) = match state {
+                Ok(s) => {
                     let me = ctx.me().await?.id;
                     let (lead, reference, fallback) =
                         s.ask_names(&me, &ctx.task_id(task), lead, reference.clone());

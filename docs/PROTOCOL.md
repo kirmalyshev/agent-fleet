@@ -1225,9 +1225,10 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   be written. Copies merge by event id, with no conflicts. If the hub answers `410` (its log was
   replaced), the host re-reads the whole log. Read commands (`ps`, `task ls/show`, `state`,
   `ui`) ask the hub and fall back to the replica only when the hub is unreachable, saying how
-  old the replica's last event is. A hub that takes the connection is up, however slow: they wait
-  60 s for its answer and then fail, and never fold the replica for it (#1374). A command that
-  sends (`tell`, `broadcast`) then does fall back, so its message is spooled and not lost.
+  old the replica's last event is. A hub that takes the connection is up, however slow: after
+  60 s `ps`, `top`, `read`, `sent`, `kill`, `task ls` and `ask ls` do without its state and do not
+  fold the replica for it (#1374). Every other command takes the replica then, so that what it
+  sends is spooled and what it checks is checked.
 
 ## Metrics
 

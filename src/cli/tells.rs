@@ -89,7 +89,7 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     };
     let me = ctx.me().await?;
     ack_shown(ctx, &me).await?;
-    let state = ctx.state().await?;
+    let state = ctx.state_to_show().await?;
     let now = chrono::Utc::now();
     let mail = state.unread_for(&me.id, now);
     if mail.is_empty() {
@@ -109,7 +109,7 @@ pub(crate) async fn sent(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     let me = ctx.me().await?;
-    let state = ctx.state().await?;
+    let state = ctx.state_to_show().await?;
     print!("{}", ui::outbox(&state, &me.id, chrono::Utc::now()));
     Ok(())
 }
@@ -144,7 +144,7 @@ pub(crate) async fn broadcast(ctx: &Ctx) -> Result<()> {
             bail!("name exactly one audience: --all, --repo, --holders [--host], --host or --leads")
         }
     };
-    let (state, replica) = ctx.snapshot_to_send().await?;
+    let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
     }
@@ -292,7 +292,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     if TellKind::parse(kind).is_report() {
         ack_shown(ctx, &ctx.me().await?).await?;
     }
-    let (state, replica) = ctx.snapshot_to_send().await?;
+    let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
     }
