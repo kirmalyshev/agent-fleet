@@ -269,3 +269,25 @@ test('after a jump by name the list again puts who needs you first', async () =>
     panes = [seat];
   }
 });
+
+for (const [width, height] of [[390, 844], [1440, 500]]) {
+  test(`at ${width} × ${height} a wide pane keeps a readable font, scrolls sideways and shows its last row`, () =>
+    hub.open('#tab=kanban&token=good', {viewport: {width, height}}, async page => {
+      await live(page);
+      await shows(page, count => count === 30);
+      await page.waitForTimeout(200);
+      const seen = await page.locator('[data-pane]').evaluate(host => {
+        const box = host.parentElement!;
+        const last = host.querySelector('.xterm-rows > div:last-child')!.getBoundingClientRect();
+        box.scrollLeft = box.scrollWidth;
+        return {
+          font: parseFloat(getComputedStyle(host.querySelector('.xterm-rows')!).fontSize),
+          scrolled: box.scrollLeft,
+          below: last.bottom - box.getBoundingClientRect().bottom,
+        };
+      });
+      assert.ok(seen.font >= 11, `${seen.font} px`);
+      assert.ok(seen.scrolled > 0, 'it scrolls sideways');
+      assert.ok(seen.below <= 0, `the last row is ${seen.below} px under the box`);
+    }));
+}

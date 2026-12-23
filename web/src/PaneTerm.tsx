@@ -80,6 +80,8 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
       const fontSize = fontFor({width, height}, term.cols, term.rows);
       term.options.fontSize = fontSize;
       setSize({cols: term.cols, rows: term.rows, fontSize});
+      // At the smallest font a pane can be taller than its box: its input line is at the bottom.
+      requestAnimationFrame(() => box.current && (box.current.scrollTop = box.current.scrollHeight));
     };
     const connect = () => {
       socket = new WebSocket(paneUrl(location, agent), protocols(token));

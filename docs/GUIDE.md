@@ -816,7 +816,8 @@ In the light theme the terminal is light: the colours programs send are rewritte
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 
 It works on herdr and on tmux (`mux = "tmux"`). Opening the view resizes nothing and takes
-nothing over. A wide pane gets a small font. **Fit to this screen**, off until you press it, gives
+nothing over. A wide pane gets a smaller font, down to 11 px; past that the view scrolls.
+**Fit to this screen**, off until you press it, gives
 the pane the size that reads well here: **the pane has that size in its own terminal too** until
 you press `Release size`, pick another pane, leave the tab or lose the connection. It never takes
 over a pane another page or client holds.
