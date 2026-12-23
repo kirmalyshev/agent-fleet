@@ -3454,7 +3454,7 @@ mod tests {
             format!("{body}\n[idle]\nstale_min = 5\nauto_retire = true\n"),
         )
         .unwrap();
-        let (host, _stub) = run(dir.path(), &[]).await;
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
         let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
         let mut s = State::default();
         let mut r = req(None);
@@ -3476,6 +3476,7 @@ mod tests {
             s.agents.insert(id.into(), live_agent());
             s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(11);
         }
+        on_screen(&mut s, a);
         s.roles.insert(
             a.into(),
             crate::state::Role {
@@ -3524,9 +3525,9 @@ mod tests {
                 .count()
         };
         // finished + 11 min idle: retired (not rung); the agent has no spawn-less ring
-        idle(&host, &s).await;
+        quiet_passes(&host, &s).await;
         fold(&mut s);
-        idle(&host, &s).await;
+        quiet_passes(&host, &s).await;
         assert_eq!(retires(), 1);
         assert_eq!(count("IDLE"), 0);
         // an agent that asked to be retired is rung once past stale_min when the task.ended rule finds nothing
