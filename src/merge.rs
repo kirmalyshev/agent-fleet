@@ -1494,7 +1494,8 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
     let n = a.pr;
     let reds = crate::red_main::read(a.gh, a.repo, base)
         .await
-        .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?;
+        .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?
+        .red;
     let Some(red) = reds.first() else {
         return Ok(());
     };

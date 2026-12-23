@@ -517,8 +517,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         .await;
         for (slug, read) in reds {
             match read {
-                Ok(Some((branch, reds))) => {
-                    rings.extend(red_main::rings(&state, slug, &branch, &reds, &spooled));
+                Ok(Some((branch, ci))) => {
+                    rings.extend(red_main::rings(&state, slug, &branch, &ci.red, &spooled));
+                    let dropped = &ci.dropped;
+                    rings.extend(red_main::dropped_rings(
+                        &state, slug, &branch, dropped, &spooled,
+                    ));
                 }
                 Ok(None) => {}
                 Err(e) => {

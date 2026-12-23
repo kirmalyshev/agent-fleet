@@ -3388,7 +3388,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    the base after it): before the gate, and again right before the merge, the base branch is not red (#1433): the
    newest finished push run of each workflow that also runs on pull requests did not fail
    (`gh run list`; a run going, cancelled or skipped says nothing, and only the last 50 are
-   read). While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
+   read). A failed run also says nothing when every job of it that did not pass was cancelled before
+   any step of its own ran (#320); jobs that cannot be read leave it failed. The tick names each
+   such run to the root in one `CHECKS`, to re-run. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
