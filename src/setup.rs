@@ -1219,7 +1219,8 @@ pub fn brief_for(level: crate::event::Level, brief: String, cfg_dir: &Path) -> R
     }
 }
 
-/// Drops `slug` from `[repos]`; the checkout itself is left alone.
+/// Drops `slug` from `[repos]`; the checkout itself is left alone. Refuses when that would make
+/// a valid fleet.toml invalid: a rule's `repos` may still name `slug` (#1347).
 pub fn rm(cfg_dir: &Path, slug: &str) -> Result<()> {
     let (p, src) = read_machine(cfg_dir)?;
     if !repos_of(&src)
@@ -1229,6 +1230,10 @@ pub fn rm(cfg_dir: &Path, slug: &str) -> Result<()> {
         bail!("{slug} is not connected (agent-fleet repo ls)");
     }
     let new = set_repo(&src, slug, None).with_context(|| format!("{}", p.display()))?;
+    if crate::spawn::FleetConfig::parse(&src).is_ok() {
+        crate::spawn::FleetConfig::parse(&new)
+            .with_context(|| format!("{slug} stays connected; fix {} first", p.display()))?;
+    }
     replace(&p, &new)
 }
 
@@ -2226,6 +2231,21 @@ digest_sec = 0
             BTreeMap::from([("o/s".into(), top(&two))])
         );
         assert!(rm(cfg.path(), "o/r").is_err(), "not connected");
+
+        // A repository a rule names stays: without it the whole file would be refused (#1347).
+        let file = cfg.path().join("fleet.toml");
+        let plain = std::fs::read_to_string(&file).unwrap();
+        let ruled = plain.replacen(
+            "[[rules]]\n",
+            "[[rules]]\nrepos = [\"o/s\"]\nprofile = \"sonnet\"\n\n[[rules]]\n",
+            1,
+        );
+        std::fs::write(&file, &ruled).unwrap();
+        let e = format!("{:#}", rm(cfg.path(), "o/s").unwrap_err());
+        assert!(e.contains("unknown repository \"o/s\""), "{e}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), ruled);
+        std::fs::write(&file, &plain).unwrap();
+
         rm(cfg.path(), "o/s").unwrap();
         assert_eq!(
             std::fs::read_to_string(cfg.path().join("fleet.toml")).unwrap(),

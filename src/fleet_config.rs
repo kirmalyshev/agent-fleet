@@ -395,6 +395,10 @@ pub struct Rule {
     #[serde(rename = "match")]
     #[serde(default)]
     pub keywords: Option<Vec<String>>,
+    /// The repositories (`owner/repo`, any case, each one in `[repos]`) whose spawns the rule
+    /// applies to, together with `match`. Absent = every repository (#1347).
+    #[serde(default)]
+    pub repos: Option<Vec<String>>,
     /// One profile, or a list: the spawn takes the least-loaded listed profile that is under its
     /// `cap` and has quota on the host (list order breaks ties).
     #[serde(deserialize_with = "one_or_many")]
@@ -407,6 +411,19 @@ pub struct Rule {
     /// The `agent.role` level declared for the new agent [default: implementer].
     #[serde(default)]
     pub level: Option<Level>,
+}
+
+impl Rule {
+    /// No `match`: it takes every issue of the repositories it applies to.
+    pub fn is_default(&self) -> bool {
+        self.keywords.as_ref().is_none_or(|k| k.is_empty())
+    }
+
+    fn applies_to(&self, repo: &str) -> bool {
+        self.repos
+            .as_ref()
+            .is_none_or(|rs| rs.iter().any(|r| r.eq_ignore_ascii_case(repo)))
+    }
 }
 
 /// One `[leads."owner/repo"]` entry (#1265).
@@ -687,6 +704,7 @@ impl FleetConfig {
             }
         }
         let mut defaults = 0;
+        let mut repo_defaults = BTreeSet::new();
         for (i, r) in self.rules.iter().enumerate() {
             if r.profile.is_empty() {
                 bail!(
@@ -716,7 +734,29 @@ impl FleetConfig {
                     nth_rule(src, i)
                 );
             }
-            if r.keywords.as_ref().is_none_or(|k| k.is_empty()) {
+            if r.repos.as_ref().is_some_and(|rs| rs.is_empty()) {
+                bail!(
+                    "fleet.toml: rule {} has an empty `repos`: name a repository, or drop the key for every one{}",
+                    i + 1,
+                    nth_rule(src, i)
+                );
+            }
+            for repo in r.repos.iter().flatten() {
+                if !self.repos.keys().any(|k| k.eq_ignore_ascii_case(repo)) {
+                    bail!(
+                        "fleet.toml: rule {} names an unknown repository {repo:?} in `repos`: it is not in [repos]{}",
+                        i + 1,
+                        nth_rule(src, i)
+                    );
+                }
+                if r.is_default() && !repo_defaults.insert(repo.to_ascii_lowercase()) {
+                    bail!(
+                        "fleet.toml: a second default rule (no `match`) for {repo}{}",
+                        nth_rule(src, i)
+                    );
+                }
+            }
+            if r.is_default() && r.repos.is_none() {
                 defaults += 1;
                 if defaults > 1 {
                     bail!(
@@ -727,7 +767,7 @@ impl FleetConfig {
             }
         }
         if self.rules.is_empty() || defaults == 0 {
-            bail!("fleet.toml: no default rule — add a [[rules]] with no `match`");
+            bail!("fleet.toml: no default rule — add a [[rules]] with no `match` and no `repos`");
         }
         Ok(())
     }
@@ -851,6 +891,16 @@ pub fn find_for(instance: &str, repo: &str) -> Result<(FleetConfig, PathBuf)> {
 }
 
 impl FleetConfig {
+    /// The rules that can route work on `repo`, in order: those that apply to it, up to and
+    /// including its default. A rule after that one is never reached.
+    pub fn rules_for(&self, repo: &str) -> impl Iterator<Item = &Rule> {
+        let mut ended = false;
+        self.rules
+            .iter()
+            .filter(move |r| r.applies_to(repo))
+            .take_while(move |r| !std::mem::replace(&mut ended, r.is_default()))
+    }
+
     /// The machine-pressure limits a spawn holds the target host to.
     pub fn limits(&self) -> crate::state::Limits {
         crate::state::Limits {
@@ -1176,6 +1226,35 @@ digest_sec = 0
                 .to_string()
                 .contains("min_disk_free_gb cannot be negative")
         );
+    }
+
+    #[test]
+    fn a_rules_repos_are_connected_ones_and_never_replace_the_default() {
+        let with = |rule: &str| {
+            cfg(&format!(
+                "{}\n[repos]\n\"o/r\" = \"/r\"\n",
+                CFG.replacen("[[rules]]", &format!("{rule}\n[[rules]]"), 1)
+            ))
+            .map_err(|e| e.to_string())
+        };
+        let scoped = "[[rules]]\nrepos = [\"O/r\"]\nprofile = \"opus\"";
+        assert!(with(scoped).is_ok(), "names match in any case");
+        let e = with(&scoped.replace("O/r", "o/nope")).unwrap_err();
+        assert!(
+            e.contains("unknown repository \"o/nope\"") && e.contains("[[rules]]"),
+            "{e}"
+        );
+        let e = with(&scoped.replace("\"O/r\"", "")).unwrap_err();
+        assert!(e.contains("empty `repos`"), "{e}");
+        let e = with(&format!("{scoped}\n{scoped}")).unwrap_err();
+        assert!(e.contains("second default") && e.contains("O/r"), "{e}");
+        // A repository's default leaves every other repository without one.
+        let e = cfg(&format!(
+            "brief = \"b.md\"\n[profiles.opus]\nkind = \"claude\"\n{scoped}\n[repos]\n\"o/r\" = \"/r\"\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("no default rule"), "{e}");
     }
 
     #[test]

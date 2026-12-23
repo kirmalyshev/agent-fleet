@@ -258,7 +258,7 @@ pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Fi
         .collect()
 }
 
-/// `review-capacity` (#565): a repository whose implementer profiles (those its rules name, of a
+/// `review-capacity` (#565): a repository whose implementer profiles (those `rules_for` it name, of a
 /// kind that cannot run review subagents: not claude) have
 /// no reviewer configured, or whose reviewer candidates cannot all start now: no seat under the
 /// `cap`, no quota, or Claude Code untrusted on every live host that connects the repository. One
@@ -271,8 +271,7 @@ pub fn review_capacity(
 ) -> Option<Finding> {
     // Claude workers run review subagents themselves: they need no reviewer profile.
     let implementers: std::collections::BTreeSet<&String> = cfg
-        .rules
-        .iter()
+        .rules_for(repo)
         .flat_map(|r| &r.profile)
         .filter(|p| cfg.profiles.get(*p).is_some_and(|p| p.kind != "claude"))
         .collect();
@@ -6098,6 +6097,15 @@ profile = "devin"
             "{}",
             f.detail
         );
+
+        // #1347: only the rules that route the repository count, up to its own default.
+        let scoped = cfg(&toml("").replace(
+            "[[rules]]",
+            "[repos]\n\"o/r\" = \"/r\"\n[[rules]]\nrepos = [\"o/r\"]\nprofile = \"sonnet\"\n[[rules]]",
+        ))
+        .unwrap();
+        assert!(review_capacity(&s, "o/r", &scoped, now).is_none());
+        assert!(review_capacity(&s, "o/other", &scoped, now).is_some());
 
         let c = cfg(&toml(r#"review = ["codex", "sonnet"]"#)).unwrap();
         assert!(review_capacity(&s, "o/r", &c, now).is_none());

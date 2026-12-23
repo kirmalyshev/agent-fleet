@@ -217,6 +217,10 @@ prefix = "o-"
 #   host   the host to spawn on (default: the host running the CLI), or an ordered list: the first
 #          is preferred, the others may take it when the first is over the load/disk limit
 #   level  the agent.role level of the new agent (default implementer)
+#   repos  the repositories the rule applies to, e.g. ["owner/repo"], each one in [repos]; absent =
+#          every repository. With `match`, both must hold; without, it is those repositories' own
+#          default and goes before the general one. Set it only once every host that reads this
+#          file runs a build that knows it: an older one refuses the whole file.
 # `profile` may also be a list: ["devin", "sonnet", "haiku"] takes the least-loaded one with a
 # seat (`cap`) and quota; list order breaks ties.
 

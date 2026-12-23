@@ -415,24 +415,19 @@ pub fn decide(
             (p.to_string(), Vec::new(), None, Vec::new())
         }
         None => {
-            let (i, kw) = cfg
-                .rules
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (i, r.keywords.as_deref().and_then(|k| rule_match(k, issue))))
-                .find(|(i, r)| {
-                    cfg.rules[*i]
-                        .keywords
-                        .as_deref()
-                        .is_none_or(|k| k.is_empty())
-                        || r.is_some()
-                })
+            let (rule, kw) = cfg
+                .rules_for(&issue.repo)
+                .map(|r| (r, r.keywords.as_deref().and_then(|k| rule_match(k, issue))))
+                .find(|(r, kw)| r.is_default() || kw.is_some())
                 .context("fleet.toml: no rule applies")?;
-            let rule = &cfg.rules[i];
-            why.push(match &kw {
+            let mut step = match &kw {
                 Some(k) => format!("matched {k:?}"),
                 None => "default rule".into(),
-            });
+            };
+            if rule.repos.is_some() {
+                step.push_str(&format!(" for {}", issue.repo));
+            }
+            why.push(step);
             (
                 rule.profile
                     .first()
@@ -676,6 +671,54 @@ mod tests {
         assert_eq!(pick("x", &["mobile"]).host, "mac.local");
         assert_eq!(pick("x", &["design"]).profile, "devin"); // label:design needs rule's label
         assert_eq!(pick("do some research", &[]).profile, "opus");
+    }
+
+    /// #1347: `repos` limits a rule to those repositories, and holds together with `match`.
+    #[test]
+    fn a_rule_with_repos_routes_only_those_repositories() {
+        let c = cfg(r#"
+session = "s"
+brief = "b.md"
+[repos]
+"o/r" = "/r"
+"o/other" = "/other"
+[profiles.devin]
+kind = "devin"
+prefix = "dv-"
+[profiles.sonnet]
+kind = "claude"
+prefix = "s-"
+[profiles.opus]
+kind = "claude"
+prefix = "o-"
+[[rules]]
+match = ["research"]
+repos = ["o/r"]
+profile = "opus"
+[[rules]]
+repos = ["o/r"]
+profile = "sonnet"
+host = "mac.local"
+[[rules]]
+profile = "devin"
+"#)
+        .unwrap();
+        let pick = |repo: &str, title: &str| {
+            let i = Issue {
+                repo: repo.into(),
+                ..issue(title, &[])
+            };
+            decide(&c, &i, &Overrides::default(), &State::default(), "h").unwrap()
+        };
+        let d = pick("o/r", "x");
+        assert_eq!((&*d.profile, &*d.host), ("sonnet", "mac.local"));
+        assert!(d.why.contains("default rule for o/r"), "{}", d.why);
+        assert_eq!(pick("O/R", "x").profile, "sonnet", "any case");
+        let d = pick("o/other", "x");
+        assert_eq!((&*d.profile, &*d.host), ("devin", "h"));
+        // `repos` and `match`: both must hold.
+        assert_eq!(pick("o/r", "some research").profile, "opus");
+        assert_eq!(pick("o/other", "some research").profile, "devin");
     }
 
     #[test]
