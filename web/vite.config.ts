@@ -54,5 +54,5 @@ export default defineConfig({
   plugins: [react(), oneFile('board-next.html')],
   publicDir: false,
   build: {outDir: '../src', emptyOutDir: false, assetsInlineLimit: () => true, chunkSizeWarningLimit: 4096, rolldownOptions: {output: {codeSplitting: false}}, license: {fileName: LICENSES}},
-  server: {proxy: Object.fromEntries(['/board', '/stats', '/flow', '/asks'].map(path => [path, hub]))},
+  server: {proxy: Object.fromEntries(['/board', '/stats', '/flow', '/asks'].map(path => [path, {target: hub, ws: true}]))},
 });
