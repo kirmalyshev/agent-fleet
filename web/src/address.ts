@@ -1,4 +1,4 @@
-export const TABS = ['inbox', 'panes', 'kanban', 'tree', 'agents', 'worktrees', 'tasks', 'resources', 'findings', 'flow', 'doorbells', 'hosts'] as const;
+export const TABS = ['inbox', 'panes', 'kanban', 'tree', 'agents', 'worktrees', 'tasks', 'resources', 'findings', 'flow', 'doorbells', 'hosts', 'more'] as const;
 export type Tab = (typeof TABS)[number];
 
 const isTab = (value: string | null | undefined): value is Tab => TABS.includes(value as Tab);
@@ -7,7 +7,7 @@ const isTab = (value: string | null | undefined): value is Tab => TABS.includes(
 export type Address = {tab: Tab; card: string | null; token: string | null; replace: string | null};
 
 /**
- * Every tab has its address, `#tree`, and every Inbox card, `#inbox/<ask id>`. `agent-fleet ui`
+ * Every tab has its address, `#tree` (and `#more`, the phone's page of the rest), and every Inbox card, `#inbox/<ask id>`. `agent-fleet ui`
  * opens `#token=…` and the hub's new-ask link is `#tab=inbox&token=…`: a token is read once and
  * replaced, so it never stays in an address, a copied link or a history entry. `saved` is the tab
  * shown last, Inbox in a browser that has shown none; an address that names no tab, or a damaged one, opens Inbox.

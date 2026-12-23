@@ -868,6 +868,9 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     hub::MAX_ASK_QUESTION
                 );
             }
+            if let Some(why) = context.as_deref().and_then(wall_of_text) {
+                bail!("{why}");
+            }
             // Every picture is read and checked before anything is raised.
             let mut pictures = Vec::new();
             for p in images {
@@ -950,9 +953,97 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Why `--context` reads as a wall of text on the card (#1498): a line too long to take in, or
+/// several links run together. `None` for text the board can draw as it stands.
+fn wall_of_text(context: &str) -> Option<String> {
+    let why = context.lines().enumerate().find_map(|(at, line)| {
+        let (mut length, mut links) = (0, 0);
+        // A link runs to the next space, quote or angle bracket, as the board reads it.
+        for piece in line
+            .trim()
+            .split_inclusive(|c: char| c.is_whitespace() || "<>\"'".contains(c))
+        {
+            let url = ["https://", "http://"]
+                .iter()
+                .filter_map(|scheme| piece.find(scheme))
+                .min();
+            match url {
+                Some(start) => {
+                    links += 1;
+                    let end =
+                        piece.trim_end_matches(|c: char| c.is_whitespace() || "<>\"'".contains(c));
+                    length += piece[..start].chars().count() + piece[end.len()..].chars().count();
+                }
+                None => length += piece.chars().count(),
+            }
+        }
+        let line = at + 1;
+        if length > hub::MAX_ASK_CONTEXT_LINE {
+            Some(format!(
+                "--context line {line} is {length} characters without its links, at most {}",
+                hub::MAX_ASK_CONTEXT_LINE
+            ))
+        } else if links > hub::MAX_ASK_LINE_LINKS {
+            Some(format!(
+                "--context line {line} has {links} links, at most {}",
+                hub::MAX_ASK_LINE_LINKS
+            ))
+        } else {
+            None
+        }
+    })?;
+    Some(format!(
+        "{why}; nothing was raised. Write one item per line with \"- \", the link inside its item, \
+         and the consequence on a last line of its own (real line breaks, not \\n):\n\n{}",
+        hub::ASK_CONTEXT_EXAMPLE
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1498: a long line and two links on one line are refused; a list, and a long address
+    /// inside a short line, are not.
+    #[test]
+    fn ask_context_refuses_a_wall_of_text_and_takes_a_list() {
+        assert_eq!(wall_of_text(hub::ASK_CONTEXT_EXAMPLE), None);
+        let long_url = format!("https://example.com/{}", "a".repeat(400));
+        for fine in [
+            "я".repeat(280),
+            format!("- {long_url} the preview"),
+            format!("{} {long_url}", "x".repeat(279)),
+            format!("Preview: <{long_url}>\r\nLogs: {long_url}"),
+            [&"x".repeat(200)[..]; 5].join("\n"),
+        ] {
+            assert_eq!(wall_of_text(&fine), None, "{fine}");
+        }
+        let why = wall_of_text(&format!("short\n{}", "я".repeat(281))).unwrap();
+        assert!(why.contains("line 2 is 281 characters"), "{why}");
+        assert!(why.ends_with(hub::ASK_CONTEXT_EXAMPLE), "{why}");
+        assert!(wall_of_text(&format!("{} {long_url}", "x".repeat(280))).is_some());
+        let why = wall_of_text("see https://example.com/1 (https://example.com/2)").unwrap();
+        assert!(why.contains("line 1 has 2 links"), "{why}");
+    }
+
+    /// #1498: agents are shown the example the refusal shows.
+    #[test]
+    fn the_help_and_the_shipped_texts_show_the_context_example() {
+        let help = <crate::cli::Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("ask")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for text in [
+            help.as_str(),
+            include_str!("../../docs/brief.example.md"),
+            include_str!("../../agents/coordinator.md"),
+        ] {
+            for line in hub::ASK_CONTEXT_EXAMPLE.lines() {
+                assert!(text.contains(line), "{line} is not in: {text}");
+            }
+        }
+    }
 
     /// #1252: `ask` writes the caller's lead and its task's issue; the root, whose task names
     /// no lead, is named itself: an ask is never refused for a missing lead.

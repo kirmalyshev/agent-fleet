@@ -859,6 +859,185 @@
   }
   }
 }
+
+@media (width < 768px) {
+  @scope ([data-astryx-theme="fleet"]) to ([data-astryx-theme]) {
+    :scope {
+    --color-background-body: light-dark(#f5f5f5, #0a0a0a);
+    --color-background-surface: light-dark(#f5f5f5, #0a0a0a);
+    --color-background-card: light-dark(#ffffff, #1c1c1c);
+    --color-background-popover: light-dark(#ffffff, #1c1c1c);
+    --color-background-muted: light-dark(#e8e8e8, #2a2a2a);
+    --color-background-inverted: light-dark(#0a0a0a, #fafafa);
+    --color-text-primary: light-dark(#0a0a0a, #fafafa);
+    --color-text-secondary: light-dark(#5c5c5c, #a1a1a1);
+    --color-text-disabled: light-dark(#b0b0b0, #525252);
+    --color-text-accent: light-dark(#0a0a0a, #fafafa);
+    --color-icon-primary: light-dark(#0a0a0a, #fafafa);
+    --color-icon-secondary: light-dark(#5c5c5c, #a1a1a1);
+    --color-icon-disabled: light-dark(#b0b0b0, #525252);
+    --color-icon-accent: light-dark(#0a0a0a, #fafafa);
+    --color-accent: light-dark(#171717, #fafafa);
+    --color-accent-muted: light-dark(#0a0a0a14, #fafafa24);
+    --color-on-accent: light-dark(#ffffff, #0a0a0a);
+    --color-neutral: light-dark(#0a0a0a0f, #fafafa1a);
+    --color-overlay-hover: light-dark(#0a0a0a0d, #fafafa0f);
+    --color-overlay-pressed: light-dark(#0a0a0a1a, #fafafa1f);
+    --color-border: light-dark(#e5e5e5, #ffffff1a);
+    --color-border-emphasized: light-dark(#737373, #737373);
+    --color-skeleton: light-dark(#e0e0e0, #333333);
+    --color-warning: light-dark(#c2410c, #ff8a3d);
+    --color-on-warning: light-dark(#ffffff, #0a0a0a);
+    --color-warning-muted: light-dark(#ffedd5, #3d2010);
+    --color-on-warning-muted: light-dark(#c2410c, #ff8a3d);
+    --color-text-warning: light-dark(#c2410c, #ff8a3d);
+    --color-error: light-dark(#c40012, #ff6467);
+    --color-on-error: light-dark(#ffffff, #0a0a0a);
+    --color-error-muted: light-dark(#fee2e2, #3f1416);
+    --color-on-error-muted: light-dark(#c40012, #ff6467);
+    --color-text-error: light-dark(#c40012, #ff6467);
+    --color-background-orange: light-dark(#ffedd5, #3d2010);
+    --color-border-orange: light-dark(#fdba74, #7c3a14);
+    --color-icon-orange: light-dark(#c2410c, #ff8a3d);
+    --color-text-orange: light-dark(#c2410c, #ff8a3d);
+    --color-background-yellow: light-dark(#fef3c7, #3a2c05);
+    --color-border-yellow: light-dark(#fcd34d, #6b5208);
+    --color-icon-yellow: light-dark(#8a5a00, #eab308);
+    --color-text-yellow: light-dark(#8a5a00, #eab308);
+    --color-background-red: light-dark(#fee2e2, #3f1416);
+    --color-border-red: light-dark(#fca5a5, #7f2528);
+    --color-icon-red: light-dark(#c40012, #ff6467);
+    --color-text-red: light-dark(#c40012, #ff6467);
+    --color-background-gray: light-dark(#e8e8e8, #2a2a2a);
+    --color-border-gray: light-dark(#d4d4d4, #404040);
+    --color-icon-gray: light-dark(#5c5c5c, #a1a1a1);
+    --color-text-gray: light-dark(#5c5c5c, #a1a1a1);
+    --color-syntax-background: light-dark(#ebebeb, #141414);
+    --font-family-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-family-heading: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --size-element-sm: 44px;
+    --size-element-md: 44px;
+    --size-element-lg: 44px;
+    --radius-inner: 0.5rem;
+    --radius-element: 0.75rem;
+    --radius-container: 1rem;
+    --radius-page: 1rem;
+  }
+
+    .astryx-heading {
+    letter-spacing: -0.01em;
+  }
+
+    .astryx-heading[data-level="1"] {
+    text-shadow: none;
+  }
+
+    .astryx-text[data-type="wordmark"] {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    text-shadow: none;
+  }
+
+    .astryx-card {
+    border-color: transparent;
+  }
+
+    .astryx-badge[data-variant="error"] {
+    background-color: var(--color-error);
+    color: var(--color-on-error);
+  }
+
+    .astryx-token[data-size="sm"] {
+    height: 1.25rem;
+  }
+
+    .astryx-token[data-size="md"] {
+    height: 1.5rem;
+  }
+
+    .astryx-token[data-size="lg"] {
+    height: 1.75rem;
+  }
+
+    .astryx-text-area-control {
+    min-height: 44px;
+  }
+
+    .astryx-tab {
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.125rem;
+    height: 3.5rem;
+    font-size: 0.6875rem;
+  }
+
+    .astryx-tab-indicator {
+    display: none;
+  }
+
+    .astryx-text[data-color="primary"] { color: var(--color-text-primary); }
+
+    .astryx-heading[data-color="primary"] { color: var(--color-text-primary); }
+
+    .astryx-text[data-color="secondary"] { color: var(--color-text-secondary); }
+
+    .astryx-heading[data-color="secondary"] { color: var(--color-text-secondary); }
+
+    .astryx-text[data-color="disabled"] { color: var(--color-text-disabled); }
+
+    .astryx-heading[data-color="disabled"] { color: var(--color-text-disabled); }
+
+    .astryx-text[data-color="placeholder"] { color: var(--color-text-secondary); }
+
+    .astryx-heading[data-color="placeholder"] { color: var(--color-text-secondary); }
+
+    .astryx-text[data-color="accent"] { color: var(--color-text-accent); }
+
+    .astryx-heading[data-color="accent"] { color: var(--color-text-accent); }
+
+    .astryx-text[data-size="4xs"] { font-size: var(--font-size-4xs); }
+
+    .astryx-text[data-size="3xs"] { font-size: var(--font-size-3xs); }
+
+    .astryx-text[data-size="2xs"] { font-size: var(--font-size-2xs); }
+
+    .astryx-text[data-size="xsm"] { font-size: var(--font-size-xs); }
+
+    .astryx-text[data-size="sm"] { font-size: var(--font-size-sm); }
+
+    .astryx-text[data-size="base"] { font-size: var(--font-size-base); }
+
+    .astryx-text[data-size="lg"] { font-size: var(--font-size-lg); }
+
+    .astryx-text[data-size="xl"] { font-size: var(--font-size-xl); }
+
+    .astryx-text[data-size="2xl"] { font-size: var(--font-size-2xl); }
+
+    .astryx-text[data-size="3xl"] { font-size: var(--font-size-3xl); }
+
+    .astryx-text[data-size="4xl"] { font-size: var(--font-size-4xl); }
+  }
+}
+
+@media (width < 768px) {
+  @scope ([data-astryx-theme="fleet"]) to ([data-astryx-theme]) {
+    :scope {
+    --color-text-warning: light-dark(#c2410c, #ff8a3d);
+    --color-text-error: light-dark(#c40012, #ff6467);
+    --color-on-warning-muted: light-dark(#c2410c, #ff8a3d);
+    --color-on-error-muted: light-dark(#c40012, #ff6467);
+  }
+  }
+}
+
+@scope ([data-astryx-theme="fleet"]) to ([data-astryx-theme]) {
+  .astryx-heading[data-weight="normal"] { font-weight: var(--font-weight-normal); }
+
+  .astryx-heading[data-weight="medium"] { font-weight: var(--font-weight-medium); }
+
+  .astryx-heading[data-weight="semibold"] { font-weight: var(--font-weight-semibold); }
+
+  .astryx-heading[data-weight="bold"] { font-weight: var(--font-weight-bold); }
+}
 }
 
 @layer astryx-theme {

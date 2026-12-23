@@ -73,8 +73,8 @@ test('every old address lands on its tab, with a token and without, keeps it, an
     for (const address of ['/', '/?old', '/?new']) {
       await page.goto('about:blank');
       await page.goto(root + address);
-      await heading(page, 'Hosts');
-      assert.equal(at(page), `${address.slice(1)}#hosts`);
+      await heading(page, 'More');
+      assert.equal(at(page), `${address.slice(1)}#more`);
     }
   }));
 
@@ -104,8 +104,37 @@ test('signing out in one browser tab signs the others out, and one sign-in opens
     await heading(page, 'Inbox');
   }));
 
-test('the phone header is one row of 48 px', () =>
+test('on a phone the tabs are at the bottom, More lists the rest, and Back returns', () =>
   open(async (page, root) => {
     await signIn(page, root);
-    assert.equal(Math.round((await page.locator('.astryx-app-shell-header').boundingBox())!.height), 48);
+    assert.equal(await page.locator('.astryx-app-shell-header').count(), 0);
+    const bar = page.getByRole('navigation', {name: 'Views'});
+    const box = (await bar.boundingBox())!;
+    assert.equal(Math.round(box.y + box.height), 900);
+    for (const name of [/^Inbox/, /^Panes/, /^Agents/, /^More/]) assert.ok((await bar.getByRole('link', {name}).boundingBox())!.height >= 44, `${name}`);
+    // The content ends where the bar begins.
+    const main = (await page.locator('.astryx-layout-content .astryx-layout-content').boundingBox())!;
+    assert.ok(main.y + main.height <= box.y + 1, `the content ends at ${main.y + main.height}, the bar begins at ${box.y}`);
+    const toggle = page.getByRole('button', {name: /^Switch to/});
+    assert.ok((await toggle.boundingBox())!.height >= 44);
+    await bar.getByRole('link', {name: /^More/}).click();
+    await heading(page, 'More');
+    for (const tab of ['Kanban', 'Tasks', 'Tree', 'Worktrees', 'Findings', 'Hosts', 'Resources', 'Flow', 'Doorbells']) {
+      assert.equal(await page.getByRole('link', {name: new RegExp(`^${tab}`)}).count(), 1, tab);
+    }
+    await page.getByRole('link', {name: /^Kanban/}).click();
+    await heading(page, 'Kanban');
+    // A tab of More's keeps More chosen.
+    assert.equal(await bar.getByRole('link', {name: /^More/}).getAttribute('aria-current'), 'true');
+    await page.goBack();
+    await heading(page, 'More');
+    await page.getByRole('button', {name: 'Sign out'}).click();
+    await page.getByLabel('Hub token').waitFor();
   }, 390));
+
+test('at a computer there is no bar at the bottom', () =>
+  open(async (page, root) => {
+    await signIn(page, root);
+    assert.equal(await page.getByRole('navigation', {name: 'Views'}).count(), 0);
+    assert.equal(await page.getByRole('link', {name: /^More/}).count(), 0);
+  }));
