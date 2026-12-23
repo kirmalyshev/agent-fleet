@@ -878,6 +878,8 @@ prefix = "c-"
 [profiles.two]
 kind = "claude"
 prefix = "o-"
+[[rules]]
+profile = "one"
 "#;
 
     /// "Done when" of #1356 from the writer's side: each request is what `handoff` writes, to
