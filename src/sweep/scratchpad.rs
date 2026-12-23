@@ -749,4 +749,35 @@ mod tests {
             assert_eq!(rep.kept[0].2, why, "{rep:?}");
         }
     }
+
+    /// A submodule that keeps its git dir in its checkout, not under the super's `modules/`.
+    #[tokio::test]
+    async fn an_embedded_submodules_worktree_outside_keeps_the_clone() {
+        let r = rig();
+        let clone = with_submodule(&r);
+        let inner = clone.join("s");
+        std::fs::remove_file(inner.join(".git")).unwrap();
+        std::fs::rename(clone.join(".git/modules/s"), inner.join(".git")).unwrap();
+        let unset = [
+            "config",
+            "--file",
+            ".git/config",
+            "--unset",
+            "core.worktree",
+        ];
+        sh(&inner, &unset);
+        let outside = r.root.parent().unwrap().join("outside");
+        let add = ["worktree", "add", "-q", "--detach"];
+        sh(&inner, &[&add[..], &[outside.to_str().unwrap()]].concat());
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert!(clone.exists(), "{rep:?}");
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(clone.exists(), "{rep:?}");
+        assert_eq!(
+            rep.kept[0].2, "submodule s: has linked worktrees",
+            "{rep:?}"
+        );
+    }
 }

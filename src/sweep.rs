@@ -1998,10 +1998,11 @@ async fn judge_submodules(dir: &Path, pad: Option<&Path>) -> Result<(), String> 
     }
     // The super's `git worktree list` shows none of these, and the module's git dir holds
     // their index and HEAD.
+    let outlives = |tree: &Path| {
+        !pad.is_some_and(|p| std::fs::canonicalize(tree).is_ok_and(|t| t.starts_with(p)))
+    };
     for (name, tree) in module_worktrees(&dir.join(".git/modules"))? {
-        let goes =
-            pad.is_some_and(|p| std::fs::canonicalize(&tree).is_ok_and(|t| t.starts_with(p)));
-        if !goes {
+        if outlives(&tree) {
             return Err(format!("submodule {name}: has linked worktrees"));
         }
     }
@@ -2015,7 +2016,17 @@ async fn judge_submodules(dir: &Path, pad: Option<&Path>) -> Result<(), String> 
     for name in git(dir, &list).await?.lines() {
         let sub = dir.join(name);
         let named = |why: String| format!("submodule {name}: {why}");
-        let gitdir = crate::scan::worktree_gitdir(&sub.to_string_lossy());
+        // One that keeps its git dir in its checkout is not under `modules/`.
+        let own = sub.join(".git");
+        let embedded = own.is_dir();
+        if embedded && module_worktrees(&own)?.iter().any(|w| outlives(&w.1)) {
+            return Err(named("has linked worktrees".into()));
+        }
+        let gitdir = if embedded {
+            Some(own)
+        } else {
+            crate::scan::worktree_gitdir(&sub.to_string_lossy())
+        };
         if gitdir.is_some_and(|g| scratchpad::in_progress(&g)) {
             return Err(named(Phrase::Rebase.to_string()));
         }
