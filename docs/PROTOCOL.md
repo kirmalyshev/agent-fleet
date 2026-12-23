@@ -88,7 +88,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down, but a scoped token's is refused (#574); one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
 | | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell), so the tells rung to it have had no ring; written by its host | | host |
 | | `agent.renamed` | agent, pane, from?, rule, prev? (rule `succeed` only, see "A successor takes the name") — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`; `rename`: `agent-fleet rename <agent> <new-name>` (#711), see below); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
-| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home and its connected repositories, absent otherwise; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude review profiles (a profile another names as its `review`), or whose fleet.toml does not load: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse; a report with no `repos` and no `claude_untrusted` does not know its repositories, as the one a host sends while it starts: the fold keeps both as reported before, and from that start report, which has no `disk` or `stats` either, the agent count too, #1332), stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute), renames? (`true`: the host follows `agent-fleet rename`, #711; absent from older hosts, whose agents the hub does not rename), succeeds? (`true`: the host follows a successor that takes a name, #1356), scanned_at? (when its last worktree scan began; sent after that scan's `worktree.state`/`worktree.gone` events, so a tree missing from the fold is gone: #801. Sent by every host that scans; absent only when no scan has had every repository answer) | | host |
+| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home and its connected repositories, absent otherwise; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude review profiles (a profile another names as its `review`), or whose fleet.toml does not load: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse; a report with no `repos` and no `claude_untrusted` does not know its repositories, as the one a host sends while it starts: the fold keeps both as reported before, and from that start report, which has no `disk` or `stats` either, the agent count too, #1332), stats? (the host's own vitals and counters since its start; `recent`? lists what failed behind `ring_failures`, `herdr_errors` and `write_failures`: at most 10 `{at, kind, subject, text, recovered_at?}`, newest last, plain words only, never the text of a message, a screen or a multiplexer's answer; no host sends it yet, #1353), commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute), renames? (`true`: the host follows `agent-fleet rename`, #711; absent from older hosts, whose agents the hub does not rename), succeeds? (`true`: the host follows a successor that takes a name, #1356), scanned_at? (when its last worktree scan began; sent after that scan's `worktree.state`/`worktree.gone` events, so a tree missing from the fold is gone: #801. Sent by every host that scans; absent only when no scan has had every repository answer) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd?, session? (the `agent.up` id the sample is of; one naming another session changes nothing, one naming none is folded), context_tokens?, context_session? (#458: the program's live context size and its own session id; a taken sample with them sets `State.context[agent]`. The size is one incarnation's: a re-up of the same life (a host restart) keeps it; a new life (another pane or program, or an up after a down), an `agent.cleared` and the agent going drop it, and for the snapshot freshness (10 min) and a minute (`State.context_dropped[agent]`; #855: a session Claude keeps across `--resume` is no longer refused) a sample whose `context_session` is the dropped size's is not taken. The host sends both from the agent's statusline snapshot, the file `<data dir>/claude-context/<agent id>.json`, if written in the last 10 min; that file is keyed by agent id, not by session, so after a handoff or `/clear` it can still hold the predecessor's size until the fresh session's first statusline, which is what the refusal covers. `ps` (a `CONTEXT` section) and `doctor` (a `context` finding past the machine's `rotate_at_tokens`) also read this host's fresh snapshot of an agent the wire has no size for, unless its session is the dropped one) (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
@@ -2217,6 +2217,19 @@ refuses, killing nothing, when any pid is:
 - inside another agent's process tree, unless a `proc.hung` report names it and `kill`'s own
   look at the process agrees (below).
 
+The caller's own fleet scratch dir (`<cache dir>/agent-fleet/tmp/<session>/<name>`, of an agent
+spawned on this host) counts as a worktree it holds, a process with an empty environment there
+included (#1440). The dir is taken only resolved and with no link below the scratch base;
+another agent's, the base itself and an unreadable cwd stay refused.
+
+The fleet also stops what an agent leaves in that dir, reparented processes and what runs under
+them: at its retire and when its pane's close deletes the dir (a cwd, program file or
+`AGENT_FLEET_HOME` in it), and, on later scans, once an earlier delete left them there (a cwd or
+program file the kernel marks deleted, which only Linux reports, once the dir itself is gone and
+its agent is retired or gone: down past the window, not away for a moment). An `agent-fleet` process there goes only as a proven test daemon or the agent's own
+CLI call. A kept one, one marked as a live agent's, a login shell and whatever `kill` never
+signals stay; a retire ends the retiring agent's own keeps, as for its other processes.
+
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
 main checkout), still in that directory where the proof is cwd-backed; a cwd that cannot
@@ -2371,7 +2384,11 @@ a program's own infrastructure — an `app-server` or `daemon` in the subcommand
 first argument; a `daemon` inside a `-p` prompt is no daemon), as in `codex app-server
 daemon` or `claude daemon`, and everything under such a process; the
 process's directory is known on Linux only), re-sent without `program` once the process is gone;
-`agent-fleet doctor` shows them as `unmanaged` findings.
+`agent-fleet doctor` shows them as `unmanaged` findings, and `ps`, the `tui`'s Agents tab and the
+board's Agents tab list them in a group of their own, `Running outside the fleet`: program,
+folder, host and how long (since the process started, else since a scan first saw it). The group
+is absent when there are none, its sessions are counted as no fleet agent, and nothing acts on
+them.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
@@ -2414,6 +2431,13 @@ tree's `modules/`), or any embedded `.git`, each needing a clean status and no c
 remote, reflogs and stash included. Each taken one goes by `git worktree remove --force` and
 `git worktree prune`, run in its own clone. The retire line names what was taken, with the bytes
 freed, and each one left with the reason (a tree in use names its pids; nothing is killed).
+
+A retired agent of a `devin` profile loses its Devin sessions (#1452): every session the
+CLI's database records in the agent's own tree since its spawn is deleted with `devin rm`,
+after the pane closed; an in-place spawn's and a session no spawn accounts for stay. The
+retire does not wait for it: each delete gets 30 s with no stdin, and how it ended is logged. The sweep removes every installed Devin version
+that `current` does not name, no process runs from and that is over an hour old. The database
+file is not shrunk.
 
 With `[retire] transcripts = "delete"` in the fleet.toml that routed the agent (default
 `"keep"`), a claude agent's retire also takes its Claude Code transcript leftovers: the folder
@@ -2741,7 +2765,15 @@ takes ignored files, and a repository in an ignored dir with them), every reposi
 tree (submodules nested or deinited, any embedded `.git`) must be clean with no commit off a
 remote, reflogs included; a refusal names up to three of the commits by sha and subject, and for
 commits only a reflog holds says to check them, put what is needed on a branch and push it, and
-drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing). Before
+drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing).
+Where no `retire` hook judges the tree, the retire reads who is in it before any pane closes
+(#1444): a process outside the closing panes' own trees that it may not stop itself refuses
+with every pane up, as does a process table it cannot read; one that leaves within 5 s does
+not count. A retire a rule asked closes, with the agent's pane and before it, a bare shell pane
+(no agent in it) of the same workspace whose shell is in the tree, idle (the sweep's proof) and
+at an empty prompt (its last line ends in `$`, `%`, `#` or `❯`), only when such panes hold all
+of those processes. What `git worktree remove` would refuse on (a locked tree, work only the
+tree holds) is read at the same point. Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and the provable test
 daemons leaked into the tree with them (an `agent-fleet hub`/`host` on an instance and data
@@ -3128,8 +3160,14 @@ entries of those names, outside any checkout:
 `<cache dir>/agent-fleet/tmp/<session>/<name>` (`~/.cache/agent-fleet/tmp/...` on Linux,
 `~/Library/Caches/agent-fleet/tmp/...` on macOS), created by the same confirmed line. The host removes it when the agent's pane or workspace closes (not when
 the agent only leaves its pane, nor when a pane it left closes later), so `agent-fleet retire`,
-which closes the pane, removes it too; and when its spawn fails. A retire itself never touches it: it may end minutes after the close,
-when a respawn under the same name already uses the dir. Best effort — a pane that
+which closes the pane, removes it too; and when its spawn fails.
+A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
+`.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
+disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The retire
+that removes the tree stops what runs from the dir (#1440), then removes it; until then those
+processes are left with it; a new spawn under the name removes the hold first, so an
+older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
+the dir of an agent gone for good. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
 host, in a worktree with a `Cargo.toml`, when no config cargo reads sets `split-debuginfo` (the
 worktree's `Cargo.toml`, each `.cargo/config(.toml)` from the worktree up to `/`, and
@@ -3320,9 +3358,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `merge` refuses naming its writer, as it does a kept
    `changes`, no verdict at all, or a hub it cannot read. A READY at another sha still counts —
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
-   clean two-parent merge: the other parent an ancestor of `origin/<base>` and the merge's tree
-   equal to `git merge-tree --write-tree`'s own answer, so the verdict covered exactly this
-   content. Up to 50 merges, proved in this machine's checkout (step 8's); anything else
+   two-parent merge with nothing hand-edited in: the other parent an ancestor of `origin/<base>`
+   and the merge's tree equal to `git merge-tree --write-tree`'s own answer, or to the rebuilt
+   merge of step 7 (built again to prove it), so the verdict covered exactly this content. Up to
+   50 merges, proved in this machine's checkout (step 8's); anything else
    refuses.
 5. When the worker's profile names `review`, the independent review at the READY's sha must be
    accounted for in the PR lifecycle before the merge. The lifecycle enters that evidence on the
@@ -3360,7 +3399,19 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    base's. A pin off GitHub, missing on the base branch, or one compare cannot prove is refused
    like a rewind; `--allow-pin-rewind=<reason>` lets it through with the reason printed.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
-   GitHub refuses a conflicting merge itself).
+   GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
+   rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:
+   `--list` prints the committed files a build writes, one per line; without arguments it builds
+   them. The base branch's copy runs with `sh`, like a gate: in a scratch worktree of the merge
+   (`merge-gate.base.*`, removed after the run or by the next one), under the gate's lock, in its
+   own process group, 60 min. It runs the PR's code. The merge is pushed only when every conflict
+   is in a listed file, the build wrote every listed file it had and changed no other, and the
+   PR's changed lines outside the listed files are the same against the base before and after.
+   The push is a plain one of a two-parent merge (PR head, base tip) to the PR's own branch,
+   refused when the branch moved or lives in another repository. The merge then goes on at the
+   new head: the verdict carries over it (step 4), the gate runs on it and its required checks are
+   waited for (30 min; none yet is waited on for 3 min). A refusal after the push names the new
+   head to ask with again. Any other conflict refuses with `CONFLICTS with <base>`.
 8. With a `gate`: this machine's checkout (the connected one, `agent-fleet repo add`, else the
    current one, or a host's `--repo`, when its `origin` is the repository) is only the source of
    the repository's objects and locks. When that checkout is itself on `<base>`, it must be at a
@@ -3640,8 +3691,18 @@ One machine can run several fleets, one per project or product. `--instance <nam
 replica, and its own config directory, so its own `fleet.toml`, brief and connected repos.
 `agent-fleet hub` writes its URL into the instance's directory, and every other command of that
 instance finds its hub there, unless `AGENT_FLEET_HUB` says otherwise. An instance whose hub runs
-on another machine gets that file by hand: its one line is the hub's URL. Two hubs on one machine
-need two `--listen` ports. A host agent serves one instance and one herdr session.
+on another machine gets that file by hand: its one line is the hub's URL.
+
+`AGENT_FLEET_HUB`, `--hub` and that file take one URL or a comma-separated list of one hub's URLs
+(#1427). With a list, a client asks each for `GET /schema` with its token, 250 ms apart in the
+list's order, and uses the first that accepts it. It keeps that one until a request to it fails or
+gets a `401` (a hub is there, but another one), also when an earlier one comes back. Then it looks
+again, and a request that never connected or got the `401` is sent to the new one at once. When
+every URL refuses the token, the first is used and the error says `every hub refused our token`. It
+logs the URL when that changes. A single URL is never probed.
+
+Two hubs on one machine need two `--listen` ports. A host agent serves one instance and one herdr
+session.
 `agent-fleet instances` lists them.
 
 With neither `--instance` nor `AGENT_FLEET_INSTANCE`, a command run in a herdr pane (`HERDR_SESSION`

@@ -6,6 +6,7 @@ import {Page} from '../Page.tsx';
 import {doorbellFacts, doorbellRows, lostRows, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
+import {Fold} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 
@@ -14,7 +15,7 @@ type Row = ReturnType<typeof doorbellRows>['unread'][number];
 // A phone leads with the message, who sent it to whom under it: that is what the tab is for.
 const MESSAGE: Column<Row> = {key: 'message', header: 'Message', width: 220, isPhoneOnly: true, cell: m => (
   <VStack gap={0.5}>
-    <Text wordBreak="break-word">{m.text}</Text>
+    <Fold>{m.text}</Fold>
     <Dim>{`${shortId(m.from)} → ${shortId(m.to)}`}</Dim>
   </VStack>
 )};
@@ -23,7 +24,7 @@ const NAMES: Column<Row>[] = [
   {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.to)}</Words>},
 ];
 const KIND: Column<Row> = {key: 'kind', header: 'Kind', width: 100, cell: m => <Plain>{m.kind}</Plain>};
-const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Dim>{m.text}</Dim>};
+const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Fold type="supporting" color="secondary">{m.text}</Fold>};
 const UNDELIVERED: Column<Row>[] = [
   MESSAGE,
   {key: 'waiting', header: 'Waiting', width: 80, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
@@ -45,7 +46,7 @@ type Lost = ReturnType<typeof lostRows>[number];
 const LOST: Column<Lost>[] = [
   {key: 'message', header: 'Message', width: 220, isPhoneOnly: true, cell: m => (
     <VStack gap={0.5}>
-      <Text wordBreak="break-word">{m.text}</Text>
+      <Fold>{m.text}</Fold>
       <Dim>{`${m.kind} · ${shortId(m.from)} → ${shortId(m.to)}`}</Dim>
       <Dim>{m.why}</Dim>
     </VStack>
@@ -55,7 +56,7 @@ const LOST: Column<Lost>[] = [
   {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.to)}</Words>},
   {key: 'kind', header: 'Kind', width: 100, isWideOnly: true, cell: m => <Plain>{m.kind}</Plain>},
   {key: 'why', header: 'Why', width: 220, isWideOnly: true, cell: m => <Dim>{m.why}</Dim>},
-  {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Dim>{m.text}</Dim>},
+  {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Fold type="supporting" color="secondary">{m.text}</Fold>},
 ];
 
 function Section({title, note, children}: {title: string; note: string; children: React.ReactNode}) {

@@ -230,6 +230,27 @@ test('line 5: keys on the focused card choose; Enter opens the field; typing cho
     assert.equal(hub.posts[0].answer, 'Keep them — ask again in January — 12');
   }));
 
+test('⌘/Ctrl+Enter sends what is typed, from the field or the card; Enter alone does not', () =>
+  open(async (page, hub) => {
+    await card(page, 'second').focus();
+    await page.keyboard.press('Control+Enter');
+    assert.equal(hub.posts.length, 0, 'nothing is typed');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('keep');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('them');
+    assert.equal(hub.posts.length, 0);
+    await page.keyboard.press('Meta+Enter');
+    await card(page, 'second').getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(hub.posts[0].answer, 'keep\nthem');
+    await settle(page);
+    await card(page, 'third').locator('textarea').fill('later');
+    await card(page, 'third').focus();
+    await page.keyboard.press('Control+Enter');
+    await card(page, 'third').getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(hub.posts[1].answer, 'later');
+  }));
+
 test('line 6: each card names the lead with its work, or says none is named', () =>
   open(async page => {
     const first = card(page, 'first');

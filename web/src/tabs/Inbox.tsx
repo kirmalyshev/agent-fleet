@@ -266,13 +266,24 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
   );
 }
 
+/** ⌘+Enter on a Mac, Ctrl+Enter elsewhere: sends what is typed. Enter alone stays a new line. */
+const isSend = (event: KeyboardEvent) =>
+  event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && !event.repeat && !event.nativeEvent.isComposing;
+
+/** `send` on ⌘+Enter in a text field below. */
+const sendFromField = (send: () => void) => (event: KeyboardEvent) => {
+  if (!isSend(event) || !(event.target as HTMLElement).matches('textarea')) return;
+  event.preventDefault();
+  send();
+};
+
 export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
   const {draft = '', note = ''} = kept;
   return (
-    <VStack gap={2}>
+    <VStack gap={2} onKeyDown={sendFromField(() => actions.sendNote(item))}>
       <TextArea label="What should change?" description={deurl(optParts(note).label)} rows={3} width="100%" value={draft} onChange={value => setCard(item.id, {draft: value})} />
       <HStack gap={2} wrap="wrap">
-        <Button label="Send with this note" variant="primary" isDisabled={!draft.trim()} onClick={() => actions.sendNote(item)} />
+        <Button label="Send with this note" variant="primary" endContent={<Kbd keys="mod+enter" />} isDisabled={!draft.trim()} onClick={() => actions.sendNote(item)} />
         <Button label="Back to the options" variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
       </HStack>
     </VStack>
@@ -283,7 +294,7 @@ function Reply({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}
   const {draft = '', isConfirming} = kept;
   const hasOptions = (item.ask.options?.length ?? 0) > 0;
   return (
-    <VStack gap={2}>
+    <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))}>
       <TextArea
         label={hasOptions ? 'A note with your pick, or a free answer' : 'Reply'}
         rows={2}
@@ -292,7 +303,7 @@ function Reply({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}
         onChange={value => setCard(item.id, {draft: value})}
       />
       <HStack gap={2} hAlign="between" wrap="wrap">
-        <Button label="Send" variant="secondary" isDisabled={!draft.trim()} onClick={() => actions.send(item)} />
+        <Button label="Send" variant="secondary" endContent={<Kbd keys="mod+enter" />} isDisabled={!draft.trim()} onClick={() => actions.send(item)} />
         {!isConfirming && (
           <Button label="Approve as written…" variant="ghost" tooltip="Signs off on the exact question text, not an option" onClick={() => setCard(item.id, {isConfirming: true})} />
         )}
@@ -405,6 +416,13 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement;
+    // On the card itself; its fields send for themselves.
+    if (isSend(event) && target === event.currentTarget) {
+      event.preventDefault();
+      if (kept.note === undefined) actions.send(item);
+      else actions.sendNote(item);
+      return;
+    }
     if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing || target.closest('input, textarea')) return;
     if (event.key === 'Enter' && target === event.currentTarget) {
       event.preventDefault();

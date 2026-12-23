@@ -722,6 +722,23 @@ impl Host {
                     false
                 }
             };
+            if done {
+                match host.view() {
+                    Ok(v) => {
+                        let note = crate::retire::delete_held_scratch(
+                            &v.state,
+                            &host.cfg.host,
+                            &agent,
+                            &wt,
+                        )
+                        .await;
+                        if let Some(note) = note {
+                            eprintln!("agent-fleet host: retire {wt}: {note}");
+                        }
+                    }
+                    Err(_) => crate::tmpdir::retired_tree(&agent, &wt),
+                }
+            }
             host.end_retire(&t, attempt, done).await;
             drop(live);
         });
@@ -901,16 +918,12 @@ impl Host {
     /// pane. A failure means none are proved: every tree a holder sits in is kept.
     async fn shell_panes(&self) -> HashMap<u32, ShellPane> {
         let mut out = HashMap::new();
-        // herdr's `agent.list` names only panes an agent runs in; the bare ones are in
-        // `pane.list`. A mux with no `pane.list` lists them in `agent.list`.
-        let (list, key) = match herdr_call(&self.cfg.mux, "pane.list", json!({})).await {
-            Ok(l) => (l, "panes"),
-            Err(_) => match herdr_call(&self.cfg.mux, "agent.list", json!({})).await {
-                Ok(l) => (l, "agents"),
-                Err(_) => return out,
-            },
-        };
-        for a in list[key].as_array().into_iter().flatten() {
+        // herdr's `agent.list` names only panes an agent runs in.
+        for a in crate::retire::pane_rows(&self.cfg.mux)
+            .await
+            .into_iter()
+            .flatten()
+        {
             if !a["agent"].is_null() {
                 continue;
             }
@@ -1300,6 +1313,9 @@ impl Host {
                 t,
             )
         });
+        let devin = cfg.as_ref().map_or_else(Vec::new, |c| {
+            crate::devin::sessions_of(c, crate::spawn::find_spawn(cx.state, &agent), t)
+        });
         let plan = crate::retire::Plan {
             checkout: Path::new(repo),
             script: cfg.as_ref().and_then(|c| c.retire_script()),
@@ -1312,6 +1328,7 @@ impl Host {
             merged: &merged,
             reviewer,
             transcripts: &transcripts,
+            devin: &devin,
             protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),
             agent: (!agent.is_empty()).then_some(agent.as_str()),
         };
@@ -3384,6 +3401,107 @@ mod tests {
             assert!(!wt1.exists(), "{by_lead:?}");
             assert_eq!(*fake.closed.lock().unwrap(), ["w9"]);
         }
+    }
+
+    /// #1452: a real retire of a dead Devin agent's tree runs `devin rm` for its session.
+    #[tokio::test]
+    async fn a_retired_devin_agents_session_is_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let old = chrono::Utc::now() - chrono::Duration::hours(8);
+        let (co, wt) = repo_tree(&root, "devin");
+        std::fs::create_dir(co.join(".agent-fleet")).unwrap();
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.d]\nkind = \"devin\"\n\
+             [[rules]]\nprofile = \"d\"\n",
+        )
+        .unwrap();
+        let cli = crate::devin::cli_dir().unwrap();
+        let bin = cli.join("_versions/current/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = bin.join("asked");
+        std::fs::write(
+            bin.join("devin"),
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("devin"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let db = rusqlite::Connection::open(cli.join("sessions.db")).unwrap();
+        db.execute_batch(
+            "drop table if exists sessions;
+             create table sessions (id text primary key, working_directory text not null,
+               created_at integer not null);",
+        )
+        .unwrap();
+        db.execute(
+            "insert into sessions values ('cord-bistro', ?1, ?2)",
+            rusqlite::params![wt.to_string_lossy(), old.timestamp() + 60],
+        )
+        .unwrap();
+        let agent = "agent:h/s/dv";
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": "dv", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "d", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let lead = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/lead".into(),
+        };
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let mut ask = Envelope::new(lead, "p", Known::SpawnRequested(Box::new(req)));
+        ask.ts = old;
+        let mut res = Envelope::new(
+            by,
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: agent.into(),
+                ok: true,
+                pane: None,
+                worktree: Some(wt.to_string_lossy().into_owned()),
+                error: None,
+            }),
+        )
+        .re(&ask.id);
+        res.ts = old;
+        for ev in [ask.into_event(), res.into_event()] {
+            host.replica.lock().unwrap().append(&ev).unwrap();
+        }
+        let made = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(
+            &mut by_lead,
+            &made,
+            Duration::from_secs(3600),
+            false,
+            |_: &str| vec![],
+        )
+        .await;
+        // As in the dead-tree test below: an unreadable process younger than the tree keeps it.
+        let procs = scan::Procs::read();
+        let ambient = scan::open_in(&root)
+            .await
+            .map(|p| p.unseen)
+            .unwrap_or_default();
+        if crate::sweep::unseen_after(&procs, &ambient, old) > 0 {
+            return;
+        }
+        assert!(!wt.exists(), "{by_lead:?}");
+        for _ in 0..1000 {
+            if std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with('\n')) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm cord-bistro\n");
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
