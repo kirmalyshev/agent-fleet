@@ -94,15 +94,18 @@ function useSince(then: number) {
   return Math.max(0, now - then);
 }
 
-function LiveStatus({live: {loadedAt, error}}: {live: Live}) {
+function LiveStatus({live: {loadedAt, error}, isDotOnly}: {live: Live; isDotOnly?: boolean}) {
   const since = age(useSince(loadedAt));
   const isLive = loadedAt > 0 && !error;
   return (
     <HStack gap={2} vAlign="center" padding={2}>
       <StatusDot variant={isLive ? 'success' : 'warning'} label={isLive ? 'Live' : 'Not live'} />
-      <Text type="supporting" color="secondary" hasTabularNumbers>
-        {loadedAt ? `${isLive ? 'Live' : 'Last update'} · ${since} ago` : 'Connecting'}
-      </Text>
+      {/* The folded menu is one icon wide: the text would stand one letter to a line. */}
+      {!isDotOnly && (
+        <Text type="supporting" color="secondary" hasTabularNumbers>
+          {loadedAt ? `${isLive ? 'Live' : 'Last update'} · ${since} ago` : 'Connecting'}
+        </Text>
+      )}
     </HStack>
   );
 }
@@ -260,6 +263,7 @@ export function Frame({
   // On Talk the board's own menu folds to icons, until the person says otherwise.
   const [folds, setFolds] = useState<{talk?: boolean; other?: boolean}>({});
   const place = tab === 'panes' ? 'talk' : 'other';
+  const isFolded = folds[place] ?? place === 'talk';
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
   }, [label]);
@@ -271,7 +275,7 @@ export function Frame({
       mobileNav={false}
       sideNav={
         <SideNav
-          collapsible={{isCollapsed: folds[place] ?? place === 'talk', onCollapsedChange: next => setFolds(was => ({...was, [place]: next}))}}
+          collapsible={{isCollapsed: isFolded, onCollapsedChange: next => setFolds(was => ({...was, [place]: next}))}}
           resizable={{defaultWidth: 240, minWidth: 200, maxWidth: 360}}
           header={<SideNavHeading heading="agent-fleet" headingHref="#inbox" icon={<Icon icon={Ship} size="lg" />} />}
           footerIcons={
@@ -280,7 +284,7 @@ export function Frame({
               <AppearanceToggle onChoose={onAppearance} />
             </>
           }
-          footer={<LiveStatus live={live} />}>
+          footer={<LiveStatus live={live} isDotOnly={isFolded} />}>
           <SideNavSection title="Views" isHeaderHidden>
             {TABS.filter(id => id !== 'more').map(id => {
               const count = counts[id];

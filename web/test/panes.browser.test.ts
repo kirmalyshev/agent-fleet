@@ -144,6 +144,8 @@ test('a screen without touch has no key row, and keeps the hint', () =>
     await page.getByRole('button', {name: 'Keys'}).click();
     await page.getByText('an Orca pane has no terminal yet').waitFor();
     await page.getByText('Fitting also changes').waitFor();
+    // The menu is folded here: no room for the words beside the dot.
+    assert.equal(await page.getByText(/^Live · /).count(), 0);
   }));
 
 test('a phone hides the hint, not a refusal or a lost connection', () =>
