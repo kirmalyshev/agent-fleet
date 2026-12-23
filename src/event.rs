@@ -351,6 +351,8 @@ pub enum Known {
     ProcessDetached(ProcessDetached),
     #[serde(rename = "tree.claim")]
     TreeClaim(TreeClaim),
+    #[serde(rename = "agent.adopted")]
+    AgentAdopted(AgentAdopted),
     #[serde(rename = "proc.killed")]
     ProcessKilled(ProcessKilled),
     #[serde(rename = "proc.hog")]
@@ -1678,6 +1680,31 @@ pub struct TreeClaim {
     pub tree: String,
 }
 
+/// An agent somebody started by hand joins the fleet (#1382): what a spawn would have recorded.
+/// Folds as an answered spawn of its own, so its READY starts a reader and every check sees its
+/// work. Its lead, itself, the root coordinator or its host writes it, for an agent that is up
+/// and that no spawn record describes. The fleet never retires or hands it off on its own, and
+/// never removes its worktree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAdopted {
+    pub agent: String,
+    /// The repository it works on, `<owner>/<repo>`.
+    pub repo: String,
+    /// The profile of that repository's fleet.toml it counts as: it names the reader.
+    pub profile: String,
+    /// The linked worktree it works in, absolute. Absent when it works in the main checkout or
+    /// in none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// That worktree's branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Whom it reports to. Absent when its role names a lead already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+}
+
 /// The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids
 /// and every descendant the process table showed just before the signal. A leftover of that
 /// tree that reparented to init is still the actor's own. `agent-fleet kill` writes it after it signals.
@@ -2460,6 +2487,7 @@ impl Known {
             Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
             Self::TreeClaim(_) => "tree.claim",
+            Self::AgentAdopted(_) => "agent.adopted",
             Self::ProcessKilled(_) => "proc.killed",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
@@ -2551,6 +2579,7 @@ impl Known {
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) | Self::AnswerHeld(_) | Self::AnswerUndone(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
+            Self::AgentAdopted(_) => &[Agent, Host],
             Self::TaskRenamed(_) => &[Agent],
             _ => &[Agent, Host],
         }
@@ -2769,6 +2798,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::ProcessKept(k) => vec![&k.agent],
         Known::ProcessDetached(d) => vec![&d.agent],
         Known::TreeClaim(c) => vec![&c.agent],
+        Known::AgentAdopted(a) => a.lead.iter().chain([&a.agent]).collect(),
         Known::AgentSignal(s) => vec![&s.agent],
         _ => vec![],
     };
