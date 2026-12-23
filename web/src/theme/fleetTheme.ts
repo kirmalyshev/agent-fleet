@@ -137,8 +137,12 @@ export const fleetTheme = defineTheme({
       base: {letterSpacing: '-0.03em'},
       'level:1': {textShadow: fringe(0.022)},
     },
+    // A long address breaks wherever it has to (Text's `wordBreak` acts only with `maxLines`).
+    // A link is inline, not a flex box, so its new-tab mark follows the last character.
+    link: {base: {display: 'inline', overflowWrap: 'anywhere'}},
     // <Text type="wordmark">, for the name standing on its own.
     text: {
+      base: {overflowWrap: 'anywhere'},
       'type:wordmark': {
         ...WORDMARK,
         fontSize: 'var(--font-size-2xl)',

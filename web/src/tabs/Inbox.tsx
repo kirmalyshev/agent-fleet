@@ -21,6 +21,7 @@ import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {PencilLine, Search} from 'lucide-react';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
+import {ExtLink} from '../ExtLink.tsx';
 import {
   currentIndex, deurl, headingOf, hostOf, inboxItems, inboxOrder, isShort, layout, linkify, listItem, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
   type Item,
@@ -61,9 +62,9 @@ function Linked({children}: {children: string}) {
     <>
       {linkify(children).map((part, i) =>
         part.url ? (
-          <Link key={i} href={part.url} isExternalLink tooltip={hostOf(part.url)} type="inherit">
+          <ExtLink key={i} href={part.url} tooltip={hostOf(part.url)} type="inherit">
             {part.text}
-          </Link>
+          </ExtLink>
         ) : (
           <Fragment key={i}>{part.text}</Fragment>
         ),
@@ -208,9 +209,9 @@ function Who({item, board, heading}: {item: Item; board: Board; heading: string}
           {link && (
             <>
               {title && ' · '}
-              <Link type="supporting" href={link} isExternalLink tooltip={hostOf(link)}>
+              <ExtLink type="supporting" href={link} tooltip={hostOf(link)}>
                 {lead?.reference ?? refLabel(link)}
-              </Link>
+              </ExtLink>
             </>
           )}
         </Text>
@@ -253,9 +254,9 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
       {links.map(({url, number}) => (
         <Text key={`${number} ${url}`} type="supporting" color="secondary" wordBreak="break-all">
           {`${number}: `}
-          <Link type="supporting" href={url} isExternalLink tooltip={hostOf(url)}>
+          <ExtLink type="supporting" href={url} tooltip={hostOf(url)}>
             {url}
-          </Link>
+          </ExtLink>
         </Text>
       ))}
       {item.ask.recommendation && recommended < 0 && (
@@ -431,9 +432,9 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
         {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
         {isShort(ask.question) ? (
           urlsIn(ask.question).map(url => (
-            <Link key={url} href={url} isExternalLink>
+            <ExtLink key={url} href={url}>
               {url}
-            </Link>
+            </ExtLink>
           ))
         ) : (
           <QuestionBody text={ask.question} />

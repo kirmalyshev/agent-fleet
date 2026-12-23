@@ -86,6 +86,34 @@ for (const width of [390, 1440, 2529]) {
     ));
 }
 
+for (const width of [390, 1440]) {
+  test(`a long link wraps inside its card, its mark beside its end, at ${width} px (#1363)`, () =>
+    open(
+      async (page, hub) => {
+        const url = `http://example.com/${'a'.repeat(71)}`;
+        hub.change(items => {
+          items[0].ask.context = `Read ${url}`;
+        });
+        const link = card(page, 'first').locator(`a[href="${url}"]`);
+        await link.waitFor();
+        const at = await link.evaluate(a => {
+          const range = document.createRange();
+          range.selectNodeContents(a.querySelector('span[style]')!.firstChild!);
+          const last = range.getBoundingClientRect();
+          const mark = a.querySelector('svg')!.getBoundingClientRect();
+          range.selectNodeContents(a);
+          return {
+            past: Math.max(...[...range.getClientRects()].map(r => r.right)) - a.closest('[data-card]')!.getBoundingClientRect().right,
+            gap: mark.left - last.right,
+            drop: (mark.top + mark.bottom - last.top - last.bottom) / 2,
+          };
+        });
+        assert.ok(at.past <= 0 && Math.abs(at.gap) < 6 && Math.abs(at.drop) < 6, JSON.stringify(at));
+      },
+      {width},
+    ));
+}
+
 test('line 4: an option that asks for a note is never sent empty; Esc and the button go back', () =>
   open(async (page, hub) => {
     await option(page, 'first', 'Something else').click();

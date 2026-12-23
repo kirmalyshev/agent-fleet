@@ -14,6 +14,7 @@ import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {Search} from 'lucide-react';
 import {folded} from '../answers.ts';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
+import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, hostOf, isShort, optParts, refLabel, webUrl} from '../inbox.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
@@ -43,7 +44,7 @@ function Head({name, url, at}: {name: string; url?: string | null; at: string}) 
     <HStack gap={2} hAlign="between" vAlign="start">
       <StackItem size="fill">
         {url && webUrl(url) ? (
-          <Link type="code" href={url} isExternalLink tooltip={hostOf(url)}>{name}</Link>
+          <ExtLink type="code" href={url} tooltip={hostOf(url)}>{name}</ExtLink>
         ) : (
           <Text type="code" wordBreak="break-all">{name}</Text>
         )}
