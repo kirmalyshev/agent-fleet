@@ -303,26 +303,13 @@ pub struct Accepted {
     pub duplicate: bool,
 }
 
-/// Folds the whole log. The hub only ever appends events it validated: one it cannot fold now
-/// means the binary and the log drifted apart, and a skipped `task.assigned` would let a task be
-/// granted twice.
-fn fold_log(store: &Store) -> Result<State> {
-    let state = State::fold(&store.all()?);
-    if state.unknown > 0 {
-        bail!(
-            "the log holds {} events this hub cannot read; run the build that wrote them",
-            state.unknown
-        );
-    }
-    Ok(state)
-}
-
 /// `agent-fleet hub --check`: whether this binary can start a hub on the log at `db` and the
-/// token table at `tokens`, reading both and writing neither: the checks `serve` makes before it
-/// listens. Returns how many events the log holds.
+/// token table at `tokens`, writing neither: the checks `serve` makes before it listens. The state
+/// it folded is saved beside the log, so that start need not fold it again (`checkpoint`).
+/// Returns how many events the log holds.
 pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
     let store = Store::open_readonly(db)?;
-    fold_log(&store)?;
+    crate::checkpoint::state_of(&store)?;
     // The shared token is read (or made) by the real start; its table is parsed by this binary.
     Tokens::load(String::new(), tokens)?;
     store.len()
@@ -330,7 +317,7 @@ pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
 
 impl Hub {
     pub fn new(store: Store) -> Result<Self> {
-        let state = fold_log(&store)?;
+        let state = crate::checkpoint::state_of(&store)?;
         let events = store.len()?;
         let db = store.path().map(Path::to_path_buf);
         Ok(Self {
@@ -549,6 +536,10 @@ impl Hub {
         if let Some(why) = self
             .state
             .refuses_rename(&raw_event)
+            .or_else(|| {
+                self.state
+                    .takeover_unfollowed(&raw_event, crate::update::COMMIT)
+            })
             .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
             .or_else(|| self.state.refuses_adoption(&raw_event))

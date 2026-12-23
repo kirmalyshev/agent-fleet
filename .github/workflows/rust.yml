@@ -50,7 +50,8 @@ jobs:
         AGENT_FLEET_REQUIRE_TMUX: "1"
       run: cargo test --verbose
 
-  # Which PRs need the macOS build (#1433). A push to main always runs it, so this job does not.
+  # Which PRs take the macOS build before the merge (#1433). A push to main always runs it, so
+  # this job does not.
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

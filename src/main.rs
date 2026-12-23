@@ -3,6 +3,7 @@ mod agent_id;
 mod bench;
 mod broadcast;
 mod cache;
+mod checkpoint;
 mod chores;
 mod cli;
 mod client;
@@ -21,6 +22,7 @@ mod hostseal;
 mod hub;
 mod idle;
 mod idle_state;
+mod job;
 mod kill;
 mod merge;
 mod mux;
@@ -33,6 +35,7 @@ mod prs;
 mod queued;
 mod quota;
 mod recommend;
+mod red_main;
 mod replay;
 mod restart;
 mod retire;
@@ -361,6 +364,7 @@ async fn main() -> Result<()> {
             };
             hostseal::install(user, file, hub, host_args)?;
         }
+        Cmd::JobRun { dir } => job::main(dir).await?,
         Cmd::HostLaunch {
             user,
             sealed,
