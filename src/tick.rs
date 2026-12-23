@@ -935,19 +935,29 @@ pub fn changes_rings(
                 }
             }
             // #1386: a READY repeated after a CHANGES at its sha starts no reader; its
-            // writer reads again. Each such READY is passed on once.
-            for (by, _) in changes.iter().filter(|(by, at)| {
-                ready.at > *at && up(by) && Some(*by) != imp && *by != ready.worker
-            }) {
+            // writer reads again or, gone (a reviewer retires once its review is recorded),
+            // the READY's lead acts. Each such READY is passed on once.
+            for (by, _) in changes
+                .iter()
+                .filter(|(by, at)| ready.at > *at && Some(*by) != imp && *by != ready.worker)
+            {
                 let lead = format!(
                     "READY again {}",
                     ready.at.format("%Y-%m-%d %H:%M:%S%.3f UTC")
                 );
-                let text = format!(
-                    "{lead} from {} at {sha}, after your CHANGES: no new reader starts; read it again, and if it is fixed run `agent-fleet verdict {key} READY {sha}`",
-                    ready.worker
-                );
-                owed.push((*by, lead, sha, text));
+                let from = format!("{lead} from {} at {sha}", ready.worker);
+                if up(by) {
+                    let text = format!(
+                        "{from}, after your CHANGES: no new reader starts; read it again, and if it is fixed run `agent-fleet verdict {key} READY {sha}`"
+                    );
+                    owed.push((*by, lead, sha, text));
+                } else if let Some(to) = ready.lead.as_deref().filter(|a| s.agents.contains_key(*a))
+                {
+                    let text = format!(
+                        "{from}, after the CHANGES of {by}, who is gone: no new reader starts; start one with `agent-fleet spawn <owner/repo> --reviews {key}`, or judge it yourself"
+                    );
+                    owed.push((to, lead, sha, text));
+                }
             }
             if let Some(imp) = imp
                 && let Some((by, _)) = changes.iter().find(|(by, _)| !s.holds(o, by))
@@ -1311,6 +1321,26 @@ mod tests {
         assert_eq!(ring.to, "agent:h/s/rv");
         assert!(
             ring.text.starts_with("READY again") && ring.text.contains(A),
+            "{}",
+            ring.text
+        );
+        assert!(changes_rings(&s, &[told.clone(), got].concat()).is_empty());
+        // Its writer gone, the READY's lead is told instead.
+        let gone = s.agents.remove("agent:h/s/rv").unwrap();
+        s.agents.insert("agent:h/s/lead".into(), gone);
+        let Some(PrLifecycle::Open(o)) = s.prs.get_mut("o/r#2") else {
+            panic!("open")
+        };
+        o.ready.as_mut().unwrap().lead = Some("agent:h/s/lead".into());
+        o.verdict = changes(A);
+        // `rv` is no lead of the task, so its CHANGES stays an ordinary one.
+        let got = changes_rings(&s, &told);
+        let [ring] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!(ring.to, "agent:h/s/lead");
+        assert!(
+            ring.text.contains("agent:h/s/rv, who is gone"),
             "{}",
             ring.text
         );
