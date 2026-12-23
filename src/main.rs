@@ -7,6 +7,7 @@ mod chores;
 mod cli;
 mod client;
 mod dev;
+mod devin;
 mod doctor;
 mod event;
 mod fleet_config;

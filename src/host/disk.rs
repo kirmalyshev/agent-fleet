@@ -1005,6 +1005,9 @@ impl Host {
                 &mut trep,
             )
             .await;
+            if let Some(cli) = crate::devin::cli_dir() {
+                crate::devin::sweep_versions(&cli, std::time::SystemTime::now(), &mut trep).await;
+            }
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
             // grace waited for, until the disk is back above it.
             let floor = !job.floor_short.is_empty();

@@ -1294,6 +1294,14 @@ impl Host {
                 t,
             )
         });
+        let devin = cfg.as_ref().map_or_else(Vec::new, |c| {
+            crate::spawn::find_spawn(cx.state, &agent)
+                .filter(|s| !s.request.in_place)
+                .map_or_else(Vec::new, |s| {
+                    let profile = Some(s.request.profile.as_str());
+                    crate::devin::sessions_for(c, profile, t, Some(s.since))
+                })
+        });
         let plan = crate::retire::Plan {
             checkout: Path::new(repo),
             script: cfg.as_ref().and_then(|c| c.retire_script()),
@@ -1306,6 +1314,7 @@ impl Host {
             merged: &merged,
             reviewer,
             transcripts: &transcripts,
+            devin: &devin,
             protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),
             agent: (!agent.is_empty()).then_some(agent.as_str()),
         };
