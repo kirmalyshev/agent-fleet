@@ -3327,10 +3327,21 @@ root `Cargo.*` file and is not `build.rs`, the update ends there: the clone has 
 host does not build, replace its binary or restart, and its `skipped` answer names the commit it still
 runs and the `target` it pulled. Anything not proved to be outside those paths rebuilds. The comparison starts at the
 binary's own commit, not merely at the clone's `HEAD`, because a failed or skipped update can
-already have moved `HEAD`; a source change pulled once is never forgotten. Otherwise it runs
+already have moved `HEAD`; a source change pulled once is never forgotten. Otherwise it installs the
+newest build CI published after the commit it runs, and compiles only when there is none (#1370).
+CI publishes `build-<commit>`, one file per target, once every check of that commit on `main` is
+green. The host downloads the file for its target with `gh` and refuses it unless
+`gh attestation verify` proves this repository's `rust.yml` made it on a GitHub runner from `main`
+at that commit. As the build was compiled elsewhere, the clone's path goes into `<binary>.clone`.
+The commit it answers with can be older than `origin/main`; the next check brings the rest. The
+host's own check asks for an update once there is a build to install, and to compile only when
+none came within an hour of the commit, or none is ever published. Until then the host does not
+count as behind. It keeps its load limit, for the restart. A build whose origin is not proved,
+or that does not download, is logged and the clone is compiled instead: at low priority, with 4
+jobs unless `CARGO_BUILD_JOBS` is set. That runs
 `cargo install --locked --path <clone> --root <tmp>` (the `cargo` beside its own binary, else the
 one on `PATH`) with `<tmp>` in its binary's directory, runs the build's `--version` and refuses
-one that does not name the pulled head (the old binary stays, the answer is not ok), and renames
+one that does not name its commit (the old binary stays, the answer is not ok), and renames
 the build over its binary — never overwriting it in place, which kills a running binary on
 macOS. Otherwise the host answers
 `update.result` (`replaced` with the commit it will run, or `failed` with the commit it still

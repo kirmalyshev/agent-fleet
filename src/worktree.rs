@@ -491,14 +491,14 @@ pub(crate) async fn idle_tree(
 }
 
 /// Keeps a linked tree the fleet itself runs from: a connected repository's checkout, or the
-/// clone it updates itself from (`update::CLONE`). Either may be a linked worktree.
+/// clone it updates itself from (`update::clone_dir`). Either may be a linked worktree.
 fn needed(own: &Ownership, tree: &Path) -> Result<(), String> {
     let real = |p: &Path| crate::scan::real(&p.to_string_lossy());
     let checkouts = own
         .checkouts
         .as_ref()
         .map_err(|e| format!("unproven: the connected repositories are unreadable: {e:#}"))?;
-    let what = if real(tree) == real(Path::new(crate::update::CLONE)) {
+    let what = if real(tree) == real(&crate::update::clone_dir()) {
         "the clone it updates itself from"
     } else if checkouts.iter().any(|c| real(c) == real(tree)) {
         "a connected repository's checkout"
@@ -2154,7 +2154,7 @@ mod tests {
         );
         let own = with(Err(anyhow::anyhow!("bad toml")));
         keeps(ruled(&repo, &tree, &own, 4).await, "unreadable");
-        let clone = Path::new(crate::update::CLONE);
+        let clone = &crate::update::clone_dir();
         assert!(needed(&no_owner(), clone).is_err());
         assert!(needed(&no_owner(), Path::new(&tree)).is_ok());
     }

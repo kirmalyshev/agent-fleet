@@ -1516,7 +1516,7 @@ const RETRY: Duration = Duration::from_secs(60);
 async fn followable(exe: &Path) -> Result<(), crate::update::Refusal> {
     followable_with(
         exe,
-        Path::new(crate::update::CLONE),
+        &crate::update::clone_dir(),
         crate::update::COMMIT,
         CHECK_LIMIT,
     )

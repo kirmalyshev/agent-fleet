@@ -29,6 +29,7 @@ mod pr_lifecycle;
 mod presence;
 mod proof;
 mod prs;
+mod published;
 mod queued;
 mod quota;
 mod recommend;

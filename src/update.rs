@@ -13,13 +13,15 @@ use chrono::Utc;
 use crate::client::{Client, Refused};
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::host::Host;
+use crate::published::{self, Next};
 use crate::spawn::tail;
 use crate::state::State;
 
 /// The commit this binary was built from (`build.rs`); `None` outside a git checkout.
 pub const COMMIT: Option<&str> = option_env!("AGENT_FLEET_COMMIT");
 /// The checkout this binary was built from: `cargo install --path <clone>` compiles it in place.
-pub(crate) const CLONE: &str = env!("CARGO_MANIFEST_DIR");
+/// A published binary names a directory of its CI runner: ask `clone_dir`.
+const CLONE: &str = env!("CARGO_MANIFEST_DIR");
 /// Exit status after a replace: non-zero, so `Restart=on-failure` and launchd's `KeepAlive`
 /// (even with `SuccessfulExit=false`) both start the new binary.
 pub const RESTART_STATUS: i32 = 75;
@@ -28,6 +30,30 @@ pub const RESTART_STATUS: i32 = 75;
 pub(crate) const REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(15);
 /// How long `self-update` waits for every host to run its new commit.
 pub(crate) const WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// Where an update that installs a published binary at `exe` notes the clone it updates from.
+fn clone_note(exe: &Path) -> PathBuf {
+    exe.with_file_name(format!(
+        "{}.clone",
+        exe.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+/// The clone this machine's binary updates itself from: the one it was compiled in, or for a
+/// published binary the one its installer noted beside it.
+pub(crate) fn clone_dir() -> PathBuf {
+    clone_dir_of(Path::new(CLONE), this_exe().ok().as_deref())
+}
+
+/// The compiled-in checkout wins while it exists: a note may be left from an earlier install.
+fn clone_dir_of(built_in: &Path, exe: Option<&Path>) -> PathBuf {
+    if built_in.exists() {
+        return built_in.to_path_buf();
+    }
+    exe.and_then(|e| std::fs::read_to_string(clone_note(e)).ok())
+        .map(|s| PathBuf::from(s.trim_end_matches('\n')))
+        .unwrap_or_else(|| built_in.to_path_buf())
+}
 
 /// The first 7 characters of a commit, or `unknown`.
 pub fn short(commit: Option<&str>) -> &str {
@@ -46,11 +72,14 @@ pub enum Outcome {
 
 /// A fetch waits on the network, a build compiles: each gets a wall-clock limit, or a hung
 /// credential prompt or compiler silences the host for good.
-const PULL: Duration = Duration::from_secs(120);
-const GIT: Duration = Duration::from_secs(60);
+pub(crate) const PULL: Duration = Duration::from_secs(120);
+pub(crate) const GIT: Duration = Duration::from_secs(60);
 /// `<exe> --version`: a whole binary answers at once.
 const VERSION: Duration = Duration::from_secs(10);
 pub(crate) const BUILD: Duration = Duration::from_secs(30 * 60);
+/// Compile jobs of an update, unless `CARGO_BUILD_JOBS` says otherwise: as in a worktree
+/// (`.agent-fleet/ready.sh`).
+const COMPILE_JOBS: &str = "4";
 /// A `.agent-fleet-update-<pid>` untouched this long (more than `BUILD`) is assumed to be the
 /// leftover of a killed update, not another host's build in progress.
 const LEFTOVER: Duration = Duration::from_secs(45 * 60);
@@ -69,7 +98,10 @@ const DRAIN_POLL: Duration = Duration::from_secs(1);
 /// Runs `c` to the end, or kills its whole process group after `limit` (cargo and git start
 /// children of their own). No git prompt (the environment applies to cargo too): under a
 /// supervisor nobody can answer.
-async fn limited(mut c: tokio::process::Command, limit: Duration) -> Result<std::process::Output> {
+pub(crate) async fn limited(
+    mut c: tokio::process::Command,
+    limit: Duration,
+) -> Result<std::process::Output> {
     c.env("GIT_TERMINAL_PROMPT", "0");
     crate::kill::limited(c, limit).await
 }
@@ -224,7 +256,7 @@ async fn git_command(clone: &Path, args: &[&str]) -> tokio::process::Command {
     c
 }
 
-async fn git_in(clone: &Path, args: &[&str], limit: Duration) -> Result<String> {
+pub(crate) async fn git_in(clone: &Path, args: &[&str], limit: Duration) -> Result<String> {
     let c = git_command(clone, args).await;
     let out = limited(c, limit)
         .await
@@ -314,7 +346,7 @@ fn affects_binary(path: &str) -> bool {
 }
 
 /// Whether `from..to` changes anything the binary is built from.
-async fn binary_differs(clone: &Path, from: &str, to: &str) -> Result<bool> {
+pub(crate) async fn binary_differs(clone: &Path, from: &str, to: &str) -> Result<bool> {
     let diff = git_in(clone, &["diff", "--name-only", "-z", from, to], GIT).await?;
     Ok(diff.split('\0').any(|p| !p.is_empty() && affects_binary(p)))
 }
@@ -350,7 +382,8 @@ async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
 }
 
 /// Pulls `clone` (which must be on `main` with no uncommitted changes), and unless `running` is
-/// already its head, builds it and renames the build over `exe`. A pull whose commits touch none
+/// already its head, puts the newest build CI published over `exe`, or compiles the head when
+/// there is none to install (`published`). A pull whose commits touch none
 /// of `src/`, root `Cargo.*` or `build.rs` fast-forwards the clone but does not build. The old
 /// binary stays as `<exe>.prev`: to roll back, rename it over `exe` and restart.
 pub async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outcome> {
@@ -409,34 +442,20 @@ async fn update_waiting(
     // process on macOS (code signing).
     let root = dir.join(format!(".agent-fleet-update-{}", std::process::id()));
     clean(&root);
-    // A supervised daemon's PATH may lack cargo; `cargo install` puts binaries next to it.
-    let cargo = Some(dir.join("cargo"))
-        .filter(|c| c.exists())
-        .unwrap_or_else(|| PathBuf::from("cargo"));
-    let mut build = tokio::process::Command::new(&cargo);
-    build
-        .args(["install", "--locked", "--path"])
-        .arg(clone)
-        .arg("--root")
-        .arg(&root);
-    let built = limited(build, BUILD)
-        .await
-        .with_context(|| format!("run {}", cargo.display()))
-        .and_then(|out| {
-            if !out.status.success() {
-                bail!(
-                    "cargo install: {}",
-                    tail(String::from_utf8_lossy(&out.stderr).trim())
-                );
-            }
-            Ok(())
-        });
     let new = root.join("bin/agent-fleet");
-    let built = match built {
-        Ok(()) => reports(&new, &head).await,
-        err => err,
+    let built = match install_published(clone, exe, dir, running, &head, &new).await {
+        Ok(Some(commit)) => Ok(commit),
+        other => {
+            if let Err(e) = other {
+                eprintln!("agent-fleet host: update: no published build installed: {e:#}");
+            }
+            match compile(clone, dir, &root).await {
+                Ok(()) => reports(&new, &head).await.map(|()| head),
+                Err(e) => Err(e),
+            }
+        }
     };
-    let done = built.and_then(|()| {
+    let done = built.and_then(|commit| {
         // The new binary has proved nothing past `--version` yet: keep the old one reachable.
         let prev = exe.with_file_name(format!(
             "{}.prev",
@@ -444,11 +463,62 @@ async fn update_waiting(
         ));
         // No rollback copy, no update.
         keep_prev(exe, &prev, true)?;
-        std::fs::rename(&new, exe).with_context(|| format!("move the build to {}", exe.display()))
+        std::fs::rename(&new, exe)
+            .with_context(|| format!("move the build to {}", exe.display()))?;
+        Ok(commit)
     });
     clean(&root);
-    done?;
-    Ok(Outcome::Replaced(head))
+    Ok(Outcome::Replaced(done?))
+}
+
+/// Puts the newest build CI published after `running` at `new`, proved to be what it says, and
+/// notes `clone` for it. Its commit, or `None` when there is none to install.
+async fn install_published(
+    clone: &Path,
+    exe: &Path,
+    dir: &Path,
+    running: Option<&str>,
+    head: &str,
+    new: &Path,
+) -> Result<Option<String>> {
+    let Next::Install(commit) = published::next(clone, running, head).await? else {
+        return Ok(None);
+    };
+    published::fetch(dir, &commit, new).await?;
+    reports(new, &commit).await?;
+    let note = clone_note(exe);
+    std::fs::write(&note, format!("{}\n", clone.display()))
+        .with_context(|| format!("write {}", note.display()))?;
+    Ok(Some(commit))
+}
+
+/// Compiles the clone's head into `root`, behind everything else the machine does.
+async fn compile(clone: &Path, dir: &Path, root: &Path) -> Result<()> {
+    // A supervised daemon's PATH may lack cargo; `cargo install` puts binaries next to it.
+    let cargo = Some(dir.join("cargo"))
+        .filter(|c| c.exists())
+        .unwrap_or_else(|| PathBuf::from("cargo"));
+    let mut build = tokio::process::Command::new("nice");
+    build
+        .args(["-n", "15"])
+        .arg(&cargo)
+        .args(["install", "--locked", "--path"])
+        .arg(clone)
+        .arg("--root")
+        .arg(root);
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        build.env("CARGO_BUILD_JOBS", COMPILE_JOBS);
+    }
+    let out = limited(build, BUILD)
+        .await
+        .with_context(|| format!("run {}", cargo.display()))?;
+    if !out.status.success() {
+        bail!(
+            "cargo install: {}",
+            tail(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
+    Ok(())
 }
 
 /// Fails unless the build at `new` runs and its `--version` names `head`: a build of anything
@@ -938,8 +1008,10 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
     }
 }
 
-/// `origin/main` when this binary's commit is an ancestor of it and not it: the host is behind.
-/// The caller holds the clone's lock for the fetch.
+/// The commit to update to when this binary's commit is an ancestor of `origin/main` and not it,
+/// and that update can start: the newest published build, or `origin/main` when it is to be
+/// compiled. While CI is still at it the host is not behind yet. The caller holds the clone's
+/// lock for the fetch.
 async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
     let Some(running) = running else {
         return Ok(None);
@@ -954,14 +1026,19 @@ async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
     if !ancestor(clone, running, "origin/main").await? {
         return Ok(None);
     }
-    if binary_differs(clone, running, &target)
+    if !binary_differs(clone, running, &target)
         .await
         .unwrap_or(true)
     {
-        Ok(Some(target))
-    } else {
-        Ok(None)
+        return Ok(None);
     }
+    Ok(
+        match published::next(clone, Some(running), &target).await? {
+            Next::Install(commit) => Some(commit),
+            Next::Compile => Some(target),
+            Next::Wait => None,
+        },
+    )
 }
 
 /// Every `check_every`: when this host's commit is behind `origin/main`, ask this host (and no
@@ -1033,6 +1110,7 @@ pub async fn update_loop(host: Arc<Host>) {
         Err(err) => eprintln!("agent-fleet host: update: {err:#}"),
     }
     let me = host.cfg.host.clone();
+    let clone = clone_dir();
     let io = HostIo(host.clone());
     let mut updates = HostUpdates::default();
     let mut timer_state = Timer::default();
@@ -1040,7 +1118,7 @@ pub async fn update_loop(host: Arc<Host>) {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let c = Ctx {
             me: &me,
-            clone: Path::new(CLONE),
+            clone: &clone,
             exe: &exe,
             running: COMMIT,
             poll: DRAIN_POLL,
@@ -1367,6 +1445,103 @@ chmod +x "$root/bin/agent-fleet"
             "old",
             "rollback copy"
         );
+    }
+
+    /// A `gh` beside `exe` whose release download "is" the build of its tag's commit, and whose
+    /// attestation check passes only for that commit on main, unless `forged`.
+    fn fake_gh(exe: &Path, forged: bool) {
+        let verify = if forged {
+            "echo 'no matching attestation' >&2; exit 1"
+        } else {
+            r#"case "$*" in *"--source-ref refs/heads/main --source-digest $(sed -n 's/.*0\.1\.0 //p' "$3") --deny-self-hosted-runners") exit 0;; esac; exit 1"#
+        };
+        let body = format!(
+            r#"#!/bin/sh
+if [ "$1" = attestation ]; then {verify}; fi
+commit=${{3#build-}}
+while [ $# -gt 0 ]; do case $1 in --output) out=$2;; esac; shift; done
+printf '#!/bin/sh\necho agent-fleet 0.1.0 %s\n' "$commit" > "$out"
+"#
+        );
+        crate::write_script(&exe.with_file_name("gh"), &body);
+    }
+
+    #[tokio::test]
+    async fn the_newest_published_build_is_installed_and_nothing_is_compiled() {
+        let (_t, origin, clone, exe) = fixture_with("echo 'compiled' >&2; exit 1\n");
+        fake_gh(&exe, false);
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let published = sh(&origin, &["rev-parse", "HEAD"]);
+        sh(&origin, &["tag", &format!("build-{published}")]);
+        // Main has moved on: CI is not done with this one.
+        commit_file(&origin, "src/lib.rs", "// three\n", "three");
+        assert_eq!(
+            update(&clone, &exe, Some(&first)).await.unwrap(),
+            Outcome::Replaced(published.clone())
+        );
+        assert!(std::fs::read_to_string(&exe).unwrap().contains(&published));
+        let prev = exe.with_file_name("agent-fleet.prev");
+        assert_eq!(std::fs::read_to_string(prev).unwrap(), "old");
+        // It was compiled elsewhere, so it is told where to update from.
+        let gone = Path::new("/no/such/runner/checkout");
+        assert_eq!(clone_dir_of(gone, Some(&exe)), clone);
+        assert_eq!(clone_dir_of(&origin, Some(&exe)), origin, "a real one wins");
+        assert_eq!(clone_dir_of(gone, None), gone);
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_origin_is_not_proved_is_never_installed() {
+        let (_t, origin, clone, exe) = fixture();
+        fake_gh(&exe, true);
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let forged = sh(&origin, &["rev-parse", "HEAD"]);
+        sh(&origin, &["tag", &format!("build-{forged}")]);
+        commit_file(&origin, "src/lib.rs", "// three\n", "three");
+        let head = sh(&origin, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            update(&clone, &exe, Some(&first)).await.unwrap(),
+            Outcome::Replaced(head),
+            "compiled here instead, from the clone's head"
+        );
+        assert!(!clone_note(&exe).exists());
+    }
+
+    #[tokio::test]
+    async fn a_host_waits_for_ci_and_compiles_only_when_no_build_comes() {
+        let (_t, origin, clone, _exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        sh(&origin, &["tag", &format!("build-{first}")]);
+        newer(&origin);
+        let second = sh(&origin, &["rev-parse", "HEAD"]);
+        assert_eq!(behind(&clone, Some(&first)).await.unwrap(), None, "CI runs");
+        sh(&origin, &["tag", &format!("build-{second}")]);
+        assert_eq!(
+            behind(&clone, Some(&first)).await.unwrap(),
+            Some(second.clone())
+        );
+        // Its docs-only successor is published too: nothing to restart for.
+        commit_file(&origin, "README.md", "docs\n", "docs");
+        let docs = sh(&origin, &["rev-parse", "HEAD"]);
+        sh(&origin, &["tag", &format!("build-{docs}")]);
+        assert_eq!(behind(&clone, Some(&second)).await.unwrap(), None);
+        // A source change CI never published, two hours old.
+        std::fs::write(origin.join("src/lib.rs"), "// old\n").unwrap();
+        sh(&origin, &["add", "."]);
+        let tree = sh(&origin, &["write-tree"]);
+        let raw = format!(
+            "tree {tree}\nparent {docs}\nauthor t <t@t> {0} +0000\ncommitter t <t@t> {0} +0000\n\nold\n",
+            Utc::now().timestamp() - 7200
+        );
+        let file = origin.join(".git/raw");
+        std::fs::write(&file, raw).unwrap();
+        let old = sh(
+            &origin,
+            &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()],
+        );
+        sh(&origin, &["update-ref", "refs/heads/main", &old]);
+        assert_eq!(behind(&clone, Some(&second)).await.unwrap(), Some(old));
     }
 
     #[tokio::test]
