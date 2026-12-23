@@ -1804,7 +1804,21 @@ the host re-reads it each minute.
   included, so no other user can swap a part of a path between the walk and the removal. cargo
   tags a target only when it creates the directory: a `CARGO_TARGET_DIR` made beforehand has
   no tag and is never taken.
-  A scratchpad itself is never removed by the sweep: owner-gone is proof by absence (#902).
+  Every due sweep first takes whole scratchpads (#1402), whatever the free space: `s/<id>/scratchpad`
+  of a session that has ended. Ended: no live Claude session (`sessions/<pid>.json` of the
+  default, the host's and each profile's config dir) whose transcript records it as its
+  `scratchpadDirectory`, or, recording none, mentions its id. A session or transcript that
+  cannot be read or found, a connected-repo list or a fleet.toml that does not load: every
+  scratchpad stays. A file or directory named `keep` at the top of a scratchpad holds it and its
+  trees from every pass of the disk sweep. Nothing may hold a file or cwd in it, and every git repository in it must hold no
+  unique work: a clone or linked worktree with a clean tree (ignored files only `target/`,
+  `node_modules/`, `.venv/`), no stash, rebase or submodule, every commit (reflogs included) on
+  a remote ref or the head of a merged or closed PR, or a detached scratch merge (only merge
+  commits of its own); a clone's worktrees inside the same scratchpad, and no clone outside
+  borrowing its objects. Repositories go at once. What git cannot judge (logs, builds,
+  downloads) keeps the rest of the scratchpad until nothing in it was written for 24 h. Unique
+  work, a bare repository or anything unreadable keeps the whole scratchpad at any age, named
+  with its reason in the report.
   `doctor` lists each scratchpad of 100 MB or more as a `scratchpad` finding with its size and
   `owner gone` or the pids holding it.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
