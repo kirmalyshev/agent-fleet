@@ -3,11 +3,11 @@ import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {useState} from 'react';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
+import {ExtLink} from '../ExtLink.tsx';
 import {findingPlain, home} from '../findings.ts';
 import type {Flag, TaskRef} from '../fleet.ts';
 import {webUrl} from '../inbox.ts';
@@ -85,7 +85,7 @@ function Task({task}: {task: TaskRef}) {
     <VStack>
       <Text type="code" display="block" wordBreak="break-word">
         {hasLink ? (
-          <Link href={task.url!} isExternalLink tooltip={about}>{name}</Link>
+          <ExtLink href={task.url!} tooltip={about}>{name}</ExtLink>
         ) : (
           name
         )}
