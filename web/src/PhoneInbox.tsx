@@ -14,12 +14,13 @@ import {folded} from './answers.ts';
 import {age, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
 import {GiveTask} from './GiveTask.tsx';
-import {headingOf, hostOf, inboxItems, inboxOrder, isShort, refLabel, urlsIn, webUrl, type Item} from './inbox.ts';
+import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
 import {setCard, useAnswers, useKept} from './inboxStore.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
 import {
-  Answered, Context, FailedPress, GoneNote, OnTheWay, QuestionBody, Shot, cardKeys, lateLine, markMoved, useActions, useBoardTruth, useCardGuards,
+  Answered, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
+  useCardGuards,
 } from './tabs/Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -33,6 +34,13 @@ addEventListener('hashchange', event => (isFromList = new URL(event.oldURL).hash
 const toList = () => (isFromList ? history.back() : location.replace('#inbox'));
 
 type Props = {board: Board; token: string; skew: number; askedAt: number};
+
+/** A card's heading, and whether its short links must name their repository (#1498). */
+function headingFor(item: Item, board: Board) {
+  const task = item.ask.task ? (board.state.tasks[item.ask.task] as {url?: string | null} | undefined) : undefined;
+  const many = manyReposOf(item.ask, item.lead?.url, item.lead?.reference, task?.url);
+  return {many, heading: headingOf(item.id, item.ask, board.state.tasks, many)};
+}
 
 function Group({title, count, mark, children}: {title: string; count?: number; mark?: Mark; children: ReactNode}) {
   return (
@@ -102,7 +110,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
   const all = board.inbox ?? [];
   // No filter here: the list is short enough to read, and has no field for one.
   const {live, sent} = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
-  const heading = (item: Item) => headingOf(item.id, item.ask, board.state.tasks);
+  const heading = (item: Item) => headingFor(item, board).heading;
   const {now, later, gone} = inboxOrder(live);
   const open = (items: Item[]) => items.filter(i => !folded(i, mine[i.id]));
   const waiting = open(live).length;
@@ -187,7 +195,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
     markMoved();
     root.current?.focus({preventScroll: true});
   }, [id]);
-  const heading = headingOf(id, ask, board.state.tasks);
+  const {many, heading} = headingFor(item, board);
   const task = ask.task ? (board.state.tasks[ask.task] as {title?: string; url?: string | null} | undefined) : undefined;
   const work = lead ? lead.title : (task?.title ?? ask.task?.replace(/^task:/, ''));
   const url = lead ? lead.url : task?.url;
@@ -198,89 +206,83 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
   const shots = board.images?.[id] ?? [];
 
   return (
-    <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions)} style={{height: '100%', outline: 'none'}}>
-      <Layout
-        height="fill"
-        header={
-          <LayoutHeader padding={2}>
-            <HStack gap={2} vAlign="center">
-              <IconButton label="Back" variant="secondary" icon={<Icon icon={ChevronLeft} />} onClick={toList} />
-              <StackItem size="fill" style={{minWidth: 0}}>
-                {/* Stretched, so a long name is cut inside its column and never lies over Back. */}
-                <VStack gap={0} style={{textAlign: 'center'}}>
-                  <Text weight="semibold" display="block" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
-                  <Text type="supporting" color="secondary" hasTabularNumbers>
-                    {item.blocks && !answer && (
-                      <span style={{color: 'var(--color-text-orange)'}}>Blocks work · </span>
-                    )}
-                    {`${ago(ask.since, skew)} ago`}
-                  </Text>
-                </VStack>
-              </StackItem>
-              {/* As wide as the button, so the name stands in the middle. */}
-              <div style={{width: 44, flexShrink: 0}} />
-            </HStack>
-          </LayoutHeader>
-        }
-        content={
-          <LayoutContent padding={4}>
-            <VStack gap={4}>
-              {banner}
-              <Heading level={2} accessibilityLevel={1}>{heading}</Heading>
-              {isShort(ask.question) ? (
-                urlsIn(ask.question).map(u => (
-                  <ExtLink key={u} href={u}>
-                    {u}
-                  </ExtLink>
-                ))
-              ) : (
-                <QuestionBody text={ask.question} />
-              )}
-              {ask.context && <Context text={ask.context} />}
-              {shots.map(name => (
-                <Shot key={name} ask={id} name={name} token={token} />
-              ))}
-              {(link || (work && work !== heading)) && (
-                <Card padding={3}>
-                  <VStack gap={0.5}>
-                    {work && work !== heading && <Text weight="medium" wordBreak="break-word">{work}</Text>}
-                    {link && (
-                      <ExtLink href={link} tooltip={hostOf(link)}>
-                        {lead?.reference ?? refLabel(link)}
-                      </ExtLink>
-                    )}
+    <ManyRepos value={many}>
+      <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions)} style={{height: '100%', outline: 'none'}}>
+        <Layout
+          height="fill"
+          header={
+            <LayoutHeader padding={2}>
+              <HStack gap={2} vAlign="center">
+                <IconButton label="Back" variant="secondary" icon={<Icon icon={ChevronLeft} />} onClick={toList} />
+                <StackItem size="fill" style={{minWidth: 0}}>
+                  {/* Stretched, so a long name is cut inside its column and never lies over Back. */}
+                  <VStack gap={0} style={{textAlign: 'center'}}>
+                    <Text weight="semibold" display="block" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
+                    <Text type="supporting" color="secondary" hasTabularNumbers>
+                      {item.blocks && !answer && (
+                        <span style={{color: 'var(--color-text-orange)'}}>Blocks work · </span>
+                      )}
+                      {`${ago(ask.since, skew)} ago`}
+                    </Text>
                   </VStack>
-                </Card>
-              )}
-              {answer && kept.isChanging && (
-                <HStack gap={2} vAlign="center" wrap="wrap">
-                  <Text type="supporting" color="secondary">Changing your answer: the asker gets a new tell saying it replaces the last one.</Text>
-                  <Button label="Keep it" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
-                </HStack>
-              )}
-              {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
-            </VStack>
-          </LayoutContent>
-        }
-        footer={
-          <LayoutFooter hasDivider padding={3}>
-            {/* Many or long options scroll here; the question stays on the screen. */}
-            <div style={{maxHeight: '55dvh', overflowY: 'auto'}}>
-              <VStack gap={2}>
-                {late && <Text wordBreak="break-word">{late}</Text>}
-                {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
-                {going ? (
-                  <OnTheWay item={item} mine={mine} skew={skew} answer={going} />
-                ) : isAnswered ? (
-                  <Answered item={item} mine={mine} onChange={() => setCard(id, {isChanging: true})} />
-                ) : (
-                  <AnswerCard item={item} kept={kept} actions={actions} />
+                </StackItem>
+                {/* As wide as the button, so the name stands in the middle. */}
+                <div style={{width: 44, flexShrink: 0}} />
+              </HStack>
+            </LayoutHeader>
+          }
+          content={
+            <LayoutContent padding={4}>
+              <VStack gap={4}>
+                {banner}
+                <Heading level={2} accessibilityLevel={1}>{heading}</Heading>
+                {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
+                {ask.context && <Context text={ask.context} />}
+                {shots.map(name => (
+                  <Shot key={name} ask={id} name={name} token={token} />
+                ))}
+                {(link || (work && work !== heading)) && (
+                  <Card padding={3}>
+                    <VStack gap={0.5}>
+                      {work && work !== heading && <Text weight="medium" wordBreak="break-word">{work}</Text>}
+                      {link && (
+                        <ExtLink href={link} tooltip={link}>
+                          {lead?.reference ?? refLabel(link)}
+                        </ExtLink>
+                      )}
+                    </VStack>
+                  </Card>
                 )}
+                {answer && kept.isChanging && (
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Text type="supporting" color="secondary">Changing your answer: the asker gets a new tell saying it replaces the last one.</Text>
+                    <Button label="Keep it" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
+                  </HStack>
+                )}
+                {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
               </VStack>
-            </div>
-          </LayoutFooter>
-        }
-      />
-    </div>
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter hasDivider padding={3}>
+              {/* Many or long options scroll here; the question stays on the screen. */}
+              <div style={{maxHeight: '55dvh', overflowY: 'auto'}}>
+                <VStack gap={2}>
+                  {late && <Text wordBreak="break-word">{late}</Text>}
+                  {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
+                  {going ? (
+                    <OnTheWay item={item} mine={mine} skew={skew} answer={going} />
+                  ) : isAnswered ? (
+                    <Answered item={item} mine={mine} onChange={() => setCard(id, {isChanging: true})} />
+                  ) : (
+                    <AnswerCard item={item} kept={kept} actions={actions} />
+                  )}
+                </VStack>
+              </div>
+            </LayoutFooter>
+          }
+        />
+      </div>
+    </ManyRepos>
   );
 }

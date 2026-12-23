@@ -1,6 +1,7 @@
 // The answer to one question as a phone takes it (#1504): a large button for each option, the
 // recommended one first and filled, then a field for a note or an answer of one's own. Another
 // view of what an Inbox card does: the presses and the drafts are the Inbox's (`answers.ts`).
+import {useContext} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
@@ -9,12 +10,14 @@ import {Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {ArrowUp} from 'lucide-react';
 import {ExtLink} from './ExtLink.tsx';
-import {currentIndex, deurl, hostOf, needsNote, optParts, recommendedIndex, urlsIn, type Item} from './inbox.ts';
+import {currentIndex, deurl, needsNote, optParts, recommendedIndex, shortText, shortUrl, urlsIn, type Item} from './inbox.ts';
 import {setCard, type Card as Kept} from './inboxStore.ts';
-import {NoteBox, sendFromField, type Actions} from './tabs/Inbox.tsx';
+import {ManyRepos, NoteBox, sendFromField, type Actions} from './tabs/Inbox.tsx';
 
 function Options({item, onChoose}: {item: Item; onChoose: (option: string) => void}) {
   const options = item.ask.options ?? [];
+  const many = useContext(ManyRepos);
+  const shown = (text: string) => shortText(deurl(text), many);
   const recommended = recommendedIndex(options, item.ask.recommendation);
   const at = currentIndex(options, item.answer?.answer);
   // Shown with the recommended one first; each keeps its number, so a digit key means the same.
@@ -30,17 +33,17 @@ function Options({item, onChoose}: {item: Item; onChoose: (option: string) => vo
             key={i}
             variant={i === recommended ? 'primary' : 'secondary'}
             width="100%"
-            label={[deurl(label), marks, detail && deurl(detail)].filter(Boolean).join(', ')}
+            label={[shown(label), marks, detail && shown(detail)].filter(Boolean).join(', ')}
             style={{height: 'auto', minHeight: 52, paddingBlock: 'var(--spacing-2)', whiteSpace: 'normal'}}
             onClick={() => onChoose(option)}>
             <VStack gap={0} hAlign="center">
               <Text color="inherit" justify="center" wordBreak="break-word">
-                <Text color="inherit" weight="semibold">{deurl(label)}</Text>
+                <Text color="inherit" weight="semibold">{shown(label)}</Text>
                 {marks && ` · ${marks}`}
               </Text>
               {detail && (
                 <Text type="supporting" color="inherit" justify="center" wordBreak="break-word">
-                  {deurl(detail)}
+                  {shown(detail)}
                 </Text>
               )}
             </VStack>
@@ -49,9 +52,9 @@ function Options({item, onChoose}: {item: Item; onChoose: (option: string) => vo
       })}
       {links.map(({url, number}) => (
         <Text key={`${number} ${url}`} type="supporting" color="secondary" wordBreak="break-all">
-          {`${deurl(optParts(options[number - 1]).label)}: `}
-          <ExtLink type="supporting" href={url} tooltip={hostOf(url)}>
-            {url}
+          {`${shown(optParts(options[number - 1]).label)}: `}
+          <ExtLink type="supporting" href={url} tooltip={url}>
+            {shortUrl(url, many)}
           </ExtLink>
         </Text>
       ))}

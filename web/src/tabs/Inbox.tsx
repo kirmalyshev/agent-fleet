@@ -1,4 +1,4 @@
-import {Fragment, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -25,8 +25,8 @@ import {age, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, hostOf, inboxItems, inboxOrder, isShort, layout, linkify, listItem, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
-  type Item,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, urlsIn, webUrl,
+  type Ask, type Item,
 } from '../inbox.ts';
 import {NEW_TASK, answers, cardOf, prune, taskArrived, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
@@ -63,13 +63,29 @@ export type Actions = {
   retry: (item: Item) => void;
 };
 
-/** An asker's line: text, and a link for each http(s) address in it. */
+/** Whether the card names more than one repository: its short links then say which (#1498). */
+export const ManyRepos = createContext(false);
+
+/** `namesManyRepos` over what a card says and the work it is about. */
+export const manyReposOf = (ask: Ask, ...work: (string | null | undefined)[]) =>
+  namesManyRepos([ask.question, ask.context, ...(ask.options ?? []), ask.recommendation, ...work]);
+
+/** The links of a short question: as a heading it holds none. */
+export function QuestionLinks({text}: {text: string}) {
+  return linksIn(text, useContext(ManyRepos)).map(link => (
+    <ExtLink key={link.url} href={link.url} tooltip={link.url}>
+      {link.text}
+    </ExtLink>
+  ));
+}
+
+/** An asker's line: text, and a short link for each address or `owner/repo#n` in it. */
 function Linked({children}: {children: string}) {
   return (
     <>
-      {linkify(children).map((part, i) =>
+      {linkify(children, useContext(ManyRepos)).map((part, i) =>
         part.url ? (
-          <ExtLink key={i} href={part.url} tooltip={hostOf(part.url)} type="inherit">
+          <ExtLink key={i} href={part.url} tooltip={part.url} type="inherit">
             {part.text}
           </ExtLink>
         ) : (
@@ -216,7 +232,7 @@ function Who({item, board, heading}: {item: Item; board: Board; heading: string}
           {link && (
             <>
               {title && ' · '}
-              <ExtLink type="supporting" href={link} tooltip={hostOf(link)}>
+              <ExtLink type="supporting" href={link} tooltip={link}>
                 {lead?.reference ?? refLabel(link)}
               </ExtLink>
             </>
@@ -229,6 +245,8 @@ function Who({item, board, heading}: {item: Item; board: Board; heading: string}
 
 export function Options({item, current, onChoose, isDisabled}: {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean}) {
   const options = item.ask.options ?? [];
+  const many = useContext(ManyRepos);
+  const shown = (text: string) => shortText(deurl(text), many);
   const recommended = recommendedIndex(options, item.ask.recommendation);
   const at = currentIndex(options, current);
   const links = options.flatMap((option, i) => urlsIn(option).map(url => ({url, number: i + 1})));
@@ -250,8 +268,8 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
                 isDisabled={isDisabled}
                 onClick={() => onChoose(option)}
                 startContent={<Kbd keys={String(i + 1)} />}
-                label={<Text display="block" textWrap="wrap" wordBreak="break-word">{deurl(label)}</Text>}
-                description={detail ? <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{deurl(detail)}</Text> : undefined}
+                label={<Text display="block" textWrap="wrap" wordBreak="break-word">{shown(label)}</Text>}
+                description={detail ? <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{shown(detail)}</Text> : undefined}
                 endContent={marks.length ? <VStack gap={1} hAlign="end">{marks}</VStack> : undefined}
               />
             );
@@ -259,10 +277,10 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
         </List>
       )}
       {links.map(({url, number}) => (
-        <Text key={`${number} ${url}`} type="supporting" color="secondary" wordBreak="break-all">
+        <Text key={`${number} ${url}`} type="supporting" color="secondary" wordBreak="break-word">
           {`${number}: `}
-          <ExtLink type="supporting" href={url} tooltip={hostOf(url)}>
-            {url}
+          <ExtLink type="supporting" href={url} tooltip={url}>
+            {shortUrl(url, many)}
           </ExtLink>
         </Text>
       ))}
@@ -446,7 +464,9 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   actions: Actions;
 }) {
   const {id, ask, answer} = item;
-  const heading = headingOf(id, ask, board.state.tasks);
+  const task = ask.task ? (board.state.tasks[ask.task] as {url?: string | null} | undefined) : undefined;
+  const many = manyReposOf(ask, item.lead?.url, item.lead?.reference, task?.url);
+  const heading = headingOf(id, ask, board.state.tasks, many);
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} heading={heading} />;
   const late = lateLine(mine);
@@ -457,52 +477,46 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
 
   const shots = board.images?.[id] ?? [];
   return (
-    <Card data-card={id} data-open="" tabIndex={-1} padding={5} elevation={isMarked ? 'med' : 'none'} onKeyDown={cardKeys(item, kept, actions)}>
-      <VStack gap={4}>
-        <VStack gap={2}>
-          <Heading level={2}>
-            <Link href={`#inbox/${encodeURIComponent(id)}`} type="inherit" weight="semibold" color="primary">
-              {heading}
-            </Link>
-          </Heading>
-          <Who item={item} board={board} heading={heading} />
-        </VStack>
-        {late && <Text wordBreak="break-word">{late}</Text>}
-        {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
-        {isShort(ask.question) ? (
-          urlsIn(ask.question).map(url => (
-            <ExtLink key={url} href={url}>
-              {url}
-            </ExtLink>
-          ))
-        ) : (
-          <QuestionBody text={ask.question} />
-        )}
-        {ask.context && <Context text={ask.context} />}
-        {shots.length > 0 && (
-          <VStack gap={3}>
-            {shots.map(name => (
-              <Shot key={name} ask={id} name={name} token={token} />
-            ))}
+    <ManyRepos value={many}>
+      <Card data-card={id} data-open="" tabIndex={-1} padding={5} elevation={isMarked ? 'med' : 'none'} onKeyDown={cardKeys(item, kept, actions)}>
+        <VStack gap={4}>
+          <VStack gap={2}>
+            <Heading level={2}>
+              <Link href={`#inbox/${encodeURIComponent(id)}`} type="inherit" weight="semibold" color="primary">
+                {heading}
+              </Link>
+            </Heading>
+            <Who item={item} board={board} heading={heading} />
           </VStack>
-        )}
-        {answer && (
-          <HStack gap={2} vAlign="center" wrap="wrap">
-            <Text type="supporting" color="secondary">Changing your answer: the asker gets a new tell saying it replaces the last one.</Text>
-            <Button label="Keep it" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
-          </HStack>
-        )}
-        {kept.note === undefined ? (
-          <>
-            <Options item={item} current={answer?.answer} isDisabled={false} onChoose={option => actions.choose(item, option)} />
-            <Reply item={item} kept={kept} actions={actions} />
-          </>
-        ) : (
-          <NoteBox item={item} kept={kept} actions={actions} />
-        )}
-        {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
-      </VStack>
-    </Card>
+          {late && <Text wordBreak="break-word">{late}</Text>}
+          {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
+          {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
+          {ask.context && <Context text={ask.context} />}
+          {shots.length > 0 && (
+            <VStack gap={3}>
+              {shots.map(name => (
+                <Shot key={name} ask={id} name={name} token={token} />
+              ))}
+            </VStack>
+          )}
+          {answer && (
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <Text type="supporting" color="secondary">Changing your answer: the asker gets a new tell saying it replaces the last one.</Text>
+              <Button label="Keep it" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
+            </HStack>
+          )}
+          {kept.note === undefined ? (
+            <>
+              <Options item={item} current={answer?.answer} isDisabled={false} onChoose={option => actions.choose(item, option)} />
+              <Reply item={item} kept={kept} actions={actions} />
+            </>
+          ) : (
+            <NoteBox item={item} kept={kept} actions={actions} />
+          )}
+          {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
+        </VStack>
+      </Card>
+    </ManyRepos>
   );
 }
 
