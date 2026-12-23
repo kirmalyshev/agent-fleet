@@ -2771,6 +2771,59 @@ mod tests {
         ));
     }
 
+    /// #1493, step by step: A's CHANGES, the author's READY again at that sha, B named, B's
+    /// review and READY. A is not up.
+    #[test]
+    fn a_reviewer_named_after_a_changes_replaces_it_at_that_sha() {
+        use crate::event::Verdict::{Changes, Ready};
+        const ROOT: &str = "agent:h/s/root";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let t0 = Utc::now();
+        let at = |mut e: Event, secs: i64| {
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e
+        };
+        let naming = |reviewer: &str| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: reviewer.into(),
+                }),
+            );
+            e.actor.id = ROOT.into();
+            e.into_event()
+        };
+        let mut post = ev(
+            ActorKind::Agent,
+            Known::ReviewPosted(ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 0,
+            }),
+        );
+        post.actor.id = "agent:h/s/b".into();
+        let mut s = State::default();
+        s.apply(&at(role(ROOT, Level::RootCoordinator), 0));
+        s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 1));
+        s.apply(&at(naming("agent:h/s/a"), 2));
+        s.apply(&at(verdict_by("agent:h/s/a", Changes, sha), 5));
+        s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 10));
+        s.apply(&at(naming("agent:h/s/b"), 20));
+        s.apply(&at(post.into_event(), 25));
+        s.apply(&at(verdict_by("agent:h/s/b", Ready, sha), 30));
+        let kept = s.verdict_of("o/r", 7);
+        assert!(
+            matches!(
+                kept,
+                Some(crate::pr_lifecycle::VerdictState::Ready { by, .. }) if by == "agent:h/s/b"
+            ),
+            "{kept:?}"
+        );
+    }
+
     /// #1268: a naming counts for a verdict written after it, in whichever order the two fold; a
     /// naming made after the verdict does not make that verdict count.
     #[test]
