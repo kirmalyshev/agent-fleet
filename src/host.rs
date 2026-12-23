@@ -194,6 +194,8 @@ pub(crate) struct Host {
     /// The run mode (serving, draining for a replaced binary, exiting) with the work in flight
     /// behind its one lock, so a mode change and a guard's registration cannot slip apart.
     run: Mutex<crate::run_mode::Run>,
+    /// `merge_turn`'s lock of each repository asked for.
+    merge_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
     /// When a `host.health` last went out or a health pass last finished (its report written,
@@ -514,6 +516,7 @@ impl Host {
             started: Instant::now(),
             n: Counters::default(),
             run: Mutex::default(),
+            merge_turns: Mutex::default(),
             rotation_wait_logged: Mutex::default(),
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
@@ -536,6 +539,40 @@ impl Host {
     /// Counts a failed herdr call, reported in `host.health`.
     pub(crate) fn herdr_error(&self) {
         bump(&self.n.herdr_errors);
+    }
+
+    /// `busy_guard` for a merge, which a due update goes before (`run_mode::MergeOrder`).
+    /// `None`: the host drains, so the restarted one takes the request up. Waits otherwise.
+    pub(crate) async fn merge_guard(&self, what: &str) -> Option<Busy<'_>> {
+        use crate::run_mode::MergeStart;
+        loop {
+            let start = self
+                .run
+                .lock()
+                .unwrap()
+                .merge_guard(what.into(), tokio::time::Instant::now());
+            match start {
+                MergeStart::Go(id) => return Some(Busy { run: &self.run, id }),
+                MergeStart::Draining => return None,
+                MergeStart::Wait => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        }
+    }
+
+    /// This host's turn for a merge of `repo`: one at a time, so a merge not yet at its gate
+    /// is still here when an update becomes due.
+    pub(crate) fn merge_turn(&self, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.merge_turns.lock().unwrap();
+        turns.entry(repo.to_string()).or_default().clone()
+    }
+
+    pub(crate) fn order(&self, event: crate::run_mode::OrderEvent) {
+        self.run.lock().unwrap().order(event);
+    }
+
+    pub(crate) fn holds_merges(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.run.lock().unwrap().holds_merges(now)
     }
 
     pub(crate) fn is_busy(&self) -> bool {

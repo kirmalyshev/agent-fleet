@@ -293,11 +293,27 @@ pub fn serve(
         let view = view.clone();
         tokio::spawn(async move {
             let r = &m.request;
-            // A self-update drain waits for this: a restart mid-gate would kill it half done.
-            // Draining: the restarted host runs it (or answers it expired).
-            let Some(_busy) = host.busy_guard(format!("merge of {}#{}", r.repo, r.pr)) else {
+            let turn = host.merge_turn(&r.repo);
+            let _turn = turn.lock().await;
+            // A due update goes first (#1468). Once started, a self-update drain waits for
+            // this: a restart mid-gate would kill it half done. Draining: the restarted host
+            // runs it (or answers it expired).
+            let Some(_busy) = host
+                .merge_guard(&format!("merge of {}#{}", r.repo, r.pr))
+                .await
+            else {
                 return;
             };
+            if (chrono::Utc::now() - m.since)
+                .to_std()
+                .is_ok_and(|age| age > super::WAIT)
+            {
+                let text = format!(
+                    "#{}: expired: it waited over 75 min behind other merges, so not run",
+                    r.pr
+                );
+                return answer(&host, &id, false, text).await;
+            }
             let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
             let machine = host.cfg.config_dir.clone();
             let here = host
