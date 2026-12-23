@@ -825,6 +825,11 @@ fleet.toml it opens the page in that machine's browser. Add `[hub]` only after e
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
 
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
+More. More lists the other tabs with their counts, then sign out and the live status; light or
+dark is the button on the page's title line. A phone also has its own look: neutral greys, the
+system font and larger controls.
+
 ## Configuration
 
 Flags or environment:
