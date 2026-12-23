@@ -118,6 +118,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[watch_prs]` (`setup::watch_prs`). Read only from the machine's own fleet.toml; accepted
+    /// and ignored in a checkout's, as `repos` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub watch_prs: WatchPrs,
     /// `[leads."owner/repo"]`: the repository's standing lead (#1265). Read only from the
     /// machine's own fleet.toml: by its host (`standing::serve`), which declares it to the hub and
     /// starts it when it is missing, and by `doctor` (`setup::leads`). Ignored in a checkout's.
@@ -146,6 +151,51 @@ pub struct FleetConfig {
     /// `[review]`: how far implementation may run ahead of review (#565).
     #[serde(default)]
     pub review: ReviewLimits,
+}
+
+/// Which open PRs of a repository the fleet watches (#1360).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Watch {
+    /// The machine's `gh` account wrote it, or an agent of this fleet holds its head branch.
+    #[default]
+    Ours,
+    All,
+}
+
+/// `[watch_prs]`: `owner/repo` → `"ours"` (the default) or `"all"`, read only from the
+/// machine's own fleet.toml. Slugs compare without case.
+#[derive(Debug, Clone, Default)]
+pub struct WatchPrs(BTreeMap<String, Watch>);
+
+impl WatchPrs {
+    pub fn of(&self, repo: &str) -> Watch {
+        let found = self.0.get(&repo.to_ascii_lowercase());
+        found.copied().unwrap_or_default()
+    }
+}
+
+impl<'de> Deserialize<'de> for WatchPrs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut out = BTreeMap::new();
+        for (repo, value) in BTreeMap::<String, toml::Value>::deserialize(d)? {
+            let watch = match value.as_str() {
+                Some("ours") => Watch::Ours,
+                Some("all") => Watch::All,
+                _ => {
+                    return Err(D::Error::custom(format!(
+                        "watch_prs.\"{repo}\" must be \"ours\" or \"all\", got {value}"
+                    )));
+                }
+            };
+            if out.insert(repo.to_ascii_lowercase(), watch).is_some() {
+                return Err(D::Error::custom(format!(
+                    "watch_prs.\"{repo}\" is set twice: slugs compare without case"
+                )));
+            }
+        }
+        Ok(Self(out))
+    }
 }
 
 /// `[review]` in fleet.toml.
