@@ -2415,6 +2415,13 @@ remote, reflogs and stash included. Each taken one goes by `git worktree remove 
 `git worktree prune`, run in its own clone. The retire line names what was taken, with the bytes
 freed, and each one left with the reason (a tree in use names its pids; nothing is killed).
 
+A retired agent of a `devin` profile loses its Devin sessions (#1452): every session the
+CLI's database records in the agent's own tree since its spawn is deleted with `devin rm`,
+after the pane closed; an in-place spawn's and a session no spawn accounts for stay. The
+retire does not wait for it: each delete gets 30 s with no stdin, and how it ended is logged. The sweep removes every installed Devin version
+that `current` does not name, no process runs from and that is over an hour old. The database
+file is not shrunk.
+
 With `[retire] transcripts = "delete"` in the fleet.toml that routed the agent (default
 `"keep"`), a claude agent's retire also takes its Claude Code transcript leftovers: the folder
 under `projects` of the profile's config dir — `CLAUDE_CONFIG_DIR` as the spawn resolved it, the

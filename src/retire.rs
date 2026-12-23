@@ -1030,6 +1030,8 @@ pub struct Plan<'a> {
     /// per-uid scratch dir — each removed after the tree is gone, and only while no path the
     /// name could encode still exists.
     pub transcripts: &'a [PathBuf],
+    /// The agent's own Devin sessions (`devin::sessions_for`), deleted once it retired.
+    pub devin: &'a [String],
     /// Keeps or other outside proof a process stop must honor. `None` disables the stop:
     /// use it only where no stop may happen.
     pub protect: Option<Box<crate::scan::Protect<'a>>>,
@@ -1187,6 +1189,7 @@ pub async fn sweep(
         merged,
         reviewer: false,
         transcripts: &[],
+        devin: &[],
         protect: None,
         agent: Some(agent),
     };
@@ -1619,6 +1622,7 @@ pub async fn finish(
             Err(e) => clean.cache_notes.push(e),
         }
     }
+    crate::devin::remove_sessions(plan.devin);
     // Last, the claude leftovers named by the plan: the tree is gone, and a folder whose name
     // also encodes a live path stays (`remove_dead` proves the negative itself).
     for dir in plan.transcripts {
@@ -1899,6 +1903,7 @@ pub async fn hold(
         merged: &none_merged,
         reviewer: false,
         transcripts: &[],
+        devin: &[],
         protect: None,
         agent: None,
     };
@@ -2470,6 +2475,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
         crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
+    let devin = crate::devin::sessions_of(&cfg, Some(sp), &wt);
     let plan = Plan {
         checkout: &checkout,
         script: cfg.retire_script(),
@@ -2482,6 +2488,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         merged: &merged,
         reviewer: crate::review::made(sp),
         transcripts: &transcripts,
+        devin: &devin,
         protect: Some(protect_for(h.state, h.host, Some(&sp.request.agent))),
         agent: Some(&sp.request.agent),
     };
@@ -3437,6 +3444,9 @@ async fn try_path(
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed"))?;
         }
     }
+    let devin = cfg
+        .as_ref()
+        .map_or_else(Vec::new, |c| crate::devin::sessions_of(c, maker, &wt));
     let plan = Plan {
         checkout: &repo,
         script: cfg.as_ref().and_then(|c| c.retire_script()),
@@ -3449,6 +3459,7 @@ async fn try_path(
         merged: &merged,
         reviewer,
         transcripts: &transcripts,
+        devin: &devin,
         protect: Some(protect_for(h.state, h.host, retiring)),
         agent: retiring,
     };
@@ -3856,6 +3867,7 @@ mod tests {
                 merged: &none_merged,
                 reviewer: false,
                 transcripts: &[],
+                devin: &[],
                 protect: Some(Box::new(|_: &crate::scan::Procs, _: u32| false)),
                 agent: None,
             }
@@ -8404,6 +8416,7 @@ profile = "p"
         }
         let plan = Plan {
             transcripts: &folders,
+            devin: &[],
             ..f.plan()
         };
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
@@ -8414,6 +8427,44 @@ profile = "p"
         assert_eq!(clean.transcripts_freed, 128);
         let t = clean.text();
         assert!(t.contains("transcripts freed"), "{t}");
+    }
+
+    /// #1452: once retired, each of the agent's sessions is deleted with `devin rm`; a
+    /// plan that names none runs nothing.
+    #[tokio::test]
+    async fn a_retire_deletes_the_devin_sessions_the_plan_names() {
+        let f = fx();
+        let bin = crate::devin::cli_dir()
+            .unwrap()
+            .join("_versions/current/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = bin.join("asked");
+        std::fs::write(
+            bin.join("devin"),
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("devin"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let ids = ["bright-cockroach".to_string()];
+        let plan = Plan {
+            devin: &ids,
+            ..f.plan()
+        };
+        let (outcome, _) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        // The retire does not wait for the delete.
+        for _ in 0..1000 {
+            if std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with('\n')) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "rm bright-cockroach\n"
+        );
     }
 
     #[tokio::test]
@@ -8432,6 +8483,7 @@ profile = "p"
         std::fs::write(folder.join("s.jsonl"), "x".repeat(64)).unwrap();
         let plan = Plan {
             transcripts: std::slice::from_ref(&folder),
+            devin: &[],
             ..f.plan()
         };
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
