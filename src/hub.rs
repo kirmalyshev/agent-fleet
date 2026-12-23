@@ -950,7 +950,7 @@ impl Hub {
                     .chain(s.coordinator())
                     .find(|to| {
                         *to != by
-                            && s.agents.contains_key(*to)
+                            && s.agents.contains_key(to)
                             && !s.stopped_on_account(to)
                             && tells.iter().all(|(_, m)| m.to != *to)
                     })?;
