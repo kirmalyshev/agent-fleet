@@ -1085,7 +1085,9 @@ name, an overlapping name, a live agent no spawn proves, a spawn in flight) is a
 stays unowned, and so does a name without a `-` (`go`, `uv`: a shared tool cache), a
 well-known tool cache whatever an agent is called (`ms-playwright`, `go-build`, `node-gyp`,
 `pre-commit`, `google-chrome*`, `cargo`, `pip`, `uv`, `agent-fleet`, ...) and the fleet's own
-scratch base. `AGENT_FLEET_CACHE_ROOT`, when set, replaces `~/.cache` as the root read here,
+scratch base. `AGENT_FLEET_SCRATCH_ROOT`, when set, replaces `/tmp/claude-<uid>` as Claude's scratch root, and such a host leaves the entries directly
+under `/tmp` and `$TMPDIR` alone (#1477).
+`AGENT_FLEET_CACHE_ROOT`, when set, replaces `~/.cache` as the root read here,
 by `doctor` and by `retire`. One breakdown spends at most 10 s,
 measuring roots one at a time, never-measured first; a root it does not reach keeps its last
 size, and one that cannot finish even with the whole 10 s is tried last. Swap is
@@ -3569,6 +3571,11 @@ elsewhere) or unknown. From the first fetch that finds it behind until one finds
 
 The update is hardened:
 
+- **Detached gates (#1412).** A host runs a merge's gate as a process of its own, `agent-fleet job-run`, in its own process group and, on
+  Linux, its own `systemd-run --user --scope`; checks and the merge stay in the host. The job takes the gate lock and writes its result under
+  `<data dir>/jobs/`. A restarted host that takes the request up again follows the job, however old the request is by then; a job whose process
+  is gone without a result is answered as lost and not run again for that request. Such a gate holds no update and no restart back. A due update still goes before the next gate: no job is started while the update lock is held, and a job that finds it held after waiting for the gate lock says so in its result, which is no answer: the host drops that job and asks again once the lock is free. Where no
+  user scope can be started (no user bus), the gate stops with the host, and the waits below apply.
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
   off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`. While a
   merge or a merge gate runs on it (#1285) it then stays `serving`, taking spawns, merges and doorbells, and logs that the restart waits; after
