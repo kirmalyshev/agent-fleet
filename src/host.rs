@@ -1143,7 +1143,7 @@ impl Host {
         let mut vanished = HashSet::new();
         loop {
             tokio::select! {
-                _ = vt.tick() => self.tell_vanished(&mut vanished).await,
+                _ = vt.tick() => self.watch_trees(&mut vanished).await,
                 _ = tick.tick() => {
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
@@ -1189,6 +1189,20 @@ impl Host {
         if let Err(e) = done.await {
             eprintln!("agent-fleet host: worktree locks: {e}");
         }
+    }
+
+    /// Between scans: the lock on a new agent's tree, and the trees that vanished (#1544).
+    async fn watch_trees(&self, told: &mut HashSet<String>) {
+        if let Ok(view) = self.view() {
+            let host = self.cfg.host.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                crate::treelock::take_new(&view.state, &host, Utc::now())
+            });
+            if let Err(e) = done.await {
+                eprintln!("agent-fleet host: worktree locks: {e}");
+            }
+        }
+        self.tell_vanished(told).await;
     }
 
     /// A tree of an agent that is up here, gone from disk and not by a retire: its lead is told

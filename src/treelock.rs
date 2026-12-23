@@ -176,6 +176,25 @@ fn locked_at(repo: &Path, tree: &str) -> Option<SystemTime> {
         .and_then(|e| e.path().join("locked").metadata().ok()?.modified().ok())
 }
 
+/// Locks the tree of each agent of `host` whose assigned directory is a linked tree's root and
+/// has no lock yet: a new agent's, before the next scan. It reads one file a tree, and runs git
+/// only to lock.
+pub fn take_new(s: &State, host: &str, now: DateTime<Utc>) {
+    for (agent, tree) in s.assigned_worktrees(host) {
+        let Some(tree) = tree else { continue };
+        let path = Path::new(&tree);
+        if crate::sweep::is_linked(path)
+            && read(path).is_none()
+            && !s
+                .retiring
+                .contains_key(&crate::state::worktree_key(host, &tree))
+            && holds(s, &agent, now)
+        {
+            lock(path, &tree, &reason(&agent));
+        }
+    }
+}
+
 /// Puts the lock of every tree of `repos` right: on for a tree an agent of `host` has, off where
 /// nothing else would ever take a gone agent's off. `trees` pairs an agent with a directory it
 /// has: its assigned or spawned tree, or one inside it.
@@ -312,6 +331,15 @@ mod tests {
         let lifted = lift(Path::new(&wt));
         assert!(sh(&co, &["worktree", "remove", &wt]).0);
         drop(lifted);
+    }
+
+    #[test]
+    fn a_new_agents_tree_is_locked_before_the_next_scan() {
+        let (_d, _co, wt) = repo();
+        let mut s = up();
+        s.first_cwd.insert(ME.into(), wt.clone());
+        take_new(&s, "h", Utc::now());
+        assert_eq!(read(Path::new(&wt)), Some(reason(ME)));
     }
 
     #[test]
