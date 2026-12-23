@@ -1413,6 +1413,7 @@ mod tests {
                 worktree: None,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 in_place: false,
                 expect: Some(Expect {
                     seconds,

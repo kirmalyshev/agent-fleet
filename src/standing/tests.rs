@@ -426,6 +426,7 @@ fn a_renamed_lead_is_followed_and_not_started_again_under_its_old_name() {
         pane: "p1".into(),
         from: Some(ME.into()),
         rule: "pane-name-memory".into(),
+        prev: None,
     });
     fold(&mut s, ev_as("host:h", body), t);
     assert_eq!(slot(&s).holder, "agent:h/s/af-lead");
@@ -447,6 +448,7 @@ fn a_lead_renamed_by_command_keeps_its_declared_name_and_no_second_one_starts() 
             pane: "p1".into(),
             from: Some(from.into()),
             rule: "rename".into(),
+            prev: None,
         });
         ev_as(from, body)
     };
@@ -1232,6 +1234,7 @@ fn a_replacement_renamed_before_it_comes_up_still_takes_the_lead() {
         pane: "p2".into(),
         from: Some(NEXT.into()),
         rule: "pane-name-memory".into(),
+        prev: None,
     });
     fold(&mut s, ev_as("host:h", body), t);
     assert_eq!(slot(&s).holder, ME);

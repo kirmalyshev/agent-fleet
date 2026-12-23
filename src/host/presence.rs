@@ -148,6 +148,7 @@ impl Host {
                 pane: pane.into(),
                 from: Some(self.agent_id(pane)),
                 rule: (*rule).into(),
+                prev: None,
             })))
             .await;
             let params = json!({ "target": pane, "name": name });
@@ -612,7 +613,13 @@ impl Host {
     /// rename that failed is tried again `RENAME_RETRY` later (`failed`: pane -> when).
     pub(crate) async fn renamed(&self, state: &State, failed: &mut HashMap<String, Instant>) {
         let prefix = self.agent_id("");
-        for (old, new) in &state.renamed {
+        // The earlier session leaves the name before its successor takes it (#1356).
+        let left = state
+            .successors
+            .iter()
+            .filter(|(prev, name)| crate::state::is_prev_of(prev, name))
+            .map(|(prev, name)| (name, prev));
+        for (old, new) in left.chain(&state.renamed) {
             let Some(pane) = state
                 .agents
                 .get(new)
@@ -671,9 +678,18 @@ impl Host {
             drop(write);
             if moved {
                 let mut inc = self.incarnations.lock().unwrap();
-                let life = inc.life.remove(old);
-                if let Some(n) = life {
-                    inc.life.insert(new.clone(), n);
+                // A successor's counts go on past those of the sessions that had its name, so a
+                // ring to one of them is never taken for a ring to it (`Key::same`).
+                let past = state
+                    .successors
+                    .iter()
+                    .filter(|(prev, name)| *name == new && crate::state::is_prev_of(prev, name))
+                    .map(|(prev, _)| inc.life.get(prev).copied().unwrap_or(0) + 1)
+                    .max()
+                    .unwrap_or(0);
+                let life = inc.life.remove(old).unwrap_or(0) + past;
+                if life > 0 {
+                    inc.life.insert(new.clone(), life);
                 }
                 let sessions: Vec<_> = inc
                     .session
@@ -683,7 +699,7 @@ impl Host {
                     .collect();
                 for k in sessions {
                     if let Some(v) = inc.session.remove(&k) {
-                        inc.session.insert((new.clone(), k.1), v);
+                        inc.session.insert((new.clone(), k.1 + past), v);
                     }
                 }
                 if let Some(t) = inc.asked.remove(old) {
@@ -1646,6 +1662,7 @@ mod tests {
                 pane: "w:1".into(),
                 from: Some("agent:h/s/a".into()),
                 rule: crate::state::RENAME.into(),
+                prev: None,
             }),
         ));
         assert_eq!(
@@ -1740,6 +1757,7 @@ mod tests {
                     pane: "w:1".into(),
                     from: Some("agent:h/s/a".into()),
                     rule: crate::state::RENAME.into(),
+                    prev: None,
                 }),
             ));
             let mut failed = HashMap::new();

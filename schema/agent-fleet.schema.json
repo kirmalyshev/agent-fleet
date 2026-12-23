@@ -129,6 +129,13 @@
             "pane": {
               "type": "string"
             },
+            "prev": {
+              "description": "Rule `succeed` (#1356): the id an earlier incarnation of `agent` keeps its own session and\nspawn records under. No other rule has it; no writer sends it yet (wire phase 1).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "rule": {
               "description": "The rule that did it, e.g. `pane-name-memory`.",
               "type": "string"
@@ -1088,6 +1095,13 @@
                 {
                   "type": "null"
                 }
+              ]
+            },
+            "succeeds": {
+              "description": "The host follows `agent.renamed` of rule `succeed` (#1356). Absent from an older host,\nwhose replica would keep two ids; no writer sends it yet (wire phase 1).",
+              "type": [
+                "boolean",
+                "null"
               ]
             }
           },
@@ -2719,6 +2733,13 @@
             "session": {
               "description": "The herdr session it runs in.",
               "type": "string"
+            },
+            "takes_name": {
+              "description": "`Some(true)`: once it runs, the new agent takes the name of the one it `replaces`\n(#1356); until then it works under `agent`. No writer sends it yet (wire phase 1).",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "why": {
               "description": "Every step of the routing decision, for the views.",
@@ -5876,10 +5897,13 @@
               "type": "object"
             },
             {
-              "description": "The replacement spawn succeeded. `by` is its agent id; `old_closed` turns true when the\nreplaced incarnation's own pane is down.",
+              "description": "The replacement spawn succeeded. `by` is its agent id; `old_closed` turns true when the\nreplaced incarnation's own pane is down. `name`: whether `by` takes its name.",
               "properties": {
                 "by": {
                   "type": "string"
+                },
+                "name": {
+                  "$ref": "#/$defs/NameMove"
                 },
                 "old_closed": {
                   "type": "boolean"
@@ -6138,6 +6162,10 @@
                 "string",
                 "null"
               ]
+            },
+            "succeeds": {
+              "description": "Its last `host.health` said it follows the rule `succeed` (#1356).",
+              "type": "boolean"
             },
             "ts": {
               "format": "date-time",
@@ -7139,6 +7167,26 @@
                 "answered"
               ],
               "type": "object"
+            }
+          ]
+        },
+        "NameMove": {
+          "description": "Whose name the replacement runs under (#1356).",
+          "oneOf": [
+            {
+              "const": "own",
+              "description": "Its own: the replaced agent's name stays that agent's.",
+              "type": "string"
+            },
+            {
+              "const": "due",
+              "description": "It is to take the replaced agent's name (`spawn.requested.takes_name`), and works under\nits own until then.",
+              "type": "string"
+            },
+            {
+              "const": "taken",
+              "description": "It has the name (`agent.renamed`, rule `succeed`).",
+              "type": "string"
             }
           ]
         },
@@ -9733,6 +9781,13 @@
             "session": {
               "description": "The herdr session it runs in.",
               "type": "string"
+            },
+            "takes_name": {
+              "description": "`Some(true)`: once it runs, the new agent takes the name of the one it `replaces`\n(#1356); until then it works under `agent`. No writer sends it yet (wire phase 1).",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "why": {
               "description": "Every step of the routing decision, for the views.",

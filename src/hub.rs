@@ -525,6 +525,7 @@ impl Hub {
         if let Some(why) = self
             .state
             .refuses_rename(&raw_event)
+            .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
         {
             return Err(Reject::Conflict(why));
@@ -4399,6 +4400,7 @@ mod tests {
             in_place: false,
             replaces: None,
             handoff: None,
+            takes_name: None,
             expect: None,
             mcp: Vec::new(),
             why: "why".into(),
@@ -4778,6 +4780,7 @@ console.log("ok");
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: true,
+                succeeds: true,
                 scanned_at: None,
                 ts: now,
                 started: Some(now),

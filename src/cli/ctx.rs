@@ -304,7 +304,11 @@ impl Ctx {
     pub(crate) async fn resolve_agent(&self, name: &str) -> Result<String> {
         // A pane id (`w1:p2`) has a colon too; only `agent:` makes a full id.
         if name.starts_with("agent:") {
-            return Ok(name.to_string());
+            // With no hub to ask, the id as given: the hub rewrites a replaced one itself.
+            return Ok(match self.state().await {
+                Ok(s) => s.current(name).to_string(),
+                Err(_) => name.to_string(),
+            });
         }
         up_named(&self.state().await?, name)
     }
