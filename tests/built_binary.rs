@@ -320,6 +320,12 @@ fn a_retire_for_another_host_returns_at_once_and_its_result_is_read_later() {
     local_retire(Case::OtherHost);
 }
 
+/// #1390: `--result` of a retire the host refused fails and says why.
+#[test]
+fn the_result_of_a_refused_retire_fails() {
+    local_retire(Case::OtherHostRefused);
+}
+
 /// The host is down: nothing is asked and the CLI says how to restart it, at once.
 #[test]
 fn a_retire_on_a_host_not_heard_from_fails_at_once() {
@@ -331,10 +337,12 @@ enum Case {
     Local,
     Unheard,
     OtherHost,
+    OtherHostRefused,
 }
 
 fn local_retire(case: Case) {
     let host_heard = case != Case::Unheard;
+    let far = matches!(case, Case::OtherHost | Case::OtherHostRefused);
     use std::time::{Duration, Instant};
     struct Kill(std::process::Child);
     impl Drop for Kill {
@@ -435,18 +443,14 @@ fn local_retire(case: Case) {
     }
     let shared = std::fs::read_to_string(&host_token).unwrap();
     let url = format!("http://{addr}");
-    let caller = if case == Case::OtherHost { "far" } else { "h" };
+    let caller = if far { "far" } else { "h" };
     let cli_of = |args: &[&str]| {
         let mut all = vec!["--hub", &url, "--token-file", token.to_str().unwrap()];
         all.extend(["--host-name", caller, "--as", "agent:h/s/me", "retire"]);
         all.extend(args);
         spawn_bin(&all)
     };
-    let mut cli = cli_of(&[if case == Case::OtherHost {
-        agent
-    } else {
-        "t-1"
-    }]);
+    let mut cli = cli_of(&[if far { agent } else { "t-1" }]);
     if !host_heard {
         let out = cli.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
@@ -459,7 +463,7 @@ fn local_retire(case: Case) {
         assert!(none, "{state}");
         return;
     }
-    if case == Case::OtherHost {
+    if far {
         // Nobody answers, and the command still ends.
         let out = cli.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
@@ -469,20 +473,50 @@ fn local_retire(case: Case) {
         assert!(err.contains(&format!("--result {id}")), "{err}");
         let pending = cli_of(&["--result", &id]).wait_with_output().unwrap();
         assert!(!pending.status.success(), "{pending:?}");
+        let post = |event: String| {
+            let posted = http(&addr, "POST", shared.trim(), &event);
+            assert!(posted.0.contains("200"), "{posted:?}");
+        };
+        // The retiring host asks another for the trees the agent left there.
+        let trees = "01J0000000000000000000000G";
+        post(row(
+            trees,
+            "trees.requested",
+            "host:h",
+            &format!(r#"{{"agent":"{agent}","host":"x","repo":"o/r"}}"#),
+            &format!(r#""re":"{id}","#),
+        ));
+        post(row(
+            "01J0000000000000000000000H",
+            "trees.result",
+            "host:x",
+            &format!(r#"{{"agent":"{agent}","ok":true,"text":"took one tree"}}"#),
+            &format!(r#""re":"{trees}","#),
+        ));
+        let (ok, outcome, text) = match case {
+            Case::OtherHostRefused => (false, "refused", "not retired: dirty"),
+            _ => (true, "retired", "retired by h"),
+        };
         let answer = row(
             "01J0000000000000000000000E",
             "retire.result",
             "host:h",
-            &format!(
-                r#"{{"agent":"{agent}","ok":true,"outcome":"retired","text":"retired by h"}}"#
-            ),
+            &format!(r#"{{"agent":"{agent}","ok":{ok},"outcome":"{outcome}","text":"{text}"}}"#),
             &format!(r#""re":"{id}","#),
         );
-        let posted = http(&addr, "POST", shared.trim(), &answer);
-        assert!(posted.0.contains("200"), "{posted:?}");
+        post(answer);
         let read = cli_of(&["--result", &id]).wait_with_output().unwrap();
-        assert!(read.status.success(), "{read:?}");
-        assert!(String::from_utf8_lossy(&read.stdout).contains("retired by h"));
+        let (out, err) = (
+            String::from_utf8_lossy(&read.stdout),
+            String::from_utf8_lossy(&read.stderr),
+        );
+        assert_eq!(read.status.success(), ok, "{out}{err}");
+        if ok {
+            assert!(out.contains(text), "{out}");
+            assert!(out.contains("on x: took one tree"), "{out}");
+        } else {
+            assert!(err.contains(text), "{err}");
+        }
         return;
     }
     let id = loop {

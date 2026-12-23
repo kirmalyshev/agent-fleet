@@ -1170,6 +1170,40 @@ mod tests {
         }
     }
 
+    /// #1390: a refusal's `BLOCKED` already goes to a far caller who is the lead: no `INFO`
+    /// beside it.
+    #[tokio::test]
+    async fn serve_tells_a_far_lead_of_a_refusal_once() {
+        let boss = "agent:far/s/boss";
+        let f = fx();
+        configure(&f);
+        std::fs::write(f.wt.join("work-in-progress.rs"), "fn main() {}\n").unwrap();
+        let (sock, _calls) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, mut sp) = spawned_in(&f, "agent:h/s/t-1");
+        sp.request.lead = Some(boss.into());
+        wrote_spawn(&store, &sp);
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: boss.into(),
+        };
+        let ask = Envelope::new(actor, "p", asked(None)).into_event();
+        store.append(&ask).unwrap();
+        serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+        let kinds: Vec<_> = store
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                crate::event::Body::Known(crate::event::Known::MsgSent(m)) if m.to == boss => {
+                    Some(m.kind)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["BLOCKED"]);
+    }
+
     #[tokio::test]
     async fn keep_answers_kept_and_touches_no_pane() {
         for in_place in [true, false] {

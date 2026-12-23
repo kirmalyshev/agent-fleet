@@ -266,7 +266,8 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
 /// `retire --result`: what a queued retire came to, and what the other hosts did with the
 /// trees its agent left there. Fails while there is no answer.
 async fn retire_result(ctx: &Ctx, id: &str) -> Result<()> {
-    let state = ctx.state().await?;
+    // Only shown: a busy hub is waited for, never replaced by a fold of the replica (#1374).
+    let state = ctx.state_to_show().await?;
     let Some(r) = state.retire(id) else {
         bail!("no retire.requested {id} here: one is kept for 24 h");
     };
