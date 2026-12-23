@@ -250,11 +250,14 @@ mod tests {
         let versions = cli.join("_versions");
         for v in ["1.0", "1.1", "1.2"] {
             std::fs::create_dir_all(versions.join(v).join("bin")).unwrap();
-            std::fs::write(versions.join(v).join("bin/devin"), "sleep 600\n").unwrap();
+            // A builtin that waits on the pipe below: no child to outlive the shell.
+            std::fs::write(versions.join(v).join("bin/devin"), "read line\n").unwrap();
         }
         std::os::unix::fs::symlink("1.2", versions.join("current")).unwrap();
         let mut running = std::process::Command::new("sh")
             .arg(versions.join("1.1/bin/devin"))
+            // Closed when the test ends, however it ends: the shell then reads EOF and exits.
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let mut rep = crate::sweep::Report::default();
