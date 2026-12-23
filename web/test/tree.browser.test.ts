@@ -85,6 +85,49 @@ test('the worktrees table: paths under ~/, quiet ones built only when opened, op
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
   }));
 
+test('Agents and Worktrees link the task and show its title on hover and on focus', () =>
+  open('#token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+    const title = tab.getByRole('tooltip').filter({hasText: 'Keep the basket'});
+    for (const nav of [/^Agents\b/, /^Worktrees\b/]) {
+      await tab.getByRole('link', row(nav)).click();
+      const link = tab.getByRole('main').getByRole('link', {name: 'acme/storefront#418'});
+      assert.equal(await link.getAttribute('href'), 'https://example.com/acme/storefront/issues/418');
+      await link.hover();
+      await title.waitFor();
+      await tab.mouse.move(0, 0);
+      await title.waitFor({state: 'hidden'});
+      // By keyboard: a tooltip opens on visible focus only, which a scripted focus() after a click is not.
+      await link.focus();
+      await tab.keyboard.press('Shift+Tab');
+      await tab.keyboard.press('Tab');
+      await title.waitFor();
+      await link.blur();
+      await title.waitFor({state: 'hidden'});
+    }
+  }));
+
+test('on a phone the task title shows without hover', () =>
+  open('#tab=agents&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
+    const title = () => tab.getByRole('main').getByText('redirects back without a session · working').first();
+    await title().waitFor();
+    await tab.goto(tab.url().replace(/#.*/, '#worktrees'));
+    await title().waitFor();
+  }));
+
+test('a row with many tasks shows the newest three and folds the rest', () => {
+  const owner = 'agent:studio/storefront/payments-reviewer';
+  for (const n of [1, 2, 3, 4, 5]) {
+    data.state.tasks[`task:acme/many#${n}`] = {phase: {kind: 'owned', sub: 'working', owner} as never, title: `Extra ${n}`, url: `https://example.com/${n}`, since: new Date(Date.now() - (10 - n) * 1000).toISOString()};
+  }
+  return open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+    const link = (n: number) => tab.getByRole('main').getByRole('link', {name: `acme/many#${n}`});
+    await link(5).waitFor();
+    assert.equal(await link(1).count(), 0);
+    await tab.getByText('2 more').click();
+    await link(1).waitFor();
+  });
+});
+
 test('a tree and a worktrees table show red only for what a person must act on', () =>
   open('#token=good', {}, async tab => {
     const red = () => tab.getByRole('main').locator('.astryx-token[data-color="red"]').allTextContents();

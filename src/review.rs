@@ -2522,6 +2522,43 @@ mod tests {
         assert_eq!(e.pr, Some(("o/r".to_string(), 12)), "{e:?}");
     }
 
+    /// #1382: an agent started by hand sent its READY before it was adopted; the adoption still
+    /// starts its reader.
+    #[test]
+    fn an_adopted_agent_s_ready_starts_a_reader() {
+        let mut s = worker("devin");
+        s.spawns.clear();
+        s.roles.clear();
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::AgentRole(crate::event::AgentRole {
+                agent: "agent:h/s/lead".into(),
+                level: Some(crate::event::Level::DomainLead),
+                lead: None,
+                domain: None,
+            }),
+        );
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
+        assert!(format!("{e:?}").contains("repository is unknown"), "{e:?}");
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/dv-7",
+            Known::AgentAdopted(crate::event::AgentAdopted {
+                agent: "agent:h/s/dv-7".into(),
+                repo: "o/r".into(),
+                profile: "devin".into(),
+                worktree: Some("/w/dv-7".into()),
+                branch: Some("dv-7".into()),
+                lead: Some("agent:h/s/lead".into()),
+            }),
+        );
+        assert_eq!(oks(&s, &repos(TOML, None)).len(), 1);
+    }
+
     /// #610: the open check gates every due result. Not open, or not known: nothing is told
     /// and nothing spawns. One answer is cached (open 1 min, not open 1 h), so a stale PR costs
     /// one GitHub call an hour.
@@ -4073,6 +4110,11 @@ mod tests {
             ("agent:h/s/dv-7", Some("w:7"), 12, sha.as_str())
         );
         assert_eq!(d.tree, t);
+        let mut adopted = s.clone();
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = sp.request.agent == "agent:h/s/dv-7";
+        }
+        assert!(release::due(&adopted, "h", "s", &r).is_empty(), "adopted");
         // `keep` (the default) changes nothing; another host's tick owes nothing.
         let (keep, kr) = running_review(&t, &sha, TOML);
         assert!(release::due(&keep, "h", "s", &kr).is_empty(), "keep");
@@ -4290,6 +4332,14 @@ mod tests {
         assert_eq!(release::fix_due(&s, "h", "s", &r).len(), 1);
         let keep = repos(TOML, None);
         assert!(release::fix_due(&s, "h", "s", &keep).is_empty(), "keep");
+        let mut adopted = s.clone();
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = true;
+        }
+        assert!(
+            release::fix_due(&adopted, "h", "s", &r).is_empty(),
+            "adopted"
+        );
         let mut up = s.clone();
         apply(
             &mut up,
