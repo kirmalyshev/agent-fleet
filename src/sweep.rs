@@ -1990,10 +1990,20 @@ async fn scratch_merge(dir: &Path) -> Result<bool, String> {
 
 /// Whether every submodule of the clone at `dir` goes with it (#1516): each checked-out one
 /// clean, its HEAD on a ref of its own remote, and no git dir under the clone's `modules/`
-/// (nested, deinited) with a commit on no remote. `Err` names the one that keeps the clone.
-async fn judge_submodules(dir: &Path) -> Result<(), String> {
+/// (nested, deinited) with a commit on no remote or a linked worktree that would outlive the
+/// clone: one outside `pad`, or any with no pad. `Err` names the one that keeps the clone.
+async fn judge_submodules(dir: &Path, pad: Option<&Path>) -> Result<(), String> {
     if !dir.join(".gitmodules").exists() && !dir.join(".git/modules").exists() {
         return Ok(());
+    }
+    // The super's `git worktree list` shows none of these, and the module's git dir holds
+    // their index and HEAD.
+    for (name, tree) in module_worktrees(&dir.join(".git/modules"))? {
+        let goes =
+            pad.is_some_and(|p| std::fs::canonicalize(&tree).is_ok_and(|t| t.starts_with(p)));
+        if !goes {
+            return Err(format!("submodule {name}: has linked worktrees"));
+        }
     }
     let list = [
         "submodule",
@@ -2028,6 +2038,43 @@ async fn judge_submodules(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("unproven: {e}"))?
 }
 
+/// `(submodule, tree)` for each linked worktree of each git dir under `modules`, nested and
+/// deinited submodules' too.
+fn module_worktrees(modules: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut out = Vec::new();
+    let mut dirs = vec![(modules.to_path_buf(), String::new())];
+    while let Some((dir, name)) = dirs.pop() {
+        let unproven = |e: std::io::Error| format!("unproven: {}: {e}", dir.display());
+        let list = |d: &Path| match std::fs::read_dir(d) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            r => r.and_then(|r| r.collect::<std::io::Result<Vec<_>>>()),
+        };
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+            for admin in list(&dir.join("worktrees")).map_err(unproven)? {
+                let admin = admin.path();
+                let dot = std::fs::read_to_string(admin.join("gitdir")).map_err(unproven)?;
+                let dot = admin.join(dot.trim());
+                out.push((name.clone(), dot.parent().unwrap_or(&dot).to_path_buf()));
+            }
+            dirs.push((dir.join("modules"), name));
+            continue;
+        }
+        // A submodule name with `/` nests plain directories.
+        for e in list(&dir).map_err(unproven)? {
+            if e.file_type().map_err(unproven)?.is_dir() {
+                let part = e.file_name().to_string_lossy().into_owned();
+                let name = if name.is_empty() {
+                    part
+                } else {
+                    format!("{name}/{part}")
+                };
+                dirs.push((e.path(), name));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
 /// rebase/bisect, clean tree, no stash, no linked worktree, no submodule with work, and every local
 /// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
@@ -2038,7 +2085,7 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
         return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
     }
     // Before the clone's own status, which would call a submodule's work the clone's.
-    judge_submodules(dir).await?;
+    judge_submodules(dir, pad).await?;
     only_build_output_ignored(dir).await?;
     if !git(dir, &["stash", "list"]).await?.trim().is_empty() {
         return Err("has a stash".into());

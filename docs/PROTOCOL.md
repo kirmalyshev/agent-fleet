@@ -1823,7 +1823,8 @@ the host re-reads it each minute.
   commits of its own); a clone's worktrees inside the same scratchpad, and no clone outside
   borrowing its objects. A clone's submodules go with it (#1516): every checked-out one, nested
   too, clean under the same ignored-files rule with its HEAD on a ref of its own remote, and no
-  git dir under the clone's `modules/` with a commit on no remote; else the whole clone stays,
+  git dir under the clone's `modules/` with a commit on no remote or a linked worktree outside
+  the scratchpad (any at all for a clone the scratch-clone pass takes); else the whole clone stays,
   the submodule named. A submodule checkout whose clone is not around it stays unproven.
   Repositories go at once. What git cannot judge (logs, builds,
   downloads) keeps the rest of the scratchpad until nothing in it was written for 24 h. Unique

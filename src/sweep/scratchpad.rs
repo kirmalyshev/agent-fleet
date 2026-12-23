@@ -721,4 +721,32 @@ mod tests {
         assert!(r.pad.join("s").exists(), "{rep:?}");
         assert!(rep.kept[0].2.starts_with("unproven"), "{rep:?}");
     }
+
+    /// The super's `git worktree list` does not show a submodule's worktrees: both sweeps
+    /// keep the clone for one outside it, also when the submodule is deinited.
+    #[tokio::test]
+    async fn a_submodules_worktree_outside_keeps_the_clone() {
+        for deinit in [false, true] {
+            let r = rig();
+            let clone = with_submodule(&r);
+            let outside = r.root.parent().unwrap().join("outside");
+            let add = ["worktree", "add", "-q", "--detach"];
+            sh(
+                &clone.join("s"),
+                &[&add[..], &[outside.to_str().unwrap()]].concat(),
+            );
+            if deinit {
+                sh(&clone, &["submodule", "deinit", "-q", "-f", "s"]);
+            }
+            age(&r.pad);
+            let why = "submodule s: has linked worktrees";
+            let rep = run(&r, idle()).await;
+            assert!(clone.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, why, "{rep:?}");
+            let mut rep = Report::default();
+            super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+            assert!(clone.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, why, "{rep:?}");
+        }
+    }
 }
