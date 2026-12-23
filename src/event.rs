@@ -385,6 +385,10 @@ pub enum Known {
     GateLane(GateLane),
     #[serde(rename = "gate.finished")]
     GateFinished(GateFinished),
+    #[serde(rename = "job.started")]
+    JobStarted(JobStarted),
+    #[serde(rename = "job.ended")]
+    JobEnded(JobEnded),
 }
 
 /// A release gate run began (#1167). Its event id names the run: every `gate.lane` and the
@@ -433,6 +437,31 @@ pub struct GateFinished {
     /// The commit the gate ran against.
     pub sha: String,
     pub verdict: GateVerdict,
+}
+
+/// A host detached long work from itself (#1412). Its event id names the job: its `job.ended`
+/// carries it as `re`. This event's `re`, when set, is the request the job serves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobStarted {
+    /// What runs, e.g. `gate`.
+    pub kind: String,
+    /// What it runs for, e.g. `owner/repo#7@<sha>`.
+    pub target: String,
+    pub pid: u32,
+    /// When `pid` started: a reused pid started later.
+    pub started: DateTime<Utc>,
+    /// The file on the host that takes the job's output.
+    pub output: String,
+}
+
+/// A job ended (`re` = its `job.started`). The first end of a job is final.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobEnded {
+    /// Its exit code; absent when the process is gone and left none (lost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
 }
 
 /// #456 point 8: the tell kinds the fleet writes or classifies, in one list. `msg.sent` `kind`
@@ -2447,6 +2476,8 @@ impl Known {
             Self::GateStarted(_) => "gate.started",
             Self::GateLane(_) => "gate.lane",
             Self::GateFinished(_) => "gate.finished",
+            Self::JobStarted(_) => "job.started",
+            Self::JobEnded(_) => "job.ended",
             Self::PrState(_) => "pr.state",
         }
     }
@@ -2495,7 +2526,9 @@ impl Known {
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_)
             | Self::SweepResult(_)
-            | Self::SweepKept(_) => &[Host],
+            | Self::SweepKept(_)
+            | Self::JobStarted(_)
+            | Self::JobEnded(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
             Self::RestartRequested(_) => &[Agent, Host],
             Self::Handoff(_)
@@ -2560,6 +2593,7 @@ impl Known {
                 | Self::SweepResult(_)
                 | Self::GateLane(_)
                 | Self::GateFinished(_)
+                | Self::JobEnded(_)
         )
     }
 }
@@ -3394,6 +3428,9 @@ mod tests {
     fn committed_schema_is_current() {
         let committed = include_str!("../schema/agent-fleet.schema.json");
         let current = serde_json::to_string_pretty(&api_schema()).unwrap() + "\n";
+        if committed != current {
+            eprintln!("SCHEMA-BEGIN\n{current}SCHEMA-END");
+        }
         assert!(
             committed == current,
             "schema/agent-fleet.schema.json is stale: run `agent-fleet api schema > schema/agent-fleet.schema.json`"
