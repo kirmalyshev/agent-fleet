@@ -391,16 +391,37 @@ pub(super) struct Sweeps {
 }
 
 /// Whether the `/tmp` pass runs (#1477): under the floor, or with a temp dir in memory filling.
-/// `Some` is what it then passes over: every path of `held`.
+/// `Some` is what it then passes over: the home, the checkouts, every spawn's tree, herdr's
+/// worktree dir and the fleet's own dirs.
 fn tmp_pass(
     memory_full: bool,
     floor_short: &[String],
-    held: impl Iterator<Item = PathBuf>,
+    repos: &[String],
+    spawn_trees: &HashSet<String>,
+    herdr_root: Option<&str>,
+    data_dir: &Path,
+    config_dir: Option<&Path>,
 ) -> Option<Vec<PathBuf>> {
     if !memory_full && floor_short.is_empty() {
         return None;
     }
-    let mut protected: Vec<PathBuf> = held.collect();
+    let held = repos
+        .iter()
+        .map(String::as_str)
+        .chain(spawn_trees.iter().map(String::as_str))
+        .chain(herdr_root)
+        .map(PathBuf::from);
+    let mut protected: Vec<PathBuf> = held
+        .chain(directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        .chain(crate::cache::root())
+        .chain(crate::tmpdir::base())
+        .chain(config_dir.map(Path::to_path_buf))
+        .chain([
+            data_dir.to_path_buf(),
+            crate::transcripts::scratch_root(),
+            std::env::temp_dir(),
+        ])
+        .collect();
     protected.sort();
     protected.dedup();
     Some(protected)
@@ -951,23 +972,15 @@ impl Host {
             let mut pads = crate::sweep::Report::default();
             // Before them, under the floor or with `/tmp` filling memory: what ended agents
             // left directly under it (#1477).
-            let fleet = [
-                directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()),
-                crate::cache::root(),
-                crate::tmpdir::base(),
-                self.cfg.config_dir.clone(),
-                Some(self.cfg.data_dir.clone()),
-                Some(crate::transcripts::scratch_root()),
-                Some(std::env::temp_dir()),
-            ];
-            let held = job
-                .repos
-                .iter()
-                .chain(&job.spawn_trees)
-                .chain(job.not_orphans.iter())
-                .map(PathBuf::from)
-                .chain(fleet.into_iter().flatten());
-            if let Some(protected) = tmp_pass(job.memory_full, &job.floor_short, held) {
+            if let Some(protected) = tmp_pass(
+                job.memory_full,
+                &job.floor_short,
+                &job.repos,
+                &job.spawn_trees,
+                job.not_orphans.as_deref(),
+                &self.cfg.data_dir,
+                self.cfg.config_dir.as_deref(),
+            ) {
                 let repos: Vec<PathBuf> = job.repos.iter().map(PathBuf::from).collect();
                 // SAFETY: getuid only reads the process's real user id.
                 let uid = unsafe { libc::getuid() };
@@ -2344,15 +2357,28 @@ mod tests {
 
     #[test]
     fn the_tmp_pass_runs_under_the_floor_or_a_full_tmpfs_and_passes_over_what_is_held() {
-        let held = || {
-            ["/tmp/b", "/tmp/a", "/tmp/b"]
-                .map(PathBuf::from)
-                .into_iter()
+        let repos = ["/tmp/repo".to_string()];
+        let trees = HashSet::from(["/tmp/tree".to_string()]);
+        let pass = |memory_full: bool, floor_short: &[String]| {
+            tmp_pass(
+                memory_full,
+                floor_short,
+                &repos,
+                &trees,
+                Some("/tmp/herdr"),
+                Path::new("/tmp/data"),
+                Some(Path::new("/tmp/config")),
+            )
         };
-        let protected = Some(vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
         let short = ["/: 1.0 GB free".to_string()];
-        assert_eq!(tmp_pass(false, &[], held()), None);
-        assert_eq!(tmp_pass(true, &[], held()), protected);
-        assert_eq!(tmp_pass(false, &short, held()), protected);
+        assert_eq!(pass(false, &[]), None);
+        for protected in [pass(true, &[]), pass(false, &short)] {
+            let protected = protected.unwrap();
+            for p in ["repo", "tree", "herdr", "data", "config"] {
+                assert!(protected.contains(&Path::new("/tmp").join(p)), "{p}");
+            }
+            assert!(protected.contains(&crate::transcripts::scratch_root()));
+            assert!(protected.contains(&std::env::temp_dir()));
+        }
     }
 }
