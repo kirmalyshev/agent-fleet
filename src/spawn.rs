@@ -1354,9 +1354,14 @@ async fn run_spawn(
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
     let pane = made.pane.as_deref().unwrap_or_default();
+    // A coordinator or a lead (#1538), whichever brief file it was rendered from.
+    let brief = match r.level {
+        Some(Level::Implementer) | None => r.brief.clone(),
+        Some(_) => crate::setup::with_card_rule(r.brief.clone()),
+    };
     let brief = match note {
-        Some(n) => format!("{}\n\n{n}", r.brief),
-        None => r.brief.clone(),
+        Some(n) => format!("{brief}\n\n{n}"),
+        None => brief,
     };
     let brief = if shell {
         brief

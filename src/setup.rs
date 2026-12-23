@@ -1086,6 +1086,26 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
     Ok((top, true))
 }
 
+/// The card rule (#1538), as `agents/coordinator.md` and `docs/brief.example.md` state it.
+const CARD_RULE: &str = "\
+A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
+chat repeats it and says that it is on the board. Small, follow-up and repeated questions and
+approvals to merge, close or deploy count. A repeated question whose card is still open needs no
+second card: name the card id. An answer in chat closes the card in the same turn:
+`agent-fleet ask withdraw <ask-id> --reason \"<why>\"`. Some approvals count for a program only when
+the operator types them in one agent's own window (sending mail, signing in): the card then says,
+from the first time, in which window to answer and gives the sentence to paste.";
+
+/// `text` with the card rule after it, unless it states it already. A machine's `coordinator.md`
+/// and a repository's brief are never rewritten, so one written before the rule gets it here.
+pub fn with_card_rule(mut text: String) -> String {
+    let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !flat(&text).contains("A question to the operator is a card in the same turn") {
+        text = format!("{}\n\n{CARD_RULE}\n", text.trim_end());
+    }
+    text
+}
+
 /// Writes the machine's `coordinator.md` unless one is there (a config older than the file).
 fn install_coordinator(cfg_dir: &Path) -> Result<()> {
     let p = cfg_dir.join("coordinator.md");
@@ -1121,6 +1141,7 @@ pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => COORDINATOR.to_string(),
         Err(e) => return Err(e).context("read coordinator.md"),
     };
+    out = with_card_rule(out);
     out.push_str("\n\n## Connected repositories\n\n");
     let repos = registered(cfg_dir)?;
     if repos.is_empty() {
@@ -1895,17 +1916,18 @@ digest_sec = 0
         );
     }
 
-    /// #1538: the coordinator, a lead and `init`'s own files state the card rule in the same words.
+    /// #1538: the coordinator's file, the brief and `init`'s copies of them state the card rule in
+    /// the same words, and a text written before it gets it once.
     #[test]
-    fn the_coordinator_and_the_brief_state_the_card_rule_in_the_same_words() {
-        let rule = |text: &str| {
-            let words: Vec<&str> = text.split_whitespace().collect();
-            let text = words.join(" ");
-            let from = text.find("A question to the operator is a card").unwrap();
-            let to = text.find("gives the sentence to paste.").unwrap();
-            text[from..to].to_string()
-        };
-        assert_eq!(rule(COORDINATOR), rule(BRIEF));
+    fn every_brief_of_a_lead_states_the_card_rule_once() {
+        let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [COORDINATOR, BRIEF] {
+            assert!(flat(text).contains(&flat(CARD_RULE)));
+            assert_eq!(with_card_rule(text.into()), text);
+        }
+        let old = with_card_rule("my own brief\n".into());
+        assert_eq!(old, format!("my own brief\n\n{CARD_RULE}\n"));
+        assert_eq!(with_card_rule(old.clone()), old);
     }
 
     #[test]
