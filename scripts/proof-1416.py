@@ -73,6 +73,54 @@ else:
 """
 
 
+SSH_STUB = r"""#!/bin/sh
+# The remote command is the last argument: git-upload-pack 'o/r.git' or git-receive-pack.
+for last; do :; done
+verb=${last%% *}
+exec git "${verb#git-}" "$PROOF_ROOT/origin.git"
+"""
+
+
+def script(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o755)
+    return path
+
+
+def setup_repo(exe, env, root, runs):
+    """The throwaway repository `o/r`, connected to the throwaway config (`repo add`): the
+    merge job takes its checkout from there. Returns the checkout and the two PRs' heads."""
+    origin, repo = os.path.join(root, "origin.git"), os.path.join(root, "repo")
+    env["GIT_SSH_COMMAND"] = script(os.path.join(root, "bin", "ssh"), SSH_STUB)
+    env["GIT_SSH_VARIANT"] = "simple"
+
+    def git(*args):
+        return sh("git", "-C", repo, *args, env=env, quiet=True)
+
+    sh("git", "init", "-q", "--bare", "-b", "main", origin, env=env, quiet=True)
+    sh("git", "clone", "-q", origin, repo, env=env, quiet=True)
+    # A GitHub URL: `repo add` and the merge job take no other origin for `o/r`.
+    git("remote", "set-url", "origin", "git@github.com:o/r.git")
+    script(os.path.join(repo, "gate.sh"),
+           f'#!/bin/sh\necho "$AGENT_FLEET_MERGE_PR" >> {runs}\nsleep {SLEEP}\necho "MERGE GATE: done"\n')
+    git("add", "gate.sh")
+    git("commit", "-qm", "gate")
+    git("push", "-q", "origin", "HEAD:main")
+    heads = {}
+    for n in ("1", "2"):
+        git("checkout", "-qb", f"pr{n}", "main")
+        git("commit", "-qm", f"pr {n}", "--allow-empty")
+        git("push", "-q", "origin", f"pr{n}", f"pr{n}:refs/pull/{n}/head")
+        heads[n] = git("rev-parse", "HEAD")
+    git("checkout", "-q", "main")
+    sh(exe, "init", env=env)
+    sh(exe, "repo", "add", "o/r", repo, env=env)
+    with open(os.path.join(root, "prs.json"), "w") as f:
+        json.dump(heads, f)
+    return repo, heads
+
+
 def say(text):
     print(f"--- {datetime.now(timezone.utc):%H:%M:%S} {text}", flush=True)
 
@@ -142,16 +190,9 @@ def main():
     with open(last_sweep, "w") as f:
         json.dump({"pressure": swept, "daily": swept, "clean": swept}, f)
 
-    def script(name, text):
-        path = os.path.join(bin_dir, name)
-        with open(path, "w") as f:
-            f.write(text)
-        os.chmod(path, 0o755)
-        return path
-
-    gh = script("gh", GH_STUB)
+    gh = script(os.path.join(bin_dir, "gh"), GH_STUB)
     for name in ("herdr", "docker", "cargo"):
-        script(name, "#!/bin/sh\nexit 1\n")
+        script(os.path.join(bin_dir, name), "#!/bin/sh\nexit 1\n")
 
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -177,29 +218,8 @@ def main():
         if k in os.environ:
             env[k] = os.environ[k]
 
-    origin, repo = os.path.join(root, "origin.git"), os.path.join(root, "repo")
     runs = os.path.join(root, "gate.runs")
-
-    def git(*args):
-        return sh("git", "-C", repo, *args, env=env, quiet=True)
-
-    sh("git", "init", "-q", "--bare", "-b", "main", origin, env=env, quiet=True)
-    sh("git", "clone", "-q", origin, repo, env=env, quiet=True)
-    with open(os.path.join(repo, "gate.sh"), "w") as f:
-        f.write(f'#!/bin/sh\necho "$AGENT_FLEET_MERGE_PR" >> {runs}\nsleep {SLEEP}\necho "MERGE GATE: done"\n')
-    os.chmod(os.path.join(repo, "gate.sh"), 0o755)
-    git("add", "gate.sh")
-    git("commit", "-qm", "gate")
-    git("push", "-q", "origin", "HEAD:main")
-    heads = {}
-    for n in ("1", "2"):
-        git("checkout", "-qb", f"pr{n}", "main")
-        git("commit", "-qm", f"pr {n}", "--allow-empty")
-        git("push", "-q", "origin", f"pr{n}")
-        heads[n] = git("rev-parse", "HEAD")
-    git("checkout", "-q", "main")
-    with open(os.path.join(root, "prs.json"), "w") as f:
-        json.dump(heads, f)
+    repo, heads = setup_repo(exe, env, root, runs)
 
     hub_log = open(os.path.join(root, "hub.log"), "w")
     hub = subprocess.Popen([exe, "hub", "--listen", f"127.0.0.1:{port}"], env=env,
