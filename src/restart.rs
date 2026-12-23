@@ -180,6 +180,15 @@ fn styled_lines(screen: &str) -> Vec<Vec<(char, bool)>> {
     lines
 }
 
+/// `screen` (ANSI) as plain text.
+pub(crate) fn plain(screen: &str) -> String {
+    let lines: Vec<String> = styled_lines(screen)
+        .iter()
+        .map(|l| l.iter().map(|(c, _)| *c).collect())
+        .collect();
+    lines.join("\n")
+}
+
 /// Whether `screen` (ANSI) shows typed, unsent text on `kind`'s prompt line. `None` when no
 /// prompt line can be found.
 pub fn draft(kind: &str, screen: &str) -> Option<bool> {

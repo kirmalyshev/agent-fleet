@@ -1524,7 +1524,7 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 
 What keeps an agent from being retired is one list (`recommend::keeps`, #1221): it works; an
 open task or an open PR it implements; a background job its screen shows; unpushed or
-uncommitted work in its tree; a lead's tell it has not answered; an open ask, a kept process or a
+uncommitted work in its tree; a lead's tell it has not answered; a message it has not read; an open ask, a kept process or a
 held resource of its; or it is a lead. `doctor`'s `stale` recommendation reads the whole list, and
 so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
@@ -1535,9 +1535,9 @@ has idled 8 h, neither holds the `task.ended` retire; a handoff waits for a job 
 8 h of idling (#1221).
 
 A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default
-`false`): `true` opts the repo's agents in to the `task.ended` retire (#903). Off, an agent is
-retired only on a person's or its lead's say. A spawn repo whose fleet.toml does not load gets the
-default, so no rule retire. An agent not `working` for `stale_min` gets its lead one
+`true`, #1390): the `task.ended` retire (#903). `false` turns it off, and an implementer is then
+retired only on a person's or its lead's say. A spawn repo whose fleet.toml does not load counts
+as `false`. An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
 comes again only after the agent works or changes state. While the agent is parked on a rate
@@ -1568,10 +1568,17 @@ coordinator. Notices from the watch use the same lookup. A lead
 is down or gone when it is not up and its latest incarnation ended: its `agent.down`, a failed
 spawn, or a spawn nobody answered or that never booted for an hour. A lead with a spawn
 requested or booting, or one the log knows nothing of, is still addressed. An agent that reported
-`MERGED` after it last worked (or every task it owns ended) has a task that ended: with
-`auto_retire = true` the host asks the ordinary `retire.requested` itself (`rule: idle.task_ended`,
-#903), once per idle stretch, only while nothing keeps it (below) and only after the agent sat idle `stale_min` (never at the start of
-the stretch, so a pane someone just talked in is not taken) — only the rule's own asks count, so a
+`MERGED` after it last worked (or every task it owns ended) has a task that ended: unless
+`auto_retire = false` the host asks the ordinary `retire.requested` itself (`rule: idle.task_ended`,
+#903), once per idle stretch, only while nothing keeps it (below; a queued or unread message to
+it keeps it) and only after its pane sat quiet for 5 min (#1390): the host reads the screen each
+pass, the input box must be readable (claude, codex, devin, agy) and empty, and any change on the
+screen through the box's lower rule starts the 5 min over, as does a restart of the host. So a
+pane a person types in, or whose box holds an unsent prompt, is not taken (codex's box has no
+lower rule: its whole screen counts). Text in the box holds a reviewer's retire too. Past
+`stale_min`, the lead of an agent these hold (text in the box, an unreadable box, a screen still
+changing) is rung `IDLE` as before. A host asks at most one rule retire a pass, and none while one it asked is still open.
+Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
 does (#913) — the same locked retire, which stops on uncommitted work and rings the lead, and once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
@@ -2764,7 +2771,7 @@ brief's `@@TREE@@` paragraph names the form. In a borrowed tree the reviewer che
 PR comment with no `REVIEW:` line, tell the lead `BLOCKED` and stop with its task open). That stop is a failed attempt, not a finished review: once the review is due again the host closes the stopped reviewer's task itself — an open one only mattered while the attempt was live, because closing it then would have ended the review `Gone` and let merge pass — and the mismatch end retires the reviewer on the recorded-review rule's terms. The BLOCKED's fixed shape — `HEAD is <what it printed>, not <sha8>: not reviewed`, keyed at the PR — folds the review back to due once per sha, and the host's re-ask is forced into the light form however well a tree fits, so a mismatching tree cannot fail the review twice (#713), and the light form never checks out, commits, stashes, resets or edits. In a light tree the commit is already checked out and nothing needs restoring; the reviewer changes nothing either way. Either way it reviews the commit (`git diff`, `git show <sha>:<path>`)
 and builds or tests only while `git status --porcelain` is empty, posts ONE PR comment whose last
 line is `REVIEW: <sha> <n findings>`, never writes a `VERDICT`, pushes or merges, writes `review.posted` with `agent-fleet review-posted <owner/repo>#<pr> <sha> <n>`, then `task done` its task and tells the lead
-`DONE`; the host appends that evidence command to a custom `review_brief` too. When the lifecycle records that reviewer's `review.posted` — `Reviewed` by that reviewer at that sha — and the reviewer is not working, with no unanswered lead message and no open task assigned in its current idle stretch, its host writes one `retire.requested` (`rule: review.recorded`) for it; the ordinary retire path then runs, so a borrowing reviewer only closes its pane and a fresh reviewer retires with its own tree under the usual uncommitted-work guards. An `[idle] exempt` name or worktree is kept before this rule. This is the review lifecycle's end of the reviewer, not an idle timer: a reviewer that has not recorded its review stays up under the ordinary idle and stall rules, and a post still pending on its spawn result retires nothing. Once recorded, that end survives a newer READY, the PR's merge or close, and a reopen: the scan is a scan of a durable fact, not a race with the current review state. A repository's `review_brief`
+`DONE`; the host appends that evidence command to a custom `review_brief` too. When the lifecycle records that reviewer's `review.posted` — `Reviewed` by that reviewer at that sha — and the reviewer is not working, with no unanswered lead message and no open task assigned in its current idle stretch, its host writes one `retire.requested` (`rule: review.recorded`) for it; the ordinary retire path then runs, so a borrowing reviewer only closes its pane and a fresh reviewer retires with its own tree under the usual uncommitted-work guards. Once that retire removed the reviewer, the worker's lead hears `INFO` what it did. An `[idle] exempt` name or worktree is kept before this rule. This is the review lifecycle's end of the reviewer, not an idle timer: a reviewer that has not recorded its review stays up under the ordinary idle and stall rules, and a post still pending on its spawn result retires nothing. Once recorded, that end survives a newer READY, the PR's merge or close, and a reopen: the scan is a scan of a durable fact, not a race with the current review state. A repository's `review_brief`
 may place `@@TREE@@` where the worktree instructions belong. A brief without that token is unchanged in the borrowed form; in the light form the tree paragraph is prepended, because a brief written before the token existed assumes the borrowed form. A borrowed tree is the
 author's, never the reviewer's (`review::borrowed`: the host-made reviewer spawn with
 `worktree` set, or a handoff of one, followed back through `replaces`): retiring the reviewer
