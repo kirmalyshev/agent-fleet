@@ -21,6 +21,7 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
 pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
@@ -29,6 +30,7 @@ pub use restarts::Restart;
 mod asks;
 mod episodes;
 mod gates;
+mod jobs;
 mod leads;
 mod mail;
 mod org;
@@ -239,6 +241,10 @@ pub struct State {
     /// `MAX_GATES`, oldest first out.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, GateRun>,
+    /// Work a host detached from itself (#1412), keyed by the `job.started` event id;
+    /// `JobPhase::next` is the only transition table. At most `jobs::MAX_JOBS`, oldest first out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub jobs: BTreeMap<String, Job>,
     /// `restart.requested` and its answer, keyed by the request's event id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restarts: BTreeMap<String, Restart>,
@@ -2064,6 +2070,7 @@ impl State {
             Known::GateStarted(_) | Known::GateLane(_) | Known::GateFinished(_) => {
                 self.fold_gates(e, k)
             }
+            Known::JobStarted(_) | Known::JobEnded(_) => self.fold_jobs(e, k),
             Known::RestartRequested(_) | Known::RestartResult(_) => self.fold_restarts(e, k),
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
@@ -7512,6 +7519,7 @@ mod tests {
             include_str!("state/asks.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
+            include_str!("state/jobs.rs"),
             include_str!("state/leads.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
