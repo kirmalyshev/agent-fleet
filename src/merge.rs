@@ -1382,8 +1382,14 @@ async fn run_gate(
     )
     .await
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
-    let lock = PathBuf::from(common).join(GATE_LOCK);
+    let lock = PathBuf::from(&common).join(GATE_LOCK);
     let _held = crate::retire::lock_file(&lock, GATE_MAX, "another merge gate").await?;
+    // Looked at only once `GATE_LOCK` is held: a host that takes it after this look sees this
+    // gate running. Returning gives `GATE_LOCK` back.
+    let update = PathBuf::from(common).join(UPDATE_LOCK);
+    if update_held(&update) {
+        return Err(UpdateFirst(update).into());
+    }
     let (tree, at) = gate_tree(&checkout, base, gate)
         .await
         .map_err(|e| e.context(format!("#{}: refused", a.pr)))?;
@@ -1460,6 +1466,49 @@ async fn run_gate(
 
 /// The lock a gate run holds, in its checkout's git common dir.
 const GATE_LOCK: &str = "agent-fleet-merge.lock";
+
+/// The lock a host holds, beside `GATE_LOCK`, while its due self-update goes first (#1468). It
+/// frees itself when the host restarts or dies.
+const UPDATE_LOCK: &str = "agent-fleet-merge-update.lock";
+
+/// `checkout`'s `UPDATE_LOCK`.
+pub(crate) async fn update_lock(checkout: &Path) -> Result<PathBuf> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = git(checkout, &args)
+        .await
+        .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
+    Ok(PathBuf::from(common).join(UPDATE_LOCK))
+}
+
+/// A gate not started because a host holds `UPDATE_LOCK` at this path.
+#[derive(Debug)]
+pub struct UpdateFirst(PathBuf);
+
+impl std::fmt::Display for UpdateFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a self-update of this host goes before the next merge gate; waiting for it")
+    }
+}
+
+impl std::error::Error for UpdateFirst {}
+
+impl UpdateFirst {
+    /// Returns once no host holds the lock; the caller runs its merge again.
+    pub(crate) async fn wait(&self) {
+        while update_held(&self.0) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+/// Whether a host holds the `UPDATE_LOCK` at `lock`. A shared probe, dropped at once: waiting
+/// gates do not see each other. A lock that cannot be read holds nothing.
+fn update_held(lock: &Path) -> bool {
+    use rustix::fs::{FlockOperation, flock};
+    std::fs::File::open(lock).is_ok_and(|f| {
+        flock(&f, FlockOperation::NonBlockingLockShared) == Err(rustix::io::Errno::WOULDBLOCK)
+    })
+}
 
 /// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
 pub(crate) async fn gate_running(checkout: &Path) -> bool {
@@ -4565,6 +4614,37 @@ prefix = \"s-\"
         let ((r, _), ()) = tokio::join!(f.run(H, None), other);
         assert!(r.is_ok(), "{r:?}");
         assert!(f.calls().contains("pr merge"));
+    }
+
+    /// #1468: the order holds across processes, as a second file description of the lock does.
+    #[tokio::test]
+    async fn a_gate_does_not_start_while_an_update_goes_first() {
+        let f = Fake::new();
+        f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
+        let co = f.dir.path().join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        crate::write_script(&co.join("gate.sh"), "#!/bin/sh\ntouch ../ran\n");
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["add", "gate.sh"]);
+        sh(&co, &["commit", "-qm", "gate"]);
+        sh(&co, &["remote", "add", "origin", "."]);
+        let lock = update_lock(&co).await.unwrap();
+        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+            .await
+            .unwrap();
+        let (r, _) = f.run(H, None).await;
+        let err = r.unwrap_err();
+        let first = err.downcast_ref::<UpdateFirst>().expect("waits its turn");
+        assert!(!f.dir.path().join("ran").exists(), "no gate");
+        assert!(!gate_running(&co).await, "the gate lock was given back");
+        let wait = Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, first.wait()).await.is_err());
+        // Let go: the update is through, its bound passed, or the host is gone.
+        drop(held);
+        first.wait().await;
+        let (r, _) = f.run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(f.dir.path().join("ran").exists());
     }
 
     #[test]

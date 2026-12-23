@@ -451,7 +451,20 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         checkout: &co,
         tick: std::time::Duration::from_secs(1),
     };
-    match merge::run(&ask, &|l| eprintln!("{l}")).await {
+    let merged = loop {
+        let out = merge::run(&ask, &|l| eprintln!("{l}")).await;
+        match out {
+            Err(e) => match e.downcast::<merge::UpdateFirst>() {
+                Ok(first) => {
+                    eprintln!("{repo}#{pr}: {first}");
+                    first.wait().await;
+                }
+                Err(e) => break Err(e),
+            },
+            out => break out,
+        }
+    };
+    match merged {
         Ok(m) => {
             println!("{}", merge::merged_line(&repo, pr, &m));
             if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review.as_deref()) {

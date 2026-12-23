@@ -76,9 +76,9 @@ pub(crate) const HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(
 /// several leads send merges to one host.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum MergeOrder {
-    /// Merges start as they arrive.
+    /// Merge gates start as they come.
     Open,
-    /// An update is due or running: no new merge starts. Running ones are left to end.
+    /// An update is due or running: no new merge gate starts. Running ones are left to end.
     UpdateNext { since: tokio::time::Instant },
     /// The update did not get through in `HOLD_MAX`: merges start again.
     GaveUp { since: tokio::time::Instant },
@@ -110,17 +110,6 @@ impl MergeOrder {
             _ => None,
         }
     }
-}
-
-/// Whether a merge may start now.
-#[derive(Debug, PartialEq)]
-pub(crate) enum MergeStart {
-    /// Started: the guard's id.
-    Go(u64),
-    /// A due update goes first.
-    Wait,
-    /// The binary is replaced: the restarted host takes the request up.
-    Draining,
 }
 
 /// `Mode` plus the in-flight work, behind the one lock a host uses for both. `next_id` staying
@@ -155,19 +144,6 @@ impl Run {
         self.next_id += 1;
         self.busy.insert(id, what);
         Some(id)
-    }
-
-    /// `guard` for a merge. The order check and the registration are one locked write, so an
-    /// update that saw no merge running cannot have one start behind its back.
-    pub(crate) fn merge_guard(&mut self, what: String, now: tokio::time::Instant) -> MergeStart {
-        if !self.serving() {
-            return MergeStart::Draining;
-        }
-        if self.holds_merges(now) {
-            return MergeStart::Wait;
-        }
-        self.guard(what)
-            .map_or(MergeStart::Draining, MergeStart::Go)
     }
 
     /// Apply an order event through the table. A refused move changes nothing.
@@ -338,27 +314,14 @@ mod tests {
     fn a_due_update_holds_new_merges_and_no_longer_than_its_bound() {
         let t = tokio::time::Instant::now();
         let mut run = Run::default();
-        let first = run.merge_guard("merge of o/r#1".into(), t);
-        assert!(matches!(first, MergeStart::Go(_)));
+        assert!(!run.holds_merges(t));
         assert!(run.order(OrderEvent::Due { at: t }));
-        assert_eq!(
-            run.merge_guard("merge of o/r#2".into(), t),
-            MergeStart::Wait
-        );
-        assert_eq!(
-            run.busy_work(),
-            ["merge of o/r#1"],
-            "a waiting merge holds no restart"
-        );
         // Due again does not restart the clock.
         let almost = t + HOLD_MAX - Duration::from_secs(1);
         run.order(OrderEvent::Due { at: almost });
         assert!(run.holds_merges(almost));
         let late = t + HOLD_MAX;
-        assert!(matches!(
-            run.merge_guard("merge of o/r#2".into(), late),
-            MergeStart::Go(_)
-        ));
+        assert!(!run.holds_merges(late));
         assert!(
             !run.order(OrderEvent::Due { at: late }),
             "merges get a turn"

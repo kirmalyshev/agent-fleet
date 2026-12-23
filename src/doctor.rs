@@ -89,9 +89,28 @@ pub const HOST_LIVE: Duration = Duration::minutes(10);
 /// Hosts that agree on a commit `origin/main` left behind this long are a `build` finding: the
 /// self-update (asked within 5 min, done in minutes) did not take.
 pub const BEHIND: Duration = Duration::minutes(15);
-/// A host behind this long with a merge asked of it unanswered is a `build` finding: merges may
-/// be what keeps the merged change from being rolled out (#1468).
+/// A host behind this long with a merge on it is a `build` finding: merges may be what keeps the
+/// merged change from being rolled out (#1468).
 const HELD_BY_MERGE: Duration = Duration::minutes(10);
+
+/// `update waits for a merge since …`, in place of `name`'s other `build` line, once it has been
+/// behind for `HELD_BY_MERGE`. The caller saw a merge on it.
+pub fn waits_for_merge(out: &mut Vec<Finding>, s: &State, name: &str, now: DateTime<Utc>) {
+    let Some(h) = s.hosts.get(name) else { return };
+    let Some(since) = h.behind_since.filter(|t| now - *t >= HELD_BY_MERGE) else {
+        return;
+    };
+    out.retain(|f| !(f.kind == "build" && f.subject == name));
+    out.push(finding(
+        "build",
+        name,
+        format!(
+            "update waits for a merge since {}: runs {}, behind origin/main",
+            at(now, since),
+            short(h.commit.as_deref())
+        ),
+    ));
+}
 /// Files every branch touches; sharing them is not duplicate work.
 const SHARED_BY_ALL: &[&str] = &[
     "bun.lock",
@@ -2416,20 +2435,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         }
     }
     // In place of the line above: what the update waits for, whether or not the hosts agree.
-    for (name, h) in &hosts {
-        if let Some(since) = h.behind_since.filter(|t| now - *t >= HELD_BY_MERGE)
-            && crate::update::merge_under_way(s, name, now).is_some()
-        {
-            out.retain(|f| !(f.kind == "build" && f.subject == **name));
-            out.push(finding(
-                "build",
-                *name,
-                format!(
-                    "update waits for a merge since {}: runs {}, behind origin/main",
-                    at(now, since),
-                    short(h.commit.as_deref())
-                ),
-            ));
+    for (name, _) in &hosts {
+        if crate::update::merge_under_way(s, name, now).is_some() {
+            waits_for_merge(&mut out, s, name, now);
         }
     }
     for (key, r) in &s.resources {

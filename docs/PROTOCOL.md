@@ -1394,7 +1394,7 @@ how many worktrees may hold any of a set of resources at once.
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 2 hours, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 75 min after it was asked (the wait for another update's lock, 35 min, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
-| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead |
+| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
@@ -3425,18 +3425,20 @@ unanswered and at most 75 min old, or a merge or a merge gate (also one run by h
 connected checkout) runs on it (#1285): the request waits for the next tick. A gate that runs
 when the build ends is waited out as below.
 
-A due update goes before the next merge (#1468), decided on the host, since several leads send
-merges to it. One value in the host's run state says who goes first: `open`, `update next`
+A due update goes before the next merge gate (#1468), decided on the host, since several leads
+send merges to it. One value in the host's run state says who goes first: `open`, `update next`
 (since) or `gave up` (since). It becomes `update next` when the timer finds the host behind
-with a merge under way, and when an update is requested of the host, held or started. A host
-runs one merge of a repository at a time, and in `update next` starts none: the waiting requests
-stay unanswered and hold no restart, and the restarted host runs them (one that waited over
-75 min is answered `expired`). The running ones are not cut. Asked-for merges then no longer
-hold the update; only a running merge or gate does, and the timer asks as soon as it ends. An
-update that ends with no restart (`current`, `skipped`, `failed`), or a host no longer behind,
-makes it `open`. One that has not got through 30 min after it went first is `gave up`: merges
-start again, the host logs it, and it can go first again 30 min later. A gate run by hand is a
-process of its own and is not held.
+with a merge under way, and when an update is requested of the host, held or started. In
+`update next` the host holds `agent-fleet-merge-update.lock` in the git dir of each connected
+checkout. A gate that has just got the gate lock and finds that one held gives the gate lock
+back and waits, whether the host or `agent-fleet merge` in a process of its own runs it; then
+its merge starts over. Running gates are not cut, and a merge with no gate does not wait. A
+`merge.requested` not yet at its gate no longer holds the update; only a running merge or gate
+does, and the timer asks as soon as it ends. The restart lets the lock go, as does the host's
+death. An update that ends with no restart (`current`, `skipped`, `failed`), a host no longer
+behind, or one not asking because of its load, makes it `open`. One that has not got through
+30 min after it went first is `gave up`: gates start again, the host logs it, and it can go
+first again 30 min later.
 `agent-fleet self-update` skips such a host and says why; `--host` asks one.
 
 `agent-fleet self-update` writes `update.requested`. Each host that sees it within 15 min and
