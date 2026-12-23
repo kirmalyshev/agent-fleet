@@ -98,7 +98,7 @@ jobs:
     needs: changes
     # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
     # `changes` job that failed, or did not run, leaves the output empty.
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    if: false
     # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
@@ -137,6 +137,29 @@ jobs:
     - name: Host install refuses off Linux
       timeout-minutes: 3
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
+
+  # TEMPORARY: what rust-cache does on a partial match (#1563).
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: ""
+      CARGO_PROFILE_TEST_DEBUG: ""
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - run: sed -i 's/^tempfile = "3"/tempfile = "3.0"/' Cargo.toml
+      timeout-minutes: 1
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      timeout-minutes: 5
+      continue-on-error: true
+      with:
+        shared-key: build
+        save-if: false
+    - run: ls -l --time-style=+%F target/debug/build | awk '{print $6}' | sort | uniq -c
+      timeout-minutes: 1
+    - run: cargo build
+      timeout-minutes: 10
 
   # The committed page is what `web/` builds, so `cargo build` needs no Node (#1253).
   web:
