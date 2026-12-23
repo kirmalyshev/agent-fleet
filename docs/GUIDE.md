@@ -377,6 +377,10 @@ A host started by hand stays down after an update. The hub follows a replaced bi
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
 
+An update that is due goes before the next merge gate: the gates that run end, the next
+`agent-fleet merge` waits at its gate until the host has updated (at most 30 min, then it starts
+whether or not it has).
+
 To hold updates on one machine (say a release must not reach it until a fix is merged), hold
 the update lock of the clone its binary was built from. One update runs per clone, under an
 `flock` on `agent-fleet-update.lock` in the clone's git dir. While another process holds it,
