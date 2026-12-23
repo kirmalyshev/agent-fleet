@@ -723,7 +723,21 @@ impl Host {
                 }
             };
             if done {
-                crate::tmpdir::retired_tree(&agent, &wt);
+                match host.view() {
+                    Ok(v) => {
+                        let note = crate::retire::delete_held_scratch(
+                            &v.state,
+                            &host.cfg.host,
+                            &agent,
+                            &wt,
+                        )
+                        .await;
+                        if let Some(note) = note {
+                            eprintln!("agent-fleet host: retire {wt}: {note}");
+                        }
+                    }
+                    Err(_) => crate::tmpdir::retired_tree(&agent, &wt),
+                }
             }
             host.end_retire(&t, attempt, done).await;
             drop(live);

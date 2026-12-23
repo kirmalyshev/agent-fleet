@@ -3153,7 +3153,8 @@ which closes the pane, removes it too; and when its spawn fails.
 A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
 `.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
 disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The retire
-that removes the tree removes the dir; a new spawn under the name removes the hold first, so an
+that removes the tree stops what runs from the dir (#1440), then removes it; until then those
+processes are left with it; a new spawn under the name removes the hold first, so an
 older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
 the dir of an agent gone for good. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS

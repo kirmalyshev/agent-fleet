@@ -95,11 +95,16 @@ pub fn release(agent: &str) {
     }
 }
 
+/// Whether `agent`'s scratch is held for the removal of `tree`.
+pub fn holds(agent: &str, tree: &str) -> bool {
+    dir(agent).is_some_and(|d| std::fs::read_to_string(d.join(HOLD)).is_ok_and(|t| t == tree))
+}
+
 /// The retire that held `agent`'s scratch removed `tree`: the scratch goes now. Without that
 /// hold (none written, or a newer spawn released it) nothing is touched.
 pub fn retired_tree(agent: &str, tree: &str) {
-    if let Some(d) = dir(agent)
-        && std::fs::read_to_string(d.join(HOLD)).is_ok_and(|t| t == tree)
+    if holds(agent, tree)
+        && let Some(d) = dir(agent)
     {
         remove_logged(&d);
     }

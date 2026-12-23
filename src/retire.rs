@@ -2214,19 +2214,48 @@ async fn stop_detached_in(
             Err(e) => notes.push(e),
         }
     }
-    // What it left in its scratch (#1440), which no mark need name. A respawn under the name
-    // uses the same folder: then it is the new agent's.
-    if !crate::cache::respawning(state, agent)
-        && let Some(dir) =
-            crate::tmpdir::base().and_then(|b| crate::kill::scratch_ground(&b, agent))
-        && let Some(procs) = crate::scan::table_wait().await
-    {
-        let live = crate::scan::Fleet::of(state, host, "", &[]).live;
-        let kept = |pid: u32| protect(&procs, pid);
-        let them = scratch_leaks(&procs, &dir, agent, &live, Scratch::Deleting, &kept);
-        notes.extend(stop_scratch(&them, &protect).await);
+    // A held scratch outlives this pane close: its processes stay with it until the folder is
+    // deleted (#1444).
+    if !crate::tmpdir::dir(agent).is_some_and(|d| crate::tmpdir::held(&d)) {
+        notes.extend(stop_in_scratch(state, host, agent, &protect).await);
     }
     notes
+}
+
+/// What `agent` left in its scratch (#1440), which no mark need name. A respawn under the name
+/// uses the same folder: then it is the new agent's.
+async fn stop_in_scratch(
+    state: &crate::state::State,
+    host: &str,
+    agent: &str,
+    protect: &crate::scan::Protect<'_>,
+) -> Option<String> {
+    if crate::cache::respawning(state, agent) {
+        return None;
+    }
+    let dir = crate::tmpdir::base().and_then(|b| crate::kill::scratch_ground(&b, agent))?;
+    let procs = crate::scan::table_wait().await?;
+    let live = crate::scan::Fleet::of(state, host, "", &[]).live;
+    let kept = |pid: u32| protect(&procs, pid);
+    let them = scratch_leaks(&procs, &dir, agent, &live, Scratch::Deleting, &kept);
+    stop_scratch(&them, protect).await
+}
+
+/// The retire that held `agent`'s scratch removed `tree`: what runs from the scratch is
+/// stopped, then the folder goes.
+pub(crate) async fn delete_held_scratch(
+    state: &crate::state::State,
+    host: &str,
+    agent: &str,
+    tree: &str,
+) -> Option<String> {
+    if !crate::tmpdir::holds(agent, tree) {
+        return None;
+    }
+    let protect = protect_for(state, host, Some(agent));
+    let note = stop_in_scratch(state, host, agent, &*protect).await;
+    crate::tmpdir::retired_tree(agent, tree);
+    note
 }
 
 /// How long a retire waits for a closed pane's processes to leave the tree.
@@ -2947,7 +2976,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         outcome,
         Outcome::Retired | Outcome::Stashed(_) | Outcome::Gone
     ) {
-        crate::tmpdir::retired_tree(&sp.request.agent, &wt);
+        delete_held_scratch(h.state, h.host, &sp.request.agent, &wt).await;
     }
     let tail = match clean.text() {
         t if t.is_empty() => String::new(),
@@ -3968,7 +3997,7 @@ async fn try_path(
         Outcome::Retired | Outcome::Stashed(_) | Outcome::Gone
     ) && let Some(agent) = owner
     {
-        crate::tmpdir::retired_tree(agent, &wt);
+        delete_held_scratch(h.state, h.host, agent, &wt).await;
     }
     let tail = match clean.text() {
         t if t.is_empty() => String::new(),
@@ -6221,6 +6250,17 @@ profile = "p"
             let scratch = crate::tmpdir::dir(id).unwrap();
             std::fs::create_dir_all(&scratch).unwrap();
             std::fs::write(scratch.join("data"), "measured\n").unwrap();
+            // Reparented, cwd in the scratch: what a retire stops before it deletes one (#1440).
+            let out = std::process::Command::new("sh")
+                .args(["-c", "sleep 30 >/dev/null 2>&1 </dev/null & echo $!"])
+                .current_dir(&scratch)
+                .output()
+                .unwrap();
+            let left: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            let runs = || {
+                let table = crate::scan::Procs::read();
+                table.0.get(&left).is_some_and(|p| !p.zombie)
+            };
             let (sock, _) = herdr(f.co.parent().unwrap());
             let child = std::sync::Mutex::new(None);
             let closing = || {
@@ -6237,9 +6277,20 @@ profile = "p"
                 assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
                 assert!(crate::tmpdir::held(&scratch), "the pane close keeps it");
                 assert!(scratch.join("data").exists());
+                assert!(runs(), "kept with the folder");
+                let table = crate::scan::Procs::read();
+                let them = [crate::scan::Leftover {
+                    pid: left,
+                    started: table.0.get(&left).and_then(|p| p.started),
+                    command: "sleep".into(),
+                }];
+                crate::scan::stop_identified_guarded(&them, crate::scan::GRACE, &|_, _| false)
+                    .await
+                    .unwrap();
             } else {
                 assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
                 assert!(!scratch.exists());
+                assert!(!runs(), "stopped with the folder");
             }
             crate::tmpdir::remove(&scratch).unwrap();
         }
