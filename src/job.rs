@@ -136,6 +136,7 @@ fn prune(data_dir: &Path) {
             .and_then(|m| SystemTime::now().duration_since(m).ok())
             .is_some_and(|age| age > KEPT);
         if old && !matches!(look(&d), Seen::Running) {
+            // lint-allow(proof): a job's own directory, not running and a day old.
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -164,6 +165,7 @@ pub(crate) async fn run(
         Seen::Running => write(&dir.join(SPEC), spec)?,
         Seen::Done(_) | Seen::Lost if mine => {}
         _ => {
+            // lint-allow(proof): this gate's own directory, with no job running in it.
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
             write(&dir.join(SPEC), spec)?;
