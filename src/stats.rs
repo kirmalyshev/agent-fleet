@@ -761,7 +761,8 @@ mod tests {
             .re(&read.id),
             read.ts + Duration::seconds(5),
         );
-        let late = tell("host:h", a, crate::state::UNREAD, &[], 60).re(&read.id);
+        let mut late = tell("host:h", a, crate::state::UNREAD, &[], 60);
+        late.re = Some(read.id.clone());
         let lost = tell(a, c, "INFO", &[], 2);
         let d = count(vec![
             gone,
