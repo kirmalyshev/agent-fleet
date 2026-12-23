@@ -3635,8 +3635,16 @@ One machine can run several fleets, one per project or product. `--instance <nam
 replica, and its own config directory, so its own `fleet.toml`, brief and connected repos.
 `agent-fleet hub` writes its URL into the instance's directory, and every other command of that
 instance finds its hub there, unless `AGENT_FLEET_HUB` says otherwise. An instance whose hub runs
-on another machine gets that file by hand: its one line is the hub's URL. Two hubs on one machine
-need two `--listen` ports. A host agent serves one instance and one herdr session.
+on another machine gets that file by hand: its one line is the hub's URL.
+
+`AGENT_FLEET_HUB`, `--hub` and that file take one URL or a comma-separated list of one hub's URLs
+(#1427). With a list, a client asks each for `GET /schema` with its token, 250 ms apart in the
+list's order, and uses the first that accepts it. It keeps that one until a request to it fails
+or is refused its token (`401`), also when an earlier one comes back, then looks again; a request that never connected is sent to
+the new one at once. It logs the URL when that changes. A single URL is never probed.
+
+Two hubs on one machine need two `--listen` ports. A host agent serves one instance and one herdr
+session.
 `agent-fleet instances` lists them.
 
 With neither `--instance` nor `AGENT_FLEET_INSTANCE`, a command run in a herdr pane (`HERDR_SESSION`

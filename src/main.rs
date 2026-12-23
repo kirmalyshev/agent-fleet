@@ -1011,7 +1011,11 @@ async fn main() -> Result<()> {
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
         Cmd::Ui { url, .. } => {
-            let hub = tui::Fleet::hub(&ctx);
+            let mut hub = tui::Fleet::hub(&ctx);
+            // A browser takes one address: of a list, the one that answers.
+            if hub.contains(',') {
+                hub = ctx.client()?.hub_url().await.to_string();
+            }
             if *url {
                 println!("{hub}/");
             } else {
