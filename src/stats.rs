@@ -1,13 +1,17 @@
 //! Numbers about the fleet itself, read off the log: how fast doorbells land, how many are lost,
 //! how far events lag, how steady and how heavy the host agents are. Pure, like the reducer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::event::{AgentState, Body, DiskEntry, Event, HostStats, Known, MachineStats};
+use crate::event::{
+    ActorKind, AgentState, Body, DiskEntry, Event, HostStats, Known, MachineStats, MsgSent,
+};
+use crate::state::{State, TELL_DIGEST};
+use crate::tell::MailState;
 
 /// A doorbell still undelivered after this long counts as lost.
 pub const LOST_AFTER_S: i64 = 600;
@@ -64,6 +68,12 @@ pub struct Doorbells {
     pub pending: usize,
     /// Undelivered for longer than `LOST_AFTER_S`.
     pub lost: usize,
+    /// Not delivered, and the recipient is down now: not counted as lost.
+    #[serde(default)]
+    pub closed: usize,
+    /// The `lost` tells, the oldest first.
+    #[serde(default)]
+    pub lost_tells: Vec<LostTell>,
     /// Delivered, but not on the first ring.
     pub retried: usize,
     /// `msg.sent` to `msg.delivered`, ms.
@@ -72,6 +82,18 @@ pub struct Doorbells {
     pub wait_ms: Dist,
     /// That ring to the agent turning `working`, ms.
     pub react_ms: Dist,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LostTell {
+    /// The id of the `msg.sent`.
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub text: String,
+    pub since: DateTime<Utc>,
+    pub why: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -105,21 +127,56 @@ fn ms(d: Duration) -> u64 {
     d.num_milliseconds().max(0) as u64
 }
 
+/// Why the tell the fold holds in `mail` has not reached `to`.
+fn why_lost(state: &State, mail: &MailState, to: &str) -> String {
+    match mail {
+        MailState::Sent => match state.recipient(to) {
+            None => format!("never rung: no agent holds the role {to}"),
+            Some(id) => match state.agents.get(id) {
+                None => "never rung: the hub has no such agent".into(),
+                Some(a) => format!("never rung: the recipient is {:?}", a.state).to_lowercase(),
+            },
+        },
+        MailState::Digested { .. } => "in a digest that has not been delivered".into(),
+        MailState::DeadLettered { .. } => "handed to the coordinator as a dead letter".into(),
+        _ => "closed without a delivery".into(),
+    }
+}
+
 /// Stats over the events whose `ts` falls in the last `window` before `now`. `rows` are the log
-/// in arrival order, each with its hub arrival time (unix ms).
-pub fn compute(rows: &[(Event, Option<i64>)], now: DateTime<Utc>, window: Duration) -> LogStats {
+/// in arrival order, each with its hub arrival time (unix ms). `state` is the fold of that log:
+/// it says which tells it refused, and why one is still undelivered.
+pub fn compute(
+    rows: &[(Event, Option<i64>)],
+    state: &State,
+    now: DateTime<Utc>,
+    window: Duration,
+) -> LogStats {
     let from = now - window;
     let mut s = LogStats {
         window_s: window.num_seconds(),
         ..Default::default()
     };
     let mut lag = Vec::new();
-    let mut sent: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
+    let mut sent: BTreeMap<&str, (&Event, &MsgSent)> = BTreeMap::new();
+    // The tells each host digest stands for: they are delivered and read with it.
+    let mut digests: BTreeMap<&str, &[String]> = BTreeMap::new();
+    let mut down = BTreeSet::new();
     let (mut total, mut wait, mut react) = (Vec::new(), Vec::new(), Vec::new());
     let mut last_change: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
-    let mut agents = std::collections::BTreeSet::new();
+    let mut agents = BTreeSet::new();
     let mut health: BTreeMap<&str, Reports> = BTreeMap::new();
     for (e, at) in rows {
+        // Who is down now, whenever they went.
+        match &e.body {
+            Body::Known(Known::AgentUp(a)) => {
+                down.remove(a.agent.as_str());
+            }
+            Body::Known(Known::AgentDown(a)) => {
+                down.insert(a.agent.as_str());
+            }
+            _ => {}
+        }
         if e.ts < from {
             continue;
         }
@@ -133,33 +190,45 @@ pub fn compute(rows: &[(Event, Option<i64>)], now: DateTime<Utc>, window: Durati
         };
         *s.by_type.entry(k.type_name().into()).or_default() += 1;
         match k {
-            Known::MsgSent(_) => {
+            Known::MsgSent(m) => {
                 s.doorbells.sent += 1;
-                sent.insert(&e.id, e.ts);
-            }
-            Known::MsgDelivered(d) if d.attempts == Some(0) => {
-                // Closed unrung (a stale status report): no ring happened to time.
-                if let Some(re) = e.re.as_deref() {
-                    sent.remove(re);
+                sent.insert(&e.id, (e, m));
+                if m.kind == TELL_DIGEST && e.actor.kind == ActorKind::Host {
+                    digests.insert(&e.id, &m.closes);
                 }
             }
             Known::MsgDelivered(d) => {
-                let Some(at_sent) = e.re.as_deref().and_then(|re| sent.remove(re)) else {
+                let Some(re) = e.re.as_deref() else {
                     continue;
                 };
-                s.doorbells.delivered += 1;
-                total.push(ms(e.ts - at_sent));
-                if let Some(rung) = d.rung {
-                    wait.push(ms(rung - at_sent));
-                    react.push(ms(e.ts - rung));
+                // Closed unrung (a stale status report): no ring happened to time.
+                if d.attempts == Some(0) {
+                    sent.remove(re);
+                    continue;
                 }
-                s.doorbells.retried += usize::from(d.attempts.is_some_and(|a| a > 1));
+                let batched = digests.get(re).copied().unwrap_or_default();
+                for id in std::iter::once(re).chain(batched.iter().map(String::as_str)) {
+                    let Some((tell, _)) = sent.remove(id) else {
+                        continue;
+                    };
+                    s.doorbells.delivered += 1;
+                    total.push(ms(e.ts - tell.ts));
+                    if let Some(rung) = d.rung {
+                        wait.push(ms(rung - tell.ts));
+                        react.push(ms(e.ts - rung));
+                    }
+                    s.doorbells.retried += usize::from(d.attempts.is_some_and(|a| a > 1));
+                }
             }
             Known::MsgRead(_) => {
-                if let Some(re) = e.re.as_deref()
-                    && sent.remove(re).is_some()
-                {
-                    s.doorbells.read_unrung += 1;
+                let Some(re) = e.re.as_deref() else {
+                    continue;
+                };
+                let batched = digests.get(re).copied().unwrap_or_default();
+                for id in std::iter::once(re).chain(batched.iter().map(String::as_str)) {
+                    if sent.remove(id).is_some() {
+                        s.doorbells.read_unrung += 1;
+                    }
                 }
             }
             Known::AgentUp(a) => {
@@ -183,13 +252,37 @@ pub fn compute(rows: &[(Event, Option<i64>)], now: DateTime<Utc>, window: Durati
             _ => {}
         }
     }
-    for at_sent in sent.values() {
-        if now - *at_sent > Duration::seconds(LOST_AFTER_S) {
-            s.doorbells.lost += 1;
-        } else {
+    for (id, (e, m)) in &sent {
+        if state.recipient(&m.to).is_some_and(|to| down.contains(to)) {
+            s.doorbells.closed += 1;
+        } else if now - e.ts <= Duration::seconds(LOST_AFTER_S) {
             s.doorbells.pending += 1;
+        } else if let Some(mail) = state.mail.get(*id) {
+            // A digest still on its way is listed as the tells in it.
+            if digests
+                .get(id)
+                .is_some_and(|held| held.iter().any(|t| sent.contains_key(t.as_str())))
+            {
+                s.doorbells.sent -= 1;
+                continue;
+            }
+            s.doorbells.lost_tells.push(LostTell {
+                id: (*id).into(),
+                from: e.actor.id.clone(),
+                to: m.to.clone(),
+                kind: m.kind.clone(),
+                text: m.text.clone(),
+                since: e.ts,
+                why: why_lost(state, mail.state(), &m.to),
+            });
+        } else {
+            // The fold refused it (a host's notice about a tell already read): no doorbell.
+            // One that ended and was pruned since was removed above, by the event that ended it.
+            s.doorbells.sent -= 1;
         }
     }
+    s.doorbells.lost_tells.sort_by_key(|t| t.since);
+    s.doorbells.lost = s.doorbells.lost_tells.len();
     s.ingest_lag_ms = Dist::of(lag);
     s.doorbells.total_ms = Dist::of(total);
     s.doorbells.wait_ms = Dist::of(wait);
@@ -555,7 +648,7 @@ mod tests {
             (at(host(health(160)), s(60)), None),
             (at(host(health(5)), s(400)), None), // restarted, after a 340 s silence
         ];
-        let st = compute(&rows, Utc::now(), Duration::hours(1));
+        let st = compute(&rows, &folded(&rows), Utc::now(), Duration::hours(1));
         let d = &st.doorbells;
         assert_eq!(
             (d.sent, d.delivered, d.pending, d.lost, d.retried),
@@ -574,8 +667,115 @@ mod tests {
             h.max_gap_s
         );
         assert_eq!(h.last.as_ref().unwrap().uptime_s, 5);
-        let narrow = compute(&rows, Utc::now(), Duration::minutes(5));
+        let narrow = compute(&rows, &folded(&rows), Utc::now(), Duration::minutes(5));
         assert_eq!(narrow.events, 0);
+    }
+
+    fn folded(rows: &[(Event, Option<i64>)]) -> State {
+        let mut s = State::default();
+        rows.iter().for_each(|(e, _)| s.apply(e));
+        s
+    }
+
+    fn tell(from: &str, to: &str, kind: &str, closes: &[&Event], sec: i64) -> Event {
+        let kind_of = if from.starts_with("host:") {
+            ActorKind::Host
+        } else {
+            ActorKind::Agent
+        };
+        let e = Envelope::new(
+            Actor {
+                kind: kind_of,
+                id: from.into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: "x".into(),
+                text: "t".into(),
+                closes: closes.iter().map(|e| e.id.clone()).collect(),
+                group: None,
+            }),
+        );
+        at(
+            e,
+            Utc::now() - Duration::minutes(30) + Duration::seconds(sec),
+        )
+    }
+
+    fn ring(of: &Event, to: &str) -> Event {
+        let e = host(Known::MsgDelivered(MsgDelivered {
+            to: to.into(),
+            observed: AgentState::Working,
+            rung: Some(of.ts),
+            attempts: Some(1),
+            ack: true,
+            session: None,
+            taken: false,
+        }));
+        at(e.re(&of.id), of.ts + Duration::seconds(5))
+    }
+
+    fn count(events: Vec<Event>) -> Doorbells {
+        let rows: Vec<_> = events.into_iter().map(|e| (e, None)).collect();
+        compute(&rows, &folded(&rows), Utc::now(), Duration::hours(1)).doorbells
+    }
+
+    #[test]
+    fn a_tell_in_a_delivered_digest_is_delivered_with_it() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let (t1, t2) = (tell(a, b, "REPORT", &[], 0), tell(a, b, "DONE", &[], 1));
+        let g = tell("host:h", b, TELL_DIGEST, &[&t1, &t2], 2);
+        let d = count(vec![t1.clone(), t2.clone(), g.clone(), ring(&g, b)]);
+        assert_eq!((d.sent, d.delivered, d.lost), (3, 3, 0));
+
+        // An undelivered digest is listed as the tells in it, not a second time.
+        let d = count(vec![t1, t2, g]);
+        assert_eq!((d.sent, d.delivered, d.lost), (2, 0, 2));
+        assert_eq!(
+            d.lost_tells[0].why,
+            "in a digest that has not been delivered"
+        );
+    }
+
+    #[test]
+    fn a_closed_recipient_is_not_lost_and_a_refused_notice_is_no_doorbell() {
+        let (a, b, c) = ("agent:h/s/a", "agent:h/s/b", "agent:h/s/c");
+        let down = host(Known::AgentDown(crate::event::AgentDown {
+            agent: b.into(),
+            reason: None,
+            session: None,
+        }));
+        let gone = tell(a, b, "GO", &[], 0);
+        let read = tell(a, c, "ANSWER", &[], 1);
+        let ack = at(
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                Known::MsgRead(MsgRead {}),
+            )
+            .re(&read.id),
+            read.ts + Duration::seconds(5),
+        );
+        let late = tell("host:h", a, crate::state::UNREAD, &[], 60).re(&read.id);
+        let lost = tell(a, c, "INFO", &[], 2);
+        let d = count(vec![
+            gone,
+            at(down, Utc::now()),
+            read,
+            ack,
+            late,
+            lost.clone(),
+        ]);
+        assert_eq!((d.sent, d.closed, d.read_unrung, d.lost), (3, 1, 1, 1));
+        assert_eq!(
+            (d.lost_tells[0].id.as_str(), d.lost_tells[0].to.as_str()),
+            (lost.id.as_str(), c)
+        );
     }
 
     #[test]
@@ -610,7 +810,7 @@ mod tests {
             t0 + Duration::seconds(5),
         );
         let rows = vec![(send, None), (read, None)];
-        let d = compute(&rows, Utc::now(), Duration::hours(1)).doorbells;
+        let d = compute(&rows, &folded(&rows), Utc::now(), Duration::hours(1)).doorbells;
         assert_eq!((d.sent, d.delivered, d.pending, d.lost), (1, 0, 0, 0));
         assert_eq!(d.read_unrung, 1);
     }
@@ -632,7 +832,7 @@ mod tests {
             change(AgentState::Idle, 2),
             change(AgentState::Unknown, 60),
         ];
-        let p = compute(&rows, Utc::now(), Duration::hours(1)).presence;
+        let p = compute(&rows, &folded(&rows), Utc::now(), Duration::hours(1)).presence;
         assert_eq!(
             (p.agents, p.state_changes, p.flaps, p.unknown_states),
             (1, 3, 1, 1)

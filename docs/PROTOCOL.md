@@ -1171,6 +1171,11 @@ The log is the record, so most numbers are read off it; the hub stamps each even
 time, and the host agent reports its own vitals in `host.health.stats`. `agent-fleet stats --log`
 shows them, `GET /stats` returns them as JSON.
 
+A tell a host digest stands for (`closes`) is delivered when the digest is, and read when the
+digest is read. A tell still undelivered whose recipient is down now counts as `closed`. `lost` is
+the rest after 10 minutes, each listed in `lost_tells` with why; a `msg.sent` the fold refused is
+no doorbell.
+
 `agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
 per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
 PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later READYs at another

@@ -3,7 +3,7 @@ import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {ago} from '../fleet.ts';
 import {Page} from '../Page.tsx';
-import {doorbellFacts, doorbellRows, type Rest, type Stats} from '../rest.ts';
+import {doorbellFacts, doorbellRows, lostRows, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
 import type {TabProps} from './tab.ts';
@@ -41,6 +41,23 @@ const UNREAD: Column<Row>[] = [
   TEXT,
 ];
 
+type Lost = ReturnType<typeof lostRows>[number];
+const LOST: Column<Lost>[] = [
+  {key: 'message', header: 'Message', width: 220, isPhoneOnly: true, cell: m => (
+    <VStack gap={0.5}>
+      <Text wordBreak="break-word">{m.text}</Text>
+      <Dim>{`${shortId(m.from)} → ${shortId(m.to)}`}</Dim>
+      <Dim>{m.why}</Dim>
+    </VStack>
+  )},
+  {key: 'sent', header: 'Sent', width: 80, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
+  {key: 'from', header: 'From', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.from)}</Words>},
+  {key: 'to', header: 'To', width: 150, isWideOnly: true, cell: m => <Words>{shortId(m.to)}</Words>},
+  {key: 'kind', header: 'Kind', width: 100, cell: m => <Plain>{m.kind}</Plain>},
+  {key: 'why', header: 'Why', width: 220, isWideOnly: true, cell: m => <Dim>{m.why}</Dim>},
+  {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Dim>{m.text}</Dim>},
+];
+
 function Section({title, note, children}: {title: string; note: string; children: React.ReactNode}) {
   return (
     <VStack gap={2}>
@@ -61,6 +78,11 @@ export function DoorbellsTab({title, board, filter, onFilter, token}: TabProps) 
     <Page title={title} summary="Messages between agents that have not arrived or have not been read." filter={filter} onFilter={onFilter}>
       <VStack gap={6}>
         <Facts facts={doorbellFacts(stats)} />
+        {stats?.log?.doorbells?.lost_tells && (
+          <Section title="Lost" note="Sent in the last 24 h, undelivered for more than 10 minutes, recipient still up.">
+            <Sheet rows={lostRows(stats, filter)} columns={LOST} filter={filter} empty={['No doorbell is lost', 'A tell in a digest is delivered with it; one to a closed agent is counted apart.']} />
+          </Section>
+        )}
         <Section title="Undelivered" note="Waiting for the recipient to be free.">
           <Sheet rows={undelivered} columns={UNDELIVERED} filter={filter} empty={['Every doorbell is delivered', 'A message waits here only while its recipient is busy or its host is out of reach.']} />
         </Section>
