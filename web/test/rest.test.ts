@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {doorbellFacts, doorbellRows, dur, flowFacts, hostRows, hubFacts, resourceRows} from '../src/rest.ts';
+import {doorbellFacts, doorbellRows, dur, flowFacts, hostRows, hubFacts, lostRows, resourceRows} from '../src/rest.ts';
 import {FLOW, rest, STATS} from './fleetFixture.ts';
 
 test('durations read in minutes, hours and days', () => {
@@ -18,6 +18,11 @@ test('doorbells split into undelivered and unread', () => {
   const {undelivered, unread} = doorbellRows(rest(), '');
   assert.deepEqual([undelivered.map(m => m.key), unread.map(m => m.key)], [['m1'], ['m2']]);
   assert.equal(doorbellRows(rest(), 'sandbox').undelivered.length, 0);
+});
+
+test('the lost tells are listed and filtered by why', () => {
+  assert.deepEqual(lostRows(STATS, 'no agent holds').map(t => t.key), ['l1']);
+  assert.deepEqual([lostRows(STATS, 'sandbox'), lostRows(null, '')], [[], []]);
 });
 
 test('only lost doorbells are red; no stats, no facts', () => {
