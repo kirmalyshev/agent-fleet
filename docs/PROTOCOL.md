@@ -1172,7 +1172,7 @@ time, and the host agent reports its own vitals in `host.health.stats`. `agent-f
 shows them, `GET /stats` returns them as JSON.
 
 A tell a host digest stands for (`closes`) is delivered when the digest is, and read when the
-digest is read. A tell still undelivered whose recipient is down now counts as `closed`. `lost` is
+digest is read; the latencies time the digest's ring only. A tell still undelivered whose recipient is down now counts as `closed`. `lost` is
 the rest after 10 minutes, each listed in `lost_tells` with why; a `msg.sent` the fold refused is
 no doorbell.
 

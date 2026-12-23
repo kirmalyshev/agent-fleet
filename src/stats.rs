@@ -76,7 +76,8 @@ pub struct Doorbells {
     pub lost_tells: Vec<LostTell>,
     /// Delivered, but not on the first ring.
     pub retried: usize,
-    /// `msg.sent` to `msg.delivered`, ms.
+    /// `msg.sent` to `msg.delivered`, ms. This and the next two time rings: a tell delivered in a
+    /// digest adds no sample.
     pub total_ms: Dist,
     /// `msg.sent` to the ring that worked: time spent waiting for the agent to be free, ms.
     pub wait_ms: Dist,
@@ -212,6 +213,10 @@ pub fn compute(
                         continue;
                     };
                     s.doorbells.delivered += 1;
+                    // Latency is of rings: a tell in a digest waited for its batch on purpose.
+                    if id != re {
+                        continue;
+                    }
                     total.push(ms(e.ts - tell.ts));
                     if let Some(rung) = d.rung {
                         wait.push(ms(rung - tell.ts));
@@ -729,6 +734,7 @@ mod tests {
         let g = tell("host:h", b, TELL_DIGEST, &[&t1, &t2], 2);
         let d = count(vec![t1.clone(), t2.clone(), g.clone(), ring(&g, b)]);
         assert_eq!((d.sent, d.delivered, d.lost), (3, 3, 0));
+        assert_eq!(d.total_ms.n, 1, "the digest's ring is the one latency");
 
         // An undelivered digest is listed as the tells in it, not a second time.
         let d = count(vec![t1, t2, g]);
