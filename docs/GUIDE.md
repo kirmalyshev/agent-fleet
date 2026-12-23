@@ -112,6 +112,24 @@ talk through `agent-fleet tell` and `spawn`, so check that those skills do not t
 into each other's panes. Edit the two files, then start the hub and the host as in the quick
 start below.
 
+Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
+`coordinator.md` with the old text. To take the new text and keep your edits, install the new
+binary, have it write fresh copies into an empty dir, and compare:
+
+```sh
+new=$(mktemp -d)
+AGENT_FLEET_CONFIG_DIR="$new" agent-fleet init
+dir=~/.config/agent-fleet              # your config dir (see above)
+diff -u "$dir/brief.md" "$new/brief.md"
+diff -u "$dir/coordinator.md" "$new/coordinator.md"
+```
+
+Copy the new lines into your files (a file you never edited can simply be replaced with the new
+one), then delete the `$new` directory.
+Agents started from then on get the new text; a running coordinator gets it when you restart or
+rotate it. Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a standing lead's
+`brief`) are not shipped texts: add a new rule to them by hand.
+
 ## Quick start
 
 On one machine, with herdr running:
