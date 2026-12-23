@@ -447,6 +447,15 @@ impl State {
         out
     }
 
+    /// The keys of the PRs whose lifecycle is open.
+    fn open_pr_keys(&self) -> Vec<String> {
+        self.prs
+            .iter()
+            .filter(|(_, p)| matches!(p, crate::pr_lifecycle::PrLifecycle::Open(_)))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     /// Fold one event into the canonical PR lifecycle. The mapping from protocol events to
     /// lifecycle inputs lives here; every state move itself is `pr_lifecycle::next`'s table.
     pub(super) fn apply_pr_lifecycle(&mut self, e: &Event, k: &Known, agent_down_counted: bool) {
@@ -771,8 +780,9 @@ impl State {
             }
             _ => {}
         }
+        // None of these events moves an ended PR (`pr_lifecycle::next`), and most PRs are ended.
         for event in all {
-            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+            for key in self.open_pr_keys() {
                 one.push((key, event.clone()));
             }
         }
@@ -794,7 +804,7 @@ impl State {
                 | Known::AgentRole(_)
         );
         if ready_context_evidence {
-            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+            for key in self.open_pr_keys() {
                 let before = self.prs[&key].clone();
                 let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                     continue;
@@ -811,6 +821,11 @@ impl State {
                 else {
                     continue;
                 };
+                // Only a gap can be filled, and `ready_context` scans the spawns.
+                if evidence.profile.is_some() && evidence.repo.is_some() && evidence.lead.is_some()
+                {
+                    continue;
+                }
                 let (profile, repo, lead) = self.ready_context(&worker);
                 let mut enriched = evidence.clone();
                 let mut changed = false;
@@ -865,10 +880,16 @@ impl State {
                 Known::MsgSent(d)
                     if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
             );
-        if implementer_evidence {
+        // One scan of the spawns for every open PR: the loop below moves PRs, never spawns.
+        let replacements = if implementer_evidence {
+            self.successful_replacements()
+        } else {
+            BTreeMap::new()
+        };
+        if !replacements.is_empty() {
             loop {
                 let mut moved = false;
-                for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+                for key in self.open_pr_keys() {
                     let before = self.prs[&key].clone();
                     let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                         continue;
@@ -877,7 +898,7 @@ impl State {
                         // The same proof moves a lead author's work to its replacement (#1265).
                         let mut after = before.clone();
                         for old in &open.lead_authors {
-                            if let Some(new) = self.successful_replacement_of(old) {
+                            if let Some(new) = replacements.get(old) {
                                 let event = PrEvent::LeadAuthor {
                                     agent: new.to_string(),
                                     replaces: Some(old.clone()),
@@ -891,7 +912,7 @@ impl State {
                         }
                         continue;
                     };
-                    let Some(new) = self.successful_replacement_of(&old) else {
+                    let Some(new) = replacements.get(&old) else {
                         continue;
                     };
                     let Some(spawn) = crate::state::find_spawn(self, new) else {
@@ -938,7 +959,7 @@ impl State {
                     if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
             );
         if reviewer_spawn_evidence {
-            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+            for key in self.open_pr_keys() {
                 let before = self.prs[&key].clone();
                 let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                     continue;
@@ -953,8 +974,8 @@ impl State {
                     .spawns
                     .iter()
                     .filter(|(_, sp)| {
-                        crate::state::made(sp)
-                            && sp.since >= *since
+                        sp.since >= *since
+                            && crate::state::made(sp)
                             && crate::state::made_parts(&sp.request.why).is_some_and(
                                 |(spawn_worker, spawn_slug, spawn_pr, spawn_sha)| {
                                     spawn_worker == *worker
@@ -1032,7 +1053,7 @@ impl State {
                 if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
         );
         if verdict_evidence {
-            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+            for key in self.open_pr_keys() {
                 let before = self.prs[&key].clone();
                 let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                     continue;
