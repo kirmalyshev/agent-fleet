@@ -685,6 +685,7 @@ impl Host {
             herdr_errors: get(&self.n.herdr_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
+            recent: Vec::new(),
         }
     }
 
