@@ -764,6 +764,13 @@ async fn main() -> Result<()> {
             }
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::lead_findings(&state, &setup::leads(&d)?));
+                f.extend(doctor::tick_findings(
+                    &state,
+                    &ctx.host_name(),
+                    &d,
+                    &ctx.cli.instance,
+                    now,
+                ));
             }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
