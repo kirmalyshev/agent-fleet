@@ -2088,7 +2088,8 @@ tool-call hook that adds context for the agent, so their tells keep arriving by 
   "command": "agent-fleet hook unread || true" } ] } ] } }
 ```
 
-`agent-fleet hook statusline` stays the status-line wrapper: it stores the `rate_limits`
+`agent-fleet hook statusline` stays the status-line wrapper (a lean claude's runs with
+`--line`, see `agent-fleet restart`): it stores the `rate_limits`
 it is fed for the host's `agent.quota` read, emits `context_full` as above when the process
 sits in a herdr pane, and passes the input on to the command it wraps. For a pane in herdr it
 also drops the session's live context size (the last request's input,
@@ -3328,6 +3329,17 @@ statusline wrote in the last 3 minutes, in this life and not cleared; else the l
 lean start carries herdr's own `SessionStart` hook (`herdr-agent-state`) from the operator's
 settings: without it herdr never learns the session, and a restart was refused with "no session id
 is known".
+
+A lean start's status line (#1502) is `agent-fleet hook statusline --line`, wrapping the
+`statusLine` command of the operator's settings as `-- /bin/sh -c '<command>'` when they have one
+of `type` `command`; a broken one is left out. Its `refreshInterval` is always 60 s, whatever
+theirs says: a few seconds across a fleet costs cores, and the snapshot above must not go stale. The wrapped command gets the same stdin, and
+its output shows when it exits 0 within 5 s, empty too. Otherwise, or with none, the fleet's own
+line shows: `ctx 42% · 5h 12% (resets 14:00) · week 63% (resets Fri 09:00)`, local time, what
+Claude did not send left out. A `hook statusline` the wrapped command runs in turn stores nothing
+(it sees `AGENT_FLEET_STATUSLINE_WRAPPED`). Claude Code reads a `--settings` file only as it
+starts (tested on 2.1.357), so no live agent's file is rewritten: a restart writes the line as it
+is then, before `/exit`.
 
 Rollout (#1271): `mcp` on a profile is refused by an older binary, so it goes into a fleet.toml
 only once every host that reads the file runs this build. `spawn --mcp <name>` and `restart --mcp
