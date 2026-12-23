@@ -308,7 +308,8 @@ impl Store {
         Ok(())
     }
 
-    fn seq_of(&self, id: &str) -> Result<Option<i64>> {
+    /// Where in the log the event `id` stands.
+    pub fn seq_of(&self, id: &str) -> Result<Option<i64>> {
         Ok(self
             .conn
             .query_row(Self::CURSOR_SQL, [id], |r| r.get(0))

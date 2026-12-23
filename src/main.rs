@@ -3,6 +3,7 @@ mod agent_id;
 mod bench;
 mod broadcast;
 mod cache;
+mod checkpoint;
 mod chores;
 mod cli;
 mod client;
