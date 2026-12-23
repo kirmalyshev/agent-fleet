@@ -512,7 +512,7 @@ impl From<HogWire> for Hog {
                 chain: d.chain,
                 started: d.started,
                 since: d.since,
-                foreign: false,
+                foreign: d.foreign,
             },
             phase,
             ts,

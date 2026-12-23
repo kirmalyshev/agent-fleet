@@ -478,7 +478,7 @@ impl Default for Limits {
 /// What one host's answer to an update request means in the fold. `Asked` is the input state:
 /// an all-host request cannot enumerate its future hosts, so a missing map entry means `Asked`;
 /// it is never written down as an answer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HostUpdate {
     Asked,
     /// The binary already runs `commit`, no restart needed; a skipped pull counts: it stays on
