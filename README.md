@@ -1,17 +1,62 @@
 # agent-fleet
 
-agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
-Codex, OMP, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
-few. agent-fleet starts each agent on a GitHub issue in its own worktree, shows what every agent
-is doing, gives each task one owner, delivers messages, and finds stuck agents, stray processes
-and forgotten worktrees. One Rust binary, no runtime. Linux and macOS.
+Run a team of AI coding agents on your GitHub repositories, and answer only the questions that
+need you.
 
-![The hub keeps the event log; a host on each machine sends events up and keeps a replica of the log, and watches the agents' herdr panes](docs/images/hub-and-hosts.gif)
+## The problem
+
+Agents are fast. You are not the fast part any more: you are the one they wait for. With 3 agents
+you keep up. With 10, or 35, every question, every "is this right?" and every stuck terminal
+lands on one head: yours.
+
+agent-fleet is there so that you decide less, switch context less and do less routine work.
+
+<img width="500" alt="Without a fleet, nine agents each put a question to you. With agent-fleet, agents report to leads, leads to a coordinator, and only your decisions reach you." src="docs/images/bottleneck.png">
+
+## The idea: a team, not a crowd
+
+Tasks go down. Reports and questions come up.
+
+| Who | Does |
+|---|---|
+| **You** | Give the goal. Say "this is good, that is not". |
+| **Coordinator** | One agent that words each task, hands it out and watches the whole fleet. |
+| **Lead** | An agent that owns one track: its pull requests, its quality, its merges. |
+| **Agents** | Each does one task and reports. |
+
+A track can have a finish ("ship the app") or none ("watch the error reports"). A track without
+one gets a [standing lead](docs/GUIDE.md#standing-leads), which the fleet starts again if it
+disappears.
+
+Your day is a short loop: the coordinator asks, you answer with one click, it hands out the next
+work, the agents report.
+
+The brief each agent starts with tells it to put to you only a decision that only you can make.
+A question it puts to its lead is also listed in your Inbox until the lead answers it.
+
+## What you see
+
+The **web board** (`agent-fleet ui`) has your Inbox: each question as a card with buttons.
+
+<img width="430" alt="The web board's Inbox: a question about a pricing page with two options, one marked recommended, and a box for a note" src="docs/images/board-inbox.png">
+
+**Panes** shows the terminals of the coordinator and the leads, and you can type into them
+(for agents on the hub's machine).
+**Agents** shows who works on what, and who is blocked.
+
+<img width="430" alt="The web board's Panes tab: the coordinator's terminal, with buttons for the two leads" src="docs/images/board-panes-phone.png">
+
+<img width="430" alt="The web board's Agents tab: seven agents with their state, time in that state, CPU and memory" src="docs/images/board-agents.png">
+
+The same fleet in a terminal (`agent-fleet tui`):
+
+<img width="700" alt="The terminal screen: a table of agents with host, state, role, CPU, memory, task and branch" src="docs/images/tui-agents.png">
 
 ## Install
 
-You need Rust, [herdr](https://herdr.dev), git, [gh](https://cli.github.com) (signed in) and
-lsof. Keep the clone on `main`: `self-update` pulls it later.
+You need Rust, [herdr](https://herdr.dev) (the terminal the agents run in), git,
+[gh](https://cli.github.com) (signed in) and lsof. Linux and macOS. Keep the clone on `main`:
+`self-update` pulls it later.
 
 ```sh
 git clone https://github.com/kirmalyshev/agent-fleet
@@ -22,59 +67,49 @@ agent-fleet init                       # this machine's fleet.toml, brief.md and
 
 ## Quick start
 
-On one machine, with herdr running:
+On one machine, with herdr running. The **hub** keeps the record of everything that happens; a
+**host** on each machine watches that machine's agents.
 
 ```sh
-agent-fleet hub &                      # the event log; first start writes a token file
+agent-fleet hub &                      # first start writes a token file
 agent-fleet host &                     # in a herdr pane; elsewhere add --herdr-socket and --session
+agent-fleet ui                         # the web board, in your browser
 export AGENT_FLEET_AGENT=agent:laptop/main/me   # outside an agent pane: who you are
 cd <checkout of owner/repo>
 agent-fleet repo add owner/repo        # connect the repository
-agent-fleet spawn owner/repo#123       # an agent on issue 123, in its own worktree and pane
+agent-fleet coordinator claude         # a coordinator to talk to, in this terminal
+```
+
+Tell the coordinator what you want. Or start an agent on an issue yourself:
+
+```sh
+agent-fleet spawn owner/repo#123       # an agent on issue 123
 agent-fleet ps                         # what every agent is doing
-agent-fleet tui                        # watch and steer the fleet
-agent-fleet retire <agent>             # close the agent and remove its worktree
+agent-fleet retire <agent>             # close it and clean up
 ```
 
 ## How it works
 
-Every fact is an event in one log on the hub. The state, and every view of it, is computed
-from the events in order.
+One task, from your sentence to the cleaned-up folder:
 
-![Two agents claim the same task at once: the hub gives it to the first and answers the second with 409](docs/images/claim.gif)
+<img width="500" alt="Six steps: you say what you want; the coordinator hands it out; the agent works in its own folder; someone else approves it; checks pass and the approved commit is merged; the pane is closed and the folder removed" src="docs/images/one-task.png">
 
-Claiming a task is the one thing that needs the hub's answer. If someone already holds the task,
-the hub answers 409, so two agents never do the same work.
+The fleet does the routine underneath:
 
-![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, label:review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](docs/images/routing.gif)
+- **A folder of its own for each task.** A git *worktree*: a second checkout on its own branch,
+  so agents do not overwrite each other.
+- **The agent and the machine are picked** by [your rules](docs/GUIDE.md#how-a-task-is-routed) in
+  `fleet.toml`.
+- **One owner per task.** A second agent that claims it is refused.
+- **Messages with proof of delivery.** One that did not arrive is visible and sent again.
+- **Silent agents are noticed.** The host reads why from the screen (a question, an empty quota,
+  an error) and tells the lead.
+- **Merges are checked.** `agent-fleet merge` takes only the commit that someone other than the
+  author approved, and only after the repository's checks pass.
+- **It cleans up.** Finished worktrees are removed and leftover processes are tracked down.
+  Uncommitted or unpushed work is never silently thrown away.
 
-`spawn` picks the agent and the machine from the rules in `fleet.toml`, by the issue's labels and
-title; the first match wins. A
-profile at its cap or out of quota hands the work to its fallback.
-
-![The six steps of a task: issue, spawn, work, PR with verdict, gate and merge, retire; a red gate sends the agent back to work](docs/images/task-life.gif)
-
-One issue, one branch, one pull request. `merge` needs a READY verdict on the hub
-(`agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`, from the reviewer or a lead —
-never the implementer) and a green gate; `retire` then closes the pane and removes the worktree.
-
-![A tell as a doorbell: msg.sent reaches the hub, the recipient's host types it into the pane, sees the agent start working and writes msg.delivered; the agent marks it read](docs/images/doorbell.gif)
-
-`agent-fleet tell` is a doorbell. The host types the message into the agent's prompt and records
-`msg.delivered` when the agent starts working; a message without it is visibly lost and retried.
-`agent-fleet rename <agent> <new-name>` renames a live agent in the hub and in herdr; its task,
-roles and queued tells move with it, and its old name still reaches it. `agent-fleet task rename`
-changes a task's slug or title.
-
-![Agent states: working, idle or blocked, agent.stuck with its cause, back to working when the lead answers; done once the PR is merged, then retired](docs/images/agent-states.gif)
-
-When an agent stops, the host reads the cause from the screen and tells the agent's lead. A
-process that is alive but not progressing is `HUNG`; one whose agent is gone is `ORPHAN`.
-
-![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](docs/images/cleanup.gif)
-
-Three cleaners keep the disk free: `retire`, the host's watch and `agent-fleet dev clean`. Below
-the disk floor a host takes no new agents.
+Every one of these facts is an event in one log on the hub, and every view is computed from it.
 
 ## More
 
