@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {currentIndex, deurl, inboxItems, inboxOrder, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, webUrl, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, webUrl, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -121,4 +121,56 @@ test('context keeps its paragraphs and lines', () => {
 test('a pull request reads as owner/repo#n', () => {
   assert.equal(refLabel('https://github.com/acme/site/pull/88'), 'acme/site#88');
   assert.equal(refLabel('https://example.com/x'), 'example.com');
+});
+
+test('a short question is its own heading; a long one takes its task title, else an id', () => {
+  const tasks = {'task:p/1': {title: 'Pick a plan'}};
+  const long = `${'The facts of the matter. '.repeat(10)}Ship it?`;
+  assert.ok(isShort('Ship it? The canary is green.'));
+  for (const not of ['One. Two. Ship it?', 'x'.repeat(161), 'Ship it?\nNow?']) assert.ok(!isShort(not), not);
+  assert.equal(headingOf('A1', {question: 'Ship it?', task: 'task:p/1'}, tasks), 'Ship it?');
+  assert.equal(headingOf('A1', {question: long, task: 'task:p/1'}, tasks), 'Pick a plan');
+  assert.equal(headingOf('A1', {question: long, task: 'task:p/2'}, tasks), 'p/2');
+  assert.equal(headingOf('A1', {question: long}, tasks), 'A1');
+});
+
+test('a list written in one line gets a line for each item and for Options:', () => {
+  assert.equal(breakLists('Two ways: (1) keep it (2) drop it. Options: A) keep B) drop'), 'Two ways:\n(1) keep it\n(2) drop it.\nOptions:\nA) keep\nB) drop');
+  assert.equal(breakLists('Варианты: А) да Б) нет'), 'Варианты:\nА) да\nБ) нет');
+  assert.equal(breakLists('A) yes (see A) B) no'), 'A) yes (see A)\nB) no');
+  assert.equal(breakLists('Already:\n(1) one\n(2) two'), 'Already:\n(1) one\n(2) two');
+});
+
+test('a mark that is no list stays in its line', () => {
+  for (const text of [
+    'Call f(1) then f(2) on it',
+    'Keep it (see A) or move it (see B) later',
+    'Only step (1) is done',
+    'Both (1) and (2) are fine',
+    'Both (1), (2) look alike',
+    'The plan B) is odd',
+  ]) assert.equal(breakLists(text), text);
+});
+
+test('the last sentence that asks stands apart', () => {
+  assert.deepEqual(layout('The build is red. The fix is small, e.g. One line. Implement B?'), {body: [['The build is red. The fix is small, e.g. One line.']], asks: 'Implement B?'});
+  assert.deepEqual(layout('First.\n\nSecond line\nShip it?'), {body: [['First.'], ['Second line']], asks: 'Ship it?'});
+  assert.equal(layout('Nothing is asked here. It only tells.').asks, null);
+  assert.equal(layout('One very long question with no sentence before it?').asks, null);
+  assert.equal(layout('Which one: A) this one B) or that one?').asks, null);
+});
+
+test("a gone asker's question goes last unless it blocks work", () => {
+  const item = (id: string, more: Partial<Item> = {}): Item => ({id, ask: {by: 'a', question: 'q', since: '2026-01-01T00:00:00Z'}, ...more});
+  const {now, later, gone} = inboxOrder([item('up'), item('gone', {gone: {to: 'x'}}), item('stuck', {gone: {}, blocks: true})]);
+  assert.deepEqual([now.map(i => i.id), later, gone.map(i => i.id)], [['stuck', 'up'], [], ['gone']]);
+});
+
+test('a list gets a gap before it, and the advice after its last item one of its own', () => {
+  assert.deepEqual(layout('Two ways. Options: A) keep B) drop. I recommend B: it is small. Implement B?'), {
+    body: [['Two ways.'], ['Options:', 'A) keep', 'B) drop.'], ['I recommend B: it is small.']],
+    asks: 'Implement B?',
+  });
+  assert.deepEqual(listItem('(2) drop it'), {mark: '(2)', text: 'drop it'});
+  assert.equal(listItem('Options:'), null);
 });
