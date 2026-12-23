@@ -22,11 +22,12 @@ import {PencilLine, Search} from 'lucide-react';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
+import {GiveTask} from '../GiveTask.tsx';
 import {
   currentIndex, deurl, headingOf, hostOf, inboxItems, inboxOrder, isShort, layout, linkify, listItem, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, urlsIn, webUrl,
   type Item,
 } from '../inbox.ts';
-import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
+import {NEW_TASK, answers, cardOf, prune, taskArrived, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -271,7 +272,7 @@ const isSend = (event: KeyboardEvent) =>
   event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && !event.repeat && !event.nativeEvent.isComposing;
 
 /** `send` on ⌘+Enter in a text field below. */
-const sendFromField = (send: () => void) => (event: KeyboardEvent) => {
+export const sendFromField = (send: () => void) => (event: KeyboardEvent) => {
   if (!isSend(event) || !(event.target as HTMLElement).matches('textarea')) return;
   event.preventDefault();
   send();
@@ -567,7 +568,11 @@ export function useBoardTruth(board: Board, askedAt: number) {
   const mine = useAnswers();
   useEffect(() => {
     const all = board.inbox ?? [];
-    answers.seen(all, askedAt);
+    // A task whose reply was lost is on the board all the same.
+    const task = answers.get()[NEW_TASK];
+    const arrived = task && board.given?.sent.some(g => g.press === task.press) ? {answer: task.answer} : undefined;
+    if (arrived) taskArrived(arrived.answer);
+    answers.seen([...all, {id: NEW_TASK, answer: arrived} as Item], askedAt);
     prune(all);
     keepPictures(board.images ?? {});
   }, [board, mine, askedAt]);
@@ -650,6 +655,7 @@ export function InboxTab({board, token, skew, askedAt, address}: {board: Board; 
         </StackItem>
         <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={kept.filter} onChange={setFilter} />
       </HStack>
+      {board.given && <GiveTask given={board.given} skew={skew} />}
       {!live.length && !sent.length ? (
         kept.filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />

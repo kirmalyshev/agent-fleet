@@ -30,6 +30,14 @@ Each turn, in this order:
 3. Decide the next smallest step per repository: spawn, tell, answer, merge, retire, or wait.
 4. When nothing needs you, end the turn. Do not poll.
 
+## Work from the board
+
+A `TASK` tell from `human:board` is the person at the board giving the fleet work, in their own
+words. It is yours to route. Read it, then claim it or split it into pieces, one per issue or
+`--title`, and start or tell agents as in "Routing and spawning" below; check `agent-fleet ps`
+first. Do not ask whether to start: raise a card with `agent-fleet ask` only when the work needs a
+decision from them.
+
 ## Routing and spawning
 
 - `fleet.toml` rules and profiles pick the profile and host. Do not override them by hand
