@@ -630,18 +630,24 @@ impl Io for HostIo {
         if let Some(running) = self.gate_running().await {
             return Some(running);
         }
+        // Where a gate outlives the host, an unanswered request is taken up again (#1412).
+        if crate::job::can_survive().await {
+            return None;
+        }
         let v = self.0.view().ok()?;
         merge_under_way(&v.state, &self.0.cfg.host, Utc::now())
     }
 
     async fn gate_running(&self) -> Option<String> {
         // The guard `merge::serve` holds, else the lock of a gate run by hand.
-        let mut asked = self.0.busy_work().into_iter();
+        let mut asked = self.0.unparked_work().into_iter();
         if let Some(w) = asked.find(|w| w.starts_with("merge of ")) {
             return Some(format!("the {w} is under way"));
         }
+        let apart = crate::job::surviving(&self.0.cfg.data_dir);
         for (repo, checkout) in self.0.cfg.checkouts_now().ok()? {
-            if crate::merge::gate_running(&checkout).await {
+            let here = checkout.canonicalize().unwrap_or_else(|_| checkout.clone());
+            if !apart.contains(&here) && crate::merge::gate_running(&checkout).await {
                 return Some(format!("a merge gate of {repo} is running"));
             }
         }
@@ -695,11 +701,11 @@ impl Io for HostIo {
     }
 
     fn busy(&self) -> bool {
-        self.0.is_busy()
+        !self.0.unparked_work().is_empty()
     }
 
     fn busy_work(&self) -> Vec<String> {
-        self.0.busy_work()
+        self.0.unparked_work()
     }
 
     fn note(&self, line: String) {

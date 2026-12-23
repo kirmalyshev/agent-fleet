@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use super::{
-    Ask, Config, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config, merged_line,
-    pr_view, run, terminal_done,
+    Ask, Config, Detach, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config,
+    merged_line, pr_view, run_detaching, terminal_done,
 };
 use crate::event::Envelope;
 
@@ -230,6 +230,11 @@ pub fn serve(
         }
     }
     let (todo, expired) = due(&view.state, &host.cfg.host, seen, chrono::Utc::now());
+    // A request whose gate job was started is followed, however old it is: the job has its result.
+    let (followed, expired): (Vec<_>, Vec<_>) = expired
+        .into_iter()
+        .partition(|id| crate::job::has(&host.cfg.data_dir, id));
+    let todo = todo.into_iter().chain(followed);
     for id in expired {
         let Some(m) = view.state.merges.get(&id).cloned() else {
             continue;
@@ -338,7 +343,11 @@ pub fn serve(
                 checkout: &co,
                 tick: Duration::from_secs(1),
             };
-            let out = run(&ask, &|l| said.lock().unwrap().push(l)).await;
+            let detach = Detach {
+                host: &host,
+                request: &id,
+            };
+            let out = run_detaching(&ask, Some(&detach), &|l| said.lock().unwrap().push(l)).await;
             let mut text = said.into_inner().unwrap();
             let ok = match out {
                 // A check of a repeated run fails while the first run's merge is queued.

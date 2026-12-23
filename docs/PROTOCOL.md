@@ -3395,6 +3395,11 @@ elsewhere) or unknown. From the first fetch that finds it behind until one finds
 
 The update is hardened:
 
+- **Detached gates (#1412).** A host runs a merge's gate as a process of its own, `agent-fleet job-run`, in its own process group and, on
+  Linux, its own `systemd-run --user --scope`; checks and the merge stay in the host. The job takes the gate lock and writes its result under
+  `<data dir>/jobs/`. A restarted host that takes the request up again follows the job, however old the request is by then; a job whose process
+  is gone without a result is answered as lost and not run again for that request. Such a gate holds no update and no restart back. Where no
+  user scope can be started (no user bus), the gate stops with the host, and the waits below apply.
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
   off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`. While a
   merge or a merge gate runs on it (#1285) it then stays `serving`, taking spawns, merges and doorbells, and logs that the restart waits; after

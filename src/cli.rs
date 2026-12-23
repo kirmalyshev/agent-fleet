@@ -130,6 +130,9 @@ pub(crate) enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// What a host starts to run one merge gate apart from itself (#1412).
+    #[command(hide = true)]
+    JobRun { dir: PathBuf },
     /// Report a release gate run to the hub: `started` (prints `gate.started <run>`), one `lane`
     /// per lane, `finished` with the verdict, so a release is a state the board shows. A red
     /// `finished` also opens one unowned root-cause task for the run.

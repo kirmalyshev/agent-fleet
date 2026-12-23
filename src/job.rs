@@ -1,0 +1,351 @@
+//! A merge gate run as a process of its own (#1412): `agent-fleet job-run <dir>` runs it and
+//! writes its result there, and the host follows the directory, so a restarted host adopts a
+//! running gate instead of losing it.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::process::{Child, Command};
+
+/// Longest a host follows one job: the job's own wait for the gate lock, then its gate.
+const FOLLOW_MAX: Duration = Duration::from_secs(125 * 60);
+/// A directory of a job that no longer runs is removed after this.
+const KEPT: Duration = Duration::from_secs(24 * 3600);
+
+const SPEC: &str = "spec.json";
+const OWNER: &str = "owner.json";
+const RESULT: &str = "result.json";
+const LOG: &str = "log";
+
+/// What a job runs, written by the host before it starts it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Spec {
+    /// The `merge.requested` it serves now.
+    pub request: String,
+    pub checkout: PathBuf,
+    pub repo: String,
+    pub pr: u64,
+    pub base: String,
+    pub gate: String,
+    pub head: String,
+    #[serde(default)]
+    pub allow_pin_rewind: Option<String>,
+    /// Whether the job lives on when the host's service stops.
+    #[serde(default)]
+    pub survives: bool,
+}
+
+/// The job's process, written by the job itself. A pid alone proves nothing: a reused one
+/// started later.
+#[derive(Debug, Serialize, Deserialize)]
+struct Owner {
+    pid: u32,
+    started: DateTime<Utc>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Done {
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Where a job's directory stands.
+enum Seen {
+    /// No job was started here, or it never said which process it is.
+    Absent,
+    Running,
+    Done(Done),
+    /// Its process is gone and left no result.
+    Lost,
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(value)?)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .with_context(|| format!("write {}", path.display()))
+}
+
+fn alive(o: &Owner) -> bool {
+    crate::scan::started_of(o.pid) == Some(o.started)
+}
+
+fn look(dir: &Path) -> Seen {
+    let result = || read::<Done>(&dir.join(RESULT));
+    if let Some(done) = result() {
+        return Seen::Done(done);
+    }
+    match read::<Owner>(&dir.join(OWNER)) {
+        None => Seen::Absent,
+        Some(o) if alive(&o) => Seen::Running,
+        // It may have written its result and ended since the first read.
+        Some(_) => result().map_or(Seen::Lost, Seen::Done),
+    }
+}
+
+/// The directory of the gate of this PR at this head against this base: one job at a time.
+pub(crate) fn dir(data_dir: &Path, s: &Spec) -> PathBuf {
+    let flat = |v: &str| v.replace(['/', '\\'], "_");
+    data_dir.join("jobs").join(format!(
+        "{}-{}-{}-{}",
+        flat(&s.repo),
+        s.pr,
+        s.head,
+        flat(&s.base)
+    ))
+}
+
+fn dirs(data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(all) = std::fs::read_dir(data_dir.join("jobs")) else {
+        return Vec::new();
+    };
+    all.flatten().map(|e| e.path()).collect()
+}
+
+/// Whether a job was started for `request`: its answer is in a job's directory, or on its way.
+pub(crate) fn has(data_dir: &Path, request: &str) -> bool {
+    dirs(data_dir)
+        .iter()
+        .any(|d| read::<Spec>(&d.join(SPEC)).is_some_and(|s| s.request == request))
+}
+
+/// The checkouts whose gate is a running job that a restart of the host does not stop.
+pub(crate) fn surviving(data_dir: &Path) -> BTreeSet<PathBuf> {
+    dirs(data_dir)
+        .iter()
+        .filter(|d| matches!(look(d), Seen::Running))
+        .filter_map(|d| read::<Spec>(&d.join(SPEC)))
+        .filter(|s| s.survives)
+        .map(|s| s.checkout)
+        .collect()
+}
+
+fn prune(data_dir: &Path) {
+    for d in dirs(data_dir) {
+        let old = std::fs::metadata(&d)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age > KEPT);
+        if old && !matches!(look(&d), Seen::Running) {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+fn tail(dir: &Path) -> String {
+    let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
+    crate::spawn::tail(String::from_utf8_lossy(&log).trim())
+}
+
+/// Find the job of `spec`, or start it, and wait for its result: Err is the gate's own
+/// refusal, or why there is no result. A job lost under the same request is never run again.
+pub(crate) async fn run(
+    data_dir: &Path,
+    spec: &Spec,
+    start: &(dyn Fn(&Path) -> Result<Child> + Sync),
+    say: &(dyn Fn(String) + Sync),
+    poll: Duration,
+) -> Result<()> {
+    prune(data_dir);
+    let dir = dir(data_dir, spec);
+    let mine = read::<Spec>(&dir.join(SPEC)).is_some_and(|s| s.request == spec.request);
+    let mut child = None;
+    match look(&dir) {
+        // Another request's running job judges the same head: it answers this one too.
+        Seen::Running => write(&dir.join(SPEC), spec)?,
+        Seen::Done(_) | Seen::Lost if mine => {}
+        _ => {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+            write(&dir.join(SPEC), spec)?;
+            child = Some(start(&dir)?);
+        }
+    }
+    let deadline = tokio::time::Instant::now() + FOLLOW_MAX;
+    loop {
+        // Reaps a child of this host, which would else stay a zombie and look alive.
+        let exited = child
+            .as_mut()
+            .is_some_and(|c: &mut Child| !matches!(c.try_wait(), Ok(None)));
+        match look(&dir) {
+            Seen::Done(done) => {
+                let log = tail(&dir);
+                if !log.is_empty() {
+                    say(log);
+                }
+                return done.error.map_or(Ok(()), |e| Err(anyhow!(e)));
+            }
+            Seen::Lost => bail!(
+                "#{}: the merge gate's process ended without a result; it is not run again on its own: {}",
+                spec.pr,
+                tail(&dir)
+            ),
+            Seen::Absent if exited => {
+                bail!("#{}: the merge gate did not start: {}", spec.pr, tail(&dir))
+            }
+            Seen::Absent | Seen::Running => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "#{}: the merge gate still runs after {} min; ask again to follow it",
+                spec.pr,
+                FOLLOW_MAX.as_secs() / 60
+            );
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// Whether this machine can start a process that lives on when the host's service stops.
+pub(crate) async fn can_survive() -> bool {
+    static CAN: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *CAN.get_or_init(|| async {
+        // launchd stops the service's process group; a job has its own.
+        if cfg!(target_os = "macos") {
+            return true;
+        }
+        // Linux stops the service's whole cgroup, so the job needs a scope of its own.
+        let ok = Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            eprintln!(
+                "agent-fleet host: no `systemd-run --user --scope` here, so a merge gate stops with the host: self-update waits for it"
+            );
+        }
+        ok
+    })
+    .await
+}
+
+/// Start `agent-fleet job-run <dir>` in its own process group and, where the service manager
+/// stops a whole cgroup, its own scope. A scope, unlike a service unit, keeps this process's
+/// environment without putting it on a command line.
+pub(crate) fn start(dir: &Path, survives: bool) -> Result<Child> {
+    // Linux: this process's own binary, even once a self-update replaced the file.
+    let exe = if cfg!(target_os = "linux") {
+        PathBuf::from(format!("/proc/{}/exe", std::process::id()))
+    } else {
+        std::env::current_exe().context("the agent-fleet binary")?
+    };
+    let mut cmd = if survives && cfg!(target_os = "linux") {
+        let mut c = Command::new("systemd-run");
+        c.args(["--user", "--scope", "--quiet", "--collect", "--"]);
+        c.arg(exe);
+        c
+    } else {
+        Command::new(exe)
+    };
+    let log = std::fs::File::create(dir.join(LOG)).context("the job's log")?;
+    cmd.arg("job-run")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone().context("the job's log")?)
+        .stderr(log)
+        .process_group(0);
+    cmd.spawn().context("the merge gate's job did not start")
+}
+
+/// The job itself: say which process this is, run the gate, write how it ended.
+pub(crate) async fn main(dir: &Path) -> Result<()> {
+    let spec: Spec =
+        read(&dir.join(SPEC)).ok_or_else(|| anyhow!("no job spec in {}", dir.display()))?;
+    let pid = std::process::id();
+    let started = crate::scan::started_of(pid).context("this process's start time")?;
+    write(&dir.join(OWNER), &Owner { pid, started })?;
+    let error = crate::merge::gate_job(&spec)
+        .await
+        .err()
+        .map(|e| format!("{e:#}"));
+    write(&dir.join(RESULT), &Done { error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POLL: Duration = Duration::from_millis(20);
+
+    fn spec(request: &str) -> Spec {
+        Spec {
+            request: request.into(),
+            checkout: "/nowhere".into(),
+            repo: "o/r".into(),
+            pr: 7,
+            base: "main".into(),
+            gate: "gate.sh".into(),
+            head: "abc1234".into(),
+            allow_pin_rewind: None,
+            survives: true,
+        }
+    }
+
+    /// A stand-in job: `script` runs with the job directory as `$0`.
+    fn sh(dir: &Path, script: &str) -> Result<Child> {
+        let child = Command::new("sh").args(["-c", script]).arg(dir).spawn()?;
+        let pid = child.id().context("pid")?;
+        let started = crate::scan::started_of(pid).context("start time")?;
+        write(&dir.join(OWNER), &Owner { pid, started })?;
+        Ok(child)
+    }
+
+    fn never(_: &Path) -> Result<Child> {
+        panic!("the job must not be started again")
+    }
+
+    async fn follow(
+        data: &Path,
+        request: &str,
+        start: &(dyn Fn(&Path) -> Result<Child> + Sync),
+    ) -> Result<()> {
+        run(data, &spec(request), start, &|_| {}, POLL).await
+    }
+
+    #[tokio::test]
+    async fn a_restarted_host_adopts_a_running_job() {
+        let data = tempfile::tempdir().unwrap();
+        let start = |d: &Path| {
+            sh(
+                d,
+                r#"sleep 2; echo '{"error":"MERGE GATE FAILED"}' > "$0/result.json""#,
+            )
+        };
+        let first = follow(data.path(), "r1", &start);
+        let dropped = tokio::time::timeout(Duration::from_millis(200), first).await;
+        assert!(dropped.is_err(), "the job still ran when its host went");
+        assert!(has(data.path(), "r1"));
+        assert_eq!(
+            surviving(data.path()),
+            BTreeSet::from([PathBuf::from("/nowhere")])
+        );
+        let err = follow(data.path(), "r1", &never).await.unwrap_err();
+        assert_eq!(err.to_string(), "MERGE GATE FAILED");
+        assert!(surviving(data.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_dies_without_a_result_is_lost_and_not_run_again() {
+        let data = tempfile::tempdir().unwrap();
+        let start = |d: &Path| sh(d, "sleep 0.2");
+        for again in [&start as &(dyn Fn(&Path) -> Result<Child> + Sync), &never] {
+            let err = follow(data.path(), "r1", again).await.unwrap_err();
+            assert!(err.to_string().contains("without a result"), "{err:#}");
+        }
+        // A new request is a new ask: it runs.
+        let ok = |d: &Path| sh(d, r#"echo '{}' > "$0/result.json""#);
+        follow(data.path(), "r2", &ok).await.unwrap();
+        follow(data.path(), "r2", &never).await.unwrap();
+    }
+}
