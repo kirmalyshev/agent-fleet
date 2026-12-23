@@ -149,6 +149,8 @@ const PHONE = {
     card: {base: {borderColor: 'transparent'}},
     // A count of what waits, and what blocks work, stand out.
     badge: {'variant:error': {backgroundColor: 'var(--color-error)', color: 'var(--color-on-error)'}},
+    // A tag is read, not tapped: its own small height, not the controls' 44 px less 8.
+    token: {'size:sm': {height: '1.25rem'}, 'size:md': {height: '1.5rem'}, 'size:lg': {height: '1.75rem'}},
     // The bar at the bottom: a tab's word under its icon, and no line under the chosen one.
     tab: {base: {flexDirection: 'column', justifyContent: 'center', gap: '0.125rem', height: '3.5rem', fontSize: '0.6875rem'}},
     'tab-indicator': {base: {display: 'none'}},

@@ -909,6 +909,17 @@ export const fleetTheme = {
                 "color": "var(--color-on-error)"
               }
             },
+            "token": {
+              "size:sm": {
+                "height": "1.25rem"
+              },
+              "size:md": {
+                "height": "1.5rem"
+              },
+              "size:lg": {
+                "height": "1.75rem"
+              }
+            },
             "tab": {
               "base": {
                 "flexDirection": "column",

@@ -942,6 +942,18 @@
     color: var(--color-on-error);
   }
 
+    .astryx-token[data-size="sm"] {
+    height: 1.25rem;
+  }
+
+    .astryx-token[data-size="md"] {
+    height: 1.5rem;
+  }
+
+    .astryx-token[data-size="lg"] {
+    height: 1.75rem;
+  }
+
     .astryx-tab {
     flex-direction: column;
     justify-content: center;

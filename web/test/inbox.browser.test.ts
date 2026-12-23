@@ -469,6 +469,9 @@ test('line 12: one highlighted number, and it counts what waits; a phone counts 
       const count = page.getByRole('navigation', {name: 'Views'}).getByRole('link', {name: 'Inbox: 3 waiting'});
       await count.filter({hasText: '3'}).waitFor();
       assert.equal(await count.getAttribute('href'), '#inbox');
+      // A tag is read, not tapped: small, not as high as a control.
+      const tag = (await card(page, 'first').getByText('Blocks work').locator('xpath=ancestor-or-self::*[contains(@class, "astryx-token")][1]').boundingBox())!;
+      assert.equal(tag.height, 20);
       const rows = await card(page, 'first').evaluate(c => {
         const boxes = ['Lead', 'son-lead'].map(t => [...c.querySelectorAll('span')].find(s => s.textContent === t)!.getBoundingClientRect());
         const age = [...c.querySelectorAll('span')].find(s => /^· .* ago$/.test(s.textContent!))!.getBoundingClientRect();

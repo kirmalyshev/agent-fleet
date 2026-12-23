@@ -43,8 +43,9 @@ export function TabBar({tab, waiting}: {tab: Tab; waiting: number}) {
               <span style={{position: 'relative', display: 'inline-flex'}}>
                 <Icon icon={icon} size="md" />
                 {id === 'inbox' && waiting > 0 && (
-                  <span style={{position: 'absolute', top: -4, left: 12}}>
-                    <Badge label={waiting} variant="error" />
+                  // Off the icon's corner, so the icon stays readable.
+                  <span style={{position: 'absolute', top: -7, left: 15}}>
+                    <Badge label={waiting} variant="error" style={{height: 14, minWidth: 14, paddingInline: 3, fontSize: 10, lineHeight: '14px'}} />
                   </span>
                 )}
               </span>
