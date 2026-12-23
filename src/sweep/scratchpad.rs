@@ -93,8 +93,28 @@ async fn prove(pad: &Path, found: &Found, pr_head: PrHead) -> Result<(), (PathBu
     Ok(())
 }
 
+/// Whether an operation stopped half way in the git dir `gitdir`: someone's state.
+pub(super) fn in_progress(gitdir: &Path) -> bool {
+    [
+        "rebase-merge",
+        "rebase-apply",
+        "BISECT_LOG",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+    ]
+    .iter()
+    .any(|f| gitdir.join(f).exists())
+}
+
 /// `judge_clone`'s counterpart for a linked worktree: the HEAD that may go.
 async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, String> {
+    // Before the scratch-merge shortcut: a stopped bisect reads clean and detached.
+    let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
+    if gitdir.is_some_and(|g| in_progress(&g)) {
+        return Err(Phrase::Rebase.to_string());
+    }
     super::only_build_output_ignored(tree).await?;
     let head = super::git(tree, &["rev-parse", "HEAD"])
         .await?
@@ -600,5 +620,20 @@ mod tests {
         );
         let rep = run(&r, idle()).await;
         assert_kept(&r, &rep, "borrows its objects");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_stopped_in_a_bisect_stays() {
+        let r = rig();
+        let main = r.root.parent().unwrap().join("main");
+        clone_at(&main);
+        let tree = r.pad.join("a");
+        sh(
+            &main,
+            &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+        );
+        sh(&tree, &["bisect", "start"]);
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, Phrase::Rebase.text());
     }
 }

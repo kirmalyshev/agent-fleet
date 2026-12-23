@@ -16,7 +16,7 @@ use crate::scan::Probe;
 use crate::state::State;
 
 mod scratchpad;
-use scratchpad::kept_by_name;
+pub(crate) use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
 
 const FILE: &str = "agent-trees.json";
@@ -1004,6 +1004,9 @@ pub async fn judge(
 
 /// `judge`'s git half: the HEAD of a tree that holds no unique work, or why it stays.
 pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, String> {
+    if kept_by_name(tree) {
+        return Err(Phrase::KeptByName.to_string());
+    }
     // A rebase or bisect stopped in it is someone's state, though the tree reads clean.
     let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
     if gitdir.is_some_and(|g| {
@@ -1991,19 +1994,7 @@ async fn scratch_merge(dir: &Path) -> Result<bool, String> {
 /// With `pad`, an ended session's scratchpad that holds it (#1402): its worktrees may lie in
 /// the pad, a detached scratch merge is no work, and a commit only a reflog holds is.
 async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<String, String> {
-    let gitdir = dir.join(".git");
-    if [
-        "rebase-merge",
-        "rebase-apply",
-        "BISECT_LOG",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "sequencer",
-    ]
-    .iter()
-    .any(|f| gitdir.join(f).exists())
-    {
+    if scratchpad::in_progress(&dir.join(".git")) {
         return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
     }
     if dir.join(".gitmodules").exists() {
@@ -3159,6 +3150,33 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_orphan_sweep_leaves_a_tree_in_a_kept_scratchpad() {
+        let root = tmp("keepwt").join("scratchpad");
+        std::fs::create_dir_all(&root).unwrap();
+        let (_, tree) = repo_with_tree(&root, "wt", true);
+        std::fs::write(root.join("keep"), "").unwrap();
+        old(&tree);
+        let sweep = || async {
+            sweep_orphans(
+                std::slice::from_ref(&tree),
+                &Attribution::new(),
+                &set(&[]),
+                &set(&[]),
+                None,
+                idle_probe(),
+                no_pr,
+            )
+            .await
+        };
+        let rep = sweep().await;
+        assert!(tree.exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::KeptByName.text(), "{rep:?}");
+        std::fs::remove_file(root.join("keep")).unwrap();
+        let rep = sweep().await;
+        assert!(!tree.exists(), "{rep:?}");
     }
 
     #[test]

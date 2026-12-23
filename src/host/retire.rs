@@ -1831,6 +1831,11 @@ impl Host {
             if !tree.exists() {
                 continue;
             }
+            if crate::sweep::kept_by_name(&tree) {
+                let why = crate::sweep::Phrase::KeptByName.to_string();
+                rep.kept.push((t, 0, why));
+                continue;
+            }
             let marked = scan::marked_agent(&t);
             // Another agent's marked tree is its own retire's to take.
             if marked.as_deref().is_some_and(|a| a != agent) {
@@ -4480,6 +4485,27 @@ mod tests {
             "the uncommitted work as a patch: {names:?}"
         );
         assert!(kept.2.contains("its work is in"), "{:?}", kept.2);
+    }
+
+    #[tokio::test]
+    async fn an_extra_tree_in_a_kept_scratchpad_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("scratchpad");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("keep"), "").unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let dv = "agent:h/s/dv";
+        let (_co, wt) = repo_tree(&root, "kept");
+        crate::sweep::mark(&wt.to_string_lossy(), dv);
+        let mut attr: crate::sweep::Attribution = BTreeMap::new();
+        attr.entry(dv.into())
+            .or_default()
+            .insert(wt.to_string_lossy().into_owned());
+        let mut rep = crate::sweep::Report::default();
+        host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
+            .await;
+        assert!(wt.exists(), "{rep:?}");
+        assert!(rep.removed.is_empty(), "{rep:?}");
     }
 
     #[tokio::test]
