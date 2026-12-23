@@ -546,28 +546,66 @@ async fn main() -> Result<()> {
             "{}",
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
-        Cmd::SelfUpdate => {
+        Cmd::SelfUpdate { host: only } => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.
-            let hosts: Vec<String> = s
+            let mut hosts: Vec<String> = s
                 .hosts
                 .iter()
                 .filter(|(_, h)| now - h.ts < chrono::Duration::minutes(3))
                 .map(|(name, _)| name.clone())
+                .filter(|name| only.as_ref().is_none_or(|only| only == name))
                 .collect();
             if hosts.is_empty() {
-                bail!("no host has reported in the last 3 minutes");
+                match only {
+                    Some(only) => bail!("{only} has not reported in the last 3 minutes"),
+                    None => bail!("no host has reported in the last 3 minutes"),
+                }
             }
-            let body = Known::UpdateRequested(UpdateRequested::default());
+            let up = hosts.len();
+            hosts.retain(|h| match update::merge_under_way(&s, h, now) {
+                Some(why) => {
+                    eprintln!(
+                        "skipping {h}: {why}; run `agent-fleet self-update --host {h}` once it ends"
+                    );
+                    false
+                }
+                None => true,
+            });
+            if hosts.is_empty() {
+                bail!("every host is skipped; nothing was asked");
+            }
+            // One request for every host, unless only some are asked: then one each.
+            let asks: Vec<(Option<String>, Vec<String>)> = if only.is_none() && hosts.len() == up {
+                vec![(None, hosts)]
+            } else {
+                hosts
+                    .into_iter()
+                    .map(|h| (Some(h.clone()), vec![h]))
+                    .collect()
+            };
             // `update.requested` lists `host` as its writer; that is a schema rule, not access
             // control (one shared token, actors name themselves). The request makes every host
-            // rebuild and restart.
+            // it asks rebuild and restart.
             let by = Actor {
                 kind: ActorKind::Host,
                 id: format!("host:{}", ctx.host_name()),
             };
-            let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
-            let waited = update::wait(&ctx.client()?, &id, &hosts).await;
+            let mut written = Vec::new();
+            for (host, hosts) in asks {
+                let body = Known::UpdateRequested(UpdateRequested { host, target: None });
+                let envelope = Envelope::new(by.clone(), &ctx.cli.project, body);
+                written.push((ctx.write(envelope).await?, hosts));
+            }
+            let client = ctx.client()?;
+            let waited = futures_util::future::join_all(
+                written
+                    .iter()
+                    .map(|(id, hosts)| update::wait(&client, id, hosts)),
+            )
+            .await
+            .into_iter()
+            .collect::<Result<Vec<()>>>();
             // The build this host now runs must be the one this shell's PATH finds (#332): also
             // when another host refused, and best effort, so a hub hiccup changes no outcome.
             if let Ok(s) = ctx.client()?.state().await

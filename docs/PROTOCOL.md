@@ -3238,7 +3238,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    required CI checks still apply after it (it adds to them; a repository with none merges on the gate alone).
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
    `merge.result` (75 min); that host runs every step below itself, each request in its own
-   task, and writes `merge.done`. A request it first sees more than 15 min old is answered
+   task, and writes `merge.done`. A request it has not answered is run also after a restart or a sync gap (#1388); one more than 75 min old, when its asker has stopped waiting, is answered
    `expired` (or ok, when the PR is already merged, or in GitHub's merge queue, at that head; a run that fails a check while the PR is queued there answers ok too, #1225). The rest of this list runs on the host that merges.
 3. The PR is open and its head starts with `sha` (7 to 40 hex digits). Already `MERGED` at that
    head (a repeated request) reports the merge and does nothing.
@@ -3333,6 +3333,11 @@ the clone's commit (`build.rs`, `git rev-parse HEAD`) and the clone's path (`CAR
 `host.health` reports the commit, `agent-fleet ps` shows it, `agent-fleet --version` prints it
 after the crate version, and `doctor` reports `build` when live hosts disagree, or agree on a
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
+
+A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is
+unanswered and at most 75 min old, or a merge runs on it (#1285): the request waits for the next
+tick. A merge that arrives while the build runs is waited out past the 10 min drain limit.
+`agent-fleet self-update` skips such a host and says why; `--host` asks one.
 
 `agent-fleet self-update` writes `update.requested`. Each host that sees it within 15 min and
 has not answered it yet — or however old, when its `target` is the commit the binary already
