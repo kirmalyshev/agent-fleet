@@ -2015,3 +2015,90 @@ fn an_offline_dep_add_is_refused_for_a_task_neither_replica_nor_spool_has() {
     assert!(err.contains("retry when the hub is back"), "{err}");
     assert!(!fleet.join("spool.jsonl").exists());
 }
+
+/// #1538 through the real command: `hook signal` refuses a lead's `Stop` on a question with no
+/// card and writes no `turn_end`; the retry of that turn passes and writes it.
+#[test]
+fn hook_signal_refuses_a_leads_turn_on_a_question_with_no_card() {
+    use std::io::{BufRead, Write};
+    let fleet = ReviewHub::start(&[]);
+    let h = fleet.home.path();
+    // A herdr whose every pane holds `lead`, a claude.
+    let sock = h.join("herdr.sock");
+    let herdr = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for s in herdr.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let _ = s.write_all(
+                b"{\"id\":\"fleet\",\"result\":{\"agent\":{\"name\":\"lead\",\"agent\":\"claude\"}}}\n",
+            );
+        }
+    });
+    let text = include_str!("../src/signal/card/fixtures/missed-limit.jsonl");
+    let transcript = h.join("session.jsonl");
+    std::fs::write(&transcript, text).unwrap();
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let mut input = serde_json::json!({
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "transcript_path": &transcript,
+        "last_assistant_message": last["message"]["content"][0]["text"],
+    });
+    let stop = |input: &serde_json::Value| {
+        let mut c = fleet
+            .cli()
+            .args(["hook", "signal"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SESSION", "s")
+            .env("HERDR_SOCKET_PATH", &sock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let turn_ends = || -> i64 {
+        rusqlite::Connection::open(h.join("hub.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM events WHERE type = 'agent.signal' AND json LIKE '%turn_end%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // A check that runs out of time on a loaded machine lets the turn end: run it again.
+    let mut tries = 0;
+    loop {
+        let before = turn_ends();
+        let out = stop(&input);
+        if !out.is_empty() {
+            let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(out["decision"], "block", "{out}");
+            assert_eq!(turn_ends(), before, "a refused end is no turn_end");
+            break;
+        }
+        tries += 1;
+        assert!(tries < 10, "never refused");
+    }
+
+    input["stop_hook_active"] = true.into();
+    let before = turn_ends();
+    let mut tries = 0;
+    while turn_ends() == before {
+        assert_eq!(stop(&input), "", "once a turn");
+        tries += 1;
+        assert!(tries < 10, "no turn_end");
+    }
+}
