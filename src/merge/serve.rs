@@ -300,7 +300,7 @@ pub fn serve(
             let r = &m.request;
             // A self-update drain waits for this: a restart mid-gate would kill it half done.
             // Draining: the restarted host runs it (or answers it expired).
-            let Some(_busy) = host.busy_guard(format!("merge of {}#{}", r.repo, r.pr)) else {
+            let Some(_busy) = host.busy_guard(merge_work(&r.repo, r.pr)) else {
                 return;
             };
             let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());

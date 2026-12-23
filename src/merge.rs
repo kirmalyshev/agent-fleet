@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -1511,7 +1512,7 @@ impl Detach<'_> {
             survives,
         };
         // The same label `serve` guards this merge with.
-        let _parked = survives.then(|| self.host.park(format!("merge of {}#{}", a.repo, a.pr)));
+        let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
         let start = |dir: &Path| crate::job::start(dir, survives);
         crate::job::run(
             &self.host.cfg.data_dir,
@@ -1524,6 +1525,13 @@ impl Detach<'_> {
     }
 }
 
+/// How the busy label of a merge the host runs starts: the update knows a merge by it.
+pub(crate) const MERGE_WORK: &str = "merge of ";
+
+pub(crate) fn merge_work(repo: &str, pr: u64) -> String {
+    format!("{MERGE_WORK}{repo}#{pr}")
+}
+
 /// The lock a gate run holds, in its checkout's git common dir.
 const GATE_LOCK: &str = "agent-fleet-merge.lock";
 
@@ -1533,11 +1541,10 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
     let Ok(common) = git(checkout, &args).await else {
         return false;
     };
-    let lock = PathBuf::from(common).join(GATE_LOCK);
-    lock.exists()
-        && crate::retire::lock_file(&lock, Duration::ZERO, "a merge gate")
-            .await
-            .is_err()
+    // Only a held lock is a running gate: one that cannot be opened names none (#1413).
+    std::fs::File::open(PathBuf::from(common).join(GATE_LOCK)).is_ok_and(|f| {
+        flock(&f, FlockOperation::NonBlockingLockExclusive) == Err(rustix::io::Errno::WOULDBLOCK)
+    })
 }
 
 /// How long a gate may run, and wait for another gate on this machine.
@@ -3939,6 +3946,12 @@ prefix = \"s-\"
         assert!(gate_running(dir.path()).await);
         drop(held);
         assert!(!gate_running(dir.path()).await, "the file stays, unheld");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(
+            !gate_running(dir.path()).await,
+            "no lock to hold is no gate"
+        );
     }
 
     fn sh(dir: &Path, args: &[&str]) -> String {
