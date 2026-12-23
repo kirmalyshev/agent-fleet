@@ -4,11 +4,11 @@
 <text x="20" y="34" class="h">Room  (demo data)</text>
 <rect x="20" y="50" width="1060" height="86" rx="8" class="card"/>
 <text x="36" y="80" class="b">linux-box</text>
-<text x="160" y="80" class="t">room for 2 more: 1 heavy, 1 light</text>
-<text x="760" y="80" class="m">load 6.1 / 8 · disk 31 GB</text>
+<text x="160" y="80" class="t">room for 2 more: 2 heavy</text>
+<text x="760" y="80" class="m">load 6.1 / 8 · mem 10 GB · disk 31 GB</text>
 <text x="36" y="116" class="b">laptop</text>
-<text x="160" y="116" class="w">none: the simulator runs, load over 1.5 per core</text>
-<text x="760" y="116" class="m">load 21 / 12 · disk 14 GB</text>
+<text x="160" y="116" class="w">room for 3 more: light only (load over 1.5 per core)</text>
+<text x="760" y="116" class="m">load 21 / 12 · mem 8 GB · disk 14 GB</text>
 <text x="20" y="172" class="h">Now</text>
 <rect x="20" y="186" width="1060" height="190" rx="8" class="card"/>
 <text x="36" y="212" class="m">Agent</text>
