@@ -11,7 +11,7 @@ lands on one head: yours.
 
 agent-fleet is there so that you decide less, switch context less and do less routine work.
 
-<img width="500" alt="Without a fleet, nine agents each put a question to you. With agent-fleet, agents report to leads, leads to a coordinator, and only your decisions reach you." src="docs/images/bottleneck.png">
+<img width="500" alt="Without a fleet, six agents each put a question to you. With agent-fleet, agents report to leads, leads to a coordinator, and only your decisions reach you." src="docs/images/bottleneck.png">
 
 ## The idea: a team, not a crowd
 
@@ -46,11 +46,8 @@ The **web board** (`agent-fleet ui`) has your Inbox: each question as a card wit
 
 <img width="430" alt="The web board's Panes tab: the coordinator's terminal, with buttons for the two leads" src="docs/images/board-panes-phone.png">
 
-<img width="430" alt="The web board's Agents tab: seven agents with their state, time in that state, CPU and memory" src="docs/images/board-agents.png">
-
-The same fleet in a terminal (`agent-fleet tui`):
-
-<img width="700" alt="The terminal screen: a table of agents with host, state, role, CPU, memory, task and branch" src="docs/images/tui-agents.png">
+The same fleet is in your terminal too: `agent-fleet tui`
+([how to use it](docs/GUIDE.md#watch-and-steer-the-fleet-agent-fleet-tui)).
 
 ## Install
 
@@ -77,12 +74,15 @@ agent-fleet ui                         # the web board, in your browser
 export AGENT_FLEET_AGENT=agent:laptop/main/me   # outside an agent pane: who you are
 cd <checkout of owner/repo>
 agent-fleet repo add owner/repo        # connect the repository
-agent-fleet coordinator claude         # a coordinator to talk to, in this terminal
+agent-fleet coordinator claude         # a coordinator to talk to; run it in a herdr pane
 ```
 
-Tell the coordinator what you want. Or start an agent on an issue yourself:
+The coordinator takes over that terminal: tell it what you want. To start an agent on an issue
+yourself, open a second terminal:
 
 ```sh
+export AGENT_FLEET_AGENT=agent:laptop/main/me   # again: who you are
+cd <checkout of owner/repo>
 agent-fleet spawn owner/repo#123       # an agent on issue 123
 agent-fleet ps                         # what every agent is doing
 agent-fleet retire <agent>             # close it and clean up
