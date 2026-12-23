@@ -284,7 +284,13 @@ const NEXT_HUB_AFTER: Duration = Duration::from_millis(250);
 
 /// How long a URL of a list has to answer a probe, which costs a hub next to nothing. One that
 /// connects and stays silent is a hub that hangs, or one still reading its log.
-const PROBE_LIMIT: Duration = Duration::from_secs(3);
+///
+/// It ends clearly after `CONNECT_LIMIT`: were the two equal, the probe's own limit would end one
+/// to an address that drops packets, which would then pass for a silent hub (#1480).
+const PROBE_LIMIT: Duration = Duration::from_secs(4);
+
+/// How long connecting may take.
+const CONNECT_LIMIT: Duration = Duration::from_secs(3);
 
 /// The hub's URLs, in the order to try them (#1427): one hub at several addresses.
 struct Hubs {
@@ -428,7 +434,7 @@ impl Client {
     /// `base` is the hub's URL, or a comma-separated list of them (`Hubs`).
     pub fn new(base: &str, token: String, spool: PathBuf) -> Self {
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
+            .connect_timeout(CONNECT_LIMIT)
             .build()
             .expect("http client");
         Self {
@@ -1471,6 +1477,58 @@ mod tests {
         assert!(err.is_connect(), "{err:?}");
         assert!(err.url().unwrap().as_str().starts_with(down), "{err}");
         assert_eq!(c.hub_url().await, down);
+    }
+
+    /// An address that drops packets: a listener whose queue is full, so it takes no connection
+    /// while what is returned with its URL is held.
+    async fn dropping_address() -> (
+        String,
+        (tokio::net::TcpListener, Vec<tokio::net::TcpStream>),
+    ) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let at = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let connect = tokio::net::TcpStream::connect(at);
+            match tokio::time::timeout(Duration::from_secs(1), connect).await {
+                Ok(stream) => held.push(stream.unwrap()),
+                Err(_) => return (format!("http://{at}"), (listener, held)),
+            }
+        }
+        panic!("the queue of {at} never filled");
+    }
+
+    /// #1480: an address that drops packets is a dead one, not a hub that hangs: with nothing
+    /// else no request follows the probes, and it does not hide what another URL answered.
+    #[tokio::test]
+    async fn an_address_that_drops_packets_is_dead_not_silent() {
+        assert!(
+            PROBE_LIMIT >= CONNECT_LIMIT + Duration::from_secs(1),
+            "connecting must end first"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ((one, _held1), (two, _held2)) = tokio::join!(dropping_address(), dropping_address());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let client = |list: String, token: &str, spool: &str| {
+            Client::new(&list, token.into(), dir.path().join(spool))
+        };
+        let dead = client(format!("{one},{two}"), "tok", "dead.jsonl");
+        let refused = client(format!("{one},{foreign}"), "wrong", "refused.jsonl");
+        let (dead, refused) = tokio::join!(dead.events_after(None), refused.events_after(None));
+
+        let err = dead.unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_connect(), "{err:?}");
+        let asked = err.url().unwrap().path();
+        assert_eq!(asked, "/schema", "the probe's error, no request after it");
+        let err = refused.unwrap_err();
+        let err = err.downcast_ref::<Refused>().expect("the hub's own 401");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        hub.abort();
     }
 
     /// #1427: the first URL coming back does not take a client off the one that works.
