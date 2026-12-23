@@ -1251,6 +1251,24 @@ mod tests {
         );
     }
 
+    /// A command waits a minute for a slow hub (`Ctx::snapshot_state`); this hook runs at every
+    /// tool call of every agent and must not.
+    #[tokio::test]
+    async fn unread_with_a_hub_that_never_answers_ends_in_its_budget_and_marks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // Takes the connection (the backlog does) and never answers.
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", slow.local_addr().unwrap());
+        let (_, b, _) = tell_to_b("x");
+        let t = std::time::Instant::now();
+        let out = unread(&client(&base, dir.path()), &b, dir.path()).await;
+        let took = t.elapsed();
+        assert!(out.is_none());
+        assert!(took < HOOK_BUDGET + Duration::from_secs(2), "{took:?}");
+        assert!(!dir.path().join("spool").exists(), "nothing marked read");
+        assert!(!dir.path().join("handed").exists(), "nothing shown");
+    }
+
     /// A live hub on a free port that knows `b` and holds one tell to it, and a client of it.
     async fn hub_with_a_tell(dir: &Path, text: &str) -> (crate::client::Client, Actor) {
         let hub = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
