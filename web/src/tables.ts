@@ -2,6 +2,7 @@
 // `agentsTab`, `findingBadges`).
 import {taskState, TERMINAL, type Board, type Finding} from './board.ts';
 import {findingPlain, matches} from './findings.ts';
+import {taskRef, type TaskRef} from './fleet.ts';
 import {ownerOrFinisher, taskOwner, type Agent, type KTask} from './kanban.ts';
 
 const WEEK_MS = 7 * 864e5;
@@ -31,7 +32,7 @@ export type AgentRow = {
   stuck?: {cause: string; detail?: string};
   since: string;
   usage?: Usage | null;
-  task: string;
+  tasks: TaskRef[];
   role: string;
   lead: string;
   branch: string;
@@ -44,16 +45,16 @@ const stuckOf = (stop?: {cause?: string; detail?: string}) => (stop?.cause ? {ca
 
 export function agentRows({state: s, findings, worktree_of = {}}: Board, filter: string): AgentRow[] {
   const agents = s.agents as Record<string, Agent & {usage?: Usage | null}>;
-  const owned: Record<string, string> = {};
-  for (const [id, task] of Object.entries(s.tasks as Record<string, KTask>)) {
+  const owned: Record<string, TaskRef[]> = {};
+  for (const [id, task] of Object.entries(s.tasks as Record<string, KTask>).sort(([, a], [, b]) => Date.parse(b.since) - Date.parse(a.since))) {
     const owner = taskOwner(task);
-    if (owner && !isOver(task)) owned[owner] = id;
+    if (owner && !isOver(task)) (owned[owner] ??= []).push(taskRef(id, task));
   }
   // Started by hand: the fleet does not retire these (#1382).
   const adopted = new Set(Object.values(s.spawns ?? {}).filter(sp => sp.adopted).map(sp => sp.request.agent));
   const rank = (state?: string) => AGENT_ORDER.indexOf(state ?? 'unknown');
   return Object.entries(agents)
-    .filter(([id, a]) => matches(filter, id, a.host ?? '', a.state ?? '', owned[id] ?? '', worktree_of[id] ?? '', s.roles?.[id]?.level ?? '', s.roles?.[id]?.domain ?? ''))
+    .filter(([id, a]) => matches(filter, id, a.host ?? '', a.state ?? '', (owned[id] ?? []).map(t => `${t.name} ${t.title}`).join(' '), worktree_of[id] ?? '', s.roles?.[id]?.level ?? '', s.roles?.[id]?.domain ?? ''))
     .sort(([ia, a], [ib, b]) => rank(a.state) - rank(b.state) || (a.host ?? '').localeCompare(b.host ?? '') || ia.localeCompare(ib))
     .map(([id, a]) => {
       const role = s.roles?.[id];
@@ -64,7 +65,7 @@ export function agentRows({state: s, findings, worktree_of = {}}: Board, filter:
         stuck: stuckOf(s.episodes?.[id]),
         since: a.since,
         usage: a.usage,
-        task: owned[id] ?? '',
+        tasks: owned[id] ?? [],
         role: [role?.level, role?.domain, adopted.has(id) ? 'adopted' : ''].filter(Boolean).join(' · '),
         lead: role?.lead ?? '',
         branch: worktree ? (worktree.state.branch ?? 'detached HEAD') : '',

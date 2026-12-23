@@ -39,6 +39,14 @@ export const ago = (ts: string | null | undefined, now = Date.now()) => (ts ? ag
 export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 export const branchName = (worktree: Worktree) => worktree.branch || 'detached HEAD';
 
+/** A task as a row names it: its id without `task:`, and what the hub knows about it. */
+export type TaskRef = {name: string; title: string; state: string; url?: string | null};
+
+export function taskRef(id: string, task: FleetTask): TaskRef {
+  // A task made without a title carries its id as one.
+  return {name: id.replace(/^task:/, ''), title: task.title && task.title !== id ? task.title : '', state: taskState(task) ?? '', url: task.url};
+}
+
 export type Flag = {kind: string; label: string; detail: string};
 
 export type Indexes = {
@@ -68,6 +76,8 @@ export function indexes({state, findings, worktree_of}: Fleet): Indexes {
   for (const blocker of Object.values(state.blockers ?? {})) if (blocker.task) push(blockers, blocker.task, blocker);
   const inWorktree = new Map<string, string[]>();
   for (const [agent, worktree] of Object.entries(worktree_of ?? {})) push(inWorktree, worktree, agent);
+  // Newest first: a row shows only the first of a long list.
+  for (const list of tasksOf.values()) list.sort(([, a], [, b]) => Date.parse(b.since ?? '') - Date.parse(a.since ?? ''));
   return {
     flags: subject => {
       const byKind = new Map<string, string[]>();
