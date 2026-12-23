@@ -934,6 +934,21 @@ pub fn changes_rings(
                     owed.push((to, lead.clone(), sha, text.clone()));
                 }
             }
+            // #1386: a READY repeated after a CHANGES at its sha starts no reader; its
+            // writer reads again. Each such READY is passed on once.
+            for (by, _) in changes.iter().filter(|(by, at)| {
+                ready.at > *at && up(by) && Some(*by) != imp && *by != ready.worker
+            }) {
+                let lead = format!(
+                    "READY again {}",
+                    ready.at.format("%Y-%m-%d %H:%M:%S%.3f UTC")
+                );
+                let text = format!(
+                    "{lead} from {} at {sha}, after your CHANGES: no new reader starts; read it again, and if it is fixed run `agent-fleet verdict {key} READY {sha}`",
+                    ready.worker
+                );
+                owed.push((*by, lead, sha, text));
+            }
             if let Some(imp) = imp
                 && let Some((by, _)) = changes.iter().find(|(by, _)| !s.holds(o, by))
             {
@@ -1281,6 +1296,25 @@ mod tests {
         let to: Vec<&str> = got.iter().map(|m| m.to.as_str()).collect();
         assert_eq!(to, ["agent:h/s/c-1", "agent:h/s/rv"], "{got:?}");
         assert!(changes_rings(&s, &got).is_empty());
+        // #1386: a READY repeated after the CHANGES is passed to its writer, once.
+        s.prs
+            .insert("o/r#2".into(), open(changes(A), MergeState::None, A));
+        let told = changes_rings(&s, &[]);
+        let Some(PrLifecycle::Open(o)) = s.prs.get_mut("o/r#2") else {
+            panic!("open")
+        };
+        o.ready.as_mut().unwrap().at = at() + chrono::Duration::seconds(1);
+        let got = changes_rings(&s, &told);
+        let [ring] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!(ring.to, "agent:h/s/rv");
+        assert!(
+            ring.text.starts_with("READY again") && ring.text.contains(A),
+            "{}",
+            ring.text
+        );
+        assert!(changes_rings(&s, &[told, got].concat()).is_empty());
     }
 
     #[test]

@@ -876,9 +876,9 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
                 lead: evidence.lead.clone(),
                 at: evidence.at,
             });
-            // #1386: a sha already reviewed and judged owes nothing. Back from another sha,
-            // or after a later attempt that posted nothing, its review stands again.
-            let post = settled_review(open, &sha, &evidence.worker);
+            // #1386: a sha with a posted independent review owes no other. Back from
+            // another sha, or after a later attempt that posted nothing, it stands again.
+            let post = posted_review(open, &sha, &evidence.worker);
             let settled = post.is_some();
             if let Some(post) = post {
                 let stands = review_matches(&open.review, &sha)
@@ -935,12 +935,8 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
     }
 }
 
-/// The newest independent review of `sha` when an accepted verdict at `sha` stands too.
-fn settled_review(open: &OpenPr, sha: &str, worker: &str) -> Option<ReviewPost> {
-    let (judged, ..) = open.verdict.accepted()?;
-    if !same_sha(judged, sha) {
-        return None;
-    }
+/// The newest independent review posted at `sha`.
+fn posted_review(open: &OpenPr, sha: &str, worker: &str) -> Option<ReviewPost> {
     let current = match &open.review {
         ReviewState::Reviewed {
             sha,
@@ -2804,7 +2800,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_ready_after_a_finished_review_reopens_it_even_at_the_same_sha() {
+    fn a_fresh_ready_at_the_same_sha_reopens_a_gone_review_and_not_a_posted_one() {
         let spawn = PrEvent::ReviewerSpawn {
             id: "sp".into(),
             worker: "agent:h/s/dv".into(),
@@ -2832,6 +2828,7 @@ mod tests {
                 at: at(4),
             },
         ] {
+            let posted = matches!(finish, PrEvent::ReviewPosted { .. });
             let mut s = PrLifecycle::default();
             s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
             s = next("o/r#7", &s, &spawn);
@@ -2841,12 +2838,11 @@ mod tests {
             let PrLifecycle::Open(open) = &s else {
                 panic!("open")
             };
+            let settled = matches!(&open.review, ReviewState::Reviewed { sha, .. } if sha == SHA);
+            let due = matches!(&open.review, ReviewState::Due { sha, .. } if sha == SHA);
             assert!(
-                matches!(
-                    &open.review,
-                    ReviewState::Due { sha, .. } if sha == SHA
-                ),
-                "a finished review must be askable again: {:?}",
+                if posted { settled } else { due },
+                "posted {posted}: {:?}",
                 open.review
             );
         }
@@ -3256,10 +3252,10 @@ mod tests {
         assert_eq!(ready.lead.as_deref(), Some("agent:h/s/new-lead"));
     }
 
-    /// #1386: a repeated READY in every review state, with and without a verdict, by the
+    /// #1386: a repeated READY in every review state, with every kept verdict, by the
     /// implementer and by its handoff successor; and at a new sha.
     #[test]
-    fn a_ready_at_a_reviewed_and_judged_sha_owes_nothing() {
+    fn a_ready_at_a_reviewed_sha_owes_nothing() {
         const OLD: &str = "agent:h/s/dv";
         const NEW: &str = "agent:h/s/dv-2";
         let task = || "task:r/s-rv".to_string();
@@ -3373,12 +3369,7 @@ mod tests {
                 for (judged, verdict) in verdicts() {
                     let case = format!("{worker}, {name}, verdict {judged}");
                     let open = after(worker, review.clone(), verdict.clone(), SHA);
-                    let reopens = match name {
-                        "gone" => true,
-                        "reviewed" => !matches!(judged, "ready" | "changes"),
-                        _ => false,
-                    };
-                    if reopens {
+                    if name == "gone" {
                         assert!(matches!(open.review, ReviewState::Due { .. }), "{case}");
                     } else {
                         assert_eq!(open.review, review, "{case}");
@@ -3394,8 +3385,7 @@ mod tests {
                 }
             }
         }
-        // Back from another sha, the judged one's review stands again.
-        let [_, (_, ready_verdict), ..] = verdicts();
+        // Back from another sha, its posted review stands again.
         let open = OpenPr {
             implementer: Some(OLD.into()),
             review: ReviewState::Due {
@@ -3403,7 +3393,6 @@ mod tests {
                 worker: OLD.into(),
                 since: at(4),
             },
-            verdict: ready_verdict,
             recorded_reviews: vec![ReviewPost {
                 sha: SHA.into(),
                 findings: 0,
