@@ -243,8 +243,9 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
-clippy and tests on the Intel macOS runner image, with the whole job bounded at thirty-five
-minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold build,
+clippy and tests on the ARM macOS runner image, without debug info, with the whole job bounded at
+thirty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
+build,
 not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. A PR whose diff touches only paths that `scripts/ci-macos-needed.sh` lists (docs,
 `web/` and the built page) skips `build-macos`, which counts as success; a push to `main` always
