@@ -2891,10 +2891,12 @@ mod tests {
                 A,
                 "unnamed"
             );
-            assert_eq!(
-                reviewed_by(&after(hosted, A, 20, A, 25)),
-                A,
-                "the same reviewer"
+            // By findings: A's first post found 1, its second 0 replaces nothing.
+            let again = after(hosted, A, 20, A, 25);
+            let kept = &again.open_pr("o/r", 7).expect("open").review;
+            assert!(
+                matches!(kept, ReviewState::Reviewed { by, findings: 1, .. } if by == A),
+                "the same reviewer: {kept:?}"
             );
         }
     }
