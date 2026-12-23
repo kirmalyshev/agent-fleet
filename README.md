@@ -23,14 +23,19 @@ An area of work that never ends, such as watching error reports, gets a
 
 ## What you see
 
-Questions for you arrive in the Inbox of the web board (`agent-fleet ui`).
+`agent-fleet ui` opens the web board in the browser on your computer. Questions for you arrive in
+its Inbox.
 
-<img width="430" alt="The web board's Inbox: a question about a pricing page with two options, one marked recommended, and a box for a note" src="docs/images/board-inbox.png">
+<img width="900" alt="The web board's Inbox in a browser: a question about a pricing page with two options, one marked recommended, and a second question about release notes" src="docs/images/board-inbox.png">
 
-The Panes tab shows the coordinator's and leads' terminals on the hub's machine, and you can type
-into them.
+The Panes tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
+into it.
 
-<img width="430" alt="The web board's Panes tab: the coordinator's terminal, with buttons for the two leads" src="docs/images/board-panes-phone.png">
+<img width="900" alt="The web board's Panes tab in a browser: the coordinator's terminal, with buttons for the two leads" src="docs/images/board-panes-wide.png">
+
+The same board works on a phone.
+
+<img width="260" alt="The Inbox on a phone" src="docs/images/board-inbox-phone.png">
 
 The terminal version is `agent-fleet tui`
 ([guide](docs/GUIDE.md#watch-and-steer-the-fleet-agent-fleet-tui)).
