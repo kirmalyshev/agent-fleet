@@ -1592,7 +1592,7 @@ lower rule: its whole screen counts). Text in the box holds a reviewer's retire 
 `stale_min`, the lead of an agent these hold (text in the box, an unreadable box, a screen still
 changing) is rung `IDLE` as before. A host asks at most one rule retire a pass, and none while one it asked is still open.
 Before an `idle.task_ended` ask, the host also lists the repository's open PRs (`gh pr list`, one
-candidate a pass, the longest-unasked first, #1444): a PR, draft included, on the tree's branch or on any branch
+candidate a pass, the longest-unasked first, and one a lookup kept not again for 10 min, #1444): a PR, draft included, on the tree's branch or on any branch
 its HEAD reflog names keeps the agent, and so does a list, branch or reflog that cannot be read
 (15 s limit, 1000 PRs at most). The lead of an agent kept this way is rung `IDLE` as before. The same
 lookup runs again right before the retire closes a pane. A person's `retire` and the

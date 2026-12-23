@@ -253,7 +253,14 @@ fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
         Err(e) => return Some(format!("the fleet state cannot be read: {e:#}")),
     };
     let open = host.open_heads.lock().unwrap().clone();
-    void(&view.state, id).or_else(|| kept_by_pr(&view.state, id, open.as_ref()))
+    if let Some(why) = kept_by_pr(&view.state, id, open.as_ref()) {
+        return Some(why);
+    }
+    // The lookup can take 15 s: what arrived meanwhile is read after it.
+    match host.view() {
+        Ok(v) => void(&v.state, id),
+        Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
+    }
 }
 
 /// `open_pr_keeps` for the retire `id`, when an idle rule asked for it.
@@ -1040,6 +1047,45 @@ mod tests {
             let why = kept_by_pr(&s, "e", &down);
             assert_eq!(why.is_some(), refused, "{rule:?}: {why:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn work_that_arrives_during_the_pr_lookup_refuses_the_retire() {
+        let f = fx();
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let up = crate::event::AgentUp {
+            agent: "agent:h/s/t-1".into(),
+            host: "h".into(),
+            kind: None,
+            state: crate::event::AgentState::Idle,
+            pane: Some("p1".into()),
+        };
+        wrote(&store, crate::event::Known::AgentUp(up), 2);
+        let ask: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
+            "agent": "agent:h/s/t-1", "host": "h", "rule": crate::state::TASK_ENDED_RULE
+        }))
+        .unwrap();
+        let id = wrote(&store, crate::event::Known::RetireRequested(ask), 1);
+        assert_eq!(
+            before_close(&host, &id),
+            None,
+            "nothing stands against it yet"
+        );
+        let store = std::sync::Mutex::new(store);
+        *host.open_heads.lock().unwrap() = std::sync::Arc::new(move |_: &str| {
+            let working = serde_json::from_value(serde_json::json!({
+                "agent": "agent:h/s/t-1", "state": "working"
+            }))
+            .unwrap();
+            let working = crate::event::Known::AgentState(working);
+            wrote(&store.lock().unwrap(), working, 0);
+            Ok(Vec::new())
+        });
+        let why = before_close(&host, &id).expect("refused");
+        assert!(why.contains("new work"), "{why}");
     }
 
     /// #903: the task.ended rule voids its own ask on work since it was written, and on a

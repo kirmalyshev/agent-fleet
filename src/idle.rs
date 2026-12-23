@@ -600,6 +600,10 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
     }
 }
 
+/// How long a candidate a PR lookup kept waits for its next one (#1444): the fleet shares
+/// GitHub's hourly limit.
+const PR_LOOK_AGAIN: Duration = Duration::minutes(10);
+
 async fn ask_retire(host: &Host, agent: &str, project: &str, rule: Option<&str>, stretch: String) {
     let ask = Envelope::new(
         host.actor(),
@@ -793,15 +797,34 @@ pub(crate) async fn idle(host: &Host, state: &State) {
             }
         }
     }
-    // One lookup a pass (#1444), the longest-unasked candidate first, so one an open PR keeps
-    // does not starve the rest.
-    let next = ripe
-        .into_iter()
-        .filter(|_| !retiring)
-        .min_by_key(|(agent, _)| host.pr_looked.lock().unwrap().get(agent).map(|l| l.0));
+    // One lookup a pass (#1444), the longest-unasked candidate first. A pass is seconds long,
+    // so one a lookup kept is not looked up again for `PR_LOOK_AGAIN`.
+    let now = Utc::now();
+    let next = {
+        let looked = host.pr_looked.lock().unwrap();
+        let due = |agent: &str| {
+            looked
+                .get(agent)
+                .is_none_or(|(at, kept)| !kept || now - *at >= PR_LOOK_AGAIN)
+        };
+        ripe.into_iter()
+            .filter(|(agent, _)| !retiring && due(agent))
+            .min_by_key(|(agent, _)| looked.get(agent).map(|l| l.0))
+    };
     if let Some((agent, stretch)) = next {
         let open = host.open_heads.lock().unwrap().clone();
-        let why = crate::retire::open_pr_keeps(state, &agent, open.as_ref());
+        // `gh` blocks: off the loop's thread, which also serves spawns and retires.
+        let repo = find_spawn(state, &agent).map(|sp| sp.request.repo.clone());
+        let listed = tokio::task::spawn_blocking(move || repo.map(|r| open(&r)))
+            .await
+            .map_err(|e| e.to_string());
+        let answer = |_: &str| match &listed {
+            Ok(Some(Ok(prs))) => Ok(prs.clone()),
+            Ok(Some(Err(e))) => Err(anyhow::anyhow!("{e:#}")),
+            Ok(None) => Err(anyhow::anyhow!("no repository")),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        let why = crate::retire::open_pr_keeps(state, &agent, &answer);
         host.pr_looked
             .lock()
             .unwrap()
@@ -1824,6 +1847,46 @@ mod tests {
         merged(&mut s);
         on_screen(&mut s, "agent:h/s/a");
         s
+    }
+
+    /// A pass is seconds long: a kept candidate is looked up once per `PR_LOOK_AGAIN`, and
+    /// does not delay another.
+    #[tokio::test]
+    async fn a_kept_candidate_is_not_looked_up_again_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = looks.clone();
+        *host.open_heads.lock().unwrap() = Arc::new(move |_: &str| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("gh is down")
+        });
+        let looks = move || looks.load(std::sync::atomic::Ordering::SeqCst);
+        let mut s = ended();
+        quiet_passes(&host, &s).await;
+        idle(&host, &s).await;
+        assert_eq!(looks(), 1);
+        // A second finished agent is looked up at once.
+        s.agents
+            .insert("agent:h/s/b".into(), s.agents["agent:h/s/a"].clone());
+        let mut spawn = s.spawns["sp"].clone();
+        spawn.request.agent = "agent:h/s/b".into();
+        spawn.request.name = "b".into();
+        s.spawns.insert("sp-b".into(), spawn);
+        let done = crate::event::TaskState::Completed;
+        let task = crate::state::task_for_test("p", "b", done, Some("agent:h/s/b".into()), t0());
+        s.tasks.insert("task:p/b".into(), task);
+        quiet_passes(&host, &s).await;
+        assert_eq!(looks(), 2);
+        for l in host.pr_looked.lock().unwrap().values_mut() {
+            l.0 -= PR_LOOK_AGAIN;
+        }
+        idle(&host, &s).await;
+        assert_eq!(looks(), 3);
     }
 
     /// #1444: GitHub has a PR open (or draft, which `--state open` lists too) on the agent's
