@@ -195,6 +195,21 @@ own PRs and `dev agents` the PRs on your agents' branches whatever it says. A bu
 setting refuses a fleet.toml with this table: add it only after the hub and every host run one that
 knows it, and remove it before you roll a machine back.
 
+**Retiring finished agents** (`[idle] auto_retire`, on by default) can be set per repository in
+the machine's `fleet.toml`:
+
+```toml
+[idle.repos]
+"owner/repo" = { auto_retire = true }
+"owner/*" = { auto_retire = false }
+```
+
+An exact name wins over an owner pattern, and an entry wins over `[idle] auto_retire` and over the
+repository's own fleet.toml. A bad entry turns the retire off for every repository, and `doctor`
+names it; [the protocol](PROTOCOL.md) has the full order. A build from before this setting refuses
+a fleet.toml with this table: add the lines only once the hub and every host run a version that
+knows them, and remove them before you roll a machine back.
+
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](fleet.example.toml).
 
