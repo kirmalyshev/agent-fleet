@@ -59,6 +59,9 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
           if (now.state !== 'live') move({state: 'live'});
           if (message.cols !== term.cols || message.rows !== term.rows) {
             term.resize(message.cols, message.rows);
+            // xterm 6 without scrollback can keep the screen scrolled by one row over a resize. The
+            // reset is queued like a write, so it follows what is still unwritten; the frame redraws.
+            term.write('\x1bc');
             fit();
           }
           term.write(message.bytes);
