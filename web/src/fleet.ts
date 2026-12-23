@@ -76,6 +76,8 @@ export function indexes({state, findings, worktree_of}: Fleet): Indexes {
   for (const blocker of Object.values(state.blockers ?? {})) if (blocker.task) push(blockers, blocker.task, blocker);
   const inWorktree = new Map<string, string[]>();
   for (const [agent, worktree] of Object.entries(worktree_of ?? {})) push(inWorktree, worktree, agent);
+  // Newest first: a row shows only the first of a long list.
+  for (const list of tasksOf.values()) list.sort(([, a], [, b]) => Date.parse(b.since ?? '') - Date.parse(a.since ?? ''));
   return {
     flags: subject => {
       const byKind = new Map<string, string[]>();

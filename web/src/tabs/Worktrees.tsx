@@ -2,14 +2,14 @@ import {useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import {worktreeRows, type Group, type Row} from '../worktrees.ts';
-import {Flags, Hint, Path, Task} from './marks.tsx';
+import {Flags, Hint, Path, TaskList} from './marks.tsx';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -20,9 +20,7 @@ const COLUMNS: Column<Row>[] = [
   {key: 'branch', header: 'Branch', width: 200, phoneWidth: 160, cell: row => (
     <VStack gap={1}>
       {row.worktree ? <Words>{row.branch}</Words> : <Hint color="orange" label={row.branch} />}
-      {row.tasks.map(t => (
-        <Task key={t.name} task={t} />
-      ))}
+      <TaskList tasks={row.tasks} />
     </VStack>
   )},
   {key: 'agents', header: 'Agent', width: 130, cell: row => <Words>{row.agents.join(', ')}</Words>},
@@ -71,8 +69,11 @@ function Repo({repo, shown, quiet}: Group) {
   return (
     <VStack gap={2}>
       <HStack gap={2} vAlign="center">
-        <Heading level={2}>{repo || 'Deleted worktrees'}</Heading>
-        <Badge variant="neutral" label={shown.length + quiet.length} />
+        <Heading level={2} wordBreak="break-word">{repo || 'Deleted worktrees'}</Heading>
+        {/* A long repository name wraps; it does not squeeze its count. */}
+        <StackItem style={{flexShrink: 0}}>
+          <Badge variant="neutral" label={shown.length + quiet.length} />
+        </StackItem>
       </HStack>
       {shown.length > 0 && <Rows rows={shown} />}
       {quiet.length > 0 && <Quiet repo={repo} rows={quiet} />}

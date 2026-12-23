@@ -114,6 +114,20 @@ test('on a phone the task title shows without hover', () =>
     await title().waitFor();
   }));
 
+test('a row with many tasks shows the newest three and folds the rest', () => {
+  const owner = 'agent:studio/storefront/payments-reviewer';
+  for (const n of [1, 2, 3, 4, 5]) {
+    data.state.tasks[`task:acme/many#${n}`] = {phase: {kind: 'owned', sub: 'working', owner} as never, title: `Extra ${n}`, url: `https://example.com/${n}`, since: new Date(Date.now() - (10 - n) * 1000).toISOString()};
+  }
+  return open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+    const link = (n: number) => tab.getByRole('main').getByRole('link', {name: `acme/many#${n}`});
+    await link(5).waitFor();
+    assert.equal(await link(1).count(), 0);
+    await tab.getByText('2 more').click();
+    await link(1).waitFor();
+  });
+});
+
 test('a tree and a worktrees table show red only for what a person must act on', () =>
   open('#token=good', {}, async tab => {
     const red = () => tab.getByRole('main').locator('.astryx-token[data-color="red"]').allTextContents();

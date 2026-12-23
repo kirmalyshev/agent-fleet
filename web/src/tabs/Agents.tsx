@@ -7,18 +7,12 @@ import {Cell, State, Tag} from '../Cells.tsx';
 import {shortId} from '../findings.ts';
 import {Page} from '../Page.tsx';
 import {agentRows, megabytes, type AgentRow} from '../tables.ts';
-import {Task} from './marks.tsx';
+import {TaskList} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 
 type Row = AgentRow & Record<string, unknown>;
 
-const tasks = (a: Row) => (
-  <VStack gap={1}>
-    {a.tasks.map(t => (
-      <Task key={t.name} task={t} />
-    ))}
-  </VStack>
-);
+const tasks = (a: Row) => <TaskList tasks={a.tasks} />;
 
 // Numbers and the state have fixed widths; the names share the rest by weight. The table is at least
 // the fixed widths plus max(minWidth / weight) x the sum of weights: 1440 px beside the menu holds it.

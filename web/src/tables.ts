@@ -46,7 +46,7 @@ const stuckOf = (stop?: {cause?: string; detail?: string}) => (stop?.cause ? {ca
 export function agentRows({state: s, findings, worktree_of = {}}: Board, filter: string): AgentRow[] {
   const agents = s.agents as Record<string, Agent & {usage?: Usage | null}>;
   const owned: Record<string, TaskRef[]> = {};
-  for (const [id, task] of Object.entries(s.tasks as Record<string, KTask>)) {
+  for (const [id, task] of Object.entries(s.tasks as Record<string, KTask>).sort(([, a], [, b]) => Date.parse(b.since) - Date.parse(a.since))) {
     const owner = taskOwner(task);
     if (owner && !isOver(task)) (owned[owner] ??= []).push(taskRef(id, task));
   }

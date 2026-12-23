@@ -1,5 +1,7 @@
 // The small marks rows share: a state with its word, findings, and a path cut to `~/`.
 import {useMediaQuery} from '@astryxdesign/core/hooks';
+import {useState} from 'react';
+import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
@@ -43,11 +45,39 @@ export function Flags({flags}: {flags: Flag[]}) {
   );
 }
 
+/** A coordinator holds dozens of tasks; a row shows these and folds the rest. */
+const SHOWN_TASKS = 3;
+
+export function TaskList({tasks}: {tasks: TaskRef[]}) {
+  const [isOpen, setOpen] = useState(false);
+  const rest = tasks.slice(SHOWN_TASKS);
+  return (
+    <VStack gap={1}>
+      {tasks.slice(0, SHOWN_TASKS).map(t => (
+        <Task key={t.name} task={t} />
+      ))}
+      {rest.length > 0 && (
+        <Collapsible isOpen={isOpen} onOpenChange={setOpen} trigger={<Text type="supporting" color="secondary">{`${rest.length} more`}</Text>}>
+          {isOpen && (
+            <VStack gap={1}>
+              {rest.map(t => (
+                <Task key={t.name} task={t} />
+              ))}
+            </VStack>
+          )}
+        </Collapsible>
+      )}
+    </VStack>
+  );
+}
+
 /**
  * A task as a link to its issue or PR, with its title and state on hover or focus. A screen that
  * cannot hover shows them under the link, and a task with no address always does.
  */
-export function Task({task}: {task: TaskRef}) {
+function Task({task}: {task: TaskRef}) {
+  // A narrow cell breaks after `/` or before `#`, never inside the number.
+  const name = task.name.replace(/\//g, '/\u200B').replace(/#/g, '\u200B#');
   const isTouch = useMediaQuery('(max-width: 640px), (hover: none)');
   const about = [task.title, task.state].filter(Boolean).join(' · ');
   const hasLink = webUrl(task.url);
@@ -55,9 +85,9 @@ export function Task({task}: {task: TaskRef}) {
     <VStack>
       <Text type="code" display="block" wordBreak="break-word">
         {hasLink ? (
-          <Link href={task.url!} isExternalLink tooltip={about}>{task.name}</Link>
+          <Link href={task.url!} isExternalLink tooltip={about}>{name}</Link>
         ) : (
-          task.name
+          name
         )}
       </Text>
       {(isTouch || !hasLink) && <Text type="supporting" color="secondary" wordBreak="break-word">{about}</Text>}
