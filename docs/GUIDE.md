@@ -795,8 +795,13 @@ What differs from the terminal:
 - Only panes on the hub's own machine, and only herdr. A lead on another host, or on tmux or
   Orca, is listed with the reason and no terminal.
 - No mouse.
-- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through.
+- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through, by wheel
+  or by finger.
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
+
+On a touch screen a row of keys under the terminal sends what a phone keyboard lacks: Esc,
+Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
+buttons; a refusal and a lost connection still show.
 
 The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
 run as the user whose herdr holds the panes.
