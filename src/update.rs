@@ -59,6 +59,9 @@ const LEFTOVER: Duration = Duration::from_secs(45 * 60);
 /// request is answered `expired` (`spawn::REQUEST_MAX_AGE`): one that arrives when the drain
 /// starts must still be fresh for the new process.
 const DRAIN_MAX: Duration = Duration::from_secs(10 * 60);
+/// How long a finished update waits for a running merge gate instead: a gate may wait
+/// `merge::GATE_MAX` for another and then run as long.
+const GATE_DRAIN_MAX: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long an update waits for another update in its clone (a build may take `BUILD`).
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(35 * 60);
 /// How often a host looks whether it is behind `origin/main`.
@@ -500,11 +503,13 @@ fn keep_prev(exe: &Path, prev: &Path, link: bool) -> Result<()> {
 
 /// The running binary's path. Linux names a binary replaced under it `<path> (deleted)`.
 pub(crate) fn this_exe() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    Ok(exe
-        .to_str()
+    Ok(not_deleted(std::env::current_exe()?))
+}
+
+fn not_deleted(exe: PathBuf) -> PathBuf {
+    exe.to_str()
         .and_then(|s| s.strip_suffix(" (deleted)"))
-        .map_or(exe.clone(), PathBuf::from))
+        .map_or(exe.clone(), PathBuf::from)
 }
 
 /// The requests that ask `me` (or every host) and it has not answered: still fresh enough to
@@ -546,6 +551,26 @@ struct Pending {
     target: Option<String>,
 }
 
+/// Why `host` must not be restarted now (#1285): a merge asked of it that it has not answered,
+/// for as long as its asker waits for the answer.
+pub(crate) fn merge_under_way(s: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<String> {
+    s.merges
+        .values()
+        .find(|m| {
+            m.request.host == host
+                && m.result.is_none()
+                && (now - m.since)
+                    .to_std()
+                    .is_ok_and(|age| age <= crate::merge::WAIT)
+        })
+        .map(|m| {
+            format!(
+                "a merge of {}#{} is under way",
+                m.request.repo, m.request.pr
+            )
+        })
+}
+
 /// The messages that tell the root coordinator a restart cut work off.
 fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
     crate::watch::recipients(s, None)
@@ -577,6 +602,10 @@ trait Io {
     fn busy(&self) -> bool;
     /// What that work is.
     fn busy_work(&self) -> Vec<String>;
+    /// The merge under way on this host, running or asked for: no update starts over it (#1285).
+    async fn merging(&self) -> Option<String>;
+    /// The merge or gate running on this host now: a restart waits for it.
+    async fn gate_running(&self) -> Option<String>;
     /// Why the machine is too loaded to build and restart now: `None` when it is not (#1245).
     fn overloaded(&self) -> Option<String>;
     /// Tells the root coordinator.
@@ -597,6 +626,28 @@ impl Io for HostIo {
             &crate::stats::machine_usage(),
             crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE,
         )
+    }
+
+    async fn merging(&self) -> Option<String> {
+        if let Some(running) = self.gate_running().await {
+            return Some(running);
+        }
+        let v = self.0.view().ok()?;
+        merge_under_way(&v.state, &self.0.cfg.host, Utc::now())
+    }
+
+    async fn gate_running(&self) -> Option<String> {
+        // The guard `merge::serve` holds, else the lock of a gate run by hand.
+        let mut asked = self.0.busy_work().into_iter();
+        if let Some(w) = asked.find(|w| w.starts_with("merge of ")) {
+            return Some(format!("the {w} is under way"));
+        }
+        for (repo, checkout) in self.0.cfg.checkouts_now().ok()? {
+            if crate::merge::gate_running(&checkout).await {
+                return Some(format!("a merge gate of {repo} is running"));
+            }
+        }
+        None
     }
 
     fn pending(&self) -> Option<Vec<Pending>> {
@@ -803,6 +854,8 @@ struct Ctx<'a> {
     running: Option<&'a str>,
     poll: Duration,
     drain_max: Duration,
+    /// The same, while a merge gate runs.
+    gate_drain_max: Duration,
     /// How often the timer looks at `origin/main`.
     check_every: Duration,
 }
@@ -824,6 +877,12 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
     }
     for p in pending {
         if updates.started(&p.id) {
+            continue;
+        }
+        // Over a merge, no pull or build starts (#1285); the request is looked at again on
+        // the next tick. One already satisfied is only answered.
+        let satisfied = p.target.is_some() && p.target.as_deref() == c.running;
+        if !satisfied && io.merging().await.is_some() {
             continue;
         }
         if !updates.apply(&p.id, StepEvent::Start { since: p.since }) {
@@ -909,6 +968,34 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         }
         // A spawn cut off by the exit is answered "host restarted" and not run again.
         let for_commit = result.commit().unwrap_or_default().to_string();
+        // A running gate is waited out while the host still serves, up to a bound in hours
+        // (#1285); only then does the drain start.
+        let bound = tokio::time::Instant::now() + c.gate_drain_max;
+        let mut said = false;
+        while let Some(why) = io.gate_running().await {
+            if tokio::time::Instant::now() >= bound {
+                let text = format!(
+                    "{}: self-update restarts this host although {why}: it waited {} min.",
+                    c.me,
+                    c.gate_drain_max.as_secs() / 60
+                );
+                eprintln!("agent-fleet host: {text}");
+                io.warn(text).await;
+                break;
+            }
+            if !said {
+                io.note(format!(
+                    "update: the restart waits because {why}, at most {} min",
+                    c.gate_drain_max.as_secs() / 60
+                ));
+                said = true;
+            }
+            if !written {
+                written = io.publish(&p.id, result.clone()).await;
+            }
+            tokio::time::sleep(c.poll).await;
+        }
+        let until = tokio::time::Instant::now() + c.drain_max;
         io.drain(for_commit, until);
         while io.busy() {
             if !written {
@@ -987,7 +1074,11 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             // An auto-update builds, then restarts the host, which folds its whole replica
             // again: never on a machine already past its load limit (#1245). Asked once the
             // load is back under; a person's `agent-fleet update` is not held back.
-            if let Some(why) = io.overloaded() {
+            let why = match io.overloaded() {
+                Some(why) => Some(why),
+                None => io.merging().await,
+            };
+            if let Some(why) = why {
                 io.note(format!(
                     "update: origin/main is {}; not asking while {why}",
                     short(Some(&target))
@@ -1045,6 +1136,7 @@ pub async fn update_loop(host: Arc<Host>) {
             running: COMMIT,
             poll: DRAIN_POLL,
             drain_max: DRAIN_MAX,
+            gate_drain_max: GATE_DRAIN_MAX,
             check_every: CHECK_EVERY,
         };
         tick(&io, &c, &mut updates).await;
@@ -1603,6 +1695,8 @@ chmod +x "$root/bin/agent-fleet"
         asked: std::cell::Cell<usize>,
         ask_fails: std::cell::Cell<bool>,
         overloaded: std::cell::RefCell<Option<String>>,
+        merging: std::cell::RefCell<Option<String>>,
+        gate: std::cell::RefCell<Option<String>>,
         notes: std::cell::RefCell<Vec<String>>,
         results: std::cell::RefCell<Vec<UpdateResult>>,
     }
@@ -1623,6 +1717,12 @@ chmod +x "$root/bin/agent-fleet"
     impl Io for Fake {
         fn overloaded(&self) -> Option<String> {
             self.overloaded.borrow().clone()
+        }
+        async fn merging(&self) -> Option<String> {
+            self.merging.borrow().clone()
+        }
+        async fn gate_running(&self) -> Option<String> {
+            self.gate.borrow().clone()
         }
         fn pending(&self) -> Option<Vec<Pending>> {
             if self.replica_error.get() {
@@ -1713,6 +1813,7 @@ chmod +x "$root/bin/agent-fleet"
             running,
             poll: POLL,
             drain_max: Duration::from_secs(30),
+            gate_drain_max: Duration::from_secs(60),
             check_every: Duration::ZERO,
         }
     }
@@ -1776,6 +1877,153 @@ chmod +x "$root/bin/agent-fleet"
             warn.contains("spawn of agent:h/s/x") && warn.contains("host restarted"),
             "{warn}"
         );
+    }
+
+    /// #1285: no update starts while a merge is under way; once the result is in, it does.
+    #[tokio::test]
+    async fn an_update_waits_for_a_merge_under_way() {
+        let (_t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        *io.requests.borrow_mut() = pendings(&["r1"]);
+        *io.merging.borrow_mut() = Some("a merge of o/r#7 is under way".into());
+        let mut seen = HostUpdates::default();
+        let c = ctx(&clone, &exe, None);
+        tick(&io, &c, &mut seen).await;
+        assert!(io.log.borrow().is_empty(), "{:?}", io.log.borrow());
+        *io.merging.borrow_mut() = None;
+        tick(&io, &c, &mut seen).await;
+        assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
+    }
+
+    #[tokio::test]
+    async fn a_running_gate_is_waited_out_past_the_drain_limit() {
+        let (_t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        *io.requests.borrow_mut() = pendings(&["r1"]);
+        // Started after the update did: a gate run by hand holds no busy guard.
+        *io.gate.borrow_mut() = Some("a merge gate of o/r is running".into());
+        let c = Ctx {
+            drain_max: Duration::from_millis(50),
+            ..ctx(&clone, &exe, None)
+        };
+        let mut seen = HostUpdates::default();
+        tokio::join!(tick(&io, &c, &mut seen), async {
+            while io.log.borrow().is_empty() {
+                tokio::time::sleep(POLL).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Not draining: the host still takes spawns, merges and doorbells.
+            assert_eq!(*io.log.borrow(), ["publish r1 ok=true"]);
+            assert!(
+                io.notes
+                    .borrow()
+                    .iter()
+                    .any(|n| n.contains("waits because")),
+                "{:?}",
+                io.notes.borrow()
+            );
+            *io.gate.borrow_mut() = None;
+        });
+        assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_never_ends_is_cut_off_at_its_bound_and_named() {
+        let (_t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        *io.requests.borrow_mut() = pendings(&["r1"]);
+        *io.gate.borrow_mut() = Some("a merge gate of o/r is running".into());
+        let c = Ctx {
+            drain_max: Duration::from_millis(20),
+            gate_drain_max: Duration::from_millis(100),
+            ..ctx(&clone, &exe, None)
+        };
+        tick(&io, &c, &mut HostUpdates::default()).await;
+        let log = io.log.borrow();
+        assert_eq!(log.last().unwrap(), "exit 75");
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("warn ") && l.contains("merge gate of o/r")),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_timer_asks_for_no_update_while_a_merge_is_under_way() {
+        let (_t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let exe = Ok(exe);
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        let io = Fake::default();
+        *io.merging.borrow_mut() = Some("a merge of o/r#7 is under way".into());
+        let c = ctx(&clone, &exe, Some(&running));
+        let mut t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert!(io.log.borrow().is_empty(), "{:?}", io.log.borrow());
+        assert!(
+            io.notes.borrow().iter().any(|n| n.contains("o/r#7")),
+            "{:?}",
+            io.notes.borrow()
+        );
+        assert!(t.behind_since.is_some(), "still behind");
+        *io.merging.borrow_mut() = None;
+        timer(&io, &c, &mut t).await;
+        assert_eq!(*io.log.borrow(), ["ask"]);
+    }
+
+    /// The host spawns while a replaced binary waits for a gate (#1285): from the file now there.
+    #[test]
+    fn the_host_starts_itself_from_the_path_of_a_replaced_binary() {
+        let path = |p: &str| not_deleted(PathBuf::from(p));
+        assert_eq!(
+            path("/x/agent-fleet (deleted)"),
+            PathBuf::from("/x/agent-fleet")
+        );
+        assert_eq!(path("/x/agent-fleet"), PathBuf::from("/x/agent-fleet"));
+        for src in [include_str!("queued.rs"), include_str!("chores.rs")] {
+            assert!(!src.contains("env::current_exe"), "use update::this_exe");
+        }
+    }
+
+    #[test]
+    fn a_merge_is_under_way_until_answered_or_its_asker_gives_up() {
+        use crate::event::{MergeRequested, MergeResult};
+        use crate::state::Merge;
+        let now = Utc::now();
+        let under_way = |host: &str, age_min: i64, answered: bool| {
+            let mut s = State::default();
+            s.merges.insert(
+                "m".into(),
+                Merge {
+                    request: MergeRequested {
+                        repo: "o/r".into(),
+                        pr: 7,
+                        sha: "abc1234".into(),
+                        host: host.into(),
+                        allow_pin_rewind: None,
+                        skip_review: None,
+                    },
+                    by: "agent:h/s/me".into(),
+                    project: "p".into(),
+                    result: answered.then(|| MergeResult {
+                        ok: true,
+                        text: String::new(),
+                    }),
+                    since: now - chrono::Duration::minutes(age_min),
+                },
+            );
+            merge_under_way(&s, "h", now).is_some()
+        };
+        assert!(under_way("h", 40, false));
+        assert!(!under_way("h", 40, true));
+        assert!(!under_way("other", 1, false));
+        assert!(!under_way("h", 80, false));
     }
 
     #[test]
