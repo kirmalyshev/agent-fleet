@@ -236,12 +236,9 @@ pub(crate) async fn can_survive() -> bool {
 /// stops a whole cgroup, its own scope. A scope, unlike a service unit, keeps this process's
 /// environment without putting it on a command line.
 pub(crate) fn start(dir: &Path, survives: bool) -> Result<Child> {
-    // Linux: this process's own binary, even once a self-update replaced the file.
-    let exe = if cfg!(target_os = "linux") {
-        PathBuf::from(format!("/proc/{}/exe", std::process::id()))
-    } else {
-        std::env::current_exe().context("the agent-fleet binary")?
-    };
+    // The file at this binary's path, a self-update's new one too. Not `/proc/<pid>/exe`: a
+    // sealed host is undumpable, so no child of it may follow that link.
+    let exe = crate::update::this_exe().context("the agent-fleet binary")?;
     let mut cmd = if survives && cfg!(target_os = "linux") {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "--quiet", "--collect", "--"]);
