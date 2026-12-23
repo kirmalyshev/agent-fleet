@@ -48,9 +48,18 @@ def merged(n):
     return os.path.exists(os.path.join(root, "merged-" + n))
 if a[:2] == ["pr", "view"]:
     n = a[2]
-    print(json.dumps({"number": int(n), "state": "MERGED" if merged(n) else "OPEN",
+    out = {"number": int(n), "state": "MERGED" if merged(n) else "OPEN",
         "headRefOid": prs[n], "baseRefName": "main", "mergeable": "MERGEABLE",
-        "mergeCommit": {"oid": prs[n]} if merged(n) else None, "isDraft": False}))
+        "mergeCommit": {"oid": prs[n]} if merged(n) else None, "isDraft": False}
+    flt = next((a[i + 1] for i, x in enumerate(a[:-1]) if x in ("-q", "--jq")), None)
+    if flt is None:
+        print(json.dumps(out))
+    elif flt[:1] == "." and flt[1:] in out:
+        # As gh: a string raw, anything else as JSON.
+        v = out[flt[1:]]
+        print(v if isinstance(v, str) else json.dumps(v))
+    else:
+        sys.exit("fake gh: unhandled filter " + flt)
 elif a[:2] == ["pr", "merge"]:
     open(os.path.join(root, "merged-" + a[2]), "w").close()
 elif a[:2] in (["pr", "checks"], ["pr", "list"]):
