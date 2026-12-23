@@ -260,7 +260,8 @@ command is one deduplicated BLOCKED tell, not retried inside the sweep.
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
 long and not come back, with no commit on no remote — or its tip the head of a merged or
-closed PR — and nothing rooted in it but the idle login shell of a pane no agent runs in.
+closed PR — and nothing rooted in it but the idle shell of a pane no agent runs in. A tree a
+spawn that failed at `worktree.create` left behind counts as that agent's for a day.
 The pane is closed, uncommitted changes are stashed as a patch under the data dir
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
 `retire --worktree`, and a stale spawn record of the gone agent is resolved failed so it no

@@ -65,6 +65,20 @@ impl Spawn {
         }
     }
 
+    /// Whether this spawn may have left a tree on `branch` that no record names: its
+    /// `worktree.create` was answered as failed, and the mux can finish it after that (#1387).
+    pub fn lost_tree(&self, branch: &str) -> bool {
+        !self.request.in_place
+            && self.request.worktree.is_none()
+            && self.request.branch == branch
+            && self.result().is_some_and(|r| {
+                !r.ok
+                    && r.error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("worktree.create"))
+            })
+    }
+
     /// The answer's result, once a terminal phase carries one.
     pub fn result(&self) -> Option<&SpawnResult> {
         match &self.phase {

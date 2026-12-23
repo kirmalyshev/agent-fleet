@@ -1786,8 +1786,12 @@ the host re-reads it each minute.
   `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
   unnamed tree is never touched), its HEAD has no
   commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
-  branch (an open PR keeps it), and every process rooted in it is the login shell of a pane
-  no agent runs in, childless — any other process keeps it. Such a tree's pane is closed,
+  branch (an open PR keeps it), and every process rooted in it is the shell of a pane
+  no agent runs in, childless — a login shell (argv[0] `-<shell>`) or one with no argument,
+  as the mux starts it on Linux — and any other process keeps it. A spawn answered as a failed
+  `worktree.create` recorded no path, and the mux can finish the tree after that (#1387): the
+  tree on the spawn's branch, open in a window of its label, is that agent's, while the spawn
+  record lasts (a day). Such a tree's pane is closed,
   its uncommitted changes stashed as a patch under `retired-patches` in the data dir (the
   `retire_patches` override applies), and the tree retired the way `retire --worktree`
   does it — hook and all; a spawn record of a gone agent still claiming the path is resolved

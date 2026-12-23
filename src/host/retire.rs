@@ -928,6 +928,35 @@ impl Host {
         out
     }
 
+    /// Workspace id → its label. Empty where the mux lists no workspaces.
+    async fn window_labels(&self) -> HashMap<String, String> {
+        let list = herdr_call(&self.cfg.mux, "workspace.list", json!({})).await;
+        list.ok()
+            .and_then(|l| l["workspaces"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                Some((
+                    w["workspace_id"].as_str()?.to_string(),
+                    w["label"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    /// The mux's `worktree.list` of `repo`, read once a pass.
+    async fn mux_trees<'c>(&self, cx: &'c mut DeadScan<'_>, repo: &str) -> &'c [Value] {
+        if !cx.wtl.contains_key(repo) {
+            let v = herdr_call(&self.cfg.mux, "worktree.list", json!({ "cwd": repo }))
+                .await
+                .ok()
+                .and_then(|w| w["worktrees"].as_array().cloned())
+                .unwrap_or_default();
+            cx.wtl.insert(repo.to_string(), v);
+        }
+        &cx.wtl[repo]
+    }
+
     /// The shared read a guarded dead-tree retire takes once for all candidates (#438, #442).
     async fn dead_scan<'a>(&self, state: &'a crate::state::State) -> DeadScan<'a> {
         let names = self.panes.read().names();
@@ -937,6 +966,7 @@ impl Host {
             shells: self.shell_panes().await,
             names,
             wtl: HashMap::new(),
+            windows: self.window_labels().await,
             procs: tokio::task::spawn_blocking(scan::Procs::read)
                 .await
                 .unwrap_or_default(),
@@ -1067,14 +1097,7 @@ impl Host {
         };
         // `unseen` counts only same-uid processes the probe could not read — other
         // uids' hardened daemons never land in it, as the orphan `judge` ignores.
-        if !cx.wtl.contains_key(repo) {
-            let v = herdr_call(&self.cfg.mux, "worktree.list", json!({ "cwd": repo }))
-                .await
-                .ok()
-                .and_then(|w| w["worktrees"].as_array().cloned())
-                .unwrap_or_default();
-            cx.wtl.insert(repo.to_string(), v);
-        }
+        self.mux_trees(cx, repo).await;
         // The label an owner's spawn wrote on this worktree at `worktree.create`.
         let wants: HashSet<String> = cx
             .state
@@ -1089,15 +1112,24 @@ impl Host {
                         .is_some_and(|w| scan::real(w) == t)
                         || s.result()
                             .and_then(|r| r.worktree.as_deref())
-                            .is_some_and(|w| scan::real(w) == t))
+                            .is_some_and(|w| scan::real(w) == t)
+                        || branch.as_deref().is_some_and(|b| s.lost_tree(b)))
             })
             .map(|s| crate::spawn::label_of(&s.request))
             .collect();
+        // herdr's `worktree.list` may label a tree with its repo's name, so the label of the
+        // window it is open in counts too.
         let owned_ws = cx.wtl[repo]
             .iter()
             .find(|w| w["path"].as_str().is_some_and(|p| scan::real(p) == t))
-            .filter(|w| w["label"].as_str().is_some_and(|l| wants.contains(l)))
-            .and_then(|w| w["open_workspace_id"].as_str());
+            .and_then(|w| {
+                let ws = w["open_workspace_id"].as_str()?;
+                [w["label"].as_str(), cx.windows.get(ws).map(String::as_str)]
+                    .into_iter()
+                    .flatten()
+                    .any(|l| wants.contains(l))
+                    .then_some(ws)
+            });
         let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::spawn::short(o)).collect();
         // An idle shell counts only in a pane tied to a dead owner — the pane-name
         // memory, or the worktree's label on the workspace it sits in. A shell in any
@@ -1512,6 +1544,15 @@ impl Host {
         }
         let mut cx = self.dead_scan(&state).await;
         let now = cx.now;
+        let lost: Vec<&crate::state::Spawn> = state
+            .spawns
+            .values()
+            .filter(|s| {
+                s.request.host == self.cfg.host
+                    && s.request.session == self.cfg.session
+                    && s.lost_tree(&s.request.branch)
+            })
+            .collect();
         let mut seen = HashSet::new();
         for (tree, repo) in made {
             let t = scan::real(&tree.to_string_lossy());
@@ -1531,7 +1572,29 @@ impl Host {
             }) {
                 continue;
             }
-            let (spawned, mut os) = owned.get(&t).cloned().unwrap_or_default();
+            let (mut spawned, mut os) = owned.get(&t).cloned().unwrap_or_default();
+            // A tree a failed spawn left (#1390): on its branch, open in a window of its
+            // label. No record names its path, so both must agree.
+            let branch = crate::retire::branch_of(tree);
+            let asked: Vec<_> = lost.iter().filter(|s| s.lost_tree(&branch)).collect();
+            if !asked.is_empty() {
+                let ws = self
+                    .mux_trees(&mut cx, repo)
+                    .await
+                    .iter()
+                    .find(|w| w["path"].as_str().is_some_and(|p| scan::real(p) == t))
+                    .and_then(|w| w["open_workspace_id"].as_str())
+                    .map(str::to_string);
+                let label = ws.and_then(|ws| cx.windows.get(&ws));
+                for s in asked {
+                    if label.is_some_and(|l| *l == crate::spawn::label_of(&s.request)) {
+                        spawned = true;
+                        if !os.contains(&s.request.agent) {
+                            os.push(s.request.agent.clone());
+                        }
+                    }
+                }
+            }
             if let Some(a) = &marked
                 && !os.contains(a)
             {
@@ -1598,9 +1661,17 @@ impl Host {
                             .is_some_and(|w| scan::real(w) == t)
                             || s.result()
                                 .and_then(|r| r.worktree.as_deref())
-                                .is_some_and(|w| scan::real(w) == t))
+                                .is_some_and(|w| scan::real(w) == t)
+                            || s.lost_tree(&branch))
                 })
-                .map(|s| s.answered().unwrap_or(s.since))
+                // A failed spawn's tree may have landed any time after the request.
+                .map(|s| {
+                    if s.lost_tree(&branch) {
+                        s.since
+                    } else {
+                        s.answered().unwrap_or(s.since)
+                    }
+                })
                 .min()
                 .or_else(|| {
                     scan::worktree_gitdir(&t)
@@ -3124,6 +3195,123 @@ mod tests {
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told.contains(&format!("kept /w/db {unreadable}")));
         assert!(told.contains(&"kept /w/big dirty".to_string()));
+    }
+
+    /// #1390: herdr finished a `worktree.create` after the spawn was answered as failed, so no
+    /// record names the tree and its pane's shell is bare. The branch and the window's label
+    /// tie it to that spawn; a tree in a window of another label stays.
+    #[tokio::test]
+    async fn the_sweep_removes_the_tree_a_failed_spawn_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        let old = chrono::Utc::now() - chrono::Duration::hours(8);
+        let failed = |name: &str| {
+            let agent = format!("agent:h/s/{name}");
+            let req: SpawnRequested = serde_json::from_value(json!({
+                "name": name, "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "feat", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            let lead = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            let by = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut ask = Envelope::new(lead, "p", Known::SpawnRequested(Box::new(req)));
+            ask.ts = old;
+            let mut res = Envelope::new(
+                by,
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    branch: None,
+                    agent,
+                    ok: false,
+                    pane: None,
+                    worktree: None,
+                    error: Some("worktree.create: herdr did not reply".into()),
+                }),
+            )
+            .re(&ask.id);
+            res.ts = old;
+            for ev in [ask.into_event(), res.into_event()] {
+                host.replica.lock().unwrap().append(&ev).unwrap();
+            }
+        };
+        let (co1, wt1) = repo_tree(&root, "lost");
+        let (co2, wt2) = repo_tree(&root, "other");
+        failed("rv");
+        // A pane shell as herdr starts it on Linux: no login dash, no argument. It reads a
+        // pipe nobody writes, so it has no child, and it is reparented like a pane's.
+        let shell = |wt: &Path, fifo: PathBuf| -> u32 {
+            let ok = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(ok.unwrap().success());
+            let out = std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    "bash -c 'exec -a /usr/bin/zsh bash <>\"$0\"' \"$0\" >/dev/null 2>&1 & echo -n $!",
+                ])
+                .arg(&fifo)
+                .current_dir(wt)
+                .output()
+                .unwrap();
+            let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            for _ in 0..500 {
+                let argv = scan::args_of(pid).ok().flatten().unwrap_or_default();
+                if argv.trim() == "/usr/bin/zsh" {
+                    return pid;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the fake pane shell {pid} never became zsh");
+        };
+        let sh1 = shell(&wt1, root.join("in1"));
+        let sh2 = shell(&wt2, root.join("in2"));
+        let pane = |p: &str, ws: &str| json!({ "pane_id": p, "workspace_id": ws, "agent": null, "agent_status": "unknown" });
+        *fake.list.lock().unwrap() = vec![a_listed(), pane("w9", "ws9"), pane("w10", "ws10")];
+        *fake.shell_pids.lock().unwrap() =
+            HashMap::from([("w9".into(), sh1 as u64), ("w10".into(), sh2 as u64)]);
+        // herdr labels both trees with the repo's name; the window carries the spawn's label.
+        *fake.worktrees.lock().unwrap() = vec![
+            json!({ "path": wt1, "label": "repo", "open_workspace_id": "ws9" }),
+            json!({ "path": wt2, "label": "repo", "open_workspace_id": "ws10" }),
+        ];
+        *fake.workspaces.lock().unwrap() = vec![
+            json!({ "workspace_id": "ws9", "label": "rv" }),
+            json!({ "workspace_id": "ws10", "label": "mine" }),
+        ];
+        let made: Vec<(PathBuf, String)> = [(&wt1, &co1), (&wt2, &co2)]
+            .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
+            .into();
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(
+            &mut by_lead,
+            &made,
+            Duration::from_secs(3600),
+            false,
+            |_: &str| vec![],
+        )
+        .await;
+        for pid in [sh1, sh2] {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+        }
+        // As in the dead-tree test above: a same-uid process nothing could be read of keeps
+        // the tree only when it started after the spawn asked.
+        let procs = scan::Procs::read();
+        let ambient = scan::open_in(&root)
+            .await
+            .map(|p| p.unseen)
+            .unwrap_or_default();
+        assert!(wt2.exists(), "a window of another label: {by_lead:?}");
+        if crate::sweep::unseen_after(&procs, &ambient, old) == 0 {
+            assert!(!wt1.exists(), "{by_lead:?}");
+            assert_eq!(*fake.closed.lock().unwrap(), ["w9"]);
+        }
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
