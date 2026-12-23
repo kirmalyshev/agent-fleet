@@ -139,6 +139,7 @@ esac
     hub.local = Local {
         host: "h".into(),
         herdr: herdr.display().to_string(),
+        orca: dir.path().join("orca").display().to_string(),
         size: |cols| Some((u16::try_from(cols).ok()?, 24)),
         ping,
     };
@@ -486,4 +487,5 @@ fn ppid(pid: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
+mod orca;
 mod tmux;
