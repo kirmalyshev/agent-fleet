@@ -790,15 +790,21 @@ impl Host {
         // not in the retire that may follow. That one can end minutes later, when a respawn
         // under the same name already uses the dir; and none follows for a handoff's old
         // agent, a tree already removed or, on a close alone, a repo without a `retire` hook.
-        let respawning = self
-            .view()
-            .is_ok_and(|v| crate::cache::respawning(&v.state, &l.agent));
+        let view = self.view().ok();
+        let respawning = view
+            .as_ref()
+            .is_some_and(|v| crate::cache::respawning(&v.state, &l.agent));
         if closed
             && !respawning
             && let Some(d) = crate::tmpdir::dir(&l.agent)
             // A retire closed this pane and has not removed its tree (#1444).
             && !crate::tmpdir::held(&d)
         {
+            // What it left running in there is found first (#1440); the stop takes its grace
+            // beside this report, not inside it.
+            if let Some(v) = view {
+                self.stop_scratch_leaks(v, &l.agent).await;
+            }
             crate::tmpdir::remove_logged(&d);
         }
         if let Some((repo, wt, issue)) = target {
