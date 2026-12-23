@@ -1851,7 +1851,8 @@ the host re-reads it each minute.
   yet, is never in it. The INFO goes out when the sweep freed at least 0.1 GB or it has such
   a keep to name. A broken sweep or retire configuration, a failed repo clean or cache prune,
   or an unreadable free-space probe is one BLOCKED tell instead: it has no tree size, so the
-  floor must not silence it. A tree kept because a path inside it cannot be read during the
+  floor must not silence it. A uv cache that another process holds is not pruned and is told the
+  same way, naming the holders; the next sweep tries again. A tree kept because a path inside it cannot be read during the
   unique-work proof raises one BLOCKED ask instead, naming the path, its owner uid when
   proven and the repo retire hook that can make it removable. Each kept tree or problem is
   told once per path and reason within 24 hours; after that its key expires, so a later
