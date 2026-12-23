@@ -1,0 +1,352 @@
+//! #1477: what ended agents left directly under `/tmp` and `$TMPDIR`. On Linux `/tmp` is often
+//! a tmpfs, so these sit in memory. An entry of this user's goes once nothing in it was written
+//! for `IDLE` and no process holds it; a git repository in it is judged as a scratchpad's is
+//! (#1402), so unique work keeps it at any age.
+
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use super::scratchpad::{Found, KEEP, lends, prove, remove_trees, walk};
+use super::{Phrase, PrHead, Prober, Report};
+
+const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
+
+/// The temp dirs the pass looks in, canonical.
+pub fn tmp_roots() -> Vec<PathBuf> {
+    if cfg!(test) {
+        // A test's host sweep never reads, much less removes from, the real `/tmp`.
+        return Vec::new();
+    }
+    let mut out: Vec<PathBuf> = [PathBuf::from("/tmp"), std::env::temp_dir()]
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether a filesystem holding one of `roots` is in memory and over half full: disk pressure,
+/// though it is far from the disk floor.
+pub fn memory_full(
+    roots: &[PathBuf],
+    fs: impl Fn(&Path) -> Option<(u64, u64, u64)>,
+    in_memory: fn(&Path) -> bool,
+) -> bool {
+    roots
+        .iter()
+        .any(|r| in_memory(r) && fs(r).is_some_and(|(_, free, total)| free < total / 2))
+}
+
+#[cfg(target_os = "linux")]
+pub fn in_memory(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `statfs` is plain integers, for which all-zero is a value.
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `s` is a `statfs` the call writes.
+    let ok = unsafe { libc::statfs(path.as_ptr(), &mut s) } == 0;
+    // TMPFS_MAGIC.
+    ok && s.f_type as u32 == 0x0102_1994
+}
+
+/// macOS keeps no temp dir in memory.
+#[cfg(not(target_os = "linux"))]
+pub fn in_memory(_: &Path) -> bool {
+    false
+}
+
+/// Remove the old leftovers of `uid` directly under `roots`. An entry that is, or holds, one of
+/// `protected` is not a leftover and is passed over; `others` are clones elsewhere that may
+/// borrow a leftover's objects.
+pub async fn sweep_tmp(
+    roots: &[PathBuf],
+    uid: u32,
+    protected: &[PathBuf],
+    others: &[PathBuf],
+    probe: Prober,
+    pr_head: PrHead,
+    rep: &mut Report,
+) {
+    let protected: Vec<PathBuf> = protected
+        .iter()
+        .flat_map(|p| [Some(p.clone()), std::fs::canonicalize(p).ok()])
+        .flatten()
+        .collect();
+    let mut entries = Vec::new();
+    for root in roots {
+        let listed = std::fs::read_dir(root).into_iter().flatten().flatten();
+        for path in listed.map(|e| e.path()) {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // Another user's, a socket, a pipe, a device or a link: never touched.
+            if meta.uid() != uid || !(meta.is_dir() || meta.is_file()) {
+                continue;
+            }
+            if protected.iter().any(|p| p.starts_with(&path)) {
+                continue;
+            }
+            entries.push((path, meta));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let walked: Vec<_> = entries
+        .into_iter()
+        .map(|(path, meta)| {
+            let mut found = Found::new(uid);
+            let walked = if meta.is_dir() {
+                walk(&path, &mut found)
+            } else {
+                found.newest = meta.modified().ok();
+                Ok(())
+            };
+            (path, meta.is_dir(), found, walked)
+        })
+        .collect();
+    let mut clones = others.to_vec();
+    clones.extend(walked.iter().flat_map(|w| w.2.clones.clone()));
+    for (path, is_dir, found, walk_result) in walked {
+        // A socket or another user's file inside: not the fleet's to judge, nor to report.
+        if found.foreign {
+            continue;
+        }
+        let why = match walk_result {
+            Err((_, why)) => Some(why),
+            Ok(()) => judge(&path, is_dir, &found, &clones, probe, pr_head).await,
+        };
+        let bytes = super::measured_size(&path).await;
+        if let Some(why) = why {
+            rep.kept.push((path.display().to_string(), bytes, why));
+            continue;
+        }
+        match remove(&path, is_dir, uid, probe, pr_head, rep).await {
+            Ok(()) => {
+                rep.freed += bytes;
+                rep.removed
+                    .push(format!("{} ({:.1} GB)", path.display(), bytes as f64 / 1e9));
+            }
+            Err(why) => rep.kept.push((path.display().to_string(), bytes, why)),
+        }
+    }
+}
+
+fn old(found: &Found) -> bool {
+    found
+        .newest
+        .is_some_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() >= IDLE)
+}
+
+/// Why `path` stays, or `None` when it may go.
+async fn judge(
+    path: &Path,
+    is_dir: bool,
+    found: &Found,
+    clones: &[PathBuf],
+    probe: Prober,
+    pr_head: PrHead,
+) -> Option<String> {
+    if is_dir && !matches!(path.join(KEEP).try_exists(), Ok(false)) {
+        return Some(Phrase::KeptByName.to_string());
+    }
+    if !old(found) {
+        return Some("written in the last 4 days".into());
+    }
+    match probe(path).await {
+        Err(e) => return Some(format!("unproven: {e}")),
+        Ok(p) if !p.holders.is_empty() => return Some("in use".into()),
+        Ok(_) => {}
+    }
+    if is_dir && lends(path, clones) {
+        return Some("another clone borrows its objects".into());
+    }
+    prove(path, found, pr_head).await.err().map(|(_, why)| why)
+}
+
+/// Remove `path`, proven by `judge`. The PR lookups take time: it is walked and proven again.
+async fn remove(
+    path: &Path,
+    is_dir: bool,
+    uid: u32,
+    probe: Prober,
+    pr_head: PrHead,
+    rep: &mut Report,
+) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("remove failed: {e}");
+    if !is_dir {
+        return std::fs::remove_file(path).map_err(failed);
+    }
+    let mut again = Found::new(uid);
+    if walk(path, &mut again).is_err()
+        || again.foreign
+        || !old(&again)
+        || prove(path, &again, pr_head).await.is_err()
+    {
+        return Err("changed since the proof".into());
+    }
+    // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
+    remove_trees(&again.trees, pr_head, &mut Report::default())
+        .await
+        .map_err(|(_, why)| why)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    match crate::cache::remove_unused_with(path, probe).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("in use".into()),
+        Err(e) => Err(format!("unproven: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::Probe;
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// A clean clone at `dir` whose one commit is on a remote ref.
+    fn clone_at(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        sh(dir, &["init", "-q", "-b", "main"]);
+        sh(dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        sh(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
+    fn age(p: &Path) {
+        let meta = std::fs::symlink_metadata(p).unwrap();
+        if meta.is_dir() {
+            for e in std::fs::read_dir(p).unwrap() {
+                age(&e.unwrap().path());
+            }
+        }
+        if meta.is_dir() || meta.is_file() {
+            let t = SystemTime::now() - IDLE * 2;
+            std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        }
+    }
+
+    fn root() -> (tempfile::TempDir, PathBuf, u32) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let uid = std::fs::metadata(&root).unwrap().uid();
+        (tmp, root, uid)
+    }
+
+    fn idle() -> Prober {
+        |_| Box::pin(async { Ok(Probe::default()) })
+    }
+
+    fn held() -> Prober {
+        |_| {
+            Box::pin(async {
+                Ok(Probe {
+                    holders: vec![1],
+                    unseen: vec![],
+                })
+            })
+        }
+    }
+
+    fn no_pr<'a>(
+        _: &'a Path,
+        _: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    async fn run(root: &Path, uid: u32, protected: &[PathBuf], probe: Prober) -> Report {
+        let mut rep = Report::default();
+        let roots = [root.to_path_buf()];
+        sweep_tmp(&roots, uid, protected, &[], probe, no_pr, &mut rep).await;
+        rep
+    }
+
+    #[tokio::test]
+    async fn old_clean_clones_files_and_folders_go_unique_work_stays() {
+        let (_tmp, root, uid) = root();
+        clone_at(&root.join("clean"));
+        clone_at(&root.join("dirty"));
+        std::fs::write(root.join("dirty/f"), "x").unwrap();
+        clone_at(&root.join("unpushed"));
+        sh(
+            &root.join("unpushed"),
+            &["commit", "-q", "--allow-empty", "-m", "local"],
+        );
+        std::fs::create_dir(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/a"), "x").unwrap();
+        std::fs::write(root.join("tool.tgz"), "x").unwrap();
+        age(&root);
+        std::fs::write(root.join("new"), "x").unwrap();
+
+        let rep = run(&root, uid, &[], idle()).await;
+        for gone in ["clean", "logs", "tool.tgz"] {
+            assert!(!root.join(gone).exists(), "{gone}: {rep:?}");
+        }
+        for stays in ["dirty", "unpushed", "new"] {
+            assert!(root.join(stays).exists(), "{stays}: {rep:?}");
+        }
+        let why = |name: &str| {
+            let path = root.join(name).display().to_string();
+            rep.kept.iter().find(|k| k.0 == path).unwrap().2.clone()
+        };
+        assert_eq!(why("dirty"), Phrase::Dirty.text());
+        assert_eq!(why("unpushed"), Phrase::Unpushed.text());
+        assert_eq!(why("new"), "written in the last 4 days");
+    }
+
+    #[tokio::test]
+    async fn what_a_process_holds_or_a_person_keeps_stays() {
+        let (_tmp, root, uid) = root();
+        std::fs::create_dir(root.join("a")).unwrap();
+        age(&root);
+        let rep = run(&root, uid, &[], held()).await;
+        assert!(root.join("a").exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, "in use");
+        std::fs::write(root.join("a").join(KEEP), "").unwrap();
+        age(&root);
+        run(&root, uid, &[], idle()).await;
+        assert!(root.join("a").exists());
+    }
+
+    #[tokio::test]
+    async fn a_socket_another_users_files_and_protected_paths_are_never_touched() {
+        let (_tmp, root, uid) = root();
+        std::fs::create_dir(root.join("s")).unwrap();
+        let _a = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+        let _b = std::os::unix::net::UnixListener::bind(root.join("s/sock")).unwrap();
+        std::fs::create_dir_all(root.join("fleet/data")).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+        age(&root);
+        let protected = [root.join("fleet/data")];
+        let rep = run(&root, uid + 1, &protected, idle()).await;
+        assert!(rep.removed.is_empty() && rep.kept.is_empty(), "{rep:?}");
+        let rep = run(&root, uid, &protected, idle()).await;
+        for stays in ["sock", "s/sock", "fleet/data"] {
+            assert!(root.join(stays).exists(), "{stays}: {rep:?}");
+        }
+        assert!(!root.join("file").exists(), "{rep:?}");
+    }
+
+    #[test]
+    fn only_a_memory_filesystem_over_half_full_is_pressure() {
+        let roots = [PathBuf::from("/t")];
+        let full = |_: &Path| Some((1, 4, 10));
+        let roomy = |_: &Path| Some((1, 6, 10));
+        assert!(memory_full(&roots, full, |_| true));
+        assert!(!memory_full(&roots, roomy, |_| true));
+        assert!(!memory_full(&roots, full, |_| false));
+    }
+}

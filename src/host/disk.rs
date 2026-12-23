@@ -416,6 +416,8 @@ struct SweepJob {
     short: Vec<String>,
     /// The fleet's filesystems under `sweep::floor_line` (#577): the floor pass runs.
     floor_short: Vec<String>,
+    /// A temp dir in memory is over half full (#1477).
+    memory_full: bool,
     /// The scratch dirs of this host's retired agents: the floor pass takes them (#577).
     retired_tmp: Vec<PathBuf>,
     /// herdr's worktree dir: no tree under it is an orphan (#226).
@@ -712,7 +714,9 @@ impl Host {
         // plus one spawn's tree and build.
         let floor_short =
             crate::sweep::short_filesystems(&fleet_roots, crate::sweep::floor_line(), self.fs);
-        let disk = disk || !short.is_empty() || !floor_short.is_empty();
+        let memory_full =
+            crate::sweep::memory_full(&crate::sweep::tmp_roots(), self.fs, crate::sweep::in_memory);
+        let disk = disk || !short.is_empty() || !floor_short.is_empty() || memory_full;
         let now = Utc::now().timestamp();
         sw.schedule.prune_told(now, &self.cfg.data_dir);
         sw.told = sw.schedule.told().iter().cloned().collect();
@@ -856,6 +860,7 @@ impl Host {
             claude_configs,
             short,
             floor_short,
+            memory_full,
             retired_tmp,
             asked,
             free_before: crate::sweep::free_by_fs(&fleet_roots, self.fs),
@@ -928,6 +933,40 @@ impl Host {
             // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
             // and what they free may spare the caches below.
             let mut pads = crate::sweep::Report::default();
+            // Before them, under the floor or with `/tmp` filling memory: what ended agents
+            // left directly under it (#1477).
+            if job.memory_full || !job.floor_short.is_empty() {
+                let repos: Vec<PathBuf> = job.repos.iter().map(PathBuf::from).collect();
+                let mut protected: Vec<PathBuf> = repos
+                    .iter()
+                    .cloned()
+                    .chain(job.spawn_trees.iter().map(PathBuf::from))
+                    .chain(job.not_orphans.iter().map(PathBuf::from))
+                    .chain(directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+                    .chain(crate::cache::root())
+                    .chain(crate::tmpdir::base())
+                    .chain(self.cfg.config_dir.clone())
+                    .chain([
+                        self.cfg.data_dir.clone(),
+                        crate::transcripts::scratch_root(),
+                        std::env::temp_dir(),
+                    ])
+                    .collect();
+                protected.sort();
+                protected.dedup();
+                // SAFETY: getuid only reads the process's real user id.
+                let uid = unsafe { libc::getuid() };
+                crate::sweep::sweep_tmp(
+                    &crate::sweep::tmp_roots(),
+                    uid,
+                    &protected,
+                    &repos,
+                    probe,
+                    crate::sweep::real_pr_head,
+                    &mut pads,
+                )
+                .await;
+            }
             match &job.claude_configs {
                 Ok(configs) => {
                     crate::sweep::sweep_scratchpads(
@@ -1500,6 +1539,7 @@ mod tests {
             transcript_claimed: HashSet::new(),
             short: Vec::new(),
             floor_short: Vec::new(),
+            memory_full: false,
             retired_tmp: Vec::new(),
             not_orphans: None,
             spawn_trees: HashSet::new(),
