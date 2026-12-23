@@ -128,10 +128,12 @@ fn review_post_outcome(
     ))
 }
 
-/// The state a merge checks its caller's unread tells against; `None` only with neither a hub nor
-/// a replica.
-pub(crate) async fn brake_state(ctx: &Ctx) -> Option<State> {
-    ctx.state().await.ok()
+/// The state a merge checks its caller's unread tells against. With none it is refused: a brake
+/// told to the caller would go unseen.
+pub(crate) async fn brake_state(ctx: &Ctx) -> Result<State> {
+    ctx.state().await.context(
+        "merge refused: no state of the fleet, so nothing shows whether you have unread tells; run it again when the hub answers",
+    )
 }
 
 pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
@@ -420,7 +422,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     }
     let here = git_toplevel().ok().map(PathBuf::from);
     let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
-    let hub = brake_state(ctx).await;
+    let hub = brake_state(ctx).await?;
     let caller = ctx.me().await?.id;
     let hub_now = {
         let client = ctx.client().ok();
@@ -443,7 +445,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         allow_pin_rewind: allow_pin_rewind.as_deref(),
         skip_review: skip_review.as_deref(),
         caller: Some(&caller),
-        hub: hub.as_ref(),
+        hub: Some(&hub),
         hub_now: Some(&hub_now),
         machine: &machine_cfg,
         checkout: &co,

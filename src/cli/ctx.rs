@@ -692,13 +692,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_hub, url) = hung_hub().await;
         let ctx = ctx_with_replica(dir.path(), &url, &["ps"]);
-        let brake = crate::cli::merges::brake_state(&ctx)
-            .await
-            .expect("a state");
+        let brake = crate::cli::merges::brake_state(&ctx).await.unwrap();
         assert!(brake.agents.contains_key("agent:h/s/b"));
-        let (caps, note) = crate::cli::spawns::caps_state(&ctx).await;
+        let (caps, note) = crate::cli::spawns::caps_state(&ctx).await.unwrap();
         assert!(caps.agents.contains_key("agent:h/s/b"));
         assert!(note.unwrap().starts_with("hub unreachable"));
+    }
+
+    #[tokio::test]
+    async fn a_merge_and_a_spawn_are_refused_with_neither_a_hub_nor_a_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_with_replica(dir.path(), "http://127.0.0.1:1", &["ps"]);
+        std::fs::remove_file(ctx.paths.replica()).unwrap();
+        let merge = crate::cli::merges::brake_state(&ctx).await.unwrap_err();
+        assert!(merge.to_string().starts_with("merge refused"), "{merge:#}");
+        let spawn = crate::cli::spawns::caps_state(&ctx).await.unwrap_err();
+        assert!(spawn.to_string().starts_with("spawn refused"), "{spawn:#}");
     }
 
     #[tokio::test]
