@@ -4,8 +4,11 @@
 Run on a Linux machine with a user systemd:  scripts/proof-1416.py <agent-fleet binary>
 Build the binary in a detached worktree (`git worktree add --detach`), so the throwaway
 host cannot update itself. Nothing real is touched: a throwaway hub on a spare port, a
-data, config and HOME directory under /tmp, a throwaway repository, stubs for gh, herdr,
-docker and cargo, and a transient user service for the host. All of it is removed at the end.
+data, config, HOME and temp directory under $TMPDIR (else /tmp), a throwaway repository,
+stubs for gh, herdr, docker and cargo, and a transient user service for the host. All of it is
+removed at the end. The throwaway host's disk sweep is marked as just run and checked not to
+have run: it reads the real /tmp/claude-<uid> scratchpads, and with a fake HOME it cannot tell
+which sessions there are live.
 
 A  restart the host's service while the gate runs: the new host adopts the job and the
    merge is answered ok, the gate having run once.
@@ -25,7 +28,8 @@ import urllib.request
 from datetime import datetime, timezone
 
 SLEEP = 60
-MIN_FREE_GB = int(os.environ.get("PROOF_MIN_FREE_GB", "60"))
+# A host's disk floor pass starts under 10 GB free.
+MIN_FREE_GB = int(os.environ.get("PROOF_MIN_FREE_GB", "11"))
 PROJECT, FAKE_HOST, HOST = "proof", "proofagents", "proofhost"
 LEAD, IMPL = f"agent:{FAKE_HOST}/s/lead", f"agent:{FAKE_HOST}/s/impl"
 UNIT = f"proof-1416-host-{os.getpid()}"
@@ -102,14 +106,25 @@ def main():
                             capture_output=True, text=True).stdout.strip()
     if branch == "main":
         raise SystemExit(f"{tree} is on main: the host could update itself; build in a detached worktree")
-    free = shutil.disk_usage("/tmp").free >> 30
-    if free < MIN_FREE_GB:
-        raise SystemExit(f"{free} GB free: a host under its disk floor deletes caches; not run")
+    # Named, not left to tempfile: it falls back to /tmp without a word when TMPDIR is missing.
+    base = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
+    os.makedirs(base, exist_ok=True)
+    for where in (base, os.path.dirname(os.path.dirname(exe))):
+        free = shutil.disk_usage(where).free >> 30
+        print(f"{where}: {free} GB free", flush=True)
+        if free < MIN_FREE_GB:
+            raise SystemExit(f"under {MIN_FREE_GB} GB free on {where}; not run")
 
-    root = tempfile.mkdtemp(prefix="proof-1416-", dir="/tmp")
-    bin_dir, home, data, config = (os.path.join(root, d) for d in ("bin", "home", "data", "config"))
-    for d in (bin_dir, home, data, config):
+    root = tempfile.mkdtemp(prefix="proof-1416-", dir=base)
+    bin_dir, home, data, config, tmp = (
+        os.path.join(root, d) for d in ("bin", "home", "data", "config", "tmp"))
+    for d in (bin_dir, home, data, config, tmp):
         os.mkdir(d)
+    # Every sweep timer as if it had just fired, so none is due while this runs.
+    swept = int(time.time())
+    last_sweep = os.path.join(data, "sweep-last.json")
+    with open(last_sweep, "w") as f:
+        json.dump({"pressure": swept, "daily": swept, "clean": swept}, f)
 
     def script(name, text):
         path = os.path.join(bin_dir, name)
@@ -129,6 +144,7 @@ def main():
     env = {
         "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
         "HOME": home,
+        "TMPDIR": tmp,
         "SHELL": "/bin/false",
         "PROOF_ROOT": root,
         "AGENT_FLEET_HOME": data,
@@ -270,6 +286,8 @@ def main():
         say(f"gate runs of o/r#2 after another restart: {runs_of('2')}")
         if code == 0 or "without a result" not in out or runs_of("2") != 1:
             raise SystemExit("FAIL: B: the lost job was not reported once and left alone")
+        if json.load(open(last_sweep)).get("daily") != swept:
+            raise SystemExit("FAIL: the throwaway host ran a disk sweep; see its journal above")
         say("PASS: A adopted and reported; B reported lost, not re-run")
     except BaseException:
         if started:
