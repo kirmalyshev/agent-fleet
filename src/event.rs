@@ -956,6 +956,27 @@ pub struct HostStats {
     pub write_failures: u64,
     /// Events this host sent to the spool instead of the hub.
     pub spooled: u64,
+    /// The last things that failed, newest last, at most 10. Empty from a host that sends
+    /// only the counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<HostError>,
+}
+
+/// One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's
+/// answer goes in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostError {
+    pub at: DateTime<Utc>,
+    /// The counter it is of: `ring`, `herdr` or `write`.
+    pub kind: String,
+    /// The agent or the command that failed.
+    pub subject: String,
+    /// What happened, in plain words.
+    pub text: String,
+    /// When a later try of it ended well; absent while none has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_at: Option<DateTime<Utc>>,
 }
 
 /// What an agent's processes cost: the pane's whole process tree, sampled by its host.
@@ -3046,6 +3067,21 @@ mod tests {
             serde_json::to_value(&legacy).unwrap(),
             serde_json::json!({"host": "h", "outcome": {"status": "failed", "error": ""}})
         );
+    }
+
+    #[test]
+    fn host_stats_read_with_and_without_the_recent_failures() {
+        let old = json!({"uptime_s": 1, "max_rss_kb": 1, "cpu_ms": 1, "rings": 1,
+            "ring_failures": 1, "herdr_errors": 0, "write_failures": 0, "spooled": 0});
+        let stats: HostStats = serde_json::from_value(old.clone()).unwrap();
+        assert!(stats.recent.is_empty());
+        assert_eq!(serde_json::to_value(&stats).unwrap(), old);
+
+        let mut new = old;
+        new["recent"] = json!([{"at": "2026-01-01T00:00:00Z", "kind": "ring",
+            "subject": "w", "text": "the agent did not start working"}]);
+        let stats: HostStats = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&stats).unwrap(), new);
     }
 
     #[test]
