@@ -172,7 +172,16 @@ pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String
             let mut found = false;
             for t in projects.iter().map(|p| p.join(format!("{sid}.jsonl"))) {
                 let text = match std::fs::read(&t) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    // `NotADirectory`: a file beside the project dirs, such as macOS's
+                    // `.DS_Store` (#1402).
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue;
+                    }
                     r => r.map_err(|e| format!("{}: {e}", t.display()))?,
                 };
                 found = true;
@@ -811,5 +820,33 @@ profile = "sonnet"
             Ok(false),
             "a dead session owns nothing"
         );
+    }
+
+    /// #1402: macOS leaves a `.DS_Store` among the project dirs; it is not one, and reading
+    /// through it proves nothing either way.
+    #[test]
+    fn a_file_among_the_project_dirs_leaves_ownership_proven() {
+        let d = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        std::fs::create_dir_all(d.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(d.path().join("projects/p")).unwrap();
+        for dir in ["sessions", "projects"] {
+            std::fs::write(d.path().join(dir).join(".DS_Store"), "x").unwrap();
+        }
+        std::fs::write(
+            d.path().join(format!("sessions/{me}.json")),
+            format!(r#"{{"pid":{me},"sessionId":"live"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("projects/p/live.jsonl"),
+            r#"{"scratchpadDirectory":"/tmp/claude-1/s/777/scratchpad"}"#,
+        )
+        .unwrap();
+        let ids = ["777".to_string(), "888".to_string()];
+        let configs = [d.path().to_path_buf()];
+        let owned = live_owners(&configs, &ids).unwrap();
+        assert_eq!(owned, HashSet::from(["777".to_string()]));
+        assert_eq!(live_owner(d.path(), "777"), Ok(true));
     }
 }
