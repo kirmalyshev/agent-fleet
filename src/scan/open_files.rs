@@ -321,7 +321,17 @@ pub async fn deleted_files(pids: &[u32]) -> Option<HashMap<u32, Vec<Deleted>>> {
     }
     let list: Vec<String> = pids.iter().map(u32::to_string).collect();
     let mut cmd = tokio::process::Command::new(lsof_path());
-    cmd.args(["-w", "-a", "-p", &list.join(","), "+L1", "-Fpfatsn"]);
+    // -n -P: no host or port name lookups, which can stall for minutes (#1367).
+    cmd.args([
+        "-n",
+        "-P",
+        "-w",
+        "-a",
+        "-p",
+        &list.join(","),
+        "+L1",
+        "-Fpfatsn",
+    ]);
     let out = crate::kill::limited(cmd, DELETED_MAX).await.ok()?;
     // lsof exits 1 when nothing matches.
     matches!(out.status.code(), Some(0 | 1))
