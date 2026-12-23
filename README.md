@@ -97,6 +97,7 @@ the disk floor a host takes no new agents.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md): the spec. Events, the rules the hub enforces, the HTTP
   API, doorbells, presence, spawning, self-update, killing processes.
 - [docs/](docs/README.md): the other documents.
+- [docs/README.blatnoy.ru.md](docs/README.blatnoy.ru.md): the fleet again, in Russian camp slang.
 - [CONTRIBUTING.md](CONTRIBUTING.md): build, test, the code map and the conventions.
 - [SECURITY.md](SECURITY.md): the trust model and how to report a vulnerability.
 
