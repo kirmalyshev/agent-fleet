@@ -7405,6 +7405,14 @@
               ],
               "description": "The reviewer a lead or the root named (`review.named`, #1265): its post settles the\nreview due at any later head, and its verdict counts, until the PR ends."
             },
+            "other_changes": {
+              "additionalProperties": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "description": "The open CHANGES at the kept one's sha by writers other than its own (#1377), each\nwriter's newest. Empty unless `verdict` is CHANGES.",
+              "type": "object"
+            },
             "ready": {
               "anyOf": [
                 {

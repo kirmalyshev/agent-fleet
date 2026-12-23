@@ -143,7 +143,22 @@ fn verdict<'a>(
         VerdictState::Refused { by, why, .. } => {
             Err(format!("the verdict by {by} is refused: {why}"))
         }
-        VerdictState::Changes { sha, by, .. } => Err(format!("CHANGES at {} by {}", sha8(sha), by)),
+        VerdictState::Changes { sha, .. } => {
+            let open = state.open_pr(repo, pr);
+            let changes = open.map(|o| o.open_changes()).unwrap_or_default();
+            let named: Vec<String> = changes
+                .iter()
+                .map(|(by, at)| format!("by {by}, written {}", at.format("%Y-%m-%d %H:%M:%S UTC")))
+                .collect();
+            let mut why = format!("CHANGES at {} {}", sha8(sha), named.join("; "));
+            if changes
+                .iter()
+                .any(|(by, _)| open.is_some_and(|o| state.holds(o, by)))
+            {
+                why.push_str("; a lead's or the root's is lifted only by its writer or the root");
+            }
+            Err(why)
+        }
         VerdictState::Ready { sha, by, .. } => Ok((sha.as_str(), by.as_str())),
     }
 }
@@ -2491,7 +2506,10 @@ esac
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(
-            e.contains(&format!("CHANGES at {} by agent:h/s/lead", &H[..8])),
+            e.contains(&format!(
+                "CHANGES at {} by agent:h/s/lead, written ",
+                &H[..8]
+            )),
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());

@@ -128,6 +128,12 @@ fn review_post_outcome(
     ))
 }
 
+/// The state a merge checks its caller's unread tells against; `None` only with neither a hub nor
+/// a replica.
+pub(crate) async fn brake_state(ctx: &Ctx) -> Option<State> {
+    ctx.state().await.ok()
+}
+
 pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     let Cmd::Verdict {
         target,
@@ -198,7 +204,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             &at[..8.min(at.len())]
         ),
         Some(VerdictState::Changes { sha: at, by, .. }) => bail!(
-            "the kept verdict for {key} is CHANGES at {} by {by}; this one counts for nothing",
+            "the kept verdict for {key} is still CHANGES at {} by {by}; this one does not clear it",
             &at[..8.min(at.len())]
         ),
         Some(VerdictState::Refused { by, why, .. }) => {
@@ -414,7 +420,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     }
     let here = git_toplevel().ok().map(PathBuf::from);
     let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
-    let hub = ctx.state().await.ok();
+    let hub = brake_state(ctx).await;
     let caller = ctx.me().await?.id;
     let hub_now = {
         let client = ctx.client().ok();

@@ -18,7 +18,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let me = std::process::id();
     let host = ctx.host_name();
     let state = ctx
-        .state()
+        .state_to_show()
         .await
         .inspect_err(|e| eprintln!("agent-fleet kill: no state, so no orphan or hung proof: {e:#}"))
         .ok();

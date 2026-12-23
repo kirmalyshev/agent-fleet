@@ -163,6 +163,19 @@ fn review_brief(slug: &str, pr: u64) -> String {
     )
 }
 
+/// The state a spawn checks caps, quotas and "already up" against. With neither a hub nor a
+/// replica they are consulted as empty, and the note says so.
+pub(crate) async fn caps_state(ctx: &Ctx) -> (State, Option<String>) {
+    ctx.snapshot_state().await.unwrap_or_else(|e| {
+        (
+            State::default(),
+            Some(format!(
+                "no fleet state ({e:#}); caps and quotas not consulted"
+            )),
+        )
+    })
+}
+
 pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let Cmd::Spawn {
         target,
@@ -217,15 +230,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         // A reviewer drains the review backlog, so the backlog never holds one (#565).
         cfg.review.max_waiting = None;
     }
-    // With no fleet state, caps and quotas are consulted as empty — say so.
-    let (state, note) = ctx.snapshot_state().await.unwrap_or_else(|e| {
-        (
-            State::default(),
-            Some(format!(
-                "no fleet state ({e:#}); caps and quotas not consulted"
-            )),
-        )
-    });
+    let (state, note) = caps_state(ctx).await;
     if let Some(n) = note {
         eprintln!("agent-fleet: {n}");
     }

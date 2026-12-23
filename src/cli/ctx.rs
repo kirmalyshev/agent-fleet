@@ -4,6 +4,22 @@
 pub(crate) use crate::agent_id::short;
 use crate::*;
 
+/// How long a command waits for the state of a hub that took its connection.
+const SLOW_HUB: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// `Ctx::resolve_agent` in a `state` already read.
+pub(crate) fn resolve_in(state: &Result<State>, name: &str) -> Result<String> {
+    // A pane id (`w1:p2`) has a colon too; only `agent:` makes a full id.
+    match (state, name.starts_with("agent:")) {
+        (Ok(s), true) => Ok(s.current(name).to_string()),
+        // With no hub to ask, the id as given: the hub rewrites a replaced one itself.
+        (Err(_), true) => Ok(name.to_string()),
+        (Ok(s), false) => up_named(s, name),
+        (Err(e), false) => bail!("{e:#}"),
+    }
+}
+
 impl tui::Fleet for Ctx {
     async fn snapshot(&self) -> Result<(State, Option<String>)> {
         self.snapshot_state().await
@@ -256,28 +272,65 @@ impl Ctx {
         Ok(s)
     }
 
-    /// The hub's state, or the local replica's with a note saying so when the hub is unreachable.
+    /// The hub's state, or the local replica's with a note saying so when the hub is unreachable
+    /// or hangs. A caller that writes or decides must not take a failed read for "no state".
     pub(crate) async fn snapshot_state(&self) -> Result<(State, Option<String>)> {
         let unreachable = |err: &anyhow::Error| {
             err.downcast_ref::<reqwest::Error>()
                 .is_some_and(|e| e.is_connect() || e.is_timeout())
         };
-        match self.client()?.state().await {
+        match self.client()?.state_within(SLOW_HUB).await {
             Ok(s) => Ok((s, None)),
             // Only an unreachable hub falls back; a 401 or a 500 is a problem to see, not hide.
             Err(err) if unreachable(&err) && self.paths.replica().exists() => {
-                let s = State::fold(&self.replica_events()?);
-                let age = s
-                    .last
-                    .as_deref()
-                    .and_then(|id| ulid::Ulid::from_string(id).ok())
-                    .map(|u| ui::ago(Utc::now(), chrono::DateTime::<Utc>::from(u.datetime())))
-                    .unwrap_or_else(|| "?".into());
-                let note = format!("hub unreachable ({err}); local replica, last event {age} ago");
-                Ok((s, Some(note)))
+                self.replica_state(&err)
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// `state`, for a command that only shows it, or refuses without it. A hub that took the
+    /// connection is up: busy, or folding its log after a restart. Such a command then fails: a
+    /// fold of the replica costs minutes of a core and slows that hub further (#1374).
+    pub(crate) async fn state_to_show(&self) -> Result<State> {
+        match self.client()?.state_within(SLOW_HUB).await {
+            Err(err)
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_timeout() && !e.is_connect()) =>
+            {
+                Err(err.context(format!(
+                    "the hub is up but did not answer within {} s; try again",
+                    SLOW_HUB.as_secs()
+                )))
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_connect)
+                    && self.paths.replica().exists() =>
+            {
+                let (s, note) = self.replica_state(&err)?;
+                if let Some(note) = note {
+                    eprintln!("agent-fleet: {note}");
+                }
+                Ok(s)
+            }
+            r => r,
+        }
+    }
+
+    /// The local replica's state, with a note that names why (`err`) and its age.
+    fn replica_state(&self, err: &anyhow::Error) -> Result<(State, Option<String>)> {
+        let s = State::fold(&self.replica_events()?);
+        let age = s
+            .last
+            .as_deref()
+            .and_then(|id| ulid::Ulid::from_string(id).ok())
+            .map(|u| ui::ago(Utc::now(), chrono::DateTime::<Utc>::from(u.datetime())))
+            .unwrap_or_else(|| "?".into());
+        let note = format!("hub unreachable ({err}); local replica, last event {age} ago");
+        Ok((s, Some(note)))
     }
 
     /// The local replica's log, without what the hub has refused since the host last ran.
@@ -302,15 +355,7 @@ impl Ctx {
 
     /// A full agent id from a short name, among the agents that are up.
     pub(crate) async fn resolve_agent(&self, name: &str) -> Result<String> {
-        // A pane id (`w1:p2`) has a colon too; only `agent:` makes a full id.
-        if name.starts_with("agent:") {
-            // With no hub to ask, the id as given: the hub rewrites a replaced one itself.
-            return Ok(match self.state().await {
-                Ok(s) => s.current(name).to_string(),
-                Err(_) => name.to_string(),
-            });
-        }
-        up_named(&self.state().await?, name)
+        resolve_in(&self.state().await, name)
     }
 
     /// `me`, a full `agent:` id, or the short name of an agent that is up. A role can be
@@ -557,6 +602,103 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not spooled"), "{err:#}");
         assert!(!data.join("spool.jsonl").exists());
+    }
+
+    /// The context of `args` run by `agent:h/s/a`, with a replica that knows the agent
+    /// `agent:h/s/b` is up.
+    fn ctx_with_replica(dir: &std::path::Path, hub: &str, args: &[&str]) -> Ctx {
+        let token = dir.join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let mut argv = vec!["agent-fleet", "--hub", hub, "--token-file"];
+        argv.extend([token.to_str().unwrap(), "--as", "agent:h/s/a"]);
+        argv.extend(["--project", "p"]);
+        argv.extend(args);
+        let ctx = Ctx {
+            cli: Cli::try_parse_from(argv).unwrap(),
+            paths: Paths {
+                dir: dir.to_path_buf(),
+            },
+        };
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/b".into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            }),
+        );
+        let replica = Store::open(&ctx.paths.replica()).unwrap();
+        replica.append(&up.into_event()).unwrap();
+        ctx
+    }
+
+    /// Takes connections (the backlog does) and never answers.
+    async fn hung_hub() -> (tokio::net::TcpListener, String) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        (l, url)
+    }
+
+    #[tokio::test]
+    async fn a_command_that_shows_the_state_does_not_fold_the_replica_for_a_hung_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_hub, url) = hung_hub().await;
+        let up = ctx_with_replica(dir.path(), &url, &["ps"]);
+        let err = up.state_to_show().await.unwrap_err();
+        assert!(format!("{err:#}").contains("the hub is up"), "{err:#}");
+        // No hub at all: the replica, as before.
+        let down = ctx_with_replica(dir.path(), "http://127.0.0.1:1", &["ps"]);
+        let s = down.state_to_show().await.unwrap();
+        assert!(s.agents.contains_key("agent:h/s/b"));
+    }
+
+    /// An agent seldom repeats a tell that failed: a hub that hangs must not lose it (#1374).
+    #[tokio::test]
+    async fn a_tell_to_a_hub_that_never_answers_is_spooled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_hub, url) = hung_hub().await;
+        let args = ["tell", "b", "FYI", "o/r#1", "kept"];
+        let ctx = ctx_with_replica(dir.path(), &url, &args);
+        crate::cli::tells::tell(&ctx).await.unwrap();
+        let spool = std::fs::read_to_string(ctx.paths.spool()).unwrap();
+        assert!(
+            spool.contains("agent:h/s/b") && spool.contains("kept"),
+            "{spool}"
+        );
+    }
+
+    /// #608: the hub would refuse it later, after the command said it replays.
+    #[tokio::test]
+    async fn a_dep_on_an_unknown_task_is_refused_with_a_hung_hub_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_hub, url) = hung_hub().await;
+        let args = ["dep", "add", "task:p/none", "task:p/other"];
+        let ctx = ctx_with_replica(dir.path(), &url, &args);
+        let err = crate::cli::tasks::dep(&ctx).await.unwrap_err();
+        assert!(err.to_string().contains("no task task:p/none"), "{err:#}");
+        assert!(!ctx.paths.spool().exists());
+    }
+
+    /// The unread brake of a merge and the caps of a spawn are checked against the replica: with
+    /// no state, both would pass.
+    #[tokio::test]
+    async fn a_merge_and_a_spawn_see_the_fleet_with_a_hung_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_hub, url) = hung_hub().await;
+        let ctx = ctx_with_replica(dir.path(), &url, &["ps"]);
+        let brake = crate::cli::merges::brake_state(&ctx)
+            .await
+            .expect("a state");
+        assert!(brake.agents.contains_key("agent:h/s/b"));
+        let (caps, note) = crate::cli::spawns::caps_state(&ctx).await;
+        assert!(caps.agents.contains_key("agent:h/s/b"));
+        assert!(note.unwrap().starts_with("hub unreachable"));
     }
 
     #[tokio::test]

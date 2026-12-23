@@ -894,8 +894,10 @@ pub fn checks_rings(
 /// a veto at the sha its newest READY names (the reviewer's findings are in the PR's VERDICT
 /// comment), and a merge-gate refusal at that sha, naming the failing step (the last line of the
 /// gate's output). A refusal that is not the PR's to fix (no verdict, a host down, a timeout) is
-/// not told. One per kind and sha: a CHANGES to the implementer for that PR in its mail or in
-/// `spooled` that names the sha is not sent again. The coordinator is never told.
+/// not told. A lead's or the root's hold (`State::holds`) is told to the PR's reader too, whose
+/// READY does not lift it (#1377). One per kind, recipient and sha (a hold: per writer too): a
+/// CHANGES for that PR in its mail or in `spooled` that names the sha is not sent again. The
+/// coordinator is never told.
 pub fn changes_rings(
     s: &crate::state::State,
     spooled: &[crate::event::MsgSent],
@@ -907,23 +909,43 @@ pub fn changes_rings(
     let mut out = Vec::new();
     for (key, life) in &s.prs {
         let PrLifecycle::Open(o) = life else { continue };
-        let (Some(imp), Some(ready)) = (&o.implementer, &o.ready) else {
-            continue;
-        };
-        if !s.agents.contains_key(imp) || Some(imp.as_str()) == s.coordinator() {
-            continue;
-        }
-        let mut owed: Vec<(&str, &str, String)> = Vec::new();
-        if let VerdictState::Changes { sha, by, .. } = &o.verdict
+        let Some(ready) = &o.ready else { continue };
+        let up = |a: &str| s.agents.contains_key(a) && Some(a) != s.coordinator();
+        let imp = o.implementer.as_deref().filter(|a| up(a));
+        // (recipient, how the text starts, sha, text)
+        let mut owed: Vec<(&str, String, &str, String)> = Vec::new();
+        if let VerdictState::Changes { sha, .. } = &o.verdict
             && same_sha(sha, &ready.sha)
         {
-            owed.push((
-                "review CHANGES",
-                sha,
-                format!(
-                    "review CHANGES at {sha} by {by}: read the PR's VERDICT comment, fix, send READY"
-                ),
-            ));
+            let changes = o.open_changes();
+            for (by, _) in changes.iter().filter(|(by, _)| s.holds(o, by)) {
+                let lead = format!("CHANGES held by {by}");
+                let text = format!(
+                    "{lead} at {sha}: only {by} or the root lifts it, or a new head; a reader's READY does not"
+                );
+                let named = o.named_reviewer.as_ref().map(|n| n.reviewer.as_str());
+                let mut readers: Vec<&str> = [o.review.reviewer_named_at(sha), named]
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| up(a) && a != by && Some(*a) != imp)
+                    .collect();
+                readers.dedup();
+                for to in imp.into_iter().chain(readers) {
+                    owed.push((to, lead.clone(), sha, text.clone()));
+                }
+            }
+            if let Some(imp) = imp
+                && let Some((by, _)) = changes.iter().find(|(by, _)| !s.holds(o, by))
+            {
+                owed.push((
+                    imp,
+                    "review CHANGES".into(),
+                    sha,
+                    format!(
+                        "review CHANGES at {sha} by {by}: read the PR's VERDICT comment, fix, send READY"
+                    ),
+                ));
+            }
         }
         if let MergeState::Answered {
             sha,
@@ -934,9 +956,11 @@ pub fn changes_rings(
             && same_sha(sha, &ready.sha)
             && let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty())
             && GATE.iter().any(|g| line.contains(g))
+            && let Some(imp) = imp
         {
             owed.push((
-                "merge gate refused",
+                imp,
+                "merge gate refused".into(),
                 sha,
                 format!(
                     "merge gate refused at {sha}: {}; fix, send READY",
@@ -944,12 +968,12 @@ pub fn changes_rings(
                 ),
             ));
         }
-        for (lead, sha, text) in owed {
+        for (who, lead, sha, text) in owed {
             let told = |to: &str, k: &str, r: &str, t: &str| {
-                to == imp
+                to == who
                     && k == kind
                     && r.eq_ignore_ascii_case(key)
-                    && t.starts_with(lead)
+                    && t.starts_with(&lead)
                     && t.contains(sha)
             };
             let sent = s
@@ -962,7 +986,7 @@ pub fn changes_rings(
                     .any(|m| told(&m.to, &m.kind, &m.reference, &m.text));
             if !sent {
                 out.push(crate::event::MsgSent {
-                    to: imp.clone(),
+                    to: who.into(),
                     kind: kind.into(),
                     reference: key.clone(),
                     text,
@@ -1231,6 +1255,32 @@ mod tests {
         s.prs
             .insert("o/r#2".into(), open(changes(A), refused(A, gate), A));
         assert_eq!(changes_rings(&s, &[]).len(), 2);
+        // #1377: a lead's hold is told to the author and the reader, even after a reader's
+        // CHANGES at that sha was told.
+        let reader = s.agents.get("agent:h/s/c-1").unwrap().clone();
+        s.agents.insert("agent:h/s/rv".into(), reader);
+        s.prs
+            .insert("o/r#2".into(), open(changes(A), MergeState::None, A));
+        let told = changes_rings(&s, &[]);
+        let Some(PrLifecycle::Open(o)) = s.prs.get_mut("o/r#2") else {
+            panic!("open")
+        };
+        o.ready.as_mut().unwrap().lead = Some("agent:h/s/lead".into());
+        o.named_reviewer = Some(crate::pr_lifecycle::NamedReviewer {
+            reviewer: "agent:h/s/rv".into(),
+            by: "agent:h/s/lead".into(),
+            at: at(),
+        });
+        o.verdict = VerdictState::Changes {
+            sha: A.into(),
+            by: "agent:h/s/lead".into(),
+            at: at(),
+            at_head: Some(true),
+        };
+        let got = changes_rings(&s, &told);
+        let to: Vec<&str> = got.iter().map(|m| m.to.as_str()).collect();
+        assert_eq!(to, ["agent:h/s/c-1", "agent:h/s/rv"], "{got:?}");
+        assert!(changes_rings(&s, &got).is_empty());
     }
 
     #[test]
