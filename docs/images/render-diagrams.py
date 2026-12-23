@@ -30,7 +30,7 @@ def gif(frames: Path, out: Path) -> None:
     pattern = str(frames / "%04d.png")
     palette = frames / "palette.png"
     run = ["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(FPS), "-i", pattern]
-    subprocess.run([*run, "-vf", "palettegen=stats_mode=diff", str(palette)], check=True)
+    subprocess.run([*run, "-vf", "palettegen=stats_mode=full", str(palette)], check=True)
     subprocess.run(
         [*run, "-i", str(palette), "-lavfi",
          "paletteuse=dither=none:diff_mode=rectangle", "-loop", "0", str(out)],
