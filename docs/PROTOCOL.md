@@ -1793,8 +1793,13 @@ the host re-reads it each minute.
   `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
   unnamed tree is never touched), its HEAD has no
   commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
-  branch (an open PR keeps it), and every process rooted in it is the login shell of a pane
-  no agent runs in, childless — any other process keeps it. Such a tree's pane is closed,
+  branch (an open PR keeps it), and every process rooted in it is the shell of a pane
+  no agent runs in, childless — a login shell (argv[0] `-<shell>`) or one with no argument,
+  as the mux starts it on Linux — and any other process keeps it. A spawn whose
+  `worktree.create` got no reply recorded no path, and the mux can finish the tree after that
+  (#1387): a tree of the spawn's repo, on its branch, made between the request and ten minutes
+  after the answer and open in a window of its label, is that agent's, while the spawn record
+  lasts (a day). A refused create made nothing and claims no tree. Such a tree's pane is closed,
   its uncommitted changes stashed as a patch under `retired-patches` in the data dir (the
   `retire_patches` override applies), and the tree retired the way `retire --worktree`
   does it — hook and all; a spawn record of a gone agent still claiming the path is resolved
@@ -2386,7 +2391,14 @@ trees in its clones of the repository by the same rules, deciding no dirt (a dir
 and answers `trees.result` with its line; a clone git cannot list is named as not looked at and
 makes the answer `ok: false`. Two host agents on one machine serve a request once (a machine-wide
 lock, and an answered request is left alone). `agent-fleet retire` run on the agent's host waits up to
-30 s for the answers and prints each as `on <host>: …`. A host learns a second clone from an
+30 s for the answers and prints each as `on <host>: …`.
+
+`agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
+returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`
+prints its answer and the other hosts' tree lines, and fails while there is none; a request is
+kept for 24 h. The host also sends that answer as `INFO` to a caller that is an agent on another
+host. Run on the agent's own host, `retire` waits up to 5 min for the answer and then leaves it
+queued. A host learns a second clone from an
 agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
 `doctor` lists such a worktree on its host (not a spawn's own tree), as `forgotten` with its size,
 when its agent is down.
@@ -3250,7 +3262,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    required CI checks still apply after it (it adds to them; a repository with none merges on the gate alone).
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
    `merge.result` (75 min); that host runs every step below itself, each request in its own
-   task, and writes `merge.done`. A request it first sees more than 15 min old is answered
+   task, and writes `merge.done`. A request it has not answered is run also after a restart or a sync gap (#1388); one more than 75 min old, when its asker has stopped waiting, is answered
    `expired` (or ok, when the PR is already merged, or in GitHub's merge queue, at that head; a run that fails a check while the PR is queued there answers ok too, #1225). The rest of this list runs on the host that merges.
 3. The PR is open and its head starts with `sha` (7 to 40 hex digits). Already `MERGED` at that
    head (a repeated request) reports the merge and does nothing.
@@ -3346,6 +3358,12 @@ the clone's commit (`build.rs`, `git rev-parse HEAD`) and the clone's path (`CAR
 after the crate version, and `doctor` reports `build` when live hosts disagree, or agree on a
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
+A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is
+unanswered and at most 75 min old, or a merge or a merge gate (also one run by hand in a
+connected checkout) runs on it (#1285): the request waits for the next tick. A gate that runs
+when the build ends is waited out as below.
+`agent-fleet self-update` skips such a host and says why; `--host` asks one.
+
 `agent-fleet self-update` writes `update.requested`. Each host that sees it within 15 min and
 has not answered it yet — or however old, when its `target` is the commit the binary already
 runs — in the clone its binary was built from: refuses a clone not on `main`
@@ -3396,7 +3414,9 @@ elsewhere) or unknown. From the first fetch that finds it behind until one finds
 The update is hardened:
 
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
-  off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`, then moves
+  off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`. While a
+  merge or a merge gate runs on it (#1285) it then stays `serving`, taking spawns, merges and doorbells, and logs that the restart waits; after
+  3 h it tells the root coordinator and goes on. Then it moves
   its run mode from `serving` to `draining` — one explicit state behind the one lock the work
   list lives in, so a guard's registration and the mode change cannot slip apart. No new guard
   is handed out: not to a spawn or handoff, not to a removal task (a worktree retire, the disk
