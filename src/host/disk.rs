@@ -916,6 +916,29 @@ impl Host {
             }
         }
         if let Some(why) = job.why {
+            // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
+            // and what they free may spare the caches below.
+            let mut pads = crate::sweep::Report::default();
+            let mut configs: Vec<PathBuf> = job
+                .transcript_dirs
+                .iter()
+                .filter_map(|d| d.parent().map(Path::to_path_buf))
+                .collect();
+            if !cfg!(test) {
+                configs.extend(
+                    std::env::var_os("CLAUDE_CONFIG_DIR")
+                        .filter(|d| !d.is_empty())
+                        .map(PathBuf::from),
+                );
+            }
+            crate::sweep::sweep_scratchpads(
+                &crate::transcripts::scratch_root(),
+                &configs,
+                probe,
+                crate::sweep::real_pr_head,
+                &mut pads,
+            )
+            .await;
             let mut trees = Vec::new();
             let mut made = Vec::new();
             for repo in &job.repos {
@@ -1050,8 +1073,13 @@ impl Host {
                 )
                 .await;
             }
-            rep.freed += trep.freed;
+            rep.freed += pads.freed + trep.freed;
+            rep.removed.extend(pads.removed);
             rep.removed.extend(trep.removed);
+            // The clone pass below may name a repository the scratchpad pass already kept.
+            let named: BTreeSet<String> = pads.kept.iter().map(|k| k.0.clone()).collect();
+            trep.kept.retain(|k| !named.contains(&k.0));
+            rep.kept.extend(pads.kept);
             rep.kept.extend(trep.kept);
             let mut dead_lead_full = crate::sweep::Report::default();
             // Dead agents' own worktrees the fleet made (#438): the same due sweep retires

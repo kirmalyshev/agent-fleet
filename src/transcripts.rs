@@ -7,6 +7,7 @@
 //! proved by matching each level's real directory entries by their own encoding, never by
 //! guessing.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Claude's truncation length: at it the folder name picks up a hash we cannot decode.
@@ -120,6 +121,77 @@ pub fn live_owner_here(id: &str) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// Which of the scratch dirs `ids` a live session of `configs` owns (#1402). A session's
+/// transcript records its own `scratchpadDirectory`; one that records none owns whatever id it
+/// mentions. `Err` when a session or its transcript could not be read: nothing is proven ended.
+pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String>, String> {
+    const KEY: &str = "\"scratchpadDirectory\":\"";
+    if configs.is_empty() {
+        return Err("no Claude config dir to ask".into());
+    }
+    let ls = |d: &Path| -> Result<Vec<PathBuf>, String> {
+        let err = |e: std::io::Error| format!("{}: {e}", d.display());
+        match std::fs::read_dir(d) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(err(e)),
+            Ok(rd) => rd.map(|e| e.map(|e| e.path()).map_err(err)).collect(),
+        }
+    };
+    let mut owned = HashSet::new();
+    for config in configs {
+        let projects = ls(&config.join("projects"))?;
+        for file in ls(&config.join("sessions"))? {
+            if file.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let unread = |e: String| format!("{}: {e}", file.display());
+            let v: serde_json::Value = match std::fs::read(&file) {
+                // Gone since the listing: that session ended.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                r => serde_json::from_slice(&r.map_err(|e| unread(e.to_string()))?)
+                    .map_err(|e| unread(e.to_string()))?,
+            };
+            let (Some(pid), Some(sid)) = (
+                v.get("pid")
+                    .and_then(|p| p.as_u64())
+                    .and_then(|p| i32::try_from(p).ok()),
+                v.get("sessionId").and_then(|s| s.as_str()),
+            ) else {
+                return Err(unread("no pid or session id".into()));
+            };
+            // SAFETY: signal 0 only probes the pid.
+            // lint-allow(proof): a probe of pid 0 sends nothing, it only asks if the pid exists.
+            let up = unsafe { libc::kill(pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !up {
+                continue;
+            }
+            for t in projects.iter().map(|p| p.join(format!("{sid}.jsonl"))) {
+                let text = match std::fs::read(&t) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    r => r.map_err(|e| format!("{}: {e}", t.display()))?,
+                };
+                let text = String::from_utf8_lossy(&text);
+                let mut recorded = false;
+                for rest in text.split(KEY).skip(1) {
+                    recorded = true;
+                    let path = Path::new(rest.split('"').next().unwrap_or_default());
+                    let id = path.parent().and_then(|p| p.file_name());
+                    owned.extend(
+                        ids.iter()
+                            .filter(|i| id.is_some_and(|d| d == i.as_str()))
+                            .cloned(),
+                    );
+                }
+                if !recorded {
+                    owned.extend(ids.iter().filter(|i| text.contains(i.as_str())).cloned());
+                }
+            }
+        }
+    }
+    Ok(owned)
 }
 
 /// The encodings a directory entry named `name` could have produced: the per-char one claude

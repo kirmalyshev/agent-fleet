@@ -15,6 +15,9 @@ use crate::presence::Life;
 use crate::scan::Probe;
 use crate::state::State;
 
+mod scratchpad;
+pub use scratchpad::sweep_scratchpads;
+
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
 const PRESSURE_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -642,6 +645,8 @@ pub(crate) enum Phrase {
     Unreadable,
     NotIdle,
     FleetNeeds,
+    SessionLive,
+    FreshLeftovers,
 }
 
 impl Phrase {
@@ -666,6 +671,8 @@ impl Phrase {
             Self::Unreadable => "unproven: unreadable ",
             Self::NotIdle => "idle too short",
             Self::FleetNeeds => "the fleet needs it",
+            Self::SessionLive => "its session is live",
+            Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
         }
     }
 }
@@ -684,6 +691,8 @@ pub fn quiet_keep(why: &str) -> bool {
         || why.starts_with(Phrase::LiveUses.text())
         || why.starts_with(Phrase::NotIdle.text())
         || why.starts_with(Phrase::FleetNeeds.text())
+        || why == Phrase::SessionLive.text()
+        || why == Phrase::FreshLeftovers.text()
         || why
             .split("; its work is in ")
             .next()
@@ -1933,30 +1942,9 @@ fn scratch_clones(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
-/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
-/// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
-async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
-    let gitdir = dir.join(".git");
-    if [
-        "rebase-merge",
-        "rebase-apply",
-        "BISECT_LOG",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "sequencer",
-    ]
-    .iter()
-    .any(|f| gitdir.join(f).exists())
-    {
-        return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
-    }
-    if dir.join(".gitmodules").exists() {
-        return Err("has submodules".into());
-    }
-    // Ignored files can be the only copy of a `.env` or review notes: only regenerable build
-    // output may be among them.
+/// Ignored files can be the only copy of a `.env` or review notes: a clean tree may hold only
+/// regenerable build output among them.
+async fn only_build_output_ignored(dir: &Path) -> Result<(), String> {
     let status = [
         "status",
         "--porcelain",
@@ -1976,14 +1964,76 @@ async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
             return Err(why.into());
         }
     }
+    Ok(())
+}
+
+/// A scratch merge: HEAD detached, and all it adds to the remotes is merge commits.
+async fn scratch_merge(dir: &Path) -> Result<bool, String> {
+    let head = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let own = [
+        "rev-list",
+        "--no-merges",
+        "--count",
+        "HEAD",
+        "--not",
+        "--remotes",
+    ];
+    Ok(head.trim() == "HEAD" && git(dir, &own).await?.trim() == "0")
+}
+
+/// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
+/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
+/// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
+/// With `pad`, an ended session's scratchpad that holds it (#1402): its worktrees may lie in
+/// the pad, a detached scratch merge is no work, and a commit only a reflog holds is.
+async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<String, String> {
+    let gitdir = dir.join(".git");
+    if [
+        "rebase-merge",
+        "rebase-apply",
+        "BISECT_LOG",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+    ]
+    .iter()
+    .any(|f| gitdir.join(f).exists())
+    {
+        return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
+    }
+    if dir.join(".gitmodules").exists() {
+        return Err("has submodules".into());
+    }
+    only_build_output_ignored(dir).await?;
     if !git(dir, &["stash", "list"]).await?.trim().is_empty() {
         return Err("has a stash".into());
     }
     let wt = git(dir, &["worktree", "list", "--porcelain"]).await?;
-    if wt.lines().filter(|l| l.starts_with("worktree ")).count() > 1 {
+    // The first one listed is the clone itself.
+    let mut linked = wt
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .skip(1);
+    if linked.any(|w| !pad.is_some_and(|p| Path::new(w).starts_with(p))) {
         return Err("has linked worktrees".into());
     }
     let head = git(dir, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    if pad.is_some() {
+        let lost = [
+            "rev-list",
+            "--no-merges",
+            "--count",
+            "--reflog",
+            "--not",
+            "--remotes",
+            "--all",
+        ];
+        if git(dir, &lost).await?.trim() != "0" {
+            return Err(Phrase::Reflog.to_string());
+        }
+    }
+    let scratch = pad.is_some() && scratch_merge(dir).await?;
     let extra = git(dir, &["rev-list", "--count", "--all", "--not", "--remotes"]).await?;
     if extra.trim() != "0" {
         // Commits on no remote are fine only as the head of a merged or closed PR.
@@ -1992,7 +2042,7 @@ async fn judge_clone(dir: &Path, pr_head: PrHead) -> Result<String, String> {
             .lines()
             .filter(|l| !l.starts_with("refs/remotes/"))
             .filter_map(|l| l.rsplit(' ').next())
-            .chain([head.as_str()])
+            .chain((!scratch).then_some(head.as_str()))
             .collect();
         for tip in tips {
             if git(dir, &["branch", "-r", "--contains", tip])
@@ -2089,7 +2139,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
         let verdict = match probe(&c).await {
             Err(e) => Err(format!("unproven: {e}")),
             Ok(p) if !p.holders.is_empty() => Err("in use".into()),
-            Ok(_) => judge_clone(&c, pr_head).await,
+            Ok(_) => judge_clone(&c, None, pr_head).await,
         };
         let vetted = match verdict {
             Ok(v) => v,
@@ -2099,7 +2149,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
             }
         };
         // The PR lookups take time: the whole proof is read again right before the move.
-        if judge_clone(&c, pr_head).await.as_deref() != Ok(vetted.as_str()) {
+        if judge_clone(&c, None, pr_head).await.as_deref() != Ok(vetted.as_str()) {
             rep.kept.push((
                 path,
                 measured_size(&c).await,
