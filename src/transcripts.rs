@@ -125,7 +125,8 @@ pub fn live_owner_here(id: &str) -> Result<bool, String> {
 
 /// Which of the scratch dirs `ids` a live session of `configs` owns (#1402). A session's
 /// transcript records its own `scratchpadDirectory`; one that records none owns whatever id it
-/// mentions. `Err` when a session or its transcript could not be read: nothing is proven ended.
+/// mentions. `Err` when a session or its transcript could not be read or found: nothing is
+/// proven ended.
 pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String>, String> {
     const KEY: &str = "\"scratchpadDirectory\":\"";
     if configs.is_empty() {
@@ -168,11 +169,13 @@ pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String
             if !up {
                 continue;
             }
+            let mut found = false;
             for t in projects.iter().map(|p| p.join(format!("{sid}.jsonl"))) {
                 let text = match std::fs::read(&t) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     r => r.map_err(|e| format!("{}: {e}", t.display()))?,
                 };
+                found = true;
                 let text = String::from_utf8_lossy(&text);
                 let mut recorded = false;
                 for rest in text.split(KEY).skip(1) {
@@ -188,6 +191,9 @@ pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String
                 if !recorded {
                     owned.extend(ids.iter().filter(|i| text.contains(i.as_str())).cloned());
                 }
+            }
+            if !found {
+                return Err(unread(format!("live session {sid} has no transcript")));
             }
         }
     }
@@ -342,6 +348,72 @@ pub fn project_dirs<'a>(
         }
     }
     dirs.into_iter().map(|d| d.join("projects")).collect()
+}
+
+/// Every config dir a live Claude session may be registered in: the default, the host's
+/// `CLAUDE_CONFIG_DIR` and each claude profile's. Unlike `project_dirs`, which only finds
+/// folders to clean, this is the proof that nobody owns a scratchpad (#1402): a checkout list
+/// or a fleet.toml that does not load is `Err`, never skipped.
+pub fn config_dirs(
+    checkouts: Result<Vec<PathBuf>, String>,
+    machine: Option<&Path>,
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = std::collections::BTreeSet::from([home.join(".claude")]);
+    dirs.extend(
+        env("CLAUDE_CONFIG_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from),
+    );
+    // The machine's own directory stands in for a checkout, so its profiles count with none.
+    let mut checkouts = checkouts?;
+    checkouts.extend(machine.map(Path::to_path_buf));
+    for c in checkouts {
+        // The file `load_in` reads: the checkout's own, else the machine's.
+        let mut file = None;
+        for f in std::iter::once(c.join(".agent-fleet/fleet.toml"))
+            .chain(machine.map(|m| m.join("fleet.toml")))
+        {
+            if f.try_exists()
+                .map_err(|e| format!("{}: {e}", f.display()))?
+            {
+                file = Some(f);
+                break;
+            }
+        }
+        let Some(file) = file else {
+            continue;
+        };
+        let unread = |e: String| format!("{}: {e}", file.display());
+        let table: toml::Table = std::fs::read_to_string(&file)
+            .map_err(|e| unread(e.to_string()))?
+            .parse()
+            .map_err(|e: toml::de::Error| unread(e.to_string()))?;
+        // One with host settings only names no profile, and is no `FleetConfig` to load.
+        if !table.contains_key("profiles") {
+            continue;
+        }
+        let (cfg, _) = crate::spawn::load_in(&c, machine).map_err(|e| format!("{e:#}"))?;
+        for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
+            dirs.insert(config_dir(&p.unset_env, &p.env, home, &env));
+        }
+    }
+    Ok(dirs.into_iter().collect())
+}
+
+/// `config_dirs` with this process's home and environment (`live_dirs`, scrubbed in tests).
+pub fn config_dirs_here(
+    checkouts: Result<Vec<PathBuf>, String>,
+    machine: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    // No home: no dir to ask, so `live_owners` proves nothing ended.
+    let Some(home) = live_dirs().0 else {
+        return Ok(Vec::new());
+    };
+    config_dirs(checkouts, machine, &home, |v| {
+        std::env::var_os(v).filter(|_| !cfg!(test))
+    })
 }
 
 /// `project_dirs` with this process's home and environment (`live_dirs`, scrubbed in tests).

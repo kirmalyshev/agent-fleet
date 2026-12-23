@@ -11,6 +11,16 @@ use super::{Phrase, PrHead, Prober, Report};
 
 const LEFTOVER_IDLE: Duration = super::DAILY;
 
+/// A file or directory of this name at the top of a scratchpad holds it: a person keeps it.
+const KEEP: &str = "keep";
+
+/// Whether `path` is in a scratchpad a person keeps by name, or that cannot be said not to be.
+pub(super) fn kept_by_name(path: &Path) -> bool {
+    path.ancestors()
+        .filter(|a| a.file_name().is_some_and(|n| n == "scratchpad"))
+        .any(|a| !matches!(a.join(KEEP).try_exists(), Ok(false)))
+}
+
 /// What a walk of one scratchpad found. Symlinks are never followed: removing one takes the
 /// link, not what it names.
 #[derive(Default)]
@@ -29,6 +39,9 @@ fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
     if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
         return Err((dir.to_path_buf(), "unproven: a bare repository".into()));
     }
+    // The directory's own mtime too: a file moved in keeps its old one.
+    let own = std::fs::symlink_metadata(dir).map_err(|e| unproven(dir, e))?;
+    out.newest = out.newest.max(own.modified().ok());
     for e in std::fs::read_dir(dir).map_err(|e| unproven(dir, e))? {
         let e = e.map_err(|e| unproven(dir, e))?;
         let path = e.path();
@@ -155,6 +168,10 @@ pub async fn sweep_scratchpads(
         let keep = |rep: &mut Report, at: &Path, why: String| {
             rep.kept.push((at.display().to_string(), bytes, why));
         };
+        if kept_by_name(&pad) {
+            keep(rep, &pad, Phrase::KeptByName.to_string());
+            continue;
+        }
         match &live {
             Err(e) => {
                 keep(rep, &pad, format!("unproven: {e}"));
@@ -192,7 +209,7 @@ pub async fn sweep_scratchpads(
         // The PR lookups take time: the session and the proof are read again before removing.
         let mut again = Found::default();
         let still = match owned(configs, std::slice::from_ref(&id)).await {
-            Ok(l) if l.is_empty() => walk(&pad, &mut again).is_ok(),
+            Ok(l) if l.is_empty() => !kept_by_name(&pad) && walk(&pad, &mut again).is_ok(),
             _ => false,
         };
         if !still || prove(&pad, &again, pr_head).await.is_err() {
@@ -457,5 +474,131 @@ mod tests {
         age(&r.pad);
         let rep = run(&r, idle()).await;
         assert!(!r.pad.exists(), "{rep:?}");
+    }
+
+    fn assert_kept(r: &Rig, rep: &Report, why: &str) {
+        assert!(r.pad.join("a").exists(), "{rep:?}");
+        assert!(rep.kept[0].2.contains(why), "{why}: {rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_file_moved_in_with_an_old_mtime_is_fresh() {
+        let r = rig();
+        let outside = r.root.parent().unwrap().join("report");
+        std::fs::write(&outside, "x").unwrap();
+        age(&outside);
+        age(&r.pad);
+        std::fs::rename(&outside, r.pad.join("report")).unwrap();
+        let rep = run(&r, idle()).await;
+        assert!(r.pad.join("report").exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::FreshLeftovers.text());
+    }
+
+    #[tokio::test]
+    async fn a_scratchpad_holding_a_keep_stays() {
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        std::fs::write(r.pad.join(KEEP), "").unwrap();
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, Phrase::KeptByName.text());
+        assert!(kept_by_name(&r.pad.join("a")));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_session_or_a_missing_transcript_keeps_everything() {
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        std::fs::write(r.config.join("sessions/2.json"), "{").unwrap();
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "2.json");
+        std::fs::remove_file(r.config.join("sessions/2.json")).unwrap();
+        session(&r, "");
+        std::fs::remove_file(r.config.join("projects/p/sid.jsonl")).unwrap();
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "has no transcript");
+    }
+
+    #[test]
+    fn a_config_that_does_not_load_proves_no_config_dirs() {
+        let r = rig();
+        let home = r.root.parent().unwrap();
+        let repo = home.join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        let dirs = |c| crate::transcripts::config_dirs(c, None, home, |_| None);
+        assert_eq!(dirs(Ok(vec![repo.clone()])), Ok(vec![home.join(".claude")]));
+        let file = repo.join(".agent-fleet/fleet.toml");
+        // Host settings only: no profile to ask about.
+        std::fs::write(&file, "[repos]\n").unwrap();
+        assert_eq!(dirs(Ok(vec![repo.clone()])), Ok(vec![home.join(".claude")]));
+        std::fs::write(&file, "[profiles.p]\nkind = \"claude\"\n").unwrap();
+        assert!(dirs(Ok(vec![repo.clone()])).is_err(), "no brief: no load");
+        std::fs::write(&file, "not toml [").unwrap();
+        assert!(dirs(Ok(vec![repo])).is_err());
+        assert!(dirs(Err("unreadable".into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_commit_only_a_reflog_holds_keeps_a_clone_and_a_worktree() {
+        let lose = |dir: &Path| {
+            sh(dir, &["commit", "-q", "--allow-empty", "-m", "lost"]);
+            sh(dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        };
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        lose(&r.pad.join("a"));
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, Phrase::Reflog.text());
+
+        let r = rig();
+        let main = r.root.parent().unwrap().join("main");
+        clone_at(&main);
+        let tree = r.pad.join("a");
+        sh(
+            &main,
+            &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+        );
+        lose(&tree);
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, Phrase::Reflog.text());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_outside_a_bare_repository_or_a_borrower_keeps_it() {
+        let r = rig();
+        let a = r.pad.join("a");
+        clone_at(&a);
+        let outside = r.root.parent().unwrap().join("outside");
+        sh(
+            &a,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                outside.to_str().unwrap(),
+            ],
+        );
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "has linked worktrees");
+
+        let r = rig();
+        clone_at(&r.pad.join("a"));
+        sh(&r.pad, &["init", "-q", "--bare", "b.git"]);
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "a bare repository");
+
+        let r = rig();
+        let a = r.pad.join("a");
+        clone_at(&a);
+        // Four down from the root, where the clone walk looks, and in no scratchpad.
+        let borrower = r.root.join("w/x/y");
+        std::fs::create_dir_all(&borrower).unwrap();
+        sh(
+            &borrower,
+            &["clone", "-q", "--shared", a.to_str().unwrap(), "b"],
+        );
+        let rep = run(&r, idle()).await;
+        assert_kept(&r, &rep, "borrows its objects");
     }
 }

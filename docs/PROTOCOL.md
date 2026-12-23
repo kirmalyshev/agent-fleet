@@ -1806,8 +1806,10 @@ the host re-reads it each minute.
   Every due sweep first takes whole scratchpads (#1402), whatever the free space: `s/<id>/scratchpad`
   of a session that has ended. Ended: no live Claude session (`sessions/<pid>.json` of the
   default, the host's and each profile's config dir) whose transcript records it as its
-  `scratchpadDirectory`, or, recording none, mentions its id; one unreadable keeps every
-  scratchpad. Nothing may hold a file or cwd in it, and every git repository in it must hold no
+  `scratchpadDirectory`, or, recording none, mentions its id. A session or transcript that
+  cannot be read or found, a connected-repo list or a fleet.toml that does not load: every
+  scratchpad stays. A file or directory named `keep` at the top of a scratchpad holds it, from
+  this pass and from the clone and target passes. Nothing may hold a file or cwd in it, and every git repository in it must hold no
   unique work: a clone or linked worktree with a clean tree (ignored files only `target/`,
   `node_modules/`, `.venv/`), no stash, rebase or submodule, every commit (reflogs included) on
   a remote ref or the head of a merged or closed PR, or a detached scratch merge (only merge

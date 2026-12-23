@@ -16,6 +16,7 @@ use crate::scan::Probe;
 use crate::state::State;
 
 mod scratchpad;
+use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
 
 const FILE: &str = "agent-trees.json";
@@ -647,6 +648,7 @@ pub(crate) enum Phrase {
     FleetNeeds,
     SessionLive,
     FreshLeftovers,
+    KeptByName,
 }
 
 impl Phrase {
@@ -673,6 +675,7 @@ impl Phrase {
             Self::FleetNeeds => "the fleet needs it",
             Self::SessionLive => "its session is live",
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
+            Self::KeptByName => "a person keeps it: it holds a `keep`",
         }
     }
 }
@@ -693,6 +696,7 @@ pub fn quiet_keep(why: &str) -> bool {
         || why.starts_with(Phrase::FleetNeeds.text())
         || why == Phrase::SessionLive.text()
         || why == Phrase::FreshLeftovers.text()
+        || why == Phrase::KeptByName.text()
         || why
             .split("; its work is in ")
             .next()
@@ -724,7 +728,7 @@ pub(crate) fn unique_work_keep(why: &str) -> bool {
 fn problem_keep(path: &str, why: &str) -> bool {
     matches!(
         path,
-        "docker" | "uv cache" | "target caches" | "dead worktrees" | "transcripts"
+        "docker" | "uv cache" | "target caches" | "dead worktrees" | "transcripts" | "scratchpads"
     ) || path.starts_with("clean ")
         || why.starts_with(Phrase::CachesSkipped.text())
         || why.starts_with(Phrase::ScratchSkipped.text())
@@ -1900,7 +1904,7 @@ async fn sweep_scratch_targets_with(
     .await
     .unwrap_or_default();
     targets.sort();
-    for t in targets {
+    for t in targets.into_iter().filter(|t| !kept_by_name(t)) {
         if !short(rep) {
             return;
         }
@@ -2118,7 +2122,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
     .unwrap_or_default();
     clones.sort();
     let lent = lent(&clones);
-    for c in clones {
+    for c in clones.into_iter().filter(|c| !kept_by_name(c)) {
         let path = c.display().to_string();
         if lent.contains(&c) {
             rep.kept.push((
