@@ -1,0 +1,285 @@
+// The Inbox on a phone (#1504): a list, and one question a screen at the card's own address,
+// `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
+import {useEffect, useLayoutEffect, useRef, type ReactNode} from 'react';
+import {Button} from '@astryxdesign/core/Button';
+import {Card} from '@astryxdesign/core/Card';
+import {Icon} from '@astryxdesign/core/Icon';
+import {IconButton} from '@astryxdesign/core/IconButton';
+import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {ChevronLeft, ChevronRight} from 'lucide-react';
+import {AnswerCard} from './AnswerCard.tsx';
+import {folded} from './answers.ts';
+import {age, type Board} from './board.ts';
+import {ExtLink} from './ExtLink.tsx';
+import {GiveTask} from './GiveTask.tsx';
+import {headingOf, hostOf, inboxItems, inboxOrder, isShort, refLabel, urlsIn, webUrl, type Item} from './inbox.ts';
+import {setCard, useAnswers, useKept} from './inboxStore.ts';
+import {StateMark, type Mark} from './StateMark.tsx';
+import {agentRows, type AgentRow} from './tables.ts';
+import {
+  Answered, Context, FailedPress, GoneNote, OnTheWay, QuestionBody, Shot, cardKeys, lateLine, markMoved, useActions, useBoardTruth, useCardGuards,
+} from './tabs/Inbox.tsx';
+
+const short = (id: string) => id.split('/').pop() ?? id;
+const ago = (since: string, skew: number) => age(Date.now() + skew - Date.parse(since));
+const href = (id: string) => `#inbox/${encodeURIComponent(id)}`;
+
+/** Whether the list is the history entry behind the page shown. */
+let isFromList = false;
+addEventListener('hashchange', event => (isFromList = new URL(event.oldURL).hash === '#inbox'));
+/** To the list: back to it when it is behind, so Back does not return to the question. */
+const toList = () => (isFromList ? history.back() : location.replace('#inbox'));
+
+type Props = {board: Board; token: string; skew: number; askedAt: number};
+
+function Group({title, count, mark, children}: {title: string; count?: number; mark?: Mark; children: ReactNode}) {
+  return (
+    <VStack gap={2}>
+      <Heading level={5} accessibilityLevel={2} color="secondary">
+        {/* The group that needs you says so in its hue as well as in its words. */}
+        <span style={mark === 'needs' ? {color: 'var(--color-text-orange)'} : undefined}>{count === undefined ? title : `${title} ${count}`}</span>
+      </Heading>
+      <Card padding={0}>
+        <List hasDividers density="spacious">
+          {children}
+        </List>
+      </Card>
+    </VStack>
+  );
+}
+
+function Row({to, mark, state, label, description, since}: {to: string; mark: Mark; state: string; label: string; description: string; since?: string}) {
+  return (
+    <ListItem
+      href={to}
+      startContent={<StateMark state={mark} label={state} />}
+      label={<Text display="block" weight="medium" textWrap="wrap" wordBreak="break-word">{label}</Text>}
+      description={<Text type="supporting" color="secondary" display="block" wordBreak="break-word">{description}</Text>}
+      endContent={since ? <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{since}</Text> : undefined}
+    />
+  );
+}
+
+/** How many of the working agents the list shows before "N more". */
+const SHOWN = 3;
+
+function Agents({board, skew}: {board: Board; skew: number}) {
+  const rows = agentRows(board, '');
+  const since = (id: string) => (board.state.episodes?.[id] as {since?: string} | undefined)?.since;
+  // `waiting` is a pause the fleet ends itself.
+  const stuck = rows.filter(a => a.stuck && a.stuck.cause !== 'waiting');
+  const working = rows.filter(a => a.state === 'working' && !stuck.includes(a));
+  const why = ({stuck: s}: AgentRow) => [s?.cause, s?.detail].filter(Boolean).join(': ');
+  return (
+    <>
+      {working.length > 0 && (
+        <Group title="Working" count={working.length}>
+          {working.slice(0, SHOWN).map(a => (
+            <Row key={a.id} to="#agents" mark="working" state="working" label={short(a.id)} description={a.tasks[0]?.title || a.tasks[0]?.name || a.role || a.host} since={ago(a.since, skew)} />
+          ))}
+          {working.length > SHOWN && <ListItem href="#agents" label={`${working.length - SHOWN} more`} endContent={<Icon icon={ChevronRight} color="secondary" />} />}
+        </Group>
+      )}
+      {stuck.length > 0 && (
+        <Group title="Stuck" count={stuck.length}>
+          {stuck.map(a => (
+            <Row key={a.id} to="#agents" mark="stuck" state="stuck" label={short(a.id)} description={why(a)} since={ago(since(a.id) ?? a.since, skew)} />
+          ))}
+        </Group>
+      )}
+    </>
+  );
+}
+
+export function PhoneList({board, skew, askedAt}: Props) {
+  const mine = useAnswers();
+  const actions = useActions();
+  useBoardTruth(board, askedAt);
+  const all = board.inbox ?? [];
+  // No filter here: the list is short enough to read, and has no field for one.
+  const {live, sent} = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined);
+  const heading = (item: Item) => headingOf(item.id, item.ask, board.state.tasks);
+  const {now, later, gone} = inboxOrder(live);
+  const open = (items: Item[]) => items.filter(i => !folded(i, mine[i.id]));
+  const waiting = open(live).length;
+  const rows = (items: Item[]) =>
+    items.map(item => (
+      <Row
+        key={item.id}
+        to={href(item.id)}
+        mark={item.gone ? 'idle' : 'needs'}
+        state={item.gone ? 'the asker is gone' : 'needs you'}
+        label={heading(item)}
+        description={[short(item.lead?.agent ?? item.ask.by), item.blocks && 'blocks work', mine[item.id]?.phase === 'failed' && 'not sent'].filter(Boolean).join(' · ')}
+        since={ago(item.ask.since, skew)}
+      />
+    ));
+  const groups: [string, Item[], Mark?][] = [
+    ['Needs you', open(now), 'needs'],
+    ['Not urgent', open(later)],
+    ['The agent that asked is gone', open(gone)],
+  ];
+  return (
+    <VStack gap={5}>
+      <Heading level={1}>Inbox</Heading>
+      {board.given && <GiveTask given={board.given} skew={skew} />}
+      {/* What was just chosen, with its Undo, and what did not go through. */}
+      {all.map(item => {
+        const answer = mine[item.id];
+        const going = folded(item, answer);
+        const late = lateLine(answer);
+        if (going) return <OnTheWay key={item.id} item={item} mine={answer} skew={skew} answer={going} heading={heading(item)} />;
+        if (answer?.phase === 'failed') {
+          return (
+            <VStack key={item.id} gap={1}>
+              <Text weight="medium" wordBreak="break-word">{heading(item)}</Text>
+              <FailedPress item={item} mine={answer} actions={actions} />
+            </VStack>
+          );
+        }
+        if (late) return <Text key={item.id} wordBreak="break-word">{late}</Text>;
+        return null;
+      })}
+      {sent
+        .filter(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed')
+        .map(item => (
+          <Answered
+            key={item.id}
+            item={item}
+            mine={mine[item.id]}
+            heading={heading(item)}
+            onChange={() => {
+              setCard(item.id, {isChanging: true});
+              location.hash = href(item.id);
+            }}
+          />
+        ))}
+      {!waiting && <Text color="secondary">Nothing is waiting for you.</Text>}
+      {groups.map(
+        ([title, items, mark]) =>
+          items.length > 0 && (
+            <Group key={title} title={title} count={items.length} mark={mark}>
+              {rows(items)}
+            </Group>
+          ),
+      )}
+      <Agents board={board} skew={skew} />
+    </VStack>
+  );
+}
+
+/** One question: who asks, what, and at the bottom, always in reach, the answer. */
+export function QuestionScreen({item, board, token, skew, askedAt, banner}: Props & {item: Item; banner?: ReactNode}) {
+  const {id, ask, answer, lead} = item;
+  const kept = useKept().cards[id] ?? {};
+  const mine = useAnswers()[id];
+  const actions = useActions(toList);
+  useBoardTruth(board, askedAt);
+  useCardGuards();
+  const root = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    // A second tap of the one that opened the screen must not answer it.
+    markMoved();
+    root.current?.focus({preventScroll: true});
+  }, [id]);
+  // Its own heading, not the list's: the tab's title stays "Inbox".
+  useEffect(() => void (document.title = 'Inbox · agent-fleet board'), []);
+
+  const heading = headingOf(id, ask, board.state.tasks);
+  const task = ask.task ? (board.state.tasks[ask.task] as {title?: string; url?: string | null} | undefined) : undefined;
+  const work = lead ? lead.title : (task?.title ?? ask.task?.replace(/^task:/, ''));
+  const url = lead ? lead.url : task?.url;
+  const link = url && webUrl(url) ? url : undefined;
+  const going = folded(item, mine);
+  const isAnswered = !going && answer && !kept.isChanging && mine?.phase !== 'failed';
+  const late = lateLine(mine);
+  const shots = board.images?.[id] ?? [];
+
+  return (
+    <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions)} style={{height: '100%', outline: 'none'}}>
+      <Layout
+        height="fill"
+        header={
+          <LayoutHeader padding={2}>
+            <HStack gap={2} vAlign="center">
+              <IconButton label="Back" variant="secondary" icon={<Icon icon={ChevronLeft} />} onClick={toList} />
+              <StackItem size="fill" style={{minWidth: 0}}>
+                <VStack gap={0} hAlign="center">
+                  <Text weight="semibold" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
+                  <Text type="supporting" color="secondary" hasTabularNumbers>
+                    {item.blocks && !answer && (
+                      <span style={{color: 'var(--color-text-orange)'}}>Blocks work · </span>
+                    )}
+                    {`${ago(ask.since, skew)} ago`}
+                  </Text>
+                </VStack>
+              </StackItem>
+              {/* As wide as the button, so the name stands in the middle. */}
+              <div style={{width: 44, flexShrink: 0}} />
+            </HStack>
+          </LayoutHeader>
+        }
+        content={
+          <LayoutContent padding={4}>
+            <VStack gap={4}>
+              {banner}
+              <Heading level={1}>{heading}</Heading>
+              {isShort(ask.question) ? (
+                urlsIn(ask.question).map(u => (
+                  <ExtLink key={u} href={u}>
+                    {u}
+                  </ExtLink>
+                ))
+              ) : (
+                <QuestionBody text={ask.question} />
+              )}
+              {ask.context && <Context text={ask.context} />}
+              {shots.map(name => (
+                <Shot key={name} ask={id} name={name} token={token} />
+              ))}
+              {(link || (work && work !== heading)) && (
+                <Card padding={3}>
+                  <VStack gap={0.5}>
+                    {work && work !== heading && <Text weight="medium" wordBreak="break-word">{work}</Text>}
+                    {link && (
+                      <ExtLink href={link} tooltip={hostOf(link)}>
+                        {lead?.reference ?? refLabel(link)}
+                      </ExtLink>
+                    )}
+                  </VStack>
+                </Card>
+              )}
+              {answer && kept.isChanging && (
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Text type="supporting" color="secondary">Changing your answer: the asker gets a new tell saying it replaces the last one.</Text>
+                  <Button label="Keep it" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
+                </HStack>
+              )}
+              {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
+            </VStack>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter hasDivider padding={3}>
+            {/* Many or long options scroll here; the question stays on the screen. */}
+            <div style={{maxHeight: '55dvh', overflowY: 'auto'}}>
+              <VStack gap={2}>
+                {late && <Text wordBreak="break-word">{late}</Text>}
+                {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
+                {going ? (
+                  <OnTheWay item={item} mine={mine} skew={skew} answer={going} />
+                ) : isAnswered ? (
+                  <Answered item={item} mine={mine} onChange={() => setCard(id, {isChanging: true})} />
+                ) : (
+                  <AnswerCard item={item} kept={kept} actions={actions} />
+                )}
+              </VStack>
+            </div>
+          </LayoutFooter>
+        }
+      />
+    </div>
+  );
+}

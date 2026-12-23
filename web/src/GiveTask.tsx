@@ -3,13 +3,13 @@
 import {useEffect, useRef, useState, type FocusEvent} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {Kbd} from '@astryxdesign/core/Kbd';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {pressId} from './answers.ts';
 import {age, type Board, type Given} from './board.ts';
 import {NEW_TASK, answers, setCard, useAnswers, useKept} from './inboxStore.ts';
+import {useSendKey} from './SendKey.tsx';
 import {sendFromField} from './tabs/Inbox.tsx';
 
 const SAID: Record<Given['state'], string> = {
@@ -53,6 +53,7 @@ export function GiveTask({given, skew}: {given: NonNullable<Board['given']>; ske
   const isSending = mine?.phase === 'saving';
   const isUp = given.coordinator !== null;
   const canSend = text !== '' && isUp && !isSending;
+  const sendKey = useSendKey();
 
   const send = () => {
     if (!canSend) return;
@@ -79,7 +80,7 @@ export function GiveTask({given, skew}: {given: NonNullable<Board['given']>; ske
           />
         </StackItem>
         <StackItem style={{flexShrink: 0}}>
-          <Button label="Send" variant="primary" endContent={<Kbd keys="mod+enter" />} isDisabled={!canSend} onClick={send} />
+          <Button label="Send" variant="primary" endContent={sendKey} isDisabled={!canSend} onClick={send} />
         </StackItem>
       </HStack>
       {!isUp && (
