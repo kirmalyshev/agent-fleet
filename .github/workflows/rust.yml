@@ -8,6 +8,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # A panic still names its file and line; a backtrace loses its line numbers. Faster to build and
+  # a quarter of the cache.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -18,37 +22,56 @@ permissions:
   contents: read
 
 jobs:
-  build:
-
+  clippy:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
-    # Registry and dependency builds; only main saves, so PRs cannot evict its cache (#770).
-    - uses: Swatinem/rust-cache@v2
-      timeout-minutes: 5
-      continue-on-error: true
-      with:
-        save-if: ${{ github.ref == 'refs/heads/main' }}
-    - name: Install tmux
-      timeout-minutes: 5
-      run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
     - name: Format
       timeout-minutes: 3
       run: cargo fmt --check
+    - uses: ./.github/actions/rust-cache
+      timeout-minutes: 5
+      continue-on-error: true
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
-    - name: Build
-      timeout-minutes: 10
-      run: cargo build --verbose
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: ./.github/actions/rust-cache
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Install tmux
+      timeout-minutes: 5
+      run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+    # It builds the binary too, for the tests that run it.
     - name: Run tests
       timeout-minutes: 20
       env:
         AGENT_FLEET_REQUIRE_TMUX: "1"
       run: cargo test --verbose
+
+  # The check the merge gate reads. It runs whatever became of its parts and passes only when each
+  # succeeded: a skipped job would count as success.
+  build:
+    needs: [clippy, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Every part succeeded
+      timeout-minutes: 1
+      env:
+        RESULTS: ${{ join(needs.*.result, ' ') }}
+      run: |
+        echo "$RESULTS"
+        [ "$RESULTS" = "success success" ]
 
   # Which PRs take the macOS build before the merge (#1433). A push to main always runs it, so
   # this job does not.
@@ -87,11 +110,6 @@ jobs:
     # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
     # job's covers both steps and the setup.
     timeout-minutes: 40
-    # No debug info halves the ARM test build. A panic still names its file and line; a
-    # backtrace loses its line numbers.
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
     - uses: actions/checkout@v4
@@ -105,12 +123,9 @@ jobs:
       env:
         AGENTS_LINT_BASE: origin/${{ github.base_ref }}
       run: scripts/lint-agents.sh
-    # Registry and dependency builds; only main saves, so PRs cannot evict its cache (#770).
-    - uses: Swatinem/rust-cache@v2
+    - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
-      with:
-        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
@@ -151,11 +166,9 @@ jobs:
       timeout-minutes: 5
       run: npx playwright install --with-deps --only-shell chromium
     # The Panes tab on tmux is tested against the built hub (#1500).
-    - uses: Swatinem/rust-cache@v2
+    - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
-      with:
-        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Build the hub
       timeout-minutes: 10
       run: cargo build
@@ -174,11 +187,9 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
-    - uses: Swatinem/rust-cache@v2
+    - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
-      with:
-        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Build
       timeout-minutes: 15
       run: cargo build

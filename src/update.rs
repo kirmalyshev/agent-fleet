@@ -308,10 +308,11 @@ pub fn sweep(dir: &Path, older_than: Duration) {
     }
 }
 
-/// Whether this path changes what `cargo install` builds. `Cargo.*` is the root glob: this is
+/// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*` is the root glob: this is
 /// one crate, and a manifest in a subdirectory is not its own.
 fn affects_binary(path: &str) -> bool {
     path == "build.rs"
+        || path == "rust-toolchain.toml"
         || path == "src"
         || path.starts_with("src/")
         || (path.starts_with("Cargo.") && !path.contains('/'))
@@ -355,7 +356,7 @@ async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
 
 /// Pulls `clone` (which must be on `main` with no uncommitted changes), and unless `running` is
 /// already its head, builds it and renames the build over `exe`. A pull whose commits touch none
-/// of `src/`, root `Cargo.*` or `build.rs` fast-forwards the clone but does not build. The old
+/// of `src/`, root `Cargo.*`, `rust-toolchain.toml` or `build.rs` fast-forwards the clone but does not build. The old
 /// binary stays as `<exe>.prev`: to roll back, rename it over `exe` and restart.
 pub async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outcome> {
     update_waiting(clone, exe, running, LOCK_WAIT).await
@@ -418,7 +419,9 @@ async fn update_waiting(
         .filter(|c| c.exists())
         .unwrap_or_else(|| PathBuf::from("cargo"));
     let mut build = tokio::process::Command::new(&cargo);
+    // In the clone: rustup picks the toolchain by the current directory, and the clone pins it.
     build
+        .current_dir(clone)
         .args(["install", "--locked", "--path"])
         .arg(clone)
         .arg("--root")
@@ -1465,6 +1468,20 @@ chmod +x "$root/bin/agent-fleet"
     }
 
     #[tokio::test]
+    async fn cargo_runs_in_the_clone_so_its_pinned_toolchain_builds_it() {
+        let here = r#"pwd -P > "$(dirname "$0")/built-in"
+"#;
+        let (_t, origin, clone, exe) = fixture_with(&format!("{here}{}", builds("new")));
+        newer(&origin);
+        update(&clone, &exe, None).await.ok();
+        let built_in = std::fs::read_to_string(exe.with_file_name("built-in")).unwrap();
+        assert_eq!(
+            Path::new(built_in.trim_end()),
+            clone.canonicalize().unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn a_dirty_clone_or_one_off_main_is_refused_and_the_binary_untouched() {
         let (_t, _origin, clone, exe) = fixture();
         std::fs::write(clone.join("f"), "edited").unwrap();
@@ -1550,6 +1567,7 @@ chmod +x "$root/bin/agent-fleet"
             "Cargo.lock",
             "Cargo.config",
             "build.rs",
+            "rust-toolchain.toml",
         ] {
             assert!(affects_binary(path), "{path}");
         }
