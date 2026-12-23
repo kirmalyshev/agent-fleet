@@ -416,14 +416,18 @@ mod tests {
 
     #[test]
     fn a_persons_own_process_of_the_same_shape_is_not_flagged() {
-        assert!(scan(&|_| Some(FleetEnv::default()), Utc::now()).is_empty());
-        // Another instance's agent is that instance's to judge.
-        let other = |_: u32| Some(fleet_env_of(b"AGENT_FLEET_JOB=agent:h/t/h-1\0"));
         let now = Utc::now();
         let s = crate::state::State::default();
+        // The same shape, in a removed folder of their own.
         let mut procs = syslog(now);
-        procs.0.get_mut(&500).unwrap().cwd = Some("/home".into());
-        assert!(candidates(&procs, &fleet(&s, &[]), &other, &HashSet::new(), now).is_empty());
+        procs.0.get_mut(&500).unwrap().cwd = Some("/home/proof".into());
+        let found = |env: &dyn Fn(u32) -> Option<FleetEnv>| {
+            candidates(&procs, &fleet(&s, &[]), env, &HashSet::new(), now)
+        };
+        assert!(found(&|_| Some(FleetEnv::default())).is_empty());
+        // Another instance's agent is that instance's to judge.
+        let other = |_: u32| Some(fleet_env_of(b"AGENT_FLEET_JOB=agent:h/t/h-1\0"));
+        assert!(found(&other).is_empty());
     }
 
     #[test]
