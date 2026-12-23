@@ -3848,6 +3848,21 @@ prefix = \"s-\"
     }
 
     /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.
+    /// #1285: a gate is running exactly while its lock is held.
+    #[tokio::test]
+    async fn a_gate_runs_while_its_checkouts_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        sh(dir.path(), &["init", "-q"]);
+        assert!(!gate_running(dir.path()).await, "no lock file");
+        let lock = dir.path().join(".git").join(GATE_LOCK);
+        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+            .await
+            .unwrap();
+        assert!(gate_running(dir.path()).await);
+        drop(held);
+        assert!(!gate_running(dir.path()).await, "the file stays, unheld");
+    }
+
     fn sh(dir: &Path, args: &[&str]) -> String {
         let o = std::process::Command::new("git")
             .arg("-C")

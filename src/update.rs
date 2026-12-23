@@ -934,8 +934,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             host: c.me.to_string(),
             outcome,
         };
-        let started = tokio::time::Instant::now();
-        let until = started + c.drain_max;
+        let until = tokio::time::Instant::now() + c.drain_max;
         let event = if replaced {
             StepEvent::Replaced {
                 result: result.clone(),
@@ -967,44 +966,49 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         }
         // A spawn cut off by the exit is answered "host restarted" and not run again.
         let for_commit = result.commit().unwrap_or_default().to_string();
-        io.drain(for_commit, until);
+        // A running gate is waited out while the host still serves, up to a bound in hours
+        // (#1285); only then does the drain start.
+        let bound = tokio::time::Instant::now() + c.gate_drain_max;
         let mut said = false;
-        loop {
-            let gate = io.gate_running().await;
-            if !io.busy() && gate.is_none() {
-                break;
-            }
-            if !written {
-                written = io.publish(&p.id, result.clone()).await;
-            }
-            let now = tokio::time::Instant::now();
-            // A running gate is waited out, up to a bound in hours (#1285).
-            let limit = match &gate {
-                Some(_) => c.gate_drain_max,
-                None => c.drain_max,
-            };
-            if now >= started + limit {
-                let mut work = io.busy_work();
-                work.extend(gate);
+        while let Some(why) = io.gate_running().await {
+            if tokio::time::Instant::now() >= bound {
                 let text = format!(
-                    "{}: self-update restarts this host after {} min with work still running: {}. A spawn cut off by it is answered \"host restarted\" and must be re-requested.",
+                    "{}: self-update restarts this host although {why}: it waited {} min.",
                     c.me,
-                    limit.as_secs() / 60,
-                    work.join(", ")
+                    c.gate_drain_max.as_secs() / 60
                 );
                 eprintln!("agent-fleet host: {text}");
                 io.warn(text).await;
                 break;
             }
-            if let Some(why) = gate
-                && now >= until
-                && !said
-            {
+            if !said {
                 io.note(format!(
                     "update: the restart waits because {why}, at most {} min",
                     c.gate_drain_max.as_secs() / 60
                 ));
                 said = true;
+            }
+            if !written {
+                written = io.publish(&p.id, result.clone()).await;
+            }
+            tokio::time::sleep(c.poll).await;
+        }
+        let until = tokio::time::Instant::now() + c.drain_max;
+        io.drain(for_commit, until);
+        while io.busy() {
+            if !written {
+                written = io.publish(&p.id, result.clone()).await;
+            }
+            if tokio::time::Instant::now() >= until {
+                let text = format!(
+                    "{}: self-update restarts this host after {} min with work still running: {}. A spawn cut off by it is answered \"host restarted\" and must be re-requested.",
+                    c.me,
+                    c.drain_max.as_secs() / 60,
+                    io.busy_work().join(", ")
+                );
+                eprintln!("agent-fleet host: {text}");
+                io.warn(text).await;
+                break;
             }
             tokio::time::sleep(c.poll).await;
         }
@@ -1906,11 +1910,12 @@ chmod +x "$root/bin/agent-fleet"
         };
         let mut seen = HostUpdates::default();
         tokio::join!(tick(&io, &c, &mut seen), async {
-            while !io.log.borrow().contains(&"drain".to_string()) {
+            while io.log.borrow().is_empty() {
                 tokio::time::sleep(POLL).await;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
-            assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain"]);
+            // Not draining: the host still takes spawns, merges and doorbells.
+            assert_eq!(*io.log.borrow(), ["publish r1 ok=true"]);
             assert!(
                 io.notes
                     .borrow()
@@ -1945,6 +1950,29 @@ chmod +x "$root/bin/agent-fleet"
                 .any(|l| l.starts_with("warn ") && l.contains("merge gate of o/r")),
             "{log:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_timer_asks_for_no_update_while_a_merge_is_under_way() {
+        let (_t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let exe = Ok(exe);
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        let io = Fake::default();
+        *io.merging.borrow_mut() = Some("a merge of o/r#7 is under way".into());
+        let c = ctx(&clone, &exe, Some(&running));
+        let mut t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert!(io.log.borrow().is_empty(), "{:?}", io.log.borrow());
+        assert!(
+            io.notes.borrow().iter().any(|n| n.contains("o/r#7")),
+            "{:?}",
+            io.notes.borrow()
+        );
+        assert!(t.behind_since.is_some(), "still behind");
+        *io.merging.borrow_mut() = None;
+        timer(&io, &c, &mut t).await;
+        assert_eq!(*io.log.borrow(), ["ask"]);
     }
 
     #[test]

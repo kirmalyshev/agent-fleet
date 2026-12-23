@@ -3336,8 +3336,8 @@ commit that binary-affecting `origin/main` commits have been ahead of for 15 min
 
 A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is
 unanswered and at most 75 min old, or a merge or a merge gate (also one run by hand in a
-connected checkout) runs on it (#1285): the request waits for the next tick. A gate that starts
-while the build runs is waited out past the 10 min drain limit, at most 3 h, and the host logs it.
+connected checkout) runs on it (#1285): the request waits for the next tick. A gate that runs
+when the build ends is waited out as below.
 `agent-fleet self-update` skips such a host and says why; `--host` asks one.
 
 `agent-fleet self-update` writes `update.requested`. Each host that sees it within 15 min and
@@ -3390,7 +3390,9 @@ elsewhere) or unknown. From the first fetch that finds it behind until one finds
 The update is hardened:
 
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
-  off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`, then moves
+  off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`. While a
+  merge or a merge gate runs on it (#1285) it then stays `serving`, taking spawns, merges and doorbells, and logs that the restart waits; after
+  3 h it tells the root coordinator and goes on. Then it moves
   its run mode from `serving` to `draining` — one explicit state behind the one lock the work
   list lives in, so a guard's registration and the mode change cannot slip apart. No new guard
   is handed out: not to a spawn or handoff, not to a removal task (a worktree retire, the disk
