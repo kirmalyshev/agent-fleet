@@ -69,7 +69,7 @@ export function rest(): Rest {
 
 export const STATS: Stats = {
   log: {
-    doorbells: {sent: 214, delivered: 209, read_unrung: 31, pending: 4, lost: 1, retried: 6, total_ms: {p50: 4200, p90: 190_000}, react_ms: {p50: 900}},
+    doorbells: {sent: 214, delivered: 209, read_unrung: 31, pending: 4, lost: 1, closed: 2, lost_tells: [{id: 'l1', from: 'agent:studio/shop/s-4997', to: 'coordinator', kind: 'QUESTION', text: 'Which export format does the warehouse read?', since: '2026-01-01T00:00:00Z', why: 'never rung: no agent holds the role coordinator'}], retried: 6, total_ms: {p50: 4200, p90: 190_000}, react_ms: {p50: 900}},
     hosts: {studio: {last: {uptime_s: 7200, max_rss_kb: 48_000, rings: 57, ring_failures: 2, herdr_errors: 1, spooled: 0}}},
   },
   hub: {uptime_s: 86_400, max_rss_kb: 310_000, events: 128_441, followers: 3, post_us: {p50: 1800}},
