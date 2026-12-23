@@ -229,9 +229,22 @@ pub fn job_of(link: &str) -> Option<&str> {
     Some(job).filter(|j| !j.is_empty() && j.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) was cancelled before any step of its
-/// own finished: in the runner queue, or while the runner set up (#320). It proved nothing.
+/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) never ran, so it proved nothing:
+/// cancelled before any step of its own finished, in the runner queue or while the runner set
+/// up (#320), or refused (`refused`).
 pub fn never_ran(job: &Value) -> bool {
+    refused(job) || cancelled_unrun(job)
+}
+
+/// A job GitHub failed without giving it a runner or a step: what it does when the account's
+/// Actions billing refuses the job (#1433). A re-run is refused the same way.
+fn refused(job: &Value) -> bool {
+    job["conclusion"] == "failure"
+        && job["runner_name"] == ""
+        && job["steps"].as_array().is_some_and(Vec::is_empty)
+}
+
+pub(crate) fn cancelled_unrun(job: &Value) -> bool {
     job["conclusion"] == "cancelled"
         && job["steps"].as_array().into_iter().flatten().all(|st| {
             st["name"] == "Set up job"
@@ -2328,6 +2341,8 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
+  "api repos/o/r/branches/main") cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
+  "api repos/o/r/rules/branches/main") echo '[]' ;;
   "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
   "run list -R o/r --limit 50 --event pull_request "*) echo '[{{"workflowName":"ci"}}]' ;;
   "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
@@ -2845,6 +2860,15 @@ esac
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        // A branch that requires no check is judged by the gate alone, whatever its runs say.
+        f.put(
+            "branch",
+            r#"{"protection":{"required_status_checks":{"enforcement_level":"off","contexts":[]}}}"#,
+        );
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        std::fs::remove_file(f.dir.path().join("branch")).unwrap();
         f.put("push_runs", "not json");
         let (out, _) = f.run(H, None).await;
         let e = format!("{:#}", out.unwrap_err());
@@ -4251,7 +4275,28 @@ prefix = \"s-\"
             r#"[{"name":"test","conclusion":"failure"}]"#
         )));
         let failed: Value = serde_json::from_str(r#"{"conclusion":"failure","steps":[]}"#).unwrap();
-        assert!(!never_ran(&failed), "only a cancelled job");
+        assert!(
+            !never_ran(&failed),
+            "a failed job with no word on its runner ran"
+        );
+        // As the API gives a job that billing refused (#1433).
+        let billing = r#"{"status":"completed","conclusion":"failure",
+            "started_at":"2026-01-01T21:13:31Z","completed_at":"2026-01-01T21:13:39Z",
+            "steps":[],"runner_id":0,"runner_name":"","runner_group_name":""}"#;
+        let billing: Value = serde_json::from_str(billing).unwrap();
+        assert!(never_ran(&billing));
+        for (key, value) in [
+            ("runner_name", serde_json::json!("ubuntu-1")),
+            (
+                "steps",
+                serde_json::json!([{"name":"test","conclusion":"failure"}]),
+            ),
+            ("conclusion", serde_json::json!("timed_out")),
+        ] {
+            let mut ran = billing.clone();
+            ran[key] = value;
+            assert!(!never_ran(&ran), "{key}");
+        }
         assert_eq!(
             job_of("https://github.com/o/r/actions/runs/8/job/9"),
             Some("9")

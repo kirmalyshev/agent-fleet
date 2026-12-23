@@ -615,7 +615,8 @@ repository (`[watch_prs]`, above), and the shell probes configured in `[coordina
 one line and no model turn. An agent that ended its turn waiting on CI gets one `CHECKS` tell
 when its PR's checks at that head end, green or red, unless it already sent READY there.
 A repository with a `[merge] gate` whose default branch is red (a workflow that also runs on PRs failed its newest
-push run; a job GitHub cancelled before it ran does not count) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
+push run; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
+never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
 whose body has `Fixes-main: <failed sha>` until a run there is green.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from

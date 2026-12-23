@@ -140,8 +140,31 @@ async fn gh(bin: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// What CI says of `repo`'s `branch`. The jobs are read only for failed runs, newest first,
-/// down to the first that really failed; jobs that cannot be read leave the run failed.
+/// Whether `branch` requires any status check, by its protection or a ruleset.
+async fn requires_checks(bin: &str, repo: &str, branch: &str) -> Result<bool> {
+    let json = |out: String| serde_json::from_str::<Value>(&out).context("gh api: bad JSON");
+    let at = format!("repos/{repo}/branches/{branch}");
+    let v = json(gh(bin, &["api", &at]).await?)?;
+    let p = &v["protection"]["required_status_checks"];
+    let listed = |k: &str| p[k].as_array().is_some_and(|a| !a.is_empty());
+    if p["enforcement_level"] != "off" && (listed("contexts") || listed("checks")) {
+        return Ok(true);
+    }
+    let at = format!("repos/{repo}/rules/branches/{branch}");
+    match gh(bin, &["api", &at]).await {
+        Ok(out) => Ok(json(out)?
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["type"] == "required_status_checks"))),
+        // A private repository on a free plan can have no ruleset: GitHub says so with a 403.
+        Err(e) if format!("{e:#}").contains("Upgrade to GitHub Pro") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// What CI says of `repo`'s `branch`, for a repository with a `[merge] gate`: nothing when the
+/// branch requires no status check, for then the gate alone decides. The jobs are read only for
+/// failed runs, newest first, down to the first that really failed; jobs that cannot be read
+/// leave the run failed.
 pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
     let runs = |args: &'static [&'static str], extra: Vec<String>| async move {
         let mut all = vec!["run", "list", "-R", repo, "--limit", "50"];
@@ -165,6 +188,10 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
         a.iter()
             .any(|r| !matches!(r["conclusion"].as_str(), Some("success" | "cancelled" | "")))
     }) {
+        return Ok(Ci::default());
+    }
+    // Asked only now: a green branch costs no further call.
+    if !requires_checks(bin, repo, branch).await? {
         return Ok(Ci::default());
     }
     let pulls = runs(
@@ -192,9 +219,13 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
             let path = format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100");
             let jobs = gh(bin, &["api", &path]).await.ok();
             let jobs = jobs.and_then(|o| serde_json::from_str::<Value>(&o).ok());
-            if jobs.is_some_and(|j| no_job_failed(&j)) {
-                let sha = r["headSha"].as_str().unwrap_or_default().to_string();
-                dropped.push(Dropped { workflow, sha, run });
+            if let Some(j) = jobs.filter(no_job_failed) {
+                // A re-run would help a cancelled job, not a refused one: only it is told.
+                let cancelled = |a: &Vec<Value>| a.iter().any(crate::merge::cancelled_unrun);
+                if j["jobs"].as_array().is_some_and(cancelled) {
+                    let sha = r["headSha"].as_str().unwrap_or_default().to_string();
+                    dropped.push(Dropped { workflow, sha, run });
+                }
                 r["conclusion"] = "cancelled".into();
             } else {
                 decided.insert(workflow);
@@ -478,6 +509,7 @@ case "$*" in
   *"--event push"*) echo '[{{"workflowName":"ci","conclusion":"failure","headSha":"cccccccccc","databaseId":3}}]' ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   *contents*) cat {} 2>/dev/null || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
+  "api repos/o/r/branches/main") echo '{{"protection":{{"required_status_checks":{{"contexts":["build"]}}}}}}' ;;
   *) exit 3 ;;
 esac
 "#,
@@ -498,6 +530,43 @@ esac
         assert_eq!(read_gated(gh, "o/r", &gated).await.unwrap(), None);
         std::fs::write(&file, "[merge]\ngate = \"gate.sh\"\n").unwrap();
         assert!(read_gated(gh, "o/r", &open).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_branch_that_requires_no_check_is_not_judged_by_its_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let none = r#"{"protection":{"required_status_checks":{"enforcement_level":"off","contexts":[]}}}"#;
+        let ruled = r#"[{"type":"required_status_checks"}]"#;
+        let free = "echo 'gh: Upgrade to GitHub Pro or make this repository public (HTTP 403)' >&2; exit 1";
+        let script = |rules: &str| {
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *"--event push"*) echo '[{{"workflowName":"ci","conclusion":"failure","headSha":"cccccccccc","databaseId":3}}]' ;;
+  *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
+  "api repos/o/r/branches/main") echo '{none}' ;;
+  "api repos/o/r/rules/branches/main") {rules} ;;
+  *runs/3/jobs*) exit 1 ;;
+  *) exit 3 ;;
+esac
+"#
+            )
+        };
+        let bin = gh.to_str().unwrap();
+        for rules in ["echo '[]'", free] {
+            crate::write_script(&gh, &script(rules));
+            assert_eq!(
+                read(bin, "o/r", "main").await.unwrap(),
+                Ci::default(),
+                "{rules}"
+            );
+        }
+        // A ruleset requires checks as protection does, and one that cannot be read is no proof.
+        crate::write_script(&gh, &script(&format!("echo '{ruled}'")));
+        assert_eq!(read(bin, "o/r", "main").await.unwrap().red.len(), 1);
+        crate::write_script(&gh, &script("exit 1"));
+        assert!(read(bin, "o/r", "main").await.is_err());
     }
 
     fn job(conclusion: &str, steps: &[&str]) -> Value {
@@ -551,6 +620,7 @@ case "$*" in
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   *runs/4/jobs*) echo '{dropped}' ;;
   *runs/3/jobs*) {older} ;;
+  "api repos/o/r/branches/main") echo '{{"protection":{{"required_status_checks":{{"contexts":["build"]}}}}}}' ;;
   *) exit 3 ;;
 esac
 "#
@@ -570,6 +640,18 @@ esac
             assert_eq!(ci.red[0].run, 3);
             assert_eq!(ci.dropped.len(), 1);
         }
+
+        // Refused jobs (billing off) say nothing either, and no re-run is asked for.
+        let refused = json!({"conclusion": "failure", "runner_name": "", "steps": []});
+        let refused = jobs(&[refused]);
+        crate::write_script(
+            &gh,
+            &script(&format!("echo '{refused}'"))
+                .replace(&dropped.to_string(), &refused.to_string()),
+        );
+        let ci = read(bin, "o/r", "main").await.unwrap();
+        assert_eq!(ci, Ci::default());
+        crate::write_script(&gh, &script("exit 1"));
 
         let mut s = crate::state::State::default();
         let id = "agent:h/s/root".to_string();
