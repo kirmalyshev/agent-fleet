@@ -123,22 +123,10 @@ pub(crate) fn tree_at(
             owners: agents.iter().cloned().collect(),
         };
     }
-    let mut owners: Vec<String> = Vec::new();
-    // A new-tree spawn names no path until it answers; the marker it wrote in the tree names it.
-    let marked = marked_agent(path);
-    // The marker's agent owns the tree even with no spawn record left: one the state does not
-    // know makes it `Foreign`.
-    owners.extend(marked.clone());
-    for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
-        let named = |w: Option<&str>| w.is_some_and(|w| crate::scan::real(w) == path);
-        if (named(sp.request.worktree.as_deref())
-            || named(sp.result().and_then(|r| r.worktree.as_deref()))
-            || marked.as_deref() == Some(sp.request.agent.as_str()))
-            && !owners.contains(&sp.request.agent)
-        {
-            owners.push(sp.request.agent.clone());
-        }
-    }
+    let mark = marked_agent(path).map(|agent| (path.to_string(), agent));
+    let owners = crate::tree::owners(s, host, &crate::scan::real, mark)
+        .remove(path)
+        .unwrap_or_default();
     let derived = if owners.is_empty() {
         Tree::Dead { since: now }
     } else {
@@ -184,6 +172,22 @@ fn blocked(
         ))
     } else {
         None
+    }
+}
+
+/// The agent the marker of the tree at `path` names, and why that marker keeps the tree when
+/// this fleet's state does not know the agent. An agent proven gone (`marker_holds`) is named no
+/// more: `(None, None)`, as for a tree with no marker.
+fn marker_of(own: &Ownership, path: &str) -> (Option<String>, Option<String>) {
+    let Some(agent) = crate::scan::marked_agent(path) else {
+        return (None, None);
+    };
+    if knows(&own.state, &agent) {
+        return (Some(agent), None);
+    }
+    match marker_holds(own, path, &agent) {
+        Some(why) => (Some(agent), Some(why)),
+        None => (None, None),
     }
 }
 
@@ -572,12 +576,9 @@ fn unowned(
             .map_err(|e| unproven(format!("instance {instance} cannot be read: {e:#}")))?;
         states.push((Some(instance), state));
     }
-    let mut marked = crate::scan::marked_agent(path);
-    if let Some(a) = marked.as_deref().filter(|a| !knows(&own.state, a)) {
-        match marker_holds(own, path, a) {
-            Some(why) => return Err(Idle::Keep(why)),
-            None => marked = None,
-        }
+    let (marked, unknown) = marker_of(own, path);
+    if let Some(why) = unknown {
+        return Err(Idle::Keep(why));
     }
     for (instance, s) in &states {
         let of = instance.map_or(String::new(), |i| format!(" (instance {i})"));
@@ -677,15 +678,7 @@ fn judge(
             let agents = crate::doctor::workers(s)
                 .remove(&worktree_key(host, path))
                 .unwrap_or_default();
-            let mut marked = crate::scan::marked_agent(path);
-            let mut unknown = None;
-            if let Some(a) = marked.as_deref().filter(|a| !knows(s, a)) {
-                unknown = marker_holds(own, path, a);
-                // Proven gone: the marker names nobody any more.
-                if unknown.is_none() {
-                    marked = None;
-                }
-            }
+            let (marked, unknown) = marker_of(own, path);
             let tree = tree_at(s, host, path, &agents, chrono::Utc::now(), &|_| {
                 marked.clone()
             });
@@ -2446,5 +2439,54 @@ mod tests {
                 other => panic!("named {named}: {other:?}"),
             }
         }
+    }
+
+    /// #1541 slice 1, removed in the next commit: `judge`'s and `unowned`'s own reading of the
+    /// marker before, beside `marker_of`.
+    #[test]
+    fn marker_of_reads_every_marker_as_both_old_copies_did() {
+        let (_dir, _repo, tree, _) = checkout();
+        let agent = "agent:h/s/c-1";
+        let mark = crate::scan::worktree_gitdir(&tree)
+            .unwrap()
+            .join(crate::scan::SPAWN_MARK);
+        let old = |own: &Ownership| {
+            let mut marked = crate::scan::marked_agent(&tree);
+            let mut unknown = None;
+            if let Some(a) = marked.as_deref().filter(|a| !knows(&own.state, a)) {
+                unknown = marker_holds(own, &tree, a);
+                if unknown.is_none() {
+                    marked = None;
+                }
+            }
+            (marked, unknown)
+        };
+        let known = || state_with("/w/x", "/w/x");
+        assert!(knows(&known(), agent));
+        let mut seen = BTreeSet::new();
+        for hours in [None, Some(1), Some(26)] {
+            if let Some(h) = hours {
+                std::fs::write(&mark, agent).unwrap();
+                let at = std::time::SystemTime::now() - std::time::Duration::from_secs(h * 3600);
+                let file = std::fs::File::options().write(true).open(&mark).unwrap();
+                file.set_modified(at).unwrap();
+            }
+            for state in [State::default(), known()] {
+                for others in [
+                    Ok(vec![]),
+                    Ok(vec![("two".to_string(), Ok(State::default()))]),
+                    Ok(vec![("two".to_string(), Ok(known()))]),
+                    Ok(vec![("two".to_string(), Err(anyhow::anyhow!("401")))]),
+                    Err(anyhow::anyhow!("no list")),
+                ] {
+                    let own =
+                        Ownership::new(state.clone(), others, Ok(Default::default()), Ok(vec![]));
+                    let new = marker_of(&own, &tree);
+                    assert_eq!(new, old(&own), "{hours:?}");
+                    seen.insert((new.0.is_some(), new.1.is_some()));
+                }
+            }
+        }
+        assert_eq!(seen.len(), 3, "{seen:?}");
     }
 }
