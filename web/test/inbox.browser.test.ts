@@ -237,7 +237,7 @@ test('line 6: each card names the lead with its work, or says none is named', ()
     await first.getByText('son-lead', {exact: true}).waitFor();
     await first.getByText('Pricing page: monthly and yearly plans').waitFor();
     assert.equal(await first.getByRole('link', {name: /#88/}).getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/88');
-    await card(page, 'third').getByText('lead not named').waitFor();
+    assert.equal(await card(page, 'third').getByText('lead not named').count(), 0);
   }));
 
 test('line 7: a press is saved at once: reload or close in the same second and it is there, with Undo', () =>
@@ -459,3 +459,34 @@ test('line 12: one highlighted number, and it counts what waits; a phone has one
     {width: 390},
   );
 });
+
+const LONG = `${'The import job keeps every old file, and the disk fills up. '.repeat(12)}Two ways: (1) keep them (2) drop them. Options: A) keep B) drop. Implement B?`;
+
+test('a long question is body text under its task title, and the folded card says only the title (#1415)', () =>
+  open(async (page, hub) => {
+    hub.change(items => {
+      items[2].ask = {...items[2].ask, question: LONG, task: 'task:acme/shop#9'};
+    });
+    const third = card(page, 'third');
+    await third.getByRole('heading', {level: 2, name: 'acme/shop#9'}).waitFor();
+    await third.getByText('keep them', {exact: false}).first().waitFor();
+    const asks = third.getByText('Implement B?', {exact: true});
+    assert.equal(await asks.evaluate(node => getComputedStyle(node).fontWeight), '700');
+    await option(page, 'third', 'Publish').click();
+    await third.getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(await third.getByText('The import job').count(), 0);
+  }));
+
+test("a gone asker's question goes under its own last heading unless it blocks work (#1415)", () =>
+  open(async (page, hub) => {
+    hub.change(items => {
+      items[0].gone = {to: 'agent:studio/acme/coordinator'};
+      items[1].gone = {to: null, finished: true};
+    });
+    await page.getByRole('heading', {name: 'The agent that asked is gone'}).waitFor();
+    const order = await page.locator('[data-card]').evaluateAll(cards => cards.map(c => (c as HTMLElement).dataset.card));
+    assert.deepEqual(order, ['first', 'third', 'second']);
+    await card(page, 'first').getByText('gets your answer').waitFor();
+    await card(page, 'second').getByText('your answer waits for a coordinator. The task is finished.', {exact: false}).waitFor();
+    await page.getByText('3 questions wait').waitFor();
+  }));

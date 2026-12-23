@@ -31,6 +31,50 @@
           ],
           "type": "string"
         },
+        "AgentAdopted": {
+          "additionalProperties": false,
+          "description": "An agent somebody started by hand joins the fleet (#1382): what a spawn would have recorded.\nFolds as an answered spawn of its own, so its READY starts a reader and every check sees its\nwork. Its lead, itself, the root coordinator or its host writes it, for an agent that is up\nand that no spawn record describes. The fleet never retires or hands it off on its own, and\nnever removes its worktree.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "branch": {
+              "description": "That worktree's branch.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lead": {
+              "description": "Whom it reports to. Absent when its role names a lead already.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile": {
+              "description": "The profile of that repository's fleet.toml it counts as: it names the reader.",
+              "type": "string"
+            },
+            "repo": {
+              "description": "The repository it works on, `<owner>/<repo>`.",
+              "type": "string"
+            },
+            "worktree": {
+              "description": "The linked worktree it works in, absolute. Absent when it works in the main checkout or\nin none.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "agent",
+            "repo",
+            "profile"
+          ],
+          "type": "object"
+        },
         "AgentCleared": {
           "additionalProperties": false,
           "description": "The conversation that was rung is over: the program changed session in place (`/clear`) or\nits pane is back at a shell. Those tells have had no ring.",
@@ -1174,6 +1218,57 @@
             "herdr_errors",
             "write_failures",
             "spooled"
+          ],
+          "type": "object"
+        },
+        "JobEnded": {
+          "additionalProperties": false,
+          "description": "A job ended (`re` = its `job.started`). The first end of a job is final.",
+          "properties": {
+            "code": {
+              "description": "Its exit code; absent when the process is gone and left none (lost).",
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "JobStarted": {
+          "additionalProperties": false,
+          "description": "A host detached long work from itself (#1412). Its event id names the job: its `job.ended`\ncarries it as `re`. This event's `re`, when set, is the request the job serves.",
+          "properties": {
+            "kind": {
+              "description": "What runs, e.g. `gate`.",
+              "type": "string"
+            },
+            "output": {
+              "description": "The file on the host that takes the job's output.",
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "description": "When `pid` started: a reused pid started later.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "target": {
+              "description": "What it runs for, e.g. `owner/repo#7@<sha>`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "target",
+            "pid",
+            "started",
+            "output"
           ],
           "type": "object"
         },
@@ -4694,6 +4789,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/AgentAdopted"
+            },
+            "type": {
+              "const": "agent.adopted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ProcessKilled"
             },
             "type": {
@@ -4954,6 +5065,38 @@
             },
             "type": {
               "const": "gate.finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/JobStarted"
+            },
+            "type": {
+              "const": "job.started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/JobEnded"
+            },
+            "type": {
+              "const": "job.ended",
               "type": "string"
             }
           },
@@ -6179,6 +6322,120 @@
             "ts"
           ],
           "type": "object"
+        },
+        "Job": {
+          "description": "A job, keyed in `State.jobs` by its `job.started` event id: one attempt.",
+          "properties": {
+            "by": {
+              "description": "The host actor that started it, the only one that may end it.",
+              "type": "string"
+            },
+            "kind": {
+              "description": "What runs, e.g. `gate`.",
+              "type": "string"
+            },
+            "output": {
+              "description": "The file on its host that takes its output.",
+              "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/JobPhase"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "request": {
+              "description": "The request it serves, e.g. a `merge.requested` id.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "started": {
+              "description": "When `pid` started: a reused pid started later, so a pid alone proves nothing.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "target": {
+              "description": "What it runs for, e.g. `owner/repo#7@<sha>`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "target",
+            "pid",
+            "started",
+            "output",
+            "by",
+            "since",
+            "phase"
+          ],
+          "type": "object"
+        },
+        "JobPhase": {
+          "description": "Where a job is. `Ended` and `Lost` are final.",
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "running",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The process ended and left its exit code.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "code": {
+                  "format": "int32",
+                  "type": "integer"
+                },
+                "state": {
+                  "const": "ended",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "code",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The process is gone and left none: it is never run again on its own.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "lost",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "JobSession": {
           "description": "The session a detached job started in (#470).",
@@ -9607,6 +9864,10 @@
         "Spawn": {
           "description": "A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come\nfrom the request's envelope. The answer's result and time live together on the terminal\nphase, and the host run lives on `Running`: no combination the machine cannot reach is\nrepresentable.",
           "properties": {
+            "adopted": {
+              "description": "The agent was started by hand and adopted (`agent.adopted`, #1382). The fleet never closes\nit on its own, and its worktree is not the fleet's.",
+              "type": "boolean"
+            },
             "answered": {
               "description": "The answering event's `ts`; finished spawns are pruned 24 h after it.",
               "format": "date-time",
@@ -11335,6 +11596,13 @@
           },
           "default": {},
           "description": "The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the\ngroup's record clears, so a job that left its group and hides its environment is still\nits agent's; dropped on that agent's `agent.down`.",
+          "type": "object"
+        },
+        "jobs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Job"
+          },
+          "description": "Work a host detached from itself (#1412), keyed by the `job.started` event id;\n`JobPhase::next` is the only transition table. At most `jobs::MAX_JOBS`, oldest first out.",
           "type": "object"
         },
         "killed": {

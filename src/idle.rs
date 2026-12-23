@@ -29,6 +29,9 @@ pub struct Config {
     pub auto_retire: bool,
     /// Agents never rung or retired: a name, or the basename of the worktree they work in.
     pub exempt: Vec<String>,
+    /// `[idle.repos]`: `auto_retire` per repository, over both the line above and the
+    /// repository's own fleet.toml. The host reads it from the machine's file only.
+    pub repos: crate::fleet_config::IdleRepos,
 }
 
 impl Default for Config {
@@ -37,6 +40,7 @@ impl Default for Config {
             stale_min: 20,
             auto_retire: true,
             exempt: Vec::new(),
+            repos: Default::default(),
         }
     }
 }
@@ -315,7 +319,7 @@ pub fn due(
         // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
         let recorded = crate::review::recorded_at(s, id);
         let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
-        if finished && sp.is_some() && pane_idle {
+        if finished && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
             let asks: Vec<_> = s.retires_of(id).collect();
             let open = asks.iter().any(|r| r.open());
             // Once in this idle stretch: work since an earlier ask moves the stretch, and the
@@ -390,7 +394,8 @@ pub fn due(
             && !review_due
             && !is_lead
             && !leads_live
-            && sp.is_some()
+            // Somebody started an adopted agent by hand: only a retire by name closes it (#1382).
+            && sp.is_some_and(|sp| !sp.adopted)
             && pane_idle
             && c.auto_retire
             && ended_keeps(s, id, a, now).is_empty()
@@ -596,6 +601,25 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
     }
 }
 
+/// How long a candidate a PR lookup kept waits for its next one (#1444): the fleet shares
+/// GitHub's hourly limit.
+const PR_LOOK_AGAIN: Duration = Duration::minutes(10);
+
+async fn ask_retire(host: &Host, agent: &str, project: &str, rule: Option<&str>, stretch: String) {
+    let ask = Envelope::new(
+        host.actor(),
+        project,
+        Known::RetireRequested(crate::event::RetireRequested {
+            agent: agent.to_string(),
+            host: host.cfg.host.clone(),
+            decide: None,
+            rule: rule.map(str::to_string),
+            replace_lead: None,
+        }),
+    );
+    host.publish(ask.re(stretch)).await;
+}
+
 /// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); one whose task ended
 /// (unless its repo set `auto_retire = false`), or whose review was recorded, is asked to retire
 /// (#712, #903), one at a time. The reducer marks each ring, so a restart does not ring twice.
@@ -614,16 +638,31 @@ pub(crate) async fn idle(host: &Host, state: &State) {
     // An exempt name is fleet-wide (#295): every project's `exempt` list applies to every
     // agent, spawned or not. `stale_min` and `auto_retire` stay the spawn repo's.
     let any_exempt: Vec<String> = cfgs.values().flat_map(|c| c.exempt.clone()).collect();
-    let cfg = |id: &str| crate::idle::Config {
-        exempt: any_exempt.clone(),
-        ..find_spawn(state, id)
-            .and_then(|sp| cfgs.get(&sp.request.repo))
-            .cloned()
+    // The machine's `[idle.repos]` wins over the repo's own `auto_retire` (#1422). `doctor`
+    // names a file it cannot read this from.
+    let per_repo = host
+        .cfg
+        .config_dir
+        .as_deref()
+        .map_or_else(|| Ok(Default::default()), crate::setup::idle_repos);
+    let cfg = |id: &str| {
+        let spawned = find_spawn(state, id).and_then(|sp| {
+            let repo = &sp.request.repo;
+            let mut c = cfgs.get(repo)?.clone();
+            // Fails closed: an unreadable machine table may have said no for any repo.
+            c.auto_retire = per_repo
+                .as_ref()
+                .is_ok_and(|r| r.auto_retire(repo).unwrap_or(c.auto_retire));
+            Some(c)
+        });
+        crate::idle::Config {
+            exempt: any_exempt.clone(),
             // Fails closed: a repo whose fleet.toml did not load gets no task.ended retire.
-            .unwrap_or_else(|| crate::idle::Config {
+            ..spawned.unwrap_or_else(|| crate::idle::Config {
                 auto_retire: false,
                 ..Default::default()
             })
+        }
     };
     // One rule retire at a time (#1390), so a wrong rule cannot sweep the host: none while an
     // earlier one is still open, and at most one new one a pass.
@@ -638,6 +677,8 @@ pub(crate) async fn idle(host: &Host, state: &State) {
     let mut candidates = Vec::new();
     // Those the fleet is about to retire: their leads are not asked to.
     let mut coming = Vec::new();
+    // Task-ended agents whose panes sat quiet: one is looked up for open PRs below.
+    let mut ripe = Vec::new();
     for (agent, act) in crate::idle::due(state, &host.cfg.host, Utc::now(), &cfg) {
         if !agent.starts_with(&prefix) {
             continue;
@@ -698,6 +739,18 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                     }
                     Pane::Restless => continue,
                 }
+                // Kept by a PR at the last look: its lead is rung as for any idle agent.
+                let kept = host
+                    .pr_looked
+                    .lock()
+                    .unwrap()
+                    .get(&agent)
+                    .is_some_and(|l| l.1);
+                if !kept {
+                    coming.push(agent.clone());
+                }
+                ripe.push((agent, stretch));
+                continue;
             }
             coming.push(agent.clone());
             if retiring {
@@ -741,21 +794,58 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                     continue;
                 };
                 retiring = true;
-                let ask = Envelope::new(
-                    host.actor(),
-                    &sp.project,
-                    Known::RetireRequested(crate::event::RetireRequested {
-                        agent: agent.clone(),
-                        host: host.cfg.host.clone(),
-                        decide: None,
-                        rule: retire_rule.map(str::to_string),
-                        replace_lead: None,
-                    }),
-                );
-                host.publish(ask.re(stretch)).await;
+                ask_retire(host, &agent, &sp.project, retire_rule, stretch).await;
             }
         }
     }
+    // One lookup a pass (#1444), the longest-unasked candidate first. A pass is seconds long,
+    // so one a lookup kept is not looked up again for `PR_LOOK_AGAIN`.
+    let now = Utc::now();
+    let next = {
+        let looked = host.pr_looked.lock().unwrap();
+        let due = |agent: &str| {
+            looked
+                .get(agent)
+                .is_none_or(|(at, kept)| !kept || now - *at >= PR_LOOK_AGAIN)
+        };
+        ripe.into_iter()
+            .filter(|(agent, _)| !retiring && due(agent))
+            .min_by_key(|(agent, _)| looked.get(agent).map(|l| l.0))
+    };
+    if let Some((agent, stretch)) = next {
+        let open = host.open_heads.lock().unwrap().clone();
+        // `gh` blocks: off the loop's thread, which also serves spawns and retires.
+        let repo = find_spawn(state, &agent).map(|sp| sp.request.repo.clone());
+        let listed = tokio::task::spawn_blocking(move || repo.map(|r| open(&r)))
+            .await
+            .map_err(|e| e.to_string());
+        let answer = |_: &str| match &listed {
+            Ok(Some(Ok(prs))) => Ok(prs.clone()),
+            Ok(Some(Err(e))) => Err(anyhow::anyhow!("{e:#}")),
+            Ok(None) => Err(anyhow::anyhow!("no repository")),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        let why = crate::retire::open_pr_keeps(state, &agent, &answer);
+        host.pr_looked
+            .lock()
+            .unwrap()
+            .insert(agent.clone(), (Utc::now(), why.is_some()));
+        let away = host
+            .view()
+            .is_ok_and(|v| v.state.agents.away_since(&agent).is_some());
+        match (why, find_spawn(state, &agent)) {
+            (Some(why), _) => eprintln!("agent-fleet host: idle: {agent} is not retired: {why}"),
+            (None, Some(sp)) if !away => {
+                let rule = Some(crate::state::TASK_ENDED_RULE);
+                ask_retire(host, &agent, &sp.project, rule, stretch).await;
+            }
+            _ => {}
+        }
+    }
+    host.pr_looked
+        .lock()
+        .unwrap()
+        .retain(|id, _| candidates.contains(id));
     // An agent no longer a candidate starts its clock over.
     let mut quiet = host.quiet.lock().unwrap();
     quiet.0.retain(|id, _| candidates.contains(id));
@@ -960,6 +1050,33 @@ mod tests {
             "sp".into(),
             crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), t0()),
         );
+    }
+
+    /// #1382: somebody started an adopted agent by hand; only a retire by name closes it.
+    #[test]
+    fn an_adopted_agent_whose_task_ended_is_not_retired() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1);
+        s.spawns.get_mut("sp").unwrap().adopted = true;
+        assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
+    }
+
+    /// #1382: nor does the end of a review it wrote.
+    #[test]
+    fn an_adopted_reviewer_whose_review_is_recorded_is_not_retired() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let retires = |s: &State| {
+            due(s, "h", Utc::now(), &|_| Config::default())
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed)
+        };
+        assert!(retires(&s));
+        for sp in s.spawns.values_mut() {
+            sp.adopted = sp.request.agent == reviewer;
+        }
+        assert!(!retires(&s));
     }
 
     /// #712: the review's end is the reviewer agent's end. One scan asks for its retire, and
@@ -1724,6 +1841,94 @@ mod tests {
             .collect();
         assert_eq!(asks.len(), 1, "exactly one retire across scans");
         assert_eq!(asks[0].rule.as_deref(), Some(crate::state::TASK_ENDED_RULE));
+    }
+
+    type Listed = Result<Vec<(&'static str, bool)>, &'static str>;
+
+    /// What a task-ended scan of `s` asks, with `gh` listing `listed` (`(branch, fork)`).
+    async fn asks_with(s: &State, listed: Listed) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        *host.open_heads.lock().unwrap() = Arc::new(move |repo: &str| {
+            assert_eq!(repo, "o/r");
+            let rows = listed.clone().map_err(anyhow::Error::msg)?;
+            Ok(rows
+                .into_iter()
+                .map(|(branch, fork)| crate::worktree::OpenHead {
+                    number: 7,
+                    branch: branch.into(),
+                    fork,
+                })
+                .collect())
+        });
+        quiet_passes(&host, s).await;
+        retire_asks(&host)
+    }
+
+    fn ended() -> State {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        on_screen(&mut s, "agent:h/s/a");
+        s
+    }
+
+    /// A pass is seconds long: a kept candidate is looked up once per `PR_LOOK_AGAIN`, and
+    /// does not delay another.
+    #[tokio::test]
+    async fn a_kept_candidate_is_not_looked_up_again_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = looks.clone();
+        *host.open_heads.lock().unwrap() = Arc::new(move |_: &str| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("gh is down")
+        });
+        let looks = move || looks.load(std::sync::atomic::Ordering::SeqCst);
+        let mut s = ended();
+        quiet_passes(&host, &s).await;
+        idle(&host, &s).await;
+        assert_eq!(looks(), 1);
+        // A second finished agent is looked up at once.
+        s.agents
+            .insert("agent:h/s/b".into(), s.agents["agent:h/s/a"].clone());
+        let mut spawn = s.spawns["sp"].clone();
+        spawn.request.agent = "agent:h/s/b".into();
+        spawn.request.name = "b".into();
+        s.spawns.insert("sp-b".into(), spawn);
+        let done = crate::event::TaskState::Completed;
+        let task = crate::state::task_for_test("p", "b", done, Some("agent:h/s/b".into()), t0());
+        s.tasks.insert("task:p/b".into(), task);
+        quiet_passes(&host, &s).await;
+        assert_eq!(looks(), 2);
+        for l in host.pr_looked.lock().unwrap().values_mut() {
+            l.0 -= PR_LOOK_AGAIN;
+        }
+        idle(&host, &s).await;
+        assert_eq!(looks(), 3);
+    }
+
+    /// #1444: GitHub has a PR open (or draft, which `--state open` lists too) on the agent's
+    /// branch and no `READY` ever bound it: kept, wherever the PR's head moved. A lookup that
+    /// fails keeps it. No open PR on its branch, merged or closed: retired.
+    #[tokio::test]
+    async fn an_open_pr_on_its_branch_stops_the_task_ended_ask() {
+        let s = ended();
+        assert!(s.prs.is_empty(), "no READY was ever sent");
+        assert!(asks_with(&s, Ok(vec![("b", false)])).await.is_empty());
+        assert!(asks_with(&s, Err("gh timed out")).await.is_empty());
+        for listed in [vec![], vec![("other", false)], vec![("main", true)]] {
+            assert_eq!(asks_with(&s, Ok(listed)).await, ["agent:h/s/a"]);
+        }
     }
 
     /// Fail closed: a spawn repo whose fleet.toml does not load gets the default `[idle]`,
@@ -3691,6 +3896,52 @@ mod tests {
         idle(&host, &s).await;
         assert_eq!(count("IDLE"), 1);
         assert_eq!(retires(), 1);
+    }
+
+    /// #1422: the project's own `[idle]`, the machine's `[idle] auto_retire` and its
+    /// `[idle.repos]`, through the host pass.
+    #[tokio::test]
+    async fn the_machines_repo_entry_decides_over_the_projects_own_file() {
+        const OFF: &str = "[idle]\nauto_retire = false\n";
+        const ENTRY_ON: &str = "[idle.repos]\n\"O/R\" = { auto_retire = true }\n";
+        const ENTRY_OFF: &str = "[idle.repos]\n\"o/*\" = { auto_retire = false }\n";
+        const OTHER: &str = "[idle.repos]\n\"o/other\" = { auto_retire = false }\n";
+        const BAD: &str = "[idle.repos]\n\"o/other\" = { auto_retire = \"no\" }\n";
+        const TYPO: &str = "[idle]\nrepo = {}\n";
+        // (the project's own lines, the machine file, asks)
+        for (own, machine, asks) in [
+            ("", None, 1),
+            (OFF, None, 0),
+            ("", Some(""), 1),
+            // With no entry the project's file stands, whatever the machine's `[idle]` says.
+            ("", Some(OFF), 1),
+            (OFF, Some(OTHER), 0),
+            ("", Some(OTHER), 1),
+            (OFF, Some(ENTRY_ON), 1),
+            ("", Some(ENTRY_OFF), 0),
+            ("", Some(BAD), 0),
+            ("", Some(TYPO), 0),
+            ("", Some("not toml ["), 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml).unwrap();
+            std::fs::write(&toml, format!("{body}\n{own}")).unwrap();
+            let config_dir = machine.map(|src| {
+                let m = dir.path().join("machine");
+                std::fs::create_dir(&m).unwrap();
+                std::fs::write(m.join("fleet.toml"), src).unwrap();
+                m
+            });
+            run(dir.path(), &quiet_box()).await;
+            let mut cfg = host_cfg(dir.path(), dir.path().join("herdr.sock"), false);
+            cfg.config_dir = config_dir;
+            let host = host_of(dir.path(), cfg);
+            let s = finished(&host, &["a"]);
+            quiet_passes(&host, &s).await;
+            assert_eq!(retire_asks(&host).len(), asks, "{own:?} {machine:?}");
+        }
     }
 
     #[tokio::test]

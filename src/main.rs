@@ -7,6 +7,7 @@ mod chores;
 mod cli;
 mod client;
 mod dev;
+mod devin;
 mod doctor;
 mod event;
 mod fleet_config;
@@ -248,13 +249,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
-        return machine_config(&cli.cmd, &cli.instance);
+        return machine_config(&cli);
     }
     if let Cmd::Repo {
         cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
     } = &cli.cmd
     {
-        return machine_config(&cli.cmd, &cli.instance);
+        return machine_config(&cli);
     }
     if let Cmd::Dev { cmd } = &cli.cmd
         && !matches!(
@@ -811,6 +812,7 @@ async fn main() -> Result<()> {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                f.extend(doctor::idle_findings(&d));
                 f.extend(doctor::lead_findings(&state, &setup::leads(&d)?));
                 f.extend(doctor::tick_findings(
                     &state,
