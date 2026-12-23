@@ -901,6 +901,12 @@ export const fleetTheme = {
                 "textShadow": "none"
               }
             },
+            "button": {
+              "variant:secondary": {
+                "borderColor": "transparent",
+                "backgroundColor": "var(--color-neutral)"
+              }
+            },
             "card": {
               "base": {
                 "borderColor": "transparent"

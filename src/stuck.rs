@@ -2097,7 +2097,8 @@ pub const COMPACTIONS: u32 = 3;
 /// cut), a spawn record to hand over, no replacement open (also what keeps a host restart from
 /// handing it off twice), its tasks not all finished, no PR of its `READY` merged and no retire
 /// under way. One that its lead was already
-/// asked about (`HANDOFF?` since its latest compaction) is left out.
+/// asked about (`HANDOFF?` since its latest compaction) is left out. An adopted one is in: its
+/// host only asks its lead.
 pub fn worn_out<'a>(
     s: &'a State,
     events: &[Event],
@@ -2120,7 +2121,7 @@ pub fn worn_out<'a>(
                     .get(*id)
                     .is_some_and(|r| r.level == crate::event::Level::Implementer)
                 && s.spawn_of(id).is_some_and(|sp| {
-                    !sp.adopted && !matches!(
+                    !matches!(
                         sp.handoff,
                         crate::handoff::Handoff::Requested { .. }
                             | crate::handoff::Handoff::Replaced { .. }
@@ -2184,6 +2185,32 @@ pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> 
         text: format!(
             "{name} compacted its context {n} times on one PR: hand it to a fresh session{}; {why}",
             cmd.map_or_else(String::new, |c| format!(" (`{c}`)"))
+        ),
+        closes: Vec::new(),
+        group: None,
+    }
+}
+
+/// #458: the tell that asks domain lead `agent` to hand itself over.
+fn rotate_tell(s: &State, agent: &str, tokens: u64, session: &str, threshold: u64) -> MsgSent {
+    let name = s
+        .spawn_of(agent)
+        .map_or(agent, |sp| sp.request.name.as_str());
+    // The host never hands an adopted lead over itself (#1382).
+    let else_host = if s.adopted(agent) {
+        String::new()
+    } else {
+        format!(
+            ". Idle at {}, or idle 4 h past {threshold}, your host hands you over itself",
+            2 * threshold
+        )
+    };
+    MsgSent {
+        to: agent.to_string(),
+        kind: "ROTATE".into(),
+        reference: crate::rotate::lead_rotate_ref(session),
+        text: format!(
+            "your context is at {tokens} tokens, past rotate_at_tokens {threshold}. At your next turn boundary write your handover (open work, decisions, who waits on you) and run `agent-fleet handoff {name} --note '<handover>'`{else_host}"
         ),
         closes: Vec::new(),
         group: None,
@@ -2593,9 +2620,15 @@ pub(crate) async fn stuck(
     }
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.
     for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix, chrono::Utc::now()) {
-        if !host.cfg.stuck_act {
+        // #1382: a handoff closes the pane somebody opened by hand: its lead decides that.
+        let adopted = state.adopted(id);
+        if adopted || !host.cfg.stuck_act {
             // #743: the ring names only a command its host could run now.
-            let why = "this host does not act, no --stuck-act";
+            let why = if adopted {
+                "it was started by hand, so its host does not hand it over itself"
+            } else {
+                "this host does not act, no --stuck-act"
+            };
             let cmd = match state.spawn_entry_of(id) {
                 None => Err("it has no spawn record".to_string()),
                 Some((_, sp))
@@ -2699,28 +2732,7 @@ pub(crate) async fn stuck(
                     tokens,
                     session,
                 } => {
-                    let name = state
-                        .spawn_of(&agent)
-                        .map_or(agent.clone(), |sp| sp.request.name.clone());
-                    // The host never hands an adopted lead over itself (#1382).
-                    let else_host = if state.adopted(&agent) {
-                        String::new()
-                    } else {
-                        format!(
-                            ". Idle at {}, or idle 4 h past {threshold}, your host hands you over itself",
-                            2 * threshold
-                        )
-                    };
-                    let m = MsgSent {
-                        to: agent,
-                        kind: "ROTATE".into(),
-                        reference: crate::rotate::lead_rotate_ref(&session),
-                        text: format!(
-                            "your context is at {tokens} tokens, past rotate_at_tokens {threshold}. At your next turn boundary write your handover (open work, decisions, who waits on you) and run `agent-fleet handoff {name} --note '<handover>'`{else_host}"
-                        ),
-                        closes: Vec::new(),
-                        group: None,
-                    };
+                    let m = rotate_tell(state, &agent, tokens, &session, threshold);
                     host.publish(host.presence(Known::MsgSent(m))).await;
                 }
             }
@@ -3131,12 +3143,6 @@ profile = "work"
         assert!(worn(&log).is_empty(), "mid-turn: no work in flight is cut");
         log.push(state(4, a, AgentState::Done));
         assert_eq!(worn(&log), [a]);
-        // #1382: an adopted agent is not handed off: that would close its pane.
-        let mut adopted = State::fold(&log);
-        for sp in adopted.spawns.values_mut() {
-            sp.adopted = true;
-        }
-        assert!(worn_out(&adopted, &log, "h", "agent:h/s/", Utc::now()).is_empty());
         // #1221: a running background job is work in flight too.
         let mut busy = State::fold(&log);
         let mut running = busy.agents[a].clone();
@@ -4855,6 +4861,14 @@ profile = "work"
         let (kind, _, why) = never_started(&s, &[], &a, &sp, &prof, "h", Utc::now()).unwrap();
         assert_eq!(kind, StuckCause::Unknown, "{why}");
         assert!(why.contains("never reached working"), "{why}");
+        // An adopted agent's record began when it was adopted: it says nothing of its start.
+        let mut adopted = sp.clone();
+        adopted.adopted = true;
+        assert_eq!(
+            never_started(&s, &[], &a, &adopted, &prof, "h", Utc::now()),
+            None,
+            "adopted"
+        );
         // a.worked set (kept across a host re-up) counts as reached working, events or not
         let mut a2 = a.clone();
         a2.worked = Some(Utc::now() - chrono::Duration::minutes(3));
@@ -5023,10 +5037,10 @@ profile = "work"
 
     /// #457: an implementer worn out by 3 compactions is handed to a fresh session of its own
     /// profile (`<name>-2`, same worktree) under --stuck-act, and its lead is asked
-    /// (`HANDOFF?`) without it.
+    /// (`HANDOFF?`) without it, and for an adopted one (#1430).
     #[tokio::test]
     async fn a_worn_out_implementer_goes_to_a_fresh_session_of_its_profile() {
-        for act in [true, false] {
+        for (act, adopted) in [(true, false), (false, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let co = checkout(dir.path());
             std::fs::write(
@@ -5045,6 +5059,9 @@ profile = "work"
             r.issue = None;
             r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
             s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            for sp in s.spawns.values_mut() {
+                sp.adopted = adopted;
+            }
             s.compactions.insert(
                 "agent:h/s/a".into(),
                 crate::state::Compactions {
@@ -5068,7 +5085,7 @@ profile = "work"
                 .into_iter()
                 .filter(|m| m.kind == "HANDOFF?")
                 .collect();
-            if act {
+            if act && !adopted {
                 assert_eq!(handed.len(), 1, "{handed:?}");
                 assert_eq!(handed[0].name, "cl-a-2");
                 // The old wire shape: an old peer refuses a new field or a spawn id (#640).
@@ -5088,7 +5105,36 @@ profile = "work"
                 assert!(handed.is_empty(), "{handed:?}");
                 assert_eq!(asked.len(), 1);
                 assert_eq!(asked[0].to, "agent:h/s/lead");
+                assert_eq!(
+                    asked[0].text.contains("started by hand"),
+                    adopted,
+                    "{}",
+                    asked[0].text
+                );
             }
+        }
+    }
+
+    /// #1430: the host never hands an adopted lead over, so its ROTATE does not say it will.
+    #[test]
+    fn a_rotate_tell_promises_a_handover_only_to_a_lead_the_fleet_started() {
+        let mut s = stalled_state(None);
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "cl-a".into();
+        s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        for adopted in [false, true] {
+            for sp in s.spawns.values_mut() {
+                sp.adopted = adopted;
+            }
+            let m = rotate_tell(&s, "agent:h/s/a", 160_000, "cs1", 150_000);
+            assert!(m.text.contains("agent-fleet handoff cl-a"), "{}", m.text);
+            assert_eq!(
+                m.text.contains("your host hands you over itself"),
+                !adopted,
+                "{}",
+                m.text
+            );
         }
     }
 

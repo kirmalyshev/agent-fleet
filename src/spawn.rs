@@ -695,6 +695,23 @@ fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
+pub(crate) fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
+    let own = [
+        crate::tmpdir::dir(agent),
+        host.cfg.config_dir.as_ref().map(|d| d.join("lean")),
+    ];
+    let own: Vec<PathBuf> = own
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("fleet-settings.json"))
+        .collect();
+    args.windows(2)
+        .filter(|w| w[0] == "--settings")
+        .map(|w| PathBuf::from(&w[1]))
+        .find(|f| own.contains(f))
+}
+
 /// What a restart gives an agent that runs with `args` so that it has the MCP servers its
 /// profile and its spawn `r` name now, and the ones `asked` for (#1271): its own `mcp.json` and
 /// that file's new servers. `None` with nothing to add. Nothing is written here.
@@ -7385,6 +7402,47 @@ profile = "devin"
         let fresh = host.client.state().await.unwrap();
         assert_eq!(fresh.roles[&r.agent].level, Level::Implementer);
         assert_eq!(fresh.owner_of(&task), Some(r.agent.as_str()));
+    }
+
+    /// #1430: an adoption has no start to finish: no task is made up for the agent.
+    #[tokio::test]
+    async fn a_new_host_process_gives_an_adopted_agent_no_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_hubbed(dir.path(), &[]).await;
+        let (lead, hand) = ("agent:h/s/lead", "agent:h/s/dv-7");
+        let up = |agent: &str| {
+            Known::AgentUp(crate::event::AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            })
+        };
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: hand.into(),
+            repo: "o/r".into(),
+            profile: "devin".into(),
+            worktree: Some("/w/dv-7".into()),
+            branch: None,
+            lead: Some(lead.into()),
+        });
+        for body in [up(lead), up(hand), role, adopted] {
+            let e = Envelope::new(host_actor(), "p", body).into_event();
+            write_replayed(&host, &e).await;
+        }
+        let before = host.client.state().await.unwrap();
+        assert!(before.adopted(hand));
+        let task = spawn_task(&before.spawn_of(hand).unwrap().request).unwrap();
+        assert!(finish_lost(&host, Utc::now()).await);
+        let after = host.client.state().await.unwrap();
+        assert_eq!(after.owner_of(&task), None);
     }
 
     /// #743: once the handoff lands, the replaced agent's sub-agents report to the new agent.

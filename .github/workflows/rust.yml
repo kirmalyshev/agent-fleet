@@ -71,13 +71,17 @@ jobs:
     # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
     # `changes` job that failed, or did not run, leaves the output empty.
     if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
-    # ARM (#1433). If ARM runners cannot be had again (#588), write `macos-26-intel` here.
-    runs-on: macos-26
+    # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
+    # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
+    # at about 51 min. Back to ARM (`macos-26`) when it is served again.
+    runs-on: macos-26-intel
     # One run each with the dependencies built (23 Dec): ARM, Clippy 52 s and tests 343 s;
     # Intel with debug info, 149 s and 609 s, and the median of 60 PR and main jobs that day
     # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
-    # The limits are about 1.5x the Intel cold times, so the way back stays one line.
-    timeout-minutes: 30
+    # The first Intel run without debug info on a PR, with no cache (#1519), was slower: Clippy
+    # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
+    # job's covers both steps and the setup.
+    timeout-minutes: 40
     # No debug info halves the ARM test build. A panic still names its file and line; a
     # backtrace loses its line numbers.
     env:
@@ -103,10 +107,10 @@ jobs:
       with:
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Clippy
-      timeout-minutes: 8
+      timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
     - name: Run tests
-      timeout-minutes: 18
+      timeout-minutes: 22
       run: cargo test --verbose
     # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
     # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
