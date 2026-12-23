@@ -237,8 +237,13 @@ pub(crate) async fn can_survive() -> bool {
 /// environment without putting it on a command line.
 pub(crate) fn start(dir: &Path, survives: bool) -> Result<Child> {
     // The file at this binary's path, a self-update's new one too. Not `/proc/<pid>/exe`: a
-    // sealed host is undumpable, so no child of it may follow that link.
+    // host makes itself undumpable, so no child of it may follow that link.
     let exe = crate::update::this_exe().context("the agent-fleet binary")?;
+    start_with(&exe, &[], dir, survives)
+}
+
+/// `start`, with the binary and what precedes `job-run` on its command line.
+fn start_with(exe: &Path, lead: &[&str], dir: &Path, survives: bool) -> Result<Child> {
     let mut cmd = if survives && cfg!(target_os = "linux") {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "--quiet", "--collect", "--"]);
@@ -248,7 +253,8 @@ pub(crate) fn start(dir: &Path, survives: bool) -> Result<Child> {
         Command::new(exe)
     };
     let log = std::fs::File::create(dir.join(LOG)).context("the job's log")?;
-    cmd.arg("job-run")
+    cmd.args(lead)
+        .arg("job-run")
         .arg(dir)
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone().context("the job's log")?)
@@ -346,5 +352,87 @@ mod tests {
         let ok = |d: &Path| sh(d, r#"echo '{}' > "$0/result.json""#);
         follow(data.path(), "r2", &ok).await.unwrap();
         follow(data.path(), "r2", &never).await.unwrap();
+    }
+
+    /// The job side of the test below: this test binary, started as `job-run <dir>`.
+    #[tokio::test]
+    async fn job_run_stand_in() {
+        let mut args = std::env::args().skip_while(|a| a != "job-run").skip(1);
+        if let Some(dir) = args.next() {
+            main(Path::new(&dir)).await.unwrap();
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "git {args:?}: {err}");
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    }
+
+    /// The whole path, no stand-in for the job: a host as undumpable as a real one (#547)
+    /// starts `job-run`, which runs the repository's gate and answers.
+    #[tokio::test]
+    async fn an_undumpable_host_starts_a_job_that_runs_the_gate() {
+        const HOST: &str = "job::tests::an_undumpable_host_starts_a_job_that_runs_the_gate";
+        const JOB: &str = "job::tests::job_run_stand_in";
+        if let Ok(data) = std::env::var("AGENT_FLEET_TEST_JOB_HOST") {
+            let data = PathBuf::from(data);
+            #[cfg(target_os = "linux")]
+            // SAFETY: only clears this test process's dumpable flag.
+            unsafe {
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+            }
+            let spec: Spec = read(&data.join(SPEC)).unwrap();
+            let exe = crate::update::this_exe().unwrap();
+            let start = |d: &Path| start_with(&exe, &[JOB, "--exact"], d, false);
+            run(&data, &spec, &start, &|_| {}, POLL).await.unwrap();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (origin, repo) = (tmp.path().join("origin.git"), tmp.path().join("repo"));
+        let ran = tmp.path().join("ran");
+        git(
+            tmp.path(),
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        );
+        git(
+            tmp.path(),
+            &["clone", "-q", origin.to_str().unwrap(), "repo"],
+        );
+        let gate = repo.join("gate.sh");
+        std::fs::write(
+            &gate,
+            format!("#!/bin/sh\necho \"$1\" > '{}'\n", ran.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&repo, &["add", "gate.sh"]);
+        git(&repo, &["commit", "-qm", "gate"]);
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let spec = Spec {
+            checkout: repo.canonicalize().unwrap(),
+            head: head.clone(),
+            survives: false,
+            ..spec("r1")
+        };
+        write(&tmp.path().join(SPEC), &spec).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([HOST, "--exact", "--nocapture"])
+            .env("AGENT_FLEET_TEST_JOB_HOST", tmp.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}{err}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().trim(), head);
     }
 }

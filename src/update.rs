@@ -2006,6 +2006,33 @@ chmod +x "$root/bin/agent-fleet"
         }
     }
 
+    /// #1412: a merge following a detached gate holds no restart; any other merge does.
+    #[tokio::test]
+    async fn a_parked_merge_holds_no_restart_and_an_unparked_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock");
+        let host = Arc::new(Host::new(
+            crate::spawn::tests::host_cfg(dir.path(), sock, false),
+            crate::client::Client::new(
+                "http://127.0.0.1:9",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let io = HostIo(host.clone());
+        let _followed = host.busy_guard("merge of o/r#7").unwrap();
+        assert!(io.busy() && io.gate_running().await.is_some());
+        let parked = host.park("merge of o/r#7".into());
+        assert!(!io.busy() && io.gate_running().await.is_none());
+        let other = host.busy_guard("merge of o/r#8").unwrap();
+        assert!(io.busy());
+        assert!(io.gate_running().await.is_some_and(|w| w.contains("o/r#8")));
+        drop(other);
+        drop(parked);
+        assert!(io.busy(), "the gate ended: the merge after it counts again");
+    }
+
     #[test]
     fn a_merge_is_under_way_until_answered_or_its_asker_gives_up() {
         use crate::event::{MergeRequested, MergeResult};
