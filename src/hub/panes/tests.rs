@@ -99,6 +99,10 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
 }
 
 async fn rig() -> Rig {
+    rig_pinging(Duration::from_secs(600)).await
+}
+
+async fn rig_pinging(ping: Duration) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().display().to_string();
     let sock = dir.path().join("h.sock");
@@ -108,6 +112,11 @@ async fn rig() -> Rig {
         &format!(
             r#"#!/bin/sh
 case "$*" in
+*"session control"*)
+  echo $$ >>{at}/controls
+  echo "$*" >>{at}/args
+  if [ -f {at}/busy ]; then echo '{{"type":"terminal.closed","reason":"already has an attached client"}}'
+  else cat >/dev/null; fi ;;
 *"session list"*)
   echo '{{"sessions":[{{"name":"s","running":true,"socket_path":"{at}/h.sock"}}]}}' ;;
 *observe*)
@@ -131,6 +140,7 @@ esac
         host: "h".into(),
         herdr: herdr.display().to_string(),
         size: |cols| Some((u16::try_from(cols).ok()?, 24)),
+        ping,
     };
     let table = dir.path().join("tokens");
     std::fs::write(&table, "host:h scoped\n").unwrap();
@@ -215,10 +225,13 @@ impl Rig {
 
 /// The next message; `Null` once the hub closed the socket.
 async fn next(socket: &mut Socket) -> Value {
-    let wait = tokio::time::timeout(Duration::from_secs(20), socket.next());
-    match wait.await.expect("the hub said nothing") {
-        Some(Ok(Ws::Text(t))) => serde_json::from_str(&t).unwrap(),
-        _ => Value::Null,
+    loop {
+        let wait = tokio::time::timeout(Duration::from_secs(20), socket.next());
+        match wait.await.expect("the hub said nothing") {
+            Some(Ok(Ws::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(Ws::Ping(_) | Ws::Pong(_))) => {}
+            _ => return Value::Null,
+        }
     }
 }
 
@@ -390,4 +403,84 @@ async fn the_view_follows_the_panes_size() {
     assert_eq!(sizes, ["--cols 80 --rows 24", "--cols 132 --rows 24"]);
     let first = rig.read("pids").lines().next().unwrap().to_string();
     until("the old observer ended", || !alive(&first)).await;
+}
+
+#[tokio::test]
+async fn nothing_the_hub_starts_for_a_socket_stays_its_child() {
+    let rig = rig().await;
+    let mut socket = rig.pane(COORD).await;
+    let observer = rig.read("pids").trim().to_string();
+    let parent = ppid(&observer);
+    // Neither it nor its shell: after an exec there is nothing left for the hub to reap.
+    let me = std::process::id().to_string();
+    assert_ne!(parent, me);
+    assert_ne!(ppid(&parent), me);
+    socket.close(None).await.unwrap();
+    until("the observer and its shell ended", || {
+        !alive(&observer) && !alive(&parent)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_pane_is_resized_only_on_a_press_and_until_released() {
+    let rig = rig().await;
+    let mut socket = rig.pane(COORD).await;
+    assert!(rig.read("controls").is_empty(), "opening resizes nothing");
+    let on = json!({"type": "fit", "on": true});
+    let off = json!({"type": "fit", "on": false});
+    say(
+        &mut socket,
+        json!({"type": "fit", "cols": 90, "rows": 9000}),
+    )
+    .await;
+    assert_eq!(next(&mut socket).await, on);
+    until("control runs", || !rig.read("controls").is_empty()).await;
+    assert!(
+        rig.read("args")
+            .contains("control w1:p1 --cols 90 --rows 200")
+    );
+    assert!(!rig.read("args").contains("takeover"));
+    let first = rig.read("controls").trim().to_string();
+    say(&mut socket, json!({"type": "release"})).await;
+    assert_eq!(next(&mut socket).await, off);
+    until("released", || !alive(&first)).await;
+    // A closed socket releases it too.
+    say(&mut socket, json!({"type": "fit", "cols": 90, "rows": 30})).await;
+    assert_eq!(next(&mut socket).await, on);
+    until("control runs", || rig.read("controls").lines().count() == 2).await;
+    let second = rig.read("controls").lines().nth(1).unwrap().to_string();
+    socket.close(None).await.unwrap();
+    until("released by the close", || !alive(&second)).await;
+}
+
+#[tokio::test]
+async fn a_size_herdr_will_not_give_is_said() {
+    let rig = rig().await;
+    std::fs::write(rig.dir.path().join("busy"), "").unwrap();
+    let mut socket = rig.pane(COORD).await;
+    say(&mut socket, json!({"type": "fit", "cols": 90, "rows": 30})).await;
+    assert_eq!(next(&mut socket).await["on"], true);
+    assert_eq!(next(&mut socket).await["on"], false);
+    assert_eq!(
+        next(&mut socket).await["reason"],
+        "already has an attached client"
+    );
+}
+
+#[tokio::test]
+async fn a_browser_that_answers_no_ping_is_let_go() {
+    let rig = rig_pinging(Duration::from_millis(100)).await;
+    // Never read again, so no pong goes back, and no close either.
+    let _socket = rig.pane(COORD).await;
+    let observer = rig.read("pids").trim().to_string();
+    until("the observer ended", || !alive(&observer)).await;
+}
+
+fn ppid(pid: &str) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", pid])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }

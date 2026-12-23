@@ -28,7 +28,7 @@ answer is the board, behind the shared token.
 
 **The board's panes type into terminals.** `GET /board/pane` streams the root coordinator's and
 the domain leads' panes to the browser and types what it is sent into them, on the hub's machine
-only. Those panes run commands as you, so the shared token is the right to run commands as you.
+only. On a press it also resizes a pane. Those panes run commands as you, so the shared token is the right to run commands as you.
 The hub takes the shared token only, and checks that the upgrade's `Origin` is its own page, so
 another web page cannot open a pane. The token travels in a header, never in a URL. The client
 names an agent, never a pane or a command, and input is refused once that agent is no longer in

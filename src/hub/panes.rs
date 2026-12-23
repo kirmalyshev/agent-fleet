@@ -10,23 +10,23 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, rejection};
 use axum::extract::{Extension, Query, State as AxState};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures_util::stream::SplitStream;
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
 use super::{Scope, Shared, Tokens, error, operator_only, reject};
+use crate::event::AgentState;
 use crate::event::Level;
 use crate::host::herdr_call;
 use crate::mux::{Mux, running_agent};
@@ -43,10 +43,18 @@ const CHECK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 }
 const STALLED: Duration = Duration::from_secs(30);
 /// The lines of history one request reads.
 const HISTORY: u32 = 2000;
-/// Runs the observer and ends it when stdin closes: when this hub drops the pipe, dies or execs
-/// its replacement. `observe` itself ignores a closed stdin.
-const WRAP: &str =
-    r#""$@" & child=$!; exec >/dev/null; cat >/dev/null; kill $child 2>/dev/null; wait $child"#;
+/// Both wrappers leave the process to init at once: the hub execs its own replacement on every
+/// update, and a child it had not reaped by then would stay a zombie. What ends them is the
+/// pipe on stdin, closed when the hub drops it, dies or execs. `observe` ignores a closed stdin,
+/// so a shell waits on it and ends the observer.
+const OBSERVE: &str = r#"exec 3<&0
+( "$@" 3<&- & child=$!; exec >/dev/null; cat <&3 >/dev/null; kill $child 2>/dev/null ) &"#;
+/// `control` itself leaves on a closed stdin, and herdr then gives the pane its size back.
+const CONTROL: &str = r#"exec 3<&0
+"$@" <&3 3<&- &"#;
+/// The sizes `Fit to this screen` may ask for.
+const COLS: std::ops::RangeInclusive<u16> = 20..=500;
+const ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 
 /// What this hub's machine can show.
 #[derive(Clone)]
@@ -56,6 +64,8 @@ pub struct Local {
     pub herdr: String,
     /// The columns and rows of the terminal `shell_pid` runs on.
     pub size: fn(u32) -> Option<(u16, u16)>,
+    /// How often a socket is pinged; one silent for two of these is ended.
+    pub ping: Duration,
 }
 
 impl Default for Local {
@@ -67,6 +77,7 @@ impl Default for Local {
                 .into_owned(),
             herdr: std::env::var("AGENT_FLEET_HERDR").unwrap_or_else(|_| "herdr".into()),
             size: tty_size,
+            ping: Duration::from_secs(30),
         }
     }
 }
@@ -98,6 +109,7 @@ pub struct Seat {
     pub host: String,
     /// The incarnation: a new one in the same pane is another occupant.
     pub life: String,
+    pub state: AgentState,
     #[serde(skip)]
     pub pane: Option<String>,
 }
@@ -119,6 +131,7 @@ pub fn seats(state: &State) -> Vec<Seat> {
                 domain: r.domain.clone(),
                 host: a.host.clone(),
                 life: a.life.clone(),
+                state: a.state,
                 pane: a.pane.clone(),
             })
         })
@@ -317,6 +330,12 @@ enum Input {
         key: Arrow,
     },
     History,
+    /// Hold the pane at this size, which herdr's own window shows too; only on a press.
+    Fit {
+        cols: u16,
+        rows: u16,
+    },
+    Release,
 }
 
 impl Input {
@@ -327,18 +346,6 @@ impl Input {
 
 fn printable(text: &str) -> bool {
     !text.chars().any(char::is_control)
-}
-
-/// The next thing the browser asks, past what is not one; `None` once it is gone.
-async fn next_input(stream: &mut SplitStream<WebSocket>) -> Option<Input> {
-    while let Some(Ok(message)) = stream.next().await {
-        if let Message::Text(text) = message
-            && let Ok(input) = serde_json::from_str(&text)
-        {
-            return Some(input);
-        }
-    }
-    None
 }
 
 #[derive(Deserialize, Serialize)]
@@ -397,39 +404,64 @@ async fn size_of(local: &Local, target: &Target) -> Result<(u16, u16), String> {
         .ok_or_else(|| "the pane's size cannot be read".into())
 }
 
-fn observe(local: &Local, target: &Target, (cols, rows): (u16, u16)) -> std::io::Result<Child> {
+/// One herdr process of a socket: the pipe whose closing ends it, and what it prints.
+struct Held {
+    _stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+/// `terminal session <verb>` on the pane, under `wrapper`.
+async fn session(
+    local: &Local,
+    target: &Target,
+    wrapper: &str,
+    verb: &str,
+    (cols, rows): (u16, u16),
+) -> Option<Held> {
     let mut cmd = herdr_command("sh");
-    cmd.args(["-c", WRAP, "observe", &local.herdr])
+    cmd.args(["-c", wrapper, verb, &local.herdr])
         .args(["--session", &target.session, "terminal", "session"])
-        .args(["observe", &target.pane])
+        .args([verb, &target.pane])
         .args(["--cols", &cols.to_string(), "--rows", &rows.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    cmd.spawn()
-}
-
-/// Ends an observer and reaps it.
-async fn end(mut child: Child) {
-    drop(child.stdin.take());
-    if tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .is_err()
-    {
-        eprintln!("agent-fleet hub: a pane observer did not end");
-    }
+    let mut child = cmd.spawn().ok()?;
+    // Taken first: `wait` closes a stdin still in the child.
+    let (stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+    // The shell exits at once, and is reaped here.
+    child.wait().await.ok()?;
+    Some(Held {
+        _stdin: stdin,
+        lines: BufReader::new(stdout).lines(),
+    })
 }
 
 fn gone(why: &str) -> String {
     json!({ "type": "gone", "reason": why }).to_string()
 }
 
+fn refused(why: &str) -> String {
+    json!({ "type": "refused", "reason": why }).to_string()
+}
+
+/// Whether this socket holds the pane's size.
+fn fitted(on: bool) -> String {
+    json!({ "type": "fit", "on": on }).to_string()
+}
+
+/// What the input task passes on to the one that owns the herdr processes.
+enum Size {
+    Fit(u16, u16),
+    Release,
+}
+
 async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target: Target) {
     let (mut sink, mut stream) = socket.split();
-    let (out, mut queued) = mpsc::channel::<String>(16);
+    let (out, mut queued) = mpsc::channel::<Message>(16);
     let writer = tokio::spawn(async move {
-        while let Some(text) = queued.recv().await {
-            if sink.send(Message::Text(text.into())).await.is_err() {
+        while let Some(message) = queued.recv().await {
+            if sink.send(message).await.is_err() {
                 return;
             }
         }
@@ -439,7 +471,25 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         };
         let _ = sink.send(Message::Close(Some(close))).await;
     });
-    // One task takes the input, one call at a time: herdr gets it in the order typed.
+    let heard = Arc::new(Mutex::new(Instant::now()));
+    let (sizes, mut resize) = mpsc::channel(4);
+    // The socket is read apart from the herdr calls, so a slow one does not hide a pong.
+    let (typed, mut inputs) = mpsc::channel(1024);
+    let reader = {
+        let heard = heard.clone();
+        async move {
+            while let Some(Ok(message)) = stream.next().await {
+                *heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                if let Message::Text(text) = message
+                    && let Ok(input) = serde_json::from_str::<Input>(&text)
+                    && typed.send(input).await.is_err()
+                {
+                    return;
+                }
+            }
+        }
+    };
+    // One task types, one call at a time: herdr gets it in the order typed.
     let input = {
         let (hub, seat, target, out) = (hub.clone(), seat.clone(), target.clone(), out.clone());
         async move {
@@ -447,16 +497,14 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
             loop {
                 let next = match held.take() {
                     Some(input) => Some(input),
-                    None => next_input(&mut stream).await,
+                    None => inputs.recv().await,
                 };
                 let Some(mut input) = next else { return };
                 // A herdr call can take 100 ms while panes render: what was typed meanwhile
                 // goes as one write. Enter and every control key stay their own write, so a
                 // program cannot read a burst ending in one as a paste.
                 while input.is_plain() {
-                    let Some(more) = next_input(&mut stream).now_or_never().flatten() else {
-                        break;
-                    };
+                    let Ok(more) = inputs.try_recv() else { break };
                     match (&mut input, more) {
                         (Input::Text { text }, Input::Text { text: more }) if printable(&more) => {
                             text.push_str(&more)
@@ -467,9 +515,24 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                         }
                     }
                 }
-                let answer = take(&hub, &seat, &target, input).await;
+                let answer = match input {
+                    Input::Release => {
+                        let _ = sizes.send(Size::Release).await;
+                        None
+                    }
+                    Input::Fit { cols, rows } => match still_there(&hub, &seat, &target).await {
+                        Ok(()) => {
+                            let cols = cols.clamp(*COLS.start(), *COLS.end());
+                            let rows = rows.clamp(*ROWS.start(), *ROWS.end());
+                            let _ = sizes.send(Size::Fit(cols, rows)).await;
+                            None
+                        }
+                        Err(why) => Some(refused(&why)),
+                    },
+                    other => take(&hub, &seat, &target, other).await,
+                };
                 if let Some(answer) = answer
-                    && out.send(answer).await.is_err()
+                    && out.send(Message::Text(answer.into())).await.is_err()
                 {
                     return;
                 }
@@ -477,11 +540,12 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         }
     };
     tokio::select! {
-        why = show(&hub, &local, &seat, &target, &out) => {
+        why = show(&hub, &local, &seat, &target, &out, &mut resize, &heard) => {
             if let Some(why) = why {
-                let _ = out.send_timeout(gone(&why), STALLED).await;
+                let _ = out.send_timeout(Message::Text(gone(&why).into()), STALLED).await;
             }
         }
+        () = reader => {}
         () = input => {}
     }
     drop(out);
@@ -507,11 +571,12 @@ async fn take(hub: &Shared, seat: &Seat, target: &Target, input: Input) -> Optio
                 "format": "ansi", "strip_ansi": false,
             });
             return Some(match herdr_call(&target.mux, "pane.read", params).await {
-                Ok(v) => json!({ "type": "history", "text": v["read"]["text"] }),
-                Err(_) => json!({ "type": "refused", "reason": "herdr could not read the pane" }),
-            })
-            .map(|v| v.to_string());
+                Ok(v) => json!({ "type": "history", "text": v["read"]["text"] }).to_string(),
+                Err(_) => refused("herdr could not read the pane"),
+            });
         }
+        // Sizes are the herdr processes' owner's, not typing.
+        Input::Fit { .. } | Input::Release => return None,
     };
     let sent = match still_there(hub, seat, target).await {
         Ok(()) => herdr_call(&target.mux, method, params)
@@ -520,18 +585,27 @@ async fn take(hub: &Shared, seat: &Seat, target: &Target, input: Input) -> Optio
             .map_err(|_| "herdr did not take the input".to_string()),
         Err(why) => Err(why),
     };
-    sent.err()
-        .map(|why| json!({ "type": "refused", "reason": why }).to_string())
+    sent.err().map(|why| refused(&why))
+}
+
+/// The next line of a `control` that is held; never, when none is.
+async fn control_line(control: &mut Option<Held>) -> Option<String> {
+    match control {
+        Some(held) => held.lines.next_line().await.ok().flatten(),
+        None => std::future::pending().await,
+    }
 }
 
 /// Streams the pane until it or its occupant is gone (`Some` says which) or the browser is.
-/// The observer is ended on every way out; a dropped one ends by its closed stdin.
+/// Its herdr processes end with it: their stdin pipes are dropped on every way out.
 async fn show(
     hub: &Shared,
     local: &Local,
     seat: &Seat,
     target: &Target,
-    out: &mpsc::Sender<String>,
+    out: &mpsc::Sender<Message>,
+    resize: &mut mpsc::Receiver<Size>,
+    heard: &Mutex<Instant>,
 ) -> Option<String> {
     let mut size = match size_of(local, target).await {
         Ok(s) => s,
@@ -539,49 +613,75 @@ async fn show(
     };
     let mut check = tokio::time::interval(CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ping = tokio::time::interval_at((Instant::now() + local.ping).into(), local.ping);
+    let mut control: Option<Held> = None;
+    let send = async |text: String| {
+        out.send_timeout(Message::Text(text.into()), STALLED)
+            .await
+            .ok()
+    };
     loop {
-        let mut child = match observe(local, target, size) {
-            Ok(c) => c,
-            Err(e) => return Some(format!("cannot run herdr: {e}")),
+        let Some(mut observer) = session(local, target, OBSERVE, "observe", size).await else {
+            return Some("cannot run herdr".into());
         };
-        let mut lines = BufReader::new(child.stdout.take()?).lines();
-        let why = loop {
+        loop {
             tokio::select! {
-                line = lines.next_line() => {
+                line = observer.lines.next_line() => {
                     let Ok(Some(line)) = line else {
-                        break Some("herdr ended the stream".to_string());
+                        return Some("herdr ended the stream".into());
                     };
                     let v: Value = serde_json::from_str(&line).unwrap_or_default();
                     if v["type"] == "terminal.closed" {
-                        break Some(v["reason"].as_str().unwrap_or("the pane closed").into());
+                        return Some(v["reason"].as_str().unwrap_or("the pane closed").into());
                     }
-                    if out.send_timeout(line, STALLED).await.is_err() {
-                        end(child).await;
-                        return None;
+                    send(line).await?;
+                }
+                line = control_line(&mut control) => {
+                    // Its frames are not shown; its end is, with herdr's reason.
+                    let v: Value = line.as_deref()
+                        .map(|l| serde_json::from_str(l).unwrap_or_default())
+                        .unwrap_or_else(|| json!({ "type": "terminal.closed" }));
+                    if v["type"] == "terminal.closed" {
+                        control = None;
+                        send(fitted(false)).await?;
+                        let why = v["reason"].as_str().unwrap_or("herdr released the pane");
+                        send(refused(why)).await?;
                     }
                 }
+                Some(asked) = resize.recv() => match asked {
+                    Size::Fit(cols, rows) if control.is_none() => {
+                        control = session(local, target, CONTROL, "control", (cols, rows)).await;
+                        send(fitted(control.is_some())).await?;
+                    }
+                    Size::Fit(..) => {}
+                    Size::Release => {
+                        control = None;
+                        send(fitted(false)).await?;
+                    }
+                },
                 _ = check.tick() => {
                     if let Some(why) = replaced(hub, seat) {
-                        break Some(why);
+                        return Some(why);
                     }
                     match size_of(local, target).await {
                         Ok(now) if now != size => {
                             size = now;
-                            break None;
+                            break;
                         }
                         Ok(_) => {}
-                        Err(why) => break Some(why),
+                        Err(why) => return Some(why),
                     }
                 }
-                () = out.closed() => {
-                    end(child).await;
-                    return None;
+                // A phone that left the network sends no close, and a still pane writes nothing.
+                _ = ping.tick() => {
+                    let silent = heard.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+                    if silent > local.ping * 2 {
+                        return None;
+                    }
+                    out.send_timeout(Message::Ping(Default::default()), STALLED).await.ok()?;
                 }
+                () = out.closed() => return None,
             }
-        };
-        end(child).await;
-        if why.is_some() {
-            return why;
         }
     }
 }

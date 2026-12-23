@@ -5,7 +5,7 @@ import {useEffect, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
-import {closed, fontFor, heard, paneUrl, pasted, protocols, typed, type Input, type Link} from './panes.ts';
+import {closed, fontFor, heard, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 
 const RETRY_MS = 2000;
 const LOOK = {fontFamily: "'JetBrains Mono Variable', monospace", theme: {background: '#16161a'}};
@@ -34,6 +34,7 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
   const [history, setHistory] = useState<string | null>(null);
   const [size, setSize] = useState({cols: 80, rows: 24, fontSize: 12});
   const [isFocused, setFocused] = useState(false);
+  const [isFitted, setFitted] = useState(false);
 
   useEffect(() => {
     const term = new Terminal({...LOOK, cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
@@ -62,11 +63,14 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
           }
           term.write(message.bytes);
         } else if (message.type === 'history') setHistory(message.text);
+        else if (message.type === 'fit') setFitted(message.on);
         else if (message.type === 'refused') setRefused(message.why);
         else move({state: 'gone', why: message.why});
       };
       socket.onclose = () => {
         if (isOver) return;
+        // The hub releases a held size with its socket.
+        setFitted(false);
         move(closed(now));
         retry = setTimeout(() => {
           move({state: 'connecting'});
@@ -109,6 +113,11 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
   }, [agent, token]);
 
   const note = said(link);
+  const fit = () => {
+    const {clientWidth: width, clientHeight: height} = box.current!;
+    // Less the box's padding, on both sides.
+    send.current(isFitted ? {type: 'release'} : {type: 'fit', ...sizeFor({width: width - 8, height: height - 8})});
+  };
   return (
     <VStack gap={1} height="100%">
       <HStack gap={2} vAlign="center" wrap="wrap">
@@ -118,7 +127,9 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
         ) : (
           <Button size="sm" variant="secondary" label="Back to live" onClick={() => setHistory(null)} />
         )}
+        <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />
         <Text type="supporting" color="secondary">
+          {isFitted ? 'The pane has this size in herdr too, until you release it. ' : 'Fitting also changes the pane’s size in herdr. '}
           {note ?? (isFocused ? 'Typing goes to this pane.' : 'Watching. Click the terminal to type.')}
         </Text>
       </HStack>

@@ -1,27 +1,33 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {closed, fill, fontFor, heard, largeOf, paneUrl, pasted, protocols, typed, type Seat} from '../src/panes.ts';
+import {closed, fill, fontFor, heading, heard, paneUrl, pasted, protocols, shownOf, sizeFor, stateOf, typed, type Seat} from '../src/panes.ts';
 
-const seat = (over: Partial<Seat>): Seat => ({agent: 'agent:studio/acme/pay', role: 'domain-lead', domain: 'payments', host: 'studio', life: 'a', reason: null, ...over});
+const seat = (over: Partial<Seat>): Seat => ({agent: 'agent:studio/acme/pay', role: 'domain-lead', domain: 'payments', host: 'studio', life: 'a', state: 'idle', reason: null, ...over});
 const coordinator = seat({agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null});
 
-test('the coordinator is first and large until another is asked for', () => {
+test('the coordinator is first and shown until another is asked for', () => {
   const slots = fill([], [seat({}), coordinator]);
-  assert.deepEqual(slots.map(s => s.key), ['coordinator', 'lead payments']);
-  assert.equal(largeOf(slots, null).key, 'coordinator');
-  assert.equal(largeOf(slots, 'lead payments').key, 'lead payments');
-  assert.equal(largeOf(slots, 'lead gone').key, 'coordinator');
+  assert.deepEqual(slots.map(heading), ['Coordinator', 'pay']);
+  assert.equal(shownOf(slots, null).key, 'coordinator');
+  assert.equal(shownOf(slots, 'agent:studio/acme/pay').seat.agent, 'agent:studio/acme/pay');
+  assert.equal(shownOf(slots, 'gone').key, 'coordinator');
+});
+
+test('two leads of one domain, or of none, are both there under their own names', () => {
+  for (const domain of ['payments', null]) {
+    const slots = fill([], [coordinator, seat({domain}), seat({domain, agent: 'agent:studio/acme/refunds'})]);
+    assert.deepEqual(slots.map(heading), ['Coordinator', 'pay', 'refunds']);
+  }
 });
 
 test('a lead that was replaced or left stays in its place and says so', () => {
   const before = fill([], [coordinator, seat({})]);
-  const replaced = fill(before, [coordinator, seat({agent: 'agent:studio/acme/pay-2', life: 'b'})]);
-  assert.equal(replaced[1].replaced, 'agent:studio/acme/pay');
-  assert.equal(replaced[1].seat.agent, 'agent:studio/acme/pay-2');
   assert.equal(fill(before, [coordinator, seat({life: 'b'})])[1].replaced, 'agent:studio/acme/pay');
+  const rotated = fill(before, [{...coordinator, agent: 'agent:studio/acme/coordinator-2'}, seat({})]);
+  assert.equal(rotated[0].replaced, 'agent:studio/acme/coordinator');
   const gone = fill(before, [coordinator]);
-  assert.equal(gone[1].isGone, true);
-  assert.equal(fill(gone, [coordinator, seat({})])[1].isGone, false);
+  assert.equal(stateOf(gone[1]), 'gone');
+  assert.equal(stateOf(fill(gone, [coordinator, seat({state: 'working'})])[1]), 'working');
 });
 
 test('arrows go by name, everything else as typed, and a paste as a paste', () => {
@@ -47,4 +53,10 @@ test('the font shrinks to fit a wide pane, between the smallest and the largest'
   assert.equal(fontFor({width: 610, height: 2000}, 100, 40), 10);
   assert.equal(fontFor({width: 100, height: 100}, 200, 50), 6);
   assert.equal(fontFor({width: 4000, height: 4000}, 80, 24), 15);
+});
+
+test('fitting asks for the size the box holds at a readable font', () => {
+  const size = sizeFor({width: 358, height: 576});
+  assert.deepEqual(size, {cols: 48, rows: 40});
+  assert.ok(fontFor({width: 358, height: 576}, size.cols, size.rows) >= 12);
 });
