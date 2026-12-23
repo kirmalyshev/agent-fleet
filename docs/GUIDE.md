@@ -925,7 +925,10 @@ branch, so a PR cannot change the rules that route it).
 
 - A rule's `match` words are compared with the issue's title and labels (`label:x` matches only a label named `x`);
   `--scope` narrows the work and never picks the worker. A rule
-  with no `match` is the default and comes last. A rule's `host` says where the agent runs, for
+  with no `match` is the default and comes last. A rule with `repos = ["owner/repo"]` applies only
+  to spawns on those repositories (each connected in `[repos]`), together with its `match`; with no
+  `match` it is their own default, placed before the general one. An older build refuses a
+  `fleet.toml` with `repos` in a rule, so set it only once every host that reads the file is updated. A rule's `host` says where the agent runs, for
   work that needs a particular machine (a simulator, say). A profile can pin its own `host`
   (useful when only one machine has the program or login); the pin is strict unless an explicit
   `--host` overrides it.

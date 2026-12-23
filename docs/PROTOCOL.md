@@ -2304,7 +2304,7 @@ for the repository while N of its PRs wait for a review (`flow::waiting`: `Ready
 counted from the fold, the repository name in any case): `agent-fleet spawn` queues it like a load refusal (`spawn.queued`, reason
 `review backlog N/N: #a #b`), and the host's retry starts it once a review or a merge drops the
 count. Reviewer spawns (the host's, at READY) and leads are not held. `doctor` reports
-`review-capacity` for a connected repository whose implementer profiles (those its rules name) have
+`review-capacity` for a connected repository whose implementer profiles (those named by the rules that can route it) have
 no `review` candidate, or whose candidates all lack a seat, quota or trust on every live host that
 connects it, with the reason per candidate; a claude implementer profile needs no reviewer (it runs review subagents) and is not counted.
 fleet.toml refuses unknown keys, so an older binary cannot read a file with `[review]`: set it only after the hub and every host run a build that knows it.
@@ -2637,14 +2637,21 @@ names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional prof
 `host` pin, an optional `review` profile (see Reviewer at READY) with its `review_ready`
 opt-in, and `browser` (see Browser
 tools) — and `[[rules]]`, first
-match wins, a rule with no `match` being the default. A rule's `host` is one host or a list of
+match wins, a rule with no `match` being the default. A rule's optional `repos` (#1347) lists the
+repositories it applies to, in any case, each one in the file's `[repos]`; absent, it applies to
+every repository. `match` and `repos` must both hold, so `repos` with no `match` is those
+repositories' own default. A handoff takes its profile from `--to` or the profile's `fallback`,
+never from the rules. An older binary refuses a file with `repos` in a rule: set it only after
+every host that reads the file runs a build that knows it. `repo rm` refuses a repository a rule
+names. A rule's `host` is one host or a list of
 hosts it allows: the spawn goes to the allowed host under the load, disk, memory and swap limits
 with the lowest 5-minute load per core from its latest `host.health` (a stale report is skipped);
 list order breaks ties within 0.1 per core, and `spawn --dry-run` prints each candidate's load. `match` keywords are
 case-insensitive whole words against the issue's title and labels — never the `--scope` text, which narrows the
 work and never picks the worker; `label:x` matches only
 a label named x. Config errors name the line that is wrong: an unknown profile, a fallback
-cycle, two defaults, no default.
+cycle, two defaults (for every repository, or for one), no default for every repository, a
+repository in a rule's `repos` that `[repos]` does not have.
 
 ### Reviewer at READY
 
