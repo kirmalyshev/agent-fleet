@@ -3932,7 +3932,6 @@ prefix = \"s-\"
         assert_eq!(job_of("https://example.com/status/1"), None);
     }
 
-    /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.
     /// #1285: a gate is running exactly while its lock is held.
     #[tokio::test]
     async fn a_gate_runs_while_its_checkouts_lock_is_held() {
@@ -3954,6 +3953,7 @@ prefix = \"s-\"
         );
     }
 
+    /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.
     fn sh(dir: &Path, args: &[&str]) -> String {
         let o = std::process::Command::new("git")
             .arg("-C")

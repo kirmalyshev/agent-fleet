@@ -545,6 +545,27 @@ impl Host {
             })
     }
 
+    /// `drain`, refused (false) while a merge a restart would cut short holds its guard (#1413):
+    /// that look and the move are one locked write, so no merge starts between them.
+    pub(crate) fn drain_unless_merging(
+        &self,
+        for_commit: String,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let parked = self.parked.lock().unwrap().clone();
+        let mut run = self.run.lock().unwrap();
+        let merging = |w: &String| w.starts_with(crate::merge::MERGE_WORK) && !parked.contains(w);
+        if run.busy_work().iter().any(merging) {
+            return false;
+        }
+        run.apply(crate::run_mode::ModeEvent::Replaced {
+            at: Utc::now(),
+            deadline,
+            for_commit,
+        });
+        true
+    }
+
     /// `BusyEmpty` or `Deadline` closes the drain. The update loop calls this only in `Draining`.
     pub(crate) fn finish_draining(&self) -> bool {
         self.run
