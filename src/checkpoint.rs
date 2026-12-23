@@ -9,7 +9,9 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::state::State;
+use crate::idle_state::Episode;
+use crate::presence::{Agents, Presence};
+use crate::state::{HostUpdate, State};
 use crate::store::Store;
 
 /// A start that folded this many events saves the state for the next one.
@@ -30,9 +32,40 @@ struct Key {
 #[derive(Serialize, Deserialize)]
 struct Saved<S> {
     key: Key,
-    /// The last session of each agent that is not up, which `State`'s own JSON leaves out.
-    ended: BTreeMap<String, String>,
     state: S,
+    rest: Rest,
+}
+
+/// What `State`'s own JSON, kept in a shape older binaries read, does not say.
+#[derive(Serialize, Deserialize)]
+struct Rest {
+    /// The last session of an away agent.
+    agents: BTreeMap<String, Presence>,
+    /// An episode with no ring.
+    idle: BTreeMap<String, Episode>,
+    /// Whether a host that runs the commit was `Current` or `Updated`, by request and host.
+    updates: BTreeMap<String, BTreeMap<String, HostUpdate>>,
+}
+
+impl Rest {
+    fn of(s: &State) -> Self {
+        let results = |(id, u): (&String, &crate::state::Update)| (id.clone(), u.results.clone());
+        Rest {
+            agents: s.agents.whole().clone(),
+            idle: s.idle.clone(),
+            updates: s.updates.iter().map(results).collect(),
+        }
+    }
+
+    fn put_back(self, s: &mut State) {
+        s.agents = Agents::from_whole(self.agents);
+        s.idle = self.idle;
+        for (id, results) in self.updates {
+            if let Some(u) = s.updates.get_mut(&id) {
+                u.results = results;
+            }
+        }
+    }
 }
 
 /// The state of the whole log in `store`: the saved one and the events after it, or a fold of
@@ -120,7 +153,7 @@ fn parse(json: &[u8]) -> Result<State> {
         serde_json::from_slice(json).context("the saved state cannot be read")?;
     let mut state = saved.state;
     state.read_starts();
-    state.agents.set_ended(saved.ended);
+    saved.rest.put_back(&mut state);
     Ok(state)
 }
 
@@ -140,20 +173,45 @@ fn save(
                 .context("the last event is not in the log")?,
             id,
         },
-        ended: state.agents.ended(),
         state,
+        rest: Rest::of(state),
     };
     let dir = file.parent().context("no directory")?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(&serde_json::to_vec(&saved)?)?;
     tmp.as_file().sync_all()?;
+    let back = parse(&std::fs::read(tmp.path())?)?;
     ensure!(
-        parse(&std::fs::read(tmp.path())?)? == *state,
-        "it reads back as another state"
+        back == *state,
+        "it reads back with another {}",
+        differing(&back, state).join(", ")
     );
     tmp.persist(file)?;
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// The fields of `State` that differ, by name only.
+fn differing(a: &State, b: &State) -> Vec<String> {
+    // Pretty debug output puts each field on a line of its own, indented by four.
+    let fields = |s: &State| {
+        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        let mut name = String::new();
+        for line in format!("{s:#?}").lines() {
+            if let Some(f) = line.strip_prefix("    ")
+                && f.starts_with(|c: char| c.is_ascii_lowercase())
+            {
+                name = f.split(':').next().unwrap_or(f).to_string();
+            }
+            *out.entry(name.clone()).or_default() += line;
+        }
+        out.remove("mail_due"); // no part of the state
+        out
+    };
+    let (a, b) = (fields(a), fields(b));
+    let differs =
+        |(name, text): (&String, &String)| (b.get(name) != Some(text)).then(|| name.clone());
+    a.iter().filter_map(differs).collect()
 }
 
 #[cfg(test)]
@@ -222,6 +280,32 @@ mod tests {
         let s = restore(&store, build("b"), usize::MAX).unwrap();
         assert!(!s.agents.contains_key(GONE) && s.agents.contains_key("agent:h/s/b"));
         assert_eq!(s, whole(&store));
+    }
+
+    #[test]
+    fn the_file_keeps_what_the_states_own_json_leaves_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = log(dir.path());
+        let hog = json!({ "host": "h", "pgid": 7, "procs": 1, "pids": [7], "cpu_pct": 300,
+            "chain": [], "foreign": true });
+        store.append(&ev(7, "proc.hog", hog)).unwrap();
+        let ask = ev(8, "update.requested", json!({}));
+        store.append(&ask).unwrap();
+        let mut state = whole(&store);
+        state.idle.insert("agent:h/s/a".into(), Episode::default());
+        let current = HostUpdate::Current { commit: None };
+        let update = state.updates.get_mut(&ask.id).unwrap();
+        update.results.insert("h".into(), current);
+        assert!(state.hogs.values().any(|h| h.group.foreign));
+
+        let file = saved_file(dir.path());
+        save(&file, &store, build("b"), ask.id.clone(), &state).unwrap();
+        assert_eq!(load(&file, &store, build("b")).unwrap().0, state);
+
+        let mut other = state.clone();
+        other.idle.clear();
+        other.updates.clear();
+        assert_eq!(differing(&other, &state), ["idle", "updates"]);
     }
 
     #[test]
