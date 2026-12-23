@@ -83,3 +83,13 @@ export const overflow = (page: Page) =>
     }
     return [...new Set(out)];
   });
+
+/** Text shortened with an ellipsis, a table's header included: nothing is cut off. */
+export const shortened = () =>
+  [...document.querySelectorAll('[role=main] *')]
+    .filter(node => getComputedStyle(node).textOverflow === 'ellipsis' && node.scrollWidth > node.clientWidth)
+    .map(node => node.textContent!.slice(0, 80));
+
+/** How many tables are wider than the box they are in. */
+export const cutTables = () =>
+  [...document.querySelectorAll('table')].filter(table => table.getBoundingClientRect().right > table.parentElement!.getBoundingClientRect().right + 1).length;

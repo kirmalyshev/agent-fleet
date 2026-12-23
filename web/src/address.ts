@@ -1,8 +1,8 @@
 export const TABS = ['inbox', 'kanban', 'tree', 'agents', 'worktrees', 'tasks', 'resources', 'findings', 'flow', 'doorbells', 'hosts'] as const;
 export type Tab = (typeof TABS)[number];
 
-/** The tabs on this page (#1253); the others are still on the old board. `src/board.html` names the same. */
-export const MOVED: readonly Tab[] = ['inbox', 'kanban', 'tree', 'agents', 'worktrees', 'tasks', 'findings'];
+/** The tabs on this page (#1253), which is all of them; `src/board.html` names the same. */
+export const MOVED: readonly Tab[] = ['inbox', 'kanban', 'tree', 'agents', 'worktrees', 'tasks', 'resources', 'findings', 'flow', 'doorbells', 'hosts'];
 
 /** Where a tab that has not moved is. A token rides along only when the browser could not keep it. */
 export const oldPage = (tab: Tab, token: string | null = null) => `/?old#tab=${tab}${token ? `&token=${encodeURIComponent(token)}` : ''}`;

@@ -1,0 +1,78 @@
+import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Tooltip} from '@astryxdesign/core/Tooltip';
+import {ago} from '../fleet.ts';
+import {Page} from '../Page.tsx';
+import {hostRows, hubFacts, type Rest, type Stats} from '../rest.ts';
+import {useAsked} from '../useAsked.ts';
+import {Facts} from './Facts.tsx';
+import {Hint} from './marks.tsx';
+import type {TabProps} from './tab.ts';
+import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
+
+type Row = ReturnType<typeof hostRows>[number];
+
+/** A value that stands out is an orange Token: the fleet acts on it, not a person. */
+const Value = ({children, standsOut}: {children: string; standsOut?: boolean}) =>
+  standsOut ? <Hint color="orange" label={children} /> : <Plain>{children}</Plain>;
+
+/** The largest thing on the disk in view, the rest of them in its Tooltip. */
+const Largest = ({all}: {all: string}) => (
+  <Tooltip content={all}>
+    <Dim>{all.split(' · ')[0]}</Dim>
+  </Tooltip>
+);
+
+const COLUMNS: Column<Row>[] = [
+  {key: 'host', header: 'Host', width: 110, phoneWidth: 105, cell: h => <Words>{h.key}</Words>},
+  // Five columns do not fit a phone: what the tab is for stands in one, beside the name.
+  {key: 'health', header: 'Load, disk, report', width: 240, isPhoneOnly: true, isFirstOnPhone: true, cell: h => (
+    <VStack gap={0.5} hAlign="start">
+      {h.load && <Value standsOut={h.isLoaded}>{h.load}</Value>}
+      <Value standsOut={h.isFull}>{`${h.disk} free`}</Value>
+      {h.largest && <Largest all={h.largest} />}
+      <Value standsOut={h.isLate}>{`reported ${ago(h.ts)} ago`}</Value>
+    </VStack>
+  )},
+  {key: 'agents', header: 'Agents', width: 70, end: true, cell: h => <Plain>{h.agents}</Plain>},
+  {key: 'load', header: 'Load 1/5/15', width: 190, end: true, isWideOnly: true, cell: h => <Value standsOut={h.isLoaded}>{h.load}</Value>},
+  {key: 'memory', header: 'Memory', width: 110, end: true, cell: h => <Plain>{h.memory}</Plain>},
+  {key: 'disk', header: 'Disk free', width: 220, end: true, isWideOnly: true, cell: h => (
+    <VStack gap={0.5} hAlign="end">
+      <Value standsOut={h.isFull}>{h.disk}</Value>
+      {h.largest && <Largest all={h.largest} />}
+    </VStack>
+  )},
+  {key: 'report', header: 'Last report', width: 100, end: true, isWideOnly: true, cell: h => <Value standsOut={h.isLate}>{`${ago(h.ts)} ago`}</Value>},
+  {key: 'process', header: 'Up, memory', width: 110, end: true, cell: h => (
+    <VStack gap={0.5} hAlign="end">
+      <Plain>{h.up}</Plain>
+      <Plain>{h.ownMemory}</Plain>
+    </VStack>
+  )},
+  {key: 'rings', header: 'Rings', width: 90, end: true, cell: h => (
+    <HStack gap={1} vAlign="center" hAlign="end" wrap="wrap">
+      <Plain>{h.rings}</Plain>
+      {!!h.ringFailures && <Hint color="orange" label={`${h.ringFailures} failed`} />}
+    </HStack>
+  )},
+  {key: 'errors', header: 'Errors', width: 110, end: true, cell: h => (
+    <VStack gap={0.5} hAlign="end">
+      {!!h.herdrErrors && <Hint color="orange" label={`${h.herdrErrors} herdr`} />}
+      {!!h.spooled && <Hint color="orange" label={`${h.spooled} spooled`} />}
+      {h.herdrErrors === 0 && h.spooled === 0 && <Dim>0</Dim>}
+    </VStack>
+  )},
+];
+
+export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
+  const fleet = board as Rest;
+  const stats = useAsked<Stats>('/stats?since=86400', token, 30_000);
+  return (
+    <Page title={title} summary="The machines of the fleet: load, memory, disk and when each last reported." filter={filter} onFilter={onFilter}>
+      <VStack gap={4}>
+        <Facts facts={hubFacts(stats)} />
+        <Sheet rows={hostRows(fleet, stats, filter)} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
+      </VStack>
+    </Page>
+  );
+}
