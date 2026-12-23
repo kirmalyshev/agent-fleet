@@ -25,6 +25,8 @@ use tokio::sync::watch;
 use crate::mux::NotTaken;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
 
+pub(super) mod view;
+
 /// The pane option holding a pane's fleet name; the window option marking a fleet window and
 /// the one holding the worktree `worktree.create` made for it.
 const OPT_NAME: &str = "@fleet_name";

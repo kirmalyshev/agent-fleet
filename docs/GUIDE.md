@@ -795,21 +795,32 @@ real terminals: give the coordinator a task there and it spreads it across the l
 a time has the whole width; the others are a row to pick from, with each agent's name and state.
 Click the terminal to type into it.
 
-Opening the view resizes nothing and takes nothing over: the hub reads the pane with `herdr
-terminal session observe` at the pane's own size and types through herdr's socket. A wide pane
-gets a small font. **Fit to this screen**, off until you press it, gives the pane the size that
-reads well here, through `herdr terminal session control`: **the pane has that size in herdr's own
-window too** until you press `Release size`, pick another pane, leave the tab or lose the
-connection. It never takes over a pane another client controls.
+It works on herdr and on tmux (`mux = "tmux"`). Opening the view resizes nothing and takes
+nothing over. A wide pane gets a small font. **Fit to this screen**, off until you press it, gives
+the pane the size that reads well here: **the pane has that size in its own terminal too** until
+you press `Release size`, pick another pane, leave the tab or lose the connection. It never takes
+over a pane another page or client holds.
+
+On herdr the hub reads the pane with `herdr terminal session observe`, types through herdr's
+socket, and fits with `herdr terminal session control`. On tmux it talks only to the fleet's own
+server (`agent-fleet-<instance>`), never your default one, and only to a pane in a window the fleet
+made that still carries the agent's name. It reads with a read-only control mode client, types
+through a paste buffer, and fits with `resize-window`. Nothing is typed while the pane is in
+tmux's copy mode or its window has `synchronize-panes` on.
+
+To start the coordinator or a lead on tmux, spawn it: `agent-fleet spawn <owner/repo> --title …
+--level root-coordinator` (or `domain-lead`). `agent-fleet coordinator claude --pane` takes a
+herdr pane only, and a claude you start in a tmux window by hand carries no fleet mark, so it is
+not shown.
 
 ![The Panes tab: the coordinator's terminal over the whole width, the leads in a row above it](images/board-panes.png)
 
 What differs from the terminal:
 
-- Only panes on the hub's own machine, and only herdr. A lead on another host, or on tmux or
-  Orca, is listed with the reason and no terminal.
+- Only panes on the hub's own machine. A lead on another host, or on Orca, is listed with the
+  reason and no terminal.
 - No mouse.
-- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through, by wheel
+- No live scrollback: `History` reads the last 2000 lines once, to scroll through, by wheel
   or by finger.
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
 
@@ -817,8 +828,9 @@ On a touch screen a row of keys under the terminal sends what a phone keyboard l
 Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
 buttons; a refusal and a lost connection still show.
 
-The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
-run as the user whose herdr holds the panes.
+The hub runs `herdr` or `tmux`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names
+another herdr) and run as the user who holds the panes. For tmux, the hub and the host need the
+same `--instance` and `TMUX_TMPDIR`.
 
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question
