@@ -19,12 +19,6 @@ pub const LEFT: &str = "left behind: ";
 /// The `why` prefix of a leftover the fleet reports and never stops.
 pub const LEFT_REPORT: &str = "left behind (report only): ";
 
-/// `stray`'s two proofs of a tool a person runs by hand: a report, never a stop.
-pub const HAND_LEADER_DEAD: &str = "left behind (report only): group leader dead; the fleet will \
-     not stop it: a person may have left it running";
-pub const HAND_DEVICE_GONE: &str = "left behind (report only): device gone; the fleet will not \
-     stop it: a person may have left it running";
-
 /// Whether a proof's `why` is one the fleet never signals on its own.
 pub fn report_only(why: &str) -> bool {
     why == LIVE_WHY || why.starts_with(LEFT_REPORT)
@@ -287,17 +281,24 @@ pub fn judge(
 }
 
 /// Adds what [`judge`] found to the scan's proofs. A stoppable one replaces another rule's
-/// shorter proof of the same pid (a lock's keeps its own words); a report-only one never
-/// takes a stoppable proof away.
+/// shorter proof of the same pid. A report-only one never takes a stoppable proof away, and a
+/// lock's proof keeps its own words: either stays, with who started it, the CPU and the held
+/// disk added.
 pub fn merge(proved: &mut HashMap<u32, String>, found: HashMap<u32, String>) {
     for (pid, why) in found {
-        let lock = proved
-            .get(&pid)
-            .is_some_and(|w| w.ends_with("lock owner dead"));
-        if report_only(&why) || lock {
-            proved.entry(pid).or_insert(why);
-        } else {
+        let Some(old) = proved.get_mut(&pid) else {
             proved.insert(pid, why);
+            continue;
+        };
+        let lock = old.ends_with("lock owner dead");
+        if !report_only(old) && (report_only(&why) || lock) {
+            let what = why.strip_prefix(LEFT_REPORT).or(why.strip_prefix(LEFT));
+            let what = what.unwrap_or(&why);
+            let what = what.split("; the fleet will not stop it").next();
+            old.push_str("; ");
+            old.push_str(what.unwrap_or_default());
+        } else if !report_only(&why) {
+            *old = why;
         }
     }
 }
@@ -530,10 +531,19 @@ mod tests {
             .remove(&500)
             .unwrap();
         assert!(report_only(&why), "{why}");
-        // It never takes a stoppable proof away.
+        // It never takes a stoppable proof away, and still says whose it is and what it holds.
         let mut proved = HashMap::from([(500, "group leader dead".to_string())]);
         merge(&mut proved, HashMap::from([(500, why)]));
-        assert_eq!(proved[&500], "group leader dead");
+        let why = &proved[&500];
+        assert!(!report_only(why), "{why}");
+        for part in [
+            "group leader dead; agent h-1 gone",
+            "idevicesyslog",
+            "holds 3.0 GB",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        assert!(!why.contains("will not stop"), "{why}");
     }
 
     #[test]

@@ -563,17 +563,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_run_tools_stray_proof_never_permits_a_kill() {
-        for why in [crate::scan::HAND_LEADER_DEAD, crate::scan::HAND_DEVICE_GONE] {
-            let proof = write_one(None, scan(Some(at(0)), Some(why), at(1))).unwrap();
-            assert_eq!(
-                may_kill(Some(&proof), Some(at(0))),
-                Err(KillRefusal::ReportOnly)
-            );
-        }
-    }
-
-    #[test]
     fn an_older_attempt_and_a_stale_same_attempt_write_are_refused() {
         let current = write_one(None, scan(Some(at(10)), Some("worktree gone"), at(20))).unwrap();
         assert!(

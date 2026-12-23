@@ -891,9 +891,8 @@ ios = true
 Chrome profiles) to the disk breakdown, and makes `xcodebuild`, `maestro`, `simctl`, `idb`,
 `xctest`, `ios-deploy`, the libimobiledevice `idevice*` tools, the WebDriverAgent runner,
 `log stream` and Maestro's `java` device tools: working while they run, and orphans once their
-session or device is gone. The host never stops a parentless `idevice*` or `ios-deploy` for that
-alone, since a person runs them too: it is reported with the `kill <pid>` to run, and stopped only
-when it is proven a gone agent's (below).
+session or device is gone. `ios-deploy` and `idevice*` are the exception to the second: a person
+runs them too, so one is reported or stopped only as a gone agent's (below).
 
 A process an agent started and left behind is reported whatever it runs: it has no parent, is 10
 minutes old and its agent is gone. `doctor` shows its command, CPU, age and the deleted files it

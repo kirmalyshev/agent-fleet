@@ -519,7 +519,7 @@ pub(crate) fn device_tool(p: &Proc) -> bool {
 /// A cheap prefilter: reparented to init and tool-shaped — worth collecting device lists for.
 /// The real proof is `stray`.
 pub fn may_be_stray(p: &Proc) -> bool {
-    p.ppid == 1 && device_tool(p)
+    p.ppid == 1 && device_tool(p) && !hand_run(p)
 }
 
 /// `abcdef01-2345-6789-abcd-ef0123456789` — the shape a UDID argument takes.
@@ -585,46 +585,34 @@ pub fn stray(
     now: DateTime<Utc>,
 ) -> Option<&'static str> {
     let p = procs.0.get(&pid)?;
-    if p.ppid != 1 || !device_tool(p) {
+    // A person runs these as much as an agent does, so the name alone proves nothing and
+    // reports nothing: only a fleet origin does (`judge`).
+    if p.ppid != 1 || !device_tool(p) || hand_run(p) {
         return None;
     }
     let age = now - p.started?;
-    // A person leaves these capturing too: neither proof may stop one. Only a fleet origin
-    // does (`judge`); otherwise it is reported for them.
-    let persons = hand_run(p);
     if age >= STRAY_LEADER_MIN
-        && p.pgid.is_some_and(|g| {
-            g != pid && !procs.0.contains_key(&g) && !group_has_live_job(procs, g, persons)
-        })
+        && p.pgid
+            .is_some_and(|g| g != pid && !procs.0.contains_key(&g) && !group_has_live_job(procs, g))
     {
-        return Some(if persons {
-            HAND_LEADER_DEAD
-        } else {
-            "group leader dead"
-        });
+        return Some("group leader dead");
     }
     let dev = p.args.as_deref().and_then(device_of)?;
-    (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some(if persons {
-        HAND_DEVICE_GONE
-    } else {
-        "device gone"
-    })
+    (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
 }
 
-/// The device tools a person runs by hand as much as an agent does: libimobiledevice's and
-/// `ios-deploy`.
+/// The device tools a person runs by hand: libimobiledevice's and `ios-deploy`.
 fn hand_run(p: &Proc) -> bool {
     p.name.starts_with("idevice") || p.name == "ios-deploy"
 }
 
 /// A live non-tool member of group `g` (a `make`, a script): the group's job still runs, its
-/// leader was only a `nohup` shell that exited (#157). A hand-run tool is a job to the other
-/// tools' proof; judging one of its own (`hand`), it is not.
-fn group_has_live_job(procs: &Procs, g: u32, hand: bool) -> bool {
+/// leader was only a `nohup` shell that exited (#157). A hand-run tool is such a job too.
+fn group_has_live_job(procs: &Procs, g: u32) -> bool {
     procs
         .0
         .values()
-        .any(|m| m.pgid == Some(g) && !m.zombie && (!device_tool(m) || (!hand && hand_run(m))))
+        .any(|m| m.pgid == Some(g) && !m.zombie && (!device_tool(m) || hand_run(m)))
 }
 
 /// An ssh ControlMaster: one ControlPersist backgrounded (ssh retitles it `ssh: <ControlPath>
@@ -2023,19 +2011,20 @@ pub(crate) mod tests {
         );
     }
 
-    /// A person's own capture, its shell long closed, and no fleet origin: reported for them,
-    /// never stopped. `xcodebuild` in the same shape is proved as before.
+    /// A person's own capture, its shell long closed, and no fleet origin: no proof at all.
+    /// `xcodebuild` in the same shape is proved as before.
     #[test]
-    fn an_orphaned_idevicesyslog_is_reported_and_not_stopped() {
+    fn an_orphaned_idevicesyslog_gets_no_proof_from_its_name() {
         let now = Utc::now();
         let mut t = procs(&[(70, 1, 69, "idevicesyslog"), (80, 1, 79, "xcodebuild")]);
         for p in t.0.values_mut() {
-            p.started = Some(now - chrono::Duration::hours(1));
+            p.started = Some(now - chrono::Duration::hours(3));
+            p.args = Some("tool -u 00008030-000000000000002E".into());
         }
-        let why = stray(&t, 70, None, now).unwrap();
-        assert!(report_only(why), "{why}");
+        assert_eq!(stray(&t, 70, Some(&HashSet::new()), now), None);
+        assert!(!may_be_stray(&t.0[&70]));
         assert_eq!(stray(&t, 80, None, now), Some("group leader dead"));
-        // In one group with it, it still counts as that group's live job, as it did.
+        // In one group with it, it is that group's live job.
         t.0.get_mut(&70).unwrap().pgid = Some(79);
         assert_eq!(stray(&t, 80, None, now), None);
     }
