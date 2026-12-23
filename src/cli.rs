@@ -28,7 +28,8 @@ pub(crate) struct Cli {
         hide_default_value = true
     )]
     pub(crate) instance: String,
-    /// Hub URL [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
+    /// Hub URL, or a comma-separated list of the same hub's URLs: the first that answers is used
+    /// until it fails [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
     #[arg(long, global = true, env = "AGENT_FLEET_HUB")]
     pub(crate) hub: Option<String>,
     /// Bearer token file [default: <data dir>/token].

@@ -19,14 +19,14 @@ pub fn codex_sessions() -> Option<PathBuf> {
         .map(|d| d.join("sessions"))
 }
 
-/// The platform cache dir's `devin/cli` (`~/.cache/devin/cli` on Linux).
+/// Devin's `cli` cache dir (`~/.cache/devin/cli`, on macOS too).
 pub fn devin_cache() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.cache_dir().join("devin").join("cli"))
+    crate::devin::cache_dir()
 }
 
-/// The platform data dir's `devin/cli/logs`: one `devin_<start>_<pid>.log` per process.
+/// The `logs` of Devin's `cli` data dir: one `devin_<start>_<pid>.log` per process.
 pub fn devin_logs() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.data_dir().join("devin").join("cli").join("logs"))
+    crate::devin::cli_dir().map(|d| d.join("logs"))
 }
 
 /// The machine-wide file `hook statusline` writes for the stock account, in the platform data
