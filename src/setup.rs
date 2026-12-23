@@ -610,6 +610,9 @@ struct Machine {
     /// not the host's `[repos]`.
     #[serde(default)]
     watch_prs: Option<toml::Value>,
+    /// Raw for the same reason (`idle_repos`).
+    #[serde(default)]
+    idle: Option<toml::Value>,
 }
 
 impl Machine {
@@ -794,6 +797,26 @@ pub fn watch_prs(dir: &Path) -> Result<crate::fleet_config::WatchPrs> {
     m.watch_prs.map_or_else(
         || Ok(Default::default()),
         |v| v.try_into().with_context(|| format!("{}", p.display())),
+    )
+}
+
+/// The machine's `[idle.repos]`, none when there is no fleet.toml or no table. All of `[idle]`
+/// is checked, so a misspelled `repos` is an error too and not an absent table.
+pub fn idle_repos(dir: &Path) -> Result<crate::fleet_config::IdleRepos> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.idle.map_or_else(
+        || Ok(Default::default()),
+        |v| {
+            let idle: crate::idle::Config =
+                v.try_into().with_context(|| format!("{}", p.display()))?;
+            Ok(idle.repos)
+        },
     )
 }
 
@@ -2558,6 +2581,50 @@ digest_sec = 0
             .unwrap();
             let e = tick_config(d.path()).unwrap_err().to_string();
             assert!(e.contains(error), "{e}");
+        }
+    }
+
+    /// #1422: exact name over owner pattern over no entry, without case; every bad shape is an
+    /// error that names its key.
+    #[test]
+    fn idle_repos_reads_exact_over_pattern_and_names_a_bad_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(idle_repos(dir.path()).unwrap().auto_retire("o/r"), None);
+        let write = |toml: &str| {
+            std::fs::write(dir.path().join("fleet.toml"), toml).unwrap();
+            toml.to_string()
+        };
+        let src = write(
+            "[idle]\nstale_min = 5\n[idle.repos]\n\"O/*\" = { auto_retire = false }\n\
+             \"o/Mine\" = { auto_retire = true }\n",
+        );
+        repos_of(&src).unwrap();
+        let r = idle_repos(dir.path()).unwrap();
+        assert_eq!(r.auto_retire("o/mine"), Some(true));
+        assert_eq!(r.auto_retire("O/MINE"), Some(true));
+        assert_eq!(r.auto_retire("o/other"), Some(false));
+        assert_eq!(r.auto_retire("p/mine"), None);
+        for (bad, key) in [
+            ("\"o/r\" = true", "idle.repos.\"o/r\""),
+            ("\"o/r\" = {}", "idle.repos.\"o/r\""),
+            ("\"o/r\" = { auto_retire = \"yes\" }", "idle.repos.\"o/r\""),
+            (
+                "\"o/r\" = { auto_retire = true, stale_min = 1 }",
+                "idle.repos.\"o/r\"",
+            ),
+            ("\"o\" = { auto_retire = true }", "idle.repos.\"o\""),
+            ("\"o/r*\" = { auto_retire = false }", "idle.repos.\"o/r*\""),
+            (
+                "\"o/r\" = { auto_retire = true }\n\"O/R\" = { auto_retire = false }",
+                "idle.repos.\"o/r\"",
+            ),
+        ] {
+            // A bad value never takes `[repos]` down with it.
+            repos_of(&write(&format!("[idle.repos]\n{bad}\n"))).unwrap();
+            let e = format!("{:#}", idle_repos(dir.path()).unwrap_err());
+            assert!(e.to_lowercase().contains(key), "{bad}: {e}");
+            let finding = crate::doctor::idle_findings(dir.path()).unwrap();
+            assert!(finding.detail.to_lowercase().contains(key), "{finding:?}");
         }
     }
 

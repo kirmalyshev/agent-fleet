@@ -1631,6 +1631,29 @@ ends does not mute it forever); an unreadable screen changes nothing.
 basename of the worktree they work in. The name is fleet-wide: every connected project's list applies to every
 agent, spawned or hand-started, while `stale_min` and `auto_retire` stay the spawn repo's.
 
+The machine's fleet.toml may set `auto_retire` for one repository (#1422):
+
+```toml
+[idle.repos]
+"owner/repo" = { auto_retire = true }
+"owner/*" = { auto_retire = false }
+```
+
+An exact name wins over an owner pattern, and slugs compare without case. `auto_retire` is the
+only key. For the spawn repo of an agent, the first of these decides:
+
+1. the machine's `[idle.repos]` entry, over the repository's own `.agent-fleet/fleet.toml` too;
+2. the `[idle] auto_retire` of the file the repository is read from: its own fleet.toml when it
+   has one (which replaces the machine's whole file), else the machine's;
+3. `true`.
+
+An entry never turns on the retire for a repository whose fleet.toml does not load. A bad value,
+an unknown key, a key that is neither `owner/repo` nor `owner/*`, the same name twice, or a
+machine fleet.toml that cannot be read or parsed turns the `task.ended` retire off for every
+repository of that host, and `doctor` names the key (`watch`). Lead rings and the
+`review.recorded` retire are unaffected. `[idle.repos]` in a repository's own file is ignored,
+though a bad one there keeps that file from loading.
+
 ## Slow tasks
 
 A project's fleet.toml `[slow]` sets `k` (positive and increasing; default `[1, 1.5, 2]`) and
