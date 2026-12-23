@@ -123,7 +123,7 @@ pub async fn sweep_tmp(
             rep.kept.push((path.display().to_string(), bytes, why));
             continue;
         }
-        match remove(&path, is_dir, uid, probe, pr_head, rep).await {
+        match remove(&path, is_dir, uid, probe, pr_head).await {
             Ok(()) => {
                 rep.freed += bytes;
                 rep.removed
@@ -173,7 +173,6 @@ async fn remove(
     uid: u32,
     probe: Prober,
     pr_head: PrHead,
-    rep: &mut Report,
 ) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("remove failed: {e}");
     if !is_dir {
