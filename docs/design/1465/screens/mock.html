@@ -32,6 +32,7 @@ svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:
 .app{display:flex;height:100%}
 .col{display:flex;flex-direction:column;min-width:0;min-height:0}
 .row{display:flex;align-items:center;gap:8px;min-width:0}
+.row > span{white-space:nowrap}
 .grow{flex:1;min-width:0;min-height:0}
 .dim{color:var(--text2)}.small{font-size:12px}.mono{font-family:var(--mono)}
 .cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -50,7 +51,7 @@ svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:
 .nav em.w{background:var(--warn-bg);color:var(--warn)}
 
 /* agents */
-.side{width:264px;flex:none;background:var(--body);border-right:1px solid var(--border)}
+.side{width:264px;flex:0 0 264px;background:var(--body);border-right:1px solid var(--border)}
 .side h1{font:600 14px var(--mono);height:40px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-bottom:1px solid var(--border);flex:none}
 kbd{font:11px var(--body-font);color:var(--text2);background:var(--neutral);border-bottom:2px solid var(--border2);border-radius:2px;padding:0 5px;min-width:20px;text-align:center;display:inline-block}
 .agent{display:flex;gap:10px;height:52px;padding:8px 12px 0;flex:none}
@@ -77,7 +78,8 @@ kbd{font:11px var(--body-font);color:var(--text2);background:var(--neutral);bord
 .head .mark{margin-top:0}
 .head strong{font:600 13px var(--mono);white-space:nowrap}
 .word{font-size:12px;font-weight:600}
-.word.asking{color:var(--asking)}.word.working{color:var(--working)}.word.lost{color:var(--err)}
+.word.idle{color:var(--text2)}
+.word.asking{color:var(--asking)}.word.working{color:var(--working)}
 .btn{font:500 12px var(--body-font);height:26px;display:inline-flex;align-items:center;gap:6px;padding:0 10px;border:1px solid var(--border2);border-radius:2px;background:none;color:var(--text);white-space:nowrap}
 .btn.ghost{border-color:transparent}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
@@ -142,12 +144,12 @@ h2{font:600 15px/1.35 var(--mono)}
 .seg span.on{background:var(--accent);color:var(--on-accent)}
 .phone .term.read pre{white-space:pre-wrap;word-break:break-word}
 .phone .term.screen{font-size:11px;line-height:15px}
-.phone .term.screen pre{margin-left:-58px}
-.thumb{position:absolute;bottom:4px;left:60px;width:150px;height:3px;border-radius:9px;background:#6d6d75}
+.thumb{position:absolute;bottom:4px;left:12px;width:150px;height:3px;border-radius:9px;background:#6d6d75}
 .phone .composer{margin:8px 8px 10px}
 .phone .composer .in{align-items:center}
 .phone .send{width:36px;height:36px;border-radius:99px;padding:0;justify-content:center}
 .phone .keys{flex-wrap:nowrap;justify-content:space-between;padding:6px 8px;background:var(--body);border-top:1px solid var(--border);flex:none}
+.phone .keys + .keys{border-top:0;padding-top:0}
 .phone .keys .btn{flex:1;padding:0 4px;background:var(--card)}
 </style>
 </head>
@@ -207,7 +209,8 @@ const rail = () => `<nav class="rail">${['inbox','talk','kanban','tree','agents'
 const side = (sel, agents = AGENTS) => `<aside class="col side"><h1>Agents <kbd>Ctrl/Cmd K</kbd></h1>${agents.map(a => row(a, sel)).join('')}</aside>`;
 const frame = (sel, main, agents) => `<div class="app">${rail()}${side(sel, agents)}<main class="col grow">${main}</main></div>`;
 
-const head = (name, state, domain, word, cls = state, extra = '') => `<header class="row head">${mark(state)}<strong>${name}</strong><span class="dim small cut">${domain}</span><span class="word ${cls}">${word}</span><span class="grow"></span>${extra}<button class="btn ghost">Read back</button><button class="btn ghost">Split</button><button class="btn" title="Also changes the pane's size in herdr">Fit to this screen</button></header>`;
+const BUTTONS = `<button class="btn ghost">Read back</button><button class="btn ghost">Split</button><button class="btn" title="Also changes the pane's size in herdr">Fit to this screen</button>`;
+const head = (name, state, domain, word, cls = word === 'idle' ? 'idle' : state) => `<header class="row head">${mark(state)}<strong>${name}</strong><span class="dim small cut">${domain}</span><span class="word ${cls}">${word}</span><span class="grow"></span>${BUTTONS}</header>`;
 
 const COORD = `<span class="f">&gt; Take the three open pricing and storage issues and give each to a lead.</span>
 
@@ -279,11 +282,11 @@ const composer = (text, {hint = HINT, off = !text} = {}) => `<div class="compose
 const to = (c, name) => c.replace('Message pricing-lead', 'Message ' + name);
 
 const D = {
-  'talk-ask': () => frame('pricing-lead', head('pricing-lead', 'asking', 'storefront', 'blocked') + term(PRICING) + ask() + composer('')),
+  'talk-ask': () => frame('pricing-lead', head('pricing-lead', 'asking', 'storefront', 'idle') + term(PRICING) + ask() + composer('')),
 
   'talk-split': () => {
     const sub = (name, state, domain, word) => `<header class="row head" style="height:28px">${mark(state)}<strong>${name}</strong><span class="dim small">${domain}</span><span class="word ${state}">${word}</span><span class="grow"></span><span class="icon">${I.close}</span></header>`;
-    return frame('Coordinator', head('Coordinator', 'working', 'studio', 'working') +
+    return frame('Coordinator', `<header class="row head"><span class="grow"></span>${BUTTONS}</header>` +
       `<div class="split focus">${sub('Coordinator', 'working', 'studio', 'working')}${term(COORD)}${to(composer('Ask storage-lead to keep the newest three exports'), 'Coordinator')}</div><div class="divider"></div>` +
       `<div class="split" style="flex:.62">${sub('storage-lead', 'working', 'data', 'working')}${term(STORAGE)}</div>`);
   },
@@ -319,7 +322,7 @@ const D = {
 <span class="c">●</span> The <span class="hit">changelog</span> and the version number are in acme/storefront#94.
   I wait for the checks before I tag.`, '', `<span class="pill">${I.down}New output</span>`) + to(composer(''), 'release-lead')),
 
-  'talk-lost': () => frame('pricing-lead', head('pricing-lead', 'asking', 'storefront', 'not connected', 'lost') +
+  'talk-lost': () => frame('pricing-lead', head('pricing-lead', 'asking', 'storefront', 'idle') +
     `<div class="banner">Reconnecting… the screen below is the last one received. Your draft is kept.</div><div class="progress"></div>` +
     `<div class="col grow" style="opacity:.4">${term(PRICING)}</div>` + composer('Yearly first, and show the saving in the currency of the shop', {off: true, hint: 'Send is off until the hub is back'})),
 
@@ -364,12 +367,13 @@ const P = {
     <div class="section">Needs you · 1</div>${pask()}
     <div class="section">Agents</div>${AGENTS.filter(a => a[0] !== 'pricing-lead').map(a => row(a, '')).join('')}</div>`,
 
-  'phone-read': () => `<div class="phone">${ptop('pricing-lead', 'asking', 'blocked', 'asking')}${seg('Read')}${term(WRAPPED, 'read')}${pask()}${pcomposer('pricing-lead')}</div>`,
+  'phone-read': () => `<div class="phone">${ptop('pricing-lead', 'asking', 'idle', 'idle')}${seg('Read')}${term(WRAPPED, 'read')}${pask()}${pcomposer('pricing-lead')}</div>`,
 
   'phone-screen': () => `<div class="phone">${ptop('Coordinator', 'working', 'working', 'working', 1)}${seg('Screen')}${term(COORD, 'screen', '<span class="thumb"></span>')}${pcomposer('Coordinator')}</div>`,
 
   'phone-blocked': () => `<div class="phone">${ptop('pricing-lead', 'asking', 'blocked', 'asking')}${seg('Read')}${term(PHONE_PERMIT, 'read')}
     <div class="composer"><div class="warnline">This pane asks on screen. Answer there, or use these keys</div><div class="in"><div class="text dim">Message pricing-lead</div><button class="btn">Send text anyway</button></div></div>
+    <div class="keys">${['1','2','3'].map(k => `<button class="btn">${k}</button>`).join('')}</div>
     <div class="keys">${['Esc','Tab','↑','↓','Enter','Ctrl+C'].map(k => `<button class="btn">${k}</button>`).join('')}</div></div>`,
 
   'phone-inbox': () => `<div class="phone"><div class="top">${I.ship}<strong>Inbox</strong><span class="grow"></span>${I.menu}</div>
@@ -381,7 +385,13 @@ const P = {
     <button class="btn" style="width:100%;justify-content:center;margin-top:8px">${I.talk}Open pane</button></section></div>`,
 };
 
-document.body.innerHTML = (D[screen] || P[screen])();
+/* Under 900px: the phone layout. Read-back and connection lost have no phone drawing of their own. */
+const NARROW = {'talk-ask': 'phone-read', 'talk-split': 'phone-screen', 'talk-blocked': 'phone-blocked', 'talk-readback': 'phone-read', 'talk-lost': 'phone-read', 'talk-empty': 'phone-empty', inbox: 'phone-inbox'};
+P['phone-empty'] = () => `<div class="phone"><div class="top">${I.ship}<strong>Talk</strong><span class="grow"></span>${I.menu}</div><div class="empty">${mark('idle')}<h2>Nobody to show</h2><p class="dim">No coordinator or lead is up. Start a coordinator:</p><div class="cmd">agent-fleet coordinator claude</div></div></div>`;
+const narrow = matchMedia('(max-width: 899px)');
+const draw = () => { const id = narrow.matches && NARROW[screen] || screen; document.body.innerHTML = (D[id] || P[id])(); };
+narrow.addEventListener('change', draw);
+draw();
 </script>
 </body>
 </html>
