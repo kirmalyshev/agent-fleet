@@ -203,3 +203,24 @@ fn a_diff_of_safe_paths_skips_the_macos_build_and_anything_else_runs_it() {
     }
     assert_eq!(macos_needed(&[]), "true", "an empty diff proves nothing");
 }
+
+/// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).
+#[test]
+fn the_rebuild_script_names_every_file_the_web_job_proves() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join(".agent-fleet/rebuild.sh");
+    let out = Command::new("sh")
+        .arg(script)
+        .arg("--list")
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(out.stdout).unwrap();
+    let proved =
+        "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md";
+    assert!(
+        workflow().contains(proved),
+        "the web job changed: check --list"
+    );
+    for path in proved.split("../").skip(1) {
+        assert!(listed.lines().any(|l| l == path.trim()), "{path}: {listed}");
+    }
+}
