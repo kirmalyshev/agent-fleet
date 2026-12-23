@@ -625,6 +625,8 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
 | `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
 | `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
+| `GET` | `/board/panes` | `{panes: [{agent, role, domain, host, life, state, reason}]}`: the root coordinator, then the domain leads that are up, by declared role (#1397). `reason` says why one has no terminal (another host, no herdr session of that name here), or is null; no pane id is sent. Shared token only |
+| `GET` | `/board/pane?agent=<id>` | a WebSocket onto that agent's pane (#1397). No `Authorization` header: the client offers the subprotocols `agent-fleet.pane` and `token.<the shared token in hex>`; the hub answers with the first. Refused before the upgrade: `403` without an `Origin` naming the request's own `Host`, `401` for a missing or wrong token, `403` for a scoped one or an agent `/board/panes` does not list, `409` with the reason for one with no terminal. Hub to client, JSON text: herdr's own `terminal.frame` lines (`bytes` in base64, `width` and `height` the pane's), `{"type":"history","text"}`, `{"type":"refused","reason"}` for input not typed, and `{"type":"gone","reason"}` before the close when the pane closed or the agent left it. Client to hub: `{"type":"text","text"}` (bytes as typed), `{"type":"paste","text"}`, `{"type":"key","key":"up"\|"down"\|"left"\|"right"}`, `{"type":"history"}` (herdr's last 2000 lines), `{"type":"fit","cols","rows"}` (hold the pane at that size with `herdr terminal session control`, without takeover; clamped to 20–500 and 5–200) and `{"type":"release"}`; anything else is ignored. The hub answers both with `{"type":"fit","on"}`, and sends `on: false` and a `refused` with herdr's reason when herdr ends the hold. The hold also ends with the socket. The hub pings every 30 s and ends a socket silent for two of those. Nothing typed or shown is logged |
 | `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open Inbox ask; `200 {"name"}`, `400` (not a picture, not a canonical ask id, no such ask), `403` (a token that may not post as the asker, or an ask outside the Inbox), `409` (closed, already 8, or all pictures at 512 MiB), `413` (a body over 5 MiB) |
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given |
@@ -1791,8 +1793,13 @@ the host re-reads it each minute.
   `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
   unnamed tree is never touched), its HEAD has no
   commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
-  branch (an open PR keeps it), and every process rooted in it is the login shell of a pane
-  no agent runs in, childless — any other process keeps it. Such a tree's pane is closed,
+  branch (an open PR keeps it), and every process rooted in it is the shell of a pane
+  no agent runs in, childless — a login shell (argv[0] `-<shell>`) or one with no argument,
+  as the mux starts it on Linux — and any other process keeps it. A spawn whose
+  `worktree.create` got no reply recorded no path, and the mux can finish the tree after that
+  (#1387): a tree of the spawn's repo, on its branch, made between the request and ten minutes
+  after the answer and open in a window of its label, is that agent's, while the spawn record
+  lasts (a day). A refused create made nothing and claims no tree. Such a tree's pane is closed,
   its uncommitted changes stashed as a patch under `retired-patches` in the data dir (the
   `retire_patches` override applies), and the tree retired the way `retire --worktree`
   does it — hook and all; a spawn record of a gone agent still claiming the path is resolved
@@ -2380,7 +2387,14 @@ trees in its clones of the repository by the same rules, deciding no dirt (a dir
 and answers `trees.result` with its line; a clone git cannot list is named as not looked at and
 makes the answer `ok: false`. Two host agents on one machine serve a request once (a machine-wide
 lock, and an answered request is left alone). `agent-fleet retire` run on the agent's host waits up to
-30 s for the answers and prints each as `on <host>: …`. A host learns a second clone from an
+30 s for the answers and prints each as `on <host>: …`.
+
+`agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
+returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`
+prints its answer and the other hosts' tree lines, and fails while there is none; a request is
+kept for 24 h. The host also sends that answer as `INFO` to a caller that is an agent on another
+host. Run on the agent's own host, `retire` waits up to 5 min for the answer and then leaves it
+queued. A host learns a second clone from an
 agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
 `doctor` lists such a worktree on its host (not a spawn's own tree), as `forgotten` with its size,
 when its agent is down.

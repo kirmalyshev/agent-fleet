@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {closed, fill, fontFor, heading, heard, paneUrl, pasted, protocols, shownOf, sizeFor, stateOf, typed, type Seat} from '../src/panes.ts';
+
+const seat = (over: Partial<Seat>): Seat => ({agent: 'agent:studio/acme/pay', role: 'domain-lead', domain: 'payments', host: 'studio', life: 'a', state: 'idle', reason: null, ...over});
+const coordinator = seat({agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null});
+
+test('the coordinator is first and shown until another is asked for', () => {
+  const slots = fill([], [seat({}), coordinator]);
+  assert.deepEqual(slots.map(heading), ['Coordinator', 'pay']);
+  assert.equal(shownOf(slots, null).key, 'coordinator');
+  assert.equal(shownOf(slots, 'agent:studio/acme/pay').seat.agent, 'agent:studio/acme/pay');
+  assert.equal(shownOf(slots, 'gone').key, 'coordinator');
+});
+
+test('two leads of one domain, or of none, are both there under their own names', () => {
+  for (const domain of ['payments', null]) {
+    const slots = fill([], [coordinator, seat({domain}), seat({domain, agent: 'agent:studio/acme/refunds'})]);
+    assert.deepEqual(slots.map(heading), ['Coordinator', 'pay', 'refunds']);
+  }
+});
+
+test('a lead that was replaced or left stays in its place and says so', () => {
+  const before = fill([], [coordinator, seat({})]);
+  assert.equal(fill(before, [coordinator, seat({life: 'b'})])[1].replaced, 'agent:studio/acme/pay');
+  const rotated = fill(before, [{...coordinator, agent: 'agent:studio/acme/coordinator-2'}, seat({})]);
+  assert.equal(rotated[0].replaced, 'agent:studio/acme/coordinator');
+  const gone = fill(before, [coordinator]);
+  assert.equal(stateOf(gone[1]), 'gone');
+  assert.equal(stateOf(fill(gone, [coordinator, seat({state: 'working'})])[1]), 'working');
+});
+
+test('arrows go by name, everything else as typed, and a paste as a paste', () => {
+  assert.deepEqual(typed('\x1b[A'), {type: 'key', key: 'up'});
+  assert.deepEqual(typed('\x1bOD'), {type: 'key', key: 'left'});
+  for (const data of ['a', '\r', '\x1b', '\x03', '\t', '\x1b[H', '\x1b[1;5A']) assert.deepEqual(typed(data), {type: 'text', text: data});
+  assert.deepEqual(pasted('one\r\ntwo\nthree'), {type: 'paste', text: 'one\rtwo\rthree'});
+});
+
+test('the token goes in the subprotocol and never in the address', () => {
+  assert.deepEqual(protocols('a1'), ['agent-fleet.pane', 'token.6131']);
+  assert.equal(paneUrl({protocol: 'https:', host: 'board'}, 'agent:h/s/a'), 'wss://board/board/pane?agent=agent%3Ah%2Fs%2Fa');
+});
+
+test('a frame is read, and a gone pane stays said after its socket closes', () => {
+  assert.deepEqual(heard('{"type":"terminal.frame","width":80,"height":24,"bytes":"aGk="}'), {type: 'frame', cols: 80, rows: 24, bytes: new Uint8Array([104, 105])});
+  assert.deepEqual(heard('{"type":"gone","reason":"the agent left"}'), {type: 'gone', why: 'the agent left'});
+  assert.deepEqual(closed({state: 'gone', why: 'x'}), {state: 'gone', why: 'x'});
+  assert.deepEqual(closed({state: 'live'}), {state: 'lost'});
+});
+
+test('the font shrinks to fit a wide pane, between the smallest and the largest', () => {
+  assert.equal(fontFor({width: 610, height: 2000}, 100, 40), 10);
+  assert.equal(fontFor({width: 100, height: 100}, 200, 50), 6);
+  assert.equal(fontFor({width: 4000, height: 4000}, 80, 24), 15);
+});
+
+test('fitting asks for the size the box holds at a readable font', () => {
+  const size = sizeFor({width: 358, height: 576});
+  assert.deepEqual(size, {cols: 48, rows: 40});
+  assert.ok(fontFor({width: 358, height: 576}, size.cols, size.rows) >= 12);
+});

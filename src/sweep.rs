@@ -2362,13 +2362,14 @@ pub fn owners_down(
     }
 }
 
-/// The shell names an idle restored pane's root may be: argv[0] `-<shell>`.
-const LOGIN_SHELLS: &[&str] = &["zsh", "bash", "sh", "fish"];
+/// The shell names an idle pane's root may be.
+const SHELLS: &[&str] = &["zsh", "bash", "sh", "fish"];
 
-/// Whether `pid` is an expendable pane shell (#438): a login shell — argv[0] `-<shell>` —
-/// with no live children, that is the shell of a pane no agent runs in (`shell_panes`).
-/// Anything else — a process of a pane's agent, a login shell in a person's own session, a
-/// shell that forked — keeps its tree.
+/// Whether `pid` is an expendable pane shell (#438): a shell with no live children, that is
+/// the shell of a pane no agent runs in (`shell_panes`) — a login one (argv[0] `-<shell>`), or
+/// one with no argument at all, as the mux starts it on Linux (#1390). Anything else — a
+/// process of a pane's agent, a shell in a person's own session, a shell that forked or runs a
+/// script — keeps its tree.
 pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u32>) -> bool {
     if !shell_panes.contains(&pid) {
         return false;
@@ -2376,14 +2377,15 @@ pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u
     let Some(p) = procs.0.get(&pid) else {
         return false;
     };
-    let login = p
-        .args
-        .as_deref()
-        .and_then(|a| a.split_whitespace().next())
-        .and_then(|a0| a0.strip_prefix('-'))
-        .and_then(|n| n.rsplit('/').next())
-        .is_some_and(|n| LOGIN_SHELLS.contains(&n));
-    login && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
+    let mut words = p.args.as_deref().unwrap_or_default().split_whitespace();
+    let Some(a0) = words.next() else {
+        return false;
+    };
+    let login = a0.starts_with('-');
+    let name = a0.trim_start_matches('-').rsplit('/').next();
+    name.is_some_and(|n| SHELLS.contains(&n))
+        && (login || words.next().is_none())
+        && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
 }
 
 /// Whether a dead tree's commits outlive its removal (#438): `ahead` counts HEAD commits on
@@ -5834,16 +5836,18 @@ mod tests {
         let after = Duration::from_secs(6 * 3600);
         let dead = Some(Duration::from_secs(7 * 3600));
         // 10: an agent-less pane's idle login shell; 11: a process in it; 12: a pane shell
-        // that forked 13; 14: a login shell no pane holds; 15: a non-login shell argv.
+        // that forked 13; 14: a login shell no pane holds; 15: a bare shell (#1390); 16: a
+        // shell running a script.
         let procs = procs_of(&[
             (10, 2, "zsh", "-zsh"),
             (11, 2, "vim", "vim a.rs"),
             (12, 2, "zsh", "-zsh"),
             (13, 12, "sleep", "sleep 9"),
             (14, 2, "zsh", "-zsh"),
-            (15, 2, "zsh", "zsh"),
+            (15, 2, "zsh", "/usr/bin/zsh"),
+            (16, 2, "bash", "/bin/bash build.sh"),
         ]);
-        let panes = BTreeSet::from([10, 12, 15]);
+        let panes = BTreeSet::from([10, 12, 15, 16]);
         let prs = |state: &str| {
             vec![crate::worktree::Pr {
                 branch: "feat".into(),
@@ -5902,9 +5906,10 @@ mod tests {
         // A PR head the tree has moved past is no proof, and nor is a detached HEAD.
         assert!(v(dead, Some("feat"), "t2", &merged, 2, &[10], 0).is_err());
         assert!(v(dead, None, "t1", &merged, 2, &[10], 0).is_err());
+        assert!(v(dead, Some("feat"), "t1", &[], 0, &[15], 0).is_ok());
         // A non-shell process, a shell that forked, a shell in no agent-less pane, and a
-        // non-login shell: each keeps the tree.
-        for pid in [11, 12, 14, 15] {
+        // shell running a script: each keeps the tree.
+        for pid in [11, 12, 14, 16] {
             assert!(
                 v(dead, Some("feat"), "t1", &[], 0, &[pid], 0).is_err(),
                 "pid {pid}"
