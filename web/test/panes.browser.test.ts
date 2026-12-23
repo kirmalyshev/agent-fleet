@@ -131,6 +131,8 @@ test('the key row sends what typed keys send, is 44 px high, and leaves the focu
     await page.locator('[data-pane]').tap();
     pane.said.length = 0;
     for (const key of ['Escape', 'Control+c', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) await page.keyboard.press(key);
+    // The last one is still on its way over the socket.
+    for (const until = Date.now() + 5000; pane.said.length < sent.length && Date.now() < until; ) await page.waitForTimeout(20);
     assert.deepEqual(pane.said, sent);
     // The input line, the pane's last row, and the keys under it are on the screen.
     assert.ok((await rows(page).last().boundingBox())!.y < 844);
