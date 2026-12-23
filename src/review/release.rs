@@ -71,7 +71,8 @@ pub(crate) fn due(
         {
             continue;
         }
-        let Some(sp) = find_spawn(s, worker).filter(|sp| !sp.request.in_place) else {
+        let Some(sp) = find_spawn(s, worker).filter(|sp| !sp.request.in_place && !sp.adopted)
+        else {
             continue;
         };
         let Some(repo) = repos.get(&sp.request.repo) else {
@@ -269,6 +270,8 @@ fn fixes(
         if repo.cfg.review.release != Release::Ready
             || prof.review.is_empty()
             || sp.request.in_place
+            // Never handed off by the fleet: its worktree is a person's (#1382).
+            || sp.adopted
         {
             continue;
         }

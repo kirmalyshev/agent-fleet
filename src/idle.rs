@@ -29,6 +29,9 @@ pub struct Config {
     pub auto_retire: bool,
     /// Agents never rung or retired: a name, or the basename of the worktree they work in.
     pub exempt: Vec<String>,
+    /// `[idle.repos]`: `auto_retire` per repository, over both the line above and the
+    /// repository's own fleet.toml. The host reads it from the machine's file only.
+    pub repos: crate::fleet_config::IdleRepos,
 }
 
 impl Default for Config {
@@ -37,6 +40,7 @@ impl Default for Config {
             stale_min: 20,
             auto_retire: true,
             exempt: Vec::new(),
+            repos: Default::default(),
         }
     }
 }
@@ -315,7 +319,7 @@ pub fn due(
         // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
         let recorded = crate::review::recorded_at(s, id);
         let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
-        if finished && sp.is_some() && pane_idle {
+        if finished && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
             let asks: Vec<_> = s.retires_of(id).collect();
             let open = asks.iter().any(|r| r.open());
             // Once in this idle stretch: work since an earlier ask moves the stretch, and the
@@ -390,7 +394,8 @@ pub fn due(
             && !review_due
             && !is_lead
             && !leads_live
-            && sp.is_some()
+            // Somebody started an adopted agent by hand: only a retire by name closes it (#1382).
+            && sp.is_some_and(|sp| !sp.adopted)
             && pane_idle
             && c.auto_retire
             && ended_keeps(s, id, a, now).is_empty()
@@ -614,16 +619,31 @@ pub(crate) async fn idle(host: &Host, state: &State) {
     // An exempt name is fleet-wide (#295): every project's `exempt` list applies to every
     // agent, spawned or not. `stale_min` and `auto_retire` stay the spawn repo's.
     let any_exempt: Vec<String> = cfgs.values().flat_map(|c| c.exempt.clone()).collect();
-    let cfg = |id: &str| crate::idle::Config {
-        exempt: any_exempt.clone(),
-        ..find_spawn(state, id)
-            .and_then(|sp| cfgs.get(&sp.request.repo))
-            .cloned()
+    // The machine's `[idle.repos]` wins over the repo's own `auto_retire` (#1422). `doctor`
+    // names a file it cannot read this from.
+    let per_repo = host
+        .cfg
+        .config_dir
+        .as_deref()
+        .map_or_else(|| Ok(Default::default()), crate::setup::idle_repos);
+    let cfg = |id: &str| {
+        let spawned = find_spawn(state, id).and_then(|sp| {
+            let repo = &sp.request.repo;
+            let mut c = cfgs.get(repo)?.clone();
+            // Fails closed: an unreadable machine table may have said no for any repo.
+            c.auto_retire = per_repo
+                .as_ref()
+                .is_ok_and(|r| r.auto_retire(repo).unwrap_or(c.auto_retire));
+            Some(c)
+        });
+        crate::idle::Config {
+            exempt: any_exempt.clone(),
             // Fails closed: a repo whose fleet.toml did not load gets no task.ended retire.
-            .unwrap_or_else(|| crate::idle::Config {
+            ..spawned.unwrap_or_else(|| crate::idle::Config {
                 auto_retire: false,
                 ..Default::default()
             })
+        }
     };
     // One rule retire at a time (#1390), so a wrong rule cannot sweep the host: none while an
     // earlier one is still open, and at most one new one a pass.
@@ -960,6 +980,33 @@ mod tests {
             "sp".into(),
             crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), t0()),
         );
+    }
+
+    /// #1382: somebody started an adopted agent by hand; only a retire by name closes it.
+    #[test]
+    fn an_adopted_agent_whose_task_ended_is_not_retired() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1);
+        s.spawns.get_mut("sp").unwrap().adopted = true;
+        assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
+    }
+
+    /// #1382: nor does the end of a review it wrote.
+    #[test]
+    fn an_adopted_reviewer_whose_review_is_recorded_is_not_retired() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let retires = |s: &State| {
+            due(s, "h", Utc::now(), &|_| Config::default())
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed)
+        };
+        assert!(retires(&s));
+        for sp in s.spawns.values_mut() {
+            sp.adopted = sp.request.agent == reviewer;
+        }
+        assert!(!retires(&s));
     }
 
     /// #712: the review's end is the reviewer agent's end. One scan asks for its retire, and
@@ -3691,6 +3738,52 @@ mod tests {
         idle(&host, &s).await;
         assert_eq!(count("IDLE"), 1);
         assert_eq!(retires(), 1);
+    }
+
+    /// #1422: the project's own `[idle]`, the machine's `[idle] auto_retire` and its
+    /// `[idle.repos]`, through the host pass.
+    #[tokio::test]
+    async fn the_machines_repo_entry_decides_over_the_projects_own_file() {
+        const OFF: &str = "[idle]\nauto_retire = false\n";
+        const ENTRY_ON: &str = "[idle.repos]\n\"O/R\" = { auto_retire = true }\n";
+        const ENTRY_OFF: &str = "[idle.repos]\n\"o/*\" = { auto_retire = false }\n";
+        const OTHER: &str = "[idle.repos]\n\"o/other\" = { auto_retire = false }\n";
+        const BAD: &str = "[idle.repos]\n\"o/other\" = { auto_retire = \"no\" }\n";
+        const TYPO: &str = "[idle]\nrepo = {}\n";
+        // (the project's own lines, the machine file, asks)
+        for (own, machine, asks) in [
+            ("", None, 1),
+            (OFF, None, 0),
+            ("", Some(""), 1),
+            // With no entry the project's file stands, whatever the machine's `[idle]` says.
+            ("", Some(OFF), 1),
+            (OFF, Some(OTHER), 0),
+            ("", Some(OTHER), 1),
+            (OFF, Some(ENTRY_ON), 1),
+            ("", Some(ENTRY_OFF), 0),
+            ("", Some(BAD), 0),
+            ("", Some(TYPO), 0),
+            ("", Some("not toml ["), 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml).unwrap();
+            std::fs::write(&toml, format!("{body}\n{own}")).unwrap();
+            let config_dir = machine.map(|src| {
+                let m = dir.path().join("machine");
+                std::fs::create_dir(&m).unwrap();
+                std::fs::write(m.join("fleet.toml"), src).unwrap();
+                m
+            });
+            run(dir.path(), &quiet_box()).await;
+            let mut cfg = host_cfg(dir.path(), dir.path().join("herdr.sock"), false);
+            cfg.config_dir = config_dir;
+            let host = host_of(dir.path(), cfg);
+            let s = finished(&host, &["a"]);
+            quiet_passes(&host, &s).await;
+            assert_eq!(retire_asks(&host).len(), asks, "{own:?} {machine:?}");
+        }
     }
 
     #[tokio::test]

@@ -861,6 +861,13 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let (Some(task), Some(question)) = (task, question) else {
                 bail!("raise an ask: agent-fleet ask <task> <question>");
             };
+            let length = question.chars().count();
+            if length > hub::MAX_ASK_QUESTION {
+                bail!(
+                    "the question is {length} characters, at most {}: move the facts to --context and the choices to --option",
+                    hub::MAX_ASK_QUESTION
+                );
+            }
             // Every picture is read and checked before anything is raised.
             let mut pictures = Vec::new();
             for p in images {

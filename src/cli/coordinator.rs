@@ -4,8 +4,28 @@
 
 use crate::*;
 
+/// The end of `init`: what an agent that installs for somebody tells them (#1419). Printed to
+/// everyone; who runs `init` is not detected.
+fn for_the_person(token: &std::path::Path) -> String {
+    format!(
+        "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
+         1. The board: <the address `agent-fleet ui --url` prints>. `agent-fleet ui` opens it signed in.\n  \
+         2. Inbox: agents ask you their questions there.\n  \
+         3. Panes: you talk to the coordinator and the leads there.\n  \
+         4. An agent on an issue, from a herdr pane in the repository's checkout: \
+         agent-fleet spawn owner/repo#123 --as agent:<machine>/<session>/me (the machine's hostname, the herdr session)\n  \
+         5. The guide: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md\n\
+         Board on another machine than theirs? They run these two on their own computer (<port> is the \
+         one in that address). Do not print the token yourself.\n  \
+         ssh -L <port>:127.0.0.1:<port> <this machine>    # leave it open; browse to http://127.0.0.1:<port>/\n  \
+         ssh <this machine> \"cat '{}'\"    # paste it into the sign-in page\n",
+        token.display()
+    )
+}
+
 /// `init` and `repo`: the instance's config dir only; no hub.
-pub(crate) fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
+pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
+    let (cmd, instance) = (&cli.cmd, cli.instance.as_str());
     let dir =
         spawn::machine_dir(instance).context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     match cmd {
@@ -27,8 +47,15 @@ pub(crate) fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
                 "\nNext:\n  1. Read the comments in fleet.toml and brief.md and adjust them.\n  \
                  2. Start the hub: agent-fleet hub\n  \
                  3. Start the host: agent-fleet host --herdr-socket <socket> --session <name>\n  \
-                 4. Connect a repository: agent-fleet repo add <owner/repo> [<checkout>]"
+                 4. Connect a repository: agent-fleet repo add <owner/repo> [<checkout>]\n  \
+                 5. Start the coordinator: agent-fleet coordinator claude --pane <a herdr pane at a shell prompt>\n  \
+                 6. Open the web board: agent-fleet ui (agent-fleet ui --url prints its address)"
             );
+            let token = match &cli.token_file {
+                Some(f) => f.clone(),
+                None => Paths::resolve(instance)?.token(),
+            };
+            print!("{}", for_the_person(&token));
             let found = setup::terminal_skills(&setup::user_skill_dirs());
             print!("{}", setup::skills_report(&found));
         }
