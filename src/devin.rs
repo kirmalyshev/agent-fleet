@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 
 /// How long one `devin rm` may run.
-const RM_LIMIT: Duration = Duration::from_secs(60);
+const RM_LIMIT: Duration = Duration::from_secs(30);
 
 /// A version younger than this may be an update that `current` does not point to yet.
 const SETTLED: Duration = Duration::from_secs(3600);
@@ -55,24 +55,38 @@ fn sessions_in(db: &Path, wt: &str, since: DateTime<Utc>) -> anyhow::Result<Vec<
     Ok(ids.collect::<Result<_, _>>()?)
 }
 
-/// `devin rm` of each session. A failure is logged: it never fails the retire.
+/// `devin rm` of each session, on a blocking thread nobody waits for: the retire is done
+/// whatever it says, and how each ended is logged.
 pub fn remove_sessions(ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
     // The installed CLI first: a service's PATH may not have it.
     let installed = cli_dir().map(|c| c.join("_versions/current/bin/devin"));
     let bin = installed
         .filter(|p| p.is_file())
         .unwrap_or_else(|| "devin".into());
-    for id in ids {
-        let mut c = std::process::Command::new(&bin);
-        c.args(["rm", id]);
-        match crate::kill::limited_sync(c, RM_LIMIT) {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => eprintln!(
-                "agent-fleet: devin rm {id}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            Err(e) => eprintln!("agent-fleet: devin rm {id}: {e:#}"),
+    let ids = ids.to_vec();
+    tokio::task::spawn_blocking(move || {
+        for id in ids {
+            eprintln!("agent-fleet: devin rm {id}: {}", rm(&bin, &id, RM_LIMIT));
         }
+    });
+}
+
+/// How one `devin rm` ended. Its stdin is `/dev/null`; past `limit` its process group is
+/// killed, so a CLI that waits for a confirmation is cut off.
+fn rm(bin: &Path, id: &str, limit: Duration) -> String {
+    let mut c = std::process::Command::new(bin);
+    c.args(["rm", id]);
+    match crate::kill::limited_sync(c, limit) {
+        Ok(out) if out.status.success() => "exit 0".into(),
+        Ok(out) => format!(
+            "{}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => format!("{e:#}"),
     }
 }
 
@@ -170,6 +184,27 @@ mod tests {
         assert_eq!(sessions_for(&cfg, Some("d"), &wt, Some(since)), ["mine"]);
         assert!(sessions_for(&cfg, Some("c"), &wt, Some(since)).is_empty());
         assert!(sessions_for(&cfg, Some("d"), &wt, None).is_empty());
+    }
+
+    #[test]
+    fn a_devin_rm_that_waits_is_cut_off_and_an_exit_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        // `cat` ends at once on `/dev/null`; the sleep is a prompt that never comes back.
+        let asks = script("asks", "cat\nsleep 600");
+        let t = std::time::Instant::now();
+        let ended = rm(&asks, "s", Duration::from_millis(500));
+        assert!(ended.contains("timed out"), "{ended}");
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        let fails = script("fails", "echo no such session >&2; exit 3");
+        let ended = rm(&fails, "s", RM_LIMIT);
+        assert_eq!(ended, "exit status: 3: no such session");
     }
 
     #[tokio::test]
