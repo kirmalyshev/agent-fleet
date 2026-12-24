@@ -20,17 +20,24 @@ what you want. [Your first day](FIRST-DAY.md) shows what to say.
 
 **Using Codex?** Its sandbox holds back the network and most folders. In an ordinary `codex` window
 it asks you each time. `codex exec` never asks, so there it cannot even read this page. If you do not
-want to be asked each time, you can start it with these flags. It is your choice, because they let
-Codex use the network and write in the folders named here:
+want to be asked each time, start it like this. It is your choice, because it lets Codex use the
+network and write in the folders named here. Nobody has tried it to the end yet.
 
 ```sh
+mkdir -p ~/fleet ~/.cargo ~/.config/agent-fleet ~/.config/herdr ~/.local/share/agent-fleet
+cd ~/fleet
 codex --sandbox workspace-write -c sandbox_workspace_write.network_access=true \
-  --add-dir ~/.cargo --add-dir ~/.config --add-dir ~/.local/share
+  --add-dir ~/.cargo --add-dir ~/.config/agent-fleet --add-dir ~/.config/herdr \
+  --add-dir ~/.local/share/agent-fleet
 ```
 
-The network is for the download, the build and the hub's own address. `~/.cargo` takes the program,
-`~/.config` its settings and herdr's, `~/.local/share` the fleet's log. On a Mac the fleet keeps its
-settings and its log in `~/Library/Application Support`, so add that folder instead of the last one.
+- The network is for the download, the build and the hub's own address.
+- `~/fleet`, where you start it, takes the copy of agent-fleet's source.
+- `~/.cargo` is for the build. This includes the programs in `~/.cargo/bin`, so Codex can change
+  those too.
+- The others hold the fleet's settings, herdr's settings and the fleet's log. On a Mac the fleet
+  keeps its settings and its log in `~/Library/Application Support/agent-fleet`: name that folder,
+  in quotes, in both lines instead of `~/.config/agent-fleet` and `~/.local/share/agent-fleet`.
 
 **Workers run without asking.** Nobody sits in front of a worker, so most profiles that `init`
 writes let it run commands without a permission prompt. Read `fleet.toml` before you give the fleet real
@@ -137,8 +144,9 @@ herdr session list
 ### Step 2. Install
 
 ```sh
-git clone https://github.com/kirmalyshev/agent-fleet ~/agent-fleet
-cd ~/agent-fleet
+mkdir -p ~/fleet
+git clone https://github.com/kirmalyshev/agent-fleet ~/fleet/agent-fleet
+cd ~/fleet/agent-fleet
 cargo install --locked --path .
 agent-fleet --version
 agent-fleet init
