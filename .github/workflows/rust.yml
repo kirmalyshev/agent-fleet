@@ -1,448 +1,76 @@
 name: Rust
 
+# Measurement only (#1563), never merged: how the crate's compile time divides.
 on:
-  push:
-    branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
 
 env:
   CARGO_TERM_COLOR: always
-  # Said out loud: the runners had it off (#1563). The crate is one, and the cache keeps its
-  # results, so one changed line does not recompile all of it.
   CARGO_INCREMENTAL: "1"
-  # A panic still names its file and line; a backtrace loses its line numbers. Faster to build and
-  # a quarter of the cache.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
-# A push to main is a group of its own, so each merge runs its Linux jobs at once and fills the
-# cache; only the macOS job waits its turn (below). A PR's newer push cancels the older run.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-# Every job but `publish` only reads, whatever the repository's default is.
 permissions:
   contents: read
 
 jobs:
-  clippy:
+  measure:
+    # Named `test` so that it restores main's `test` cache.
+    name: measure (${{ matrix.change }}, ${{ matrix.run }})
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        change: [none, state, leaf]
+        run: [1, 2, 3, phases]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
-    - uses: ./.github/actions/rust-cache
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       timeout-minutes: 5
-      continue-on-error: true
-    - name: Format
-      timeout-minutes: 3
-      run: cargo fmt --check
-    - name: Clippy
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        key: rust-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+        restore-keys: |
+          rust-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+    - name: Change
+      timeout-minutes: 1
+      run: |
+        case ${{ matrix.change }} in
+          state)
+            sed -i 's|^    /// Id of the last event folded in.|    #[serde(default)]\n    pub ci_measure: u32,\n&|' src/state.rs
+            sed -i 's|^            hosts: self.hosts.clone(),|            ci_measure: self.ci_measure,\n&|' src/state.rs ;;
+          leaf) printf '\n#[allow(dead_code)]\nfn ci_measure() -> u32 {\n    1563\n}\n' >>src/top.rs ;;
+        esac
+        git diff --stat
+    - name: Both builds at once, as `test` does them
+      if: matrix.run != 'phases'
       timeout-minutes: 10
-      run: cargo clippy --all-targets -- -D warnings
-
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-    - uses: ./.github/actions/rust-cache
-      timeout-minutes: 5
-      continue-on-error: true
-    - name: Install tmux
-      timeout-minutes: 5
-      run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
-    # It builds the binary too, for the tests that run it.
-    - name: Run tests
-      timeout-minutes: 20
-      env:
-        AGENT_FLEET_REQUIRE_TMUX: "1"
-        # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
-        # 40 (#1563).
-        RUST_TEST_THREADS: "32"
-      run: scripts/ci-test.sh
-    # The next run links them anew: saved, they are only restore time (about 300 MB).
-    - name: Keep the linked binaries out of the cache
-      if: github.event_name == 'push'
-      timeout-minutes: 1
-      run: find target/debug -type f -executable -size +50M -delete
-
-  # The check the merge gate reads. It runs whatever became of its parts and passes only when each
-  # succeeded: a skipped job would count as success.
-  build:
-    needs: [clippy, test]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - name: Every part succeeded
-      timeout-minutes: 1
-      env:
-        RESULTS: ${{ join(needs.*.result, ' ') }}
       run: |
-        echo "$RESULTS"
-        [ "$RESULTS" = "success success" ]
-
-  # Which PRs take the macOS build before the merge (#1433). A push to main always runs it, so
-  # this job does not.
-  changes:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      macos: ${{ steps.paths.outputs.macos }}
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        # HEAD is GitHub's merge of the PR, HEAD^1 the base: their diff is the PR's change.
-        fetch-depth: 2
-    - id: paths
-      timeout-minutes: 1
-      run: |
-        diff=$(git diff --name-only --no-renames HEAD^1 HEAD)
-        echo "macos=$(printf '%s\n' "$diff" | scripts/ci-macos-needed.sh)" >>"$GITHUB_OUTPUT"
-
-  build-macos:
-
-    needs: changes
-    # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
-    # `changes` job that failed, or did not run, leaves the output empty.
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
-    # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
-    # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
-    # at about 51 min. Back to ARM (`macos-26`) when it is served again.
-    runs-on: macos-26-intel
-    # One at a time on main: the running one finishes, and a newer push replaces the waiting
-    # one, whose run then ends `cancelled`, which says nothing about its commit.
-    concurrency:
-      group: build-macos-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
-    # One run each with the dependencies built (23 Dec): ARM, Clippy 52 s and tests 343 s;
-    # Intel with debug info, 149 s and 609 s, and the median of 60 PR and main jobs that day
-    # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
-    # The first Intel run without debug info on a PR, with no cache (#1519), was slower: Clippy
-    # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
-    # job's covers both steps and the setup.
-    timeout-minutes: 40
-    # No incremental results: they make each cache several times larger, the 10 GB are shared,
-    # and this job comes after the merge (#1525).
-    env:
-      CARGO_INCREMENTAL: "0"
-
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        fetch-depth: 0
-    # A step here, not a job of its own, which queued for a second macOS place (#1433).
-    - name: Lint AGENTS.md rules
-      if: github.event_name == 'pull_request'
-      timeout-minutes: 3
-      env:
-        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
-      run: scripts/lint-agents.sh
-    - uses: ./.github/actions/rust-cache
-      timeout-minutes: 5
-      continue-on-error: true
-    - name: Clippy
-      timeout-minutes: 10
-      run: cargo clippy --all-targets -- -D warnings
-    - name: Run tests
-      timeout-minutes: 22
-      run: cargo test --verbose
-    # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
-    # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
-    - name: Host install refuses off Linux
-      timeout-minutes: 3
-      run: scripts/host-install-e2e.sh target/debug/agent-fleet
-
-  # The web tests on three machines (#1563). `web/test/shards.ts` says which files each takes. They
-  # need no Rust: they run the committed page. The one that needs the hub is in `host-install`.
-  web-shard:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    defaults:
-      run:
-        working-directory: web
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-    - uses: actions/setup-node@v4
-      timeout-minutes: 5
-      with:
-        node-version: 22
-    # The installed packages as they are, for one lock file: restored, there is nothing to install.
-    - id: modules
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      timeout-minutes: 3
-      continue-on-error: true
-      with:
-        path: web/node_modules
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
-    - name: Install the web packages
-      if: steps.modules.outputs.cache-hit != 'true'
-      timeout-minutes: 5
-      run: npm ci
-    # The committed page is what `web/` builds, so `cargo build` needs no Node (#1253).
-    - name: Build
-      if: matrix.shard == 1
-      timeout-minutes: 3
-      run: npm run build
-    - name: The committed page is fresh
-      if: matrix.shard == 1
-      timeout-minutes: 1
-      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md
-    # No `--with-deps`: the runner has the browser's libraries; it would add only fonts.
-    - name: Install the test browser
-      timeout-minutes: 5
-      run: npx playwright install --only-shell chromium
-    - name: Tests
-      timeout-minutes: 5
-      run: npm run test:shard -- ${{ matrix.shard }}
-
-  # The check the merge gate reads, as `build` is for Rust.
-  web:
-    needs: [web-shard, host-install]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - name: Every part succeeded
-      timeout-minutes: 1
-      env:
-        RESULTS: ${{ join(needs.*.result, ' ') }}
-      run: |
-        echo "$RESULTS"
-        [ "$RESULTS" = "success success" ]
-
-  # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
-  # root path no unit test can run. Linux only; macOS runs its check in `build-macos`.
-  # It builds the hub, so the one web test that needs it runs here too (#1563); `web` counts it.
-  host-install:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-    - uses: actions/setup-node@v4
-      timeout-minutes: 5
-      with:
-        node-version: 22
-    # The installed packages as they are, for one lock file: restored, there is nothing to install.
-    - id: modules
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      timeout-minutes: 3
-      continue-on-error: true
-      with:
-        path: web/node_modules
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
-    - uses: ./.github/actions/rust-cache
-      timeout-minutes: 5
-      continue-on-error: true
-    # The web test's packages and browser install while the hub builds.
-    - id: build
-      name: Build the hub, and set up its web test
+        cargo test --no-run --timings
+        python3 -I - <<'P'
+        import re,glob,json
+        t=open(sorted(glob.glob('target/cargo-timings/*.html'))[-1]).read()
+        units=json.loads(re.search(r'const UNIT_DATA = (\[.*?\]);\n',t,re.S)[1])
+        for u in units:
+            if u['name']=='agent-fleet' or u['duration']>2: print('UNIT',u['name'],repr(u['target']),'start',u['start'],'duration',u['duration'],u.get('sections'))
+        print('TOTAL',max(u['start']+u['duration'] for u in units))
+        P
+    - name: Each build alone, by compiler pass
+      if: matrix.run == 'phases'
       timeout-minutes: 15
       env:
-        MODULES_CACHED: ${{ steps.modules.outputs.cache-hit }}
+        # Measurement only: -Z needs it on the pinned stable compiler.
+        RUSTC_BOOTSTRAP: "1"
       run: |
-        (
-          cd web
-          if [ "$MODULES_CACHED" != true ]; then npm ci; fi
-          npx playwright install --only-shell chromium
-        ) >"$RUNNER_TEMP/web-setup.log" 2>&1 &
-        cargo build
-        wait "$!" || { cat "$RUNNER_TEMP/web-setup.log"; exit 1; }
-    - name: Install and launch the host as root
-      timeout-minutes: 5
-      run: scripts/host-install-e2e.sh target/debug/agent-fleet
-    # Whatever became of the step above, so that each failure is named.
-    - name: "Web test: the Panes tab on tmux, against this hub"
-      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-      timeout-minutes: 5
-      working-directory: web
-      run: |
-        command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
-        AGENT_FLEET_BIN="$GITHUB_WORKSPACE/target/debug/agent-fleet" npm run test:shard -- hub
-
-  # The programs a machine can install instead of compiling (#1370): Linux here, macOS in
-  # `binary-macos`. A host's own command plus
-  # `--target`, so the same profile and features. No dependency cache and no third-party action:
-  # these run with the agents' rights. Beside the tests, not after them, so they cost no time.
-  binary:
-    if: github.event_name == 'push'
-    name: binary (${{ matrix.target }})
-    strategy:
-      matrix:
-        include:
-        # An older glibc than the hosts', so it runs there.
-        - os: ubuntu-24.04
-          target: x86_64-unknown-linux-gnu
-          file: 'ELF 64-bit .*x86-64'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    env:
-      TARGET: ${{ matrix.target }}
-      FILE: ${{ matrix.file }}
-      # The binary the hosts run is not built incrementally.
-      CARGO_INCREMENTAL: "0"
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      timeout-minutes: 3
-      with:
-        persist-credentials: false
-    - name: Build
-      timeout-minutes: 25
-      run: |
-        rustup target add "$TARGET"
-        cargo install --locked --path . --root out --target "$TARGET"
-    - name: It is this commit for this target
-      timeout-minutes: 1
-      run: |
-        file out/bin/agent-fleet | tee /dev/stderr | grep -qE "$FILE"
-        grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
-        mv out/bin/agent-fleet "agent-fleet-$TARGET"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      timeout-minutes: 3
-      with:
-        name: agent-fleet-${{ matrix.target }}
-        path: agent-fleet-${{ matrix.target }}
-        if-no-files-found: error
-        retention-days: 1
-
-  # The macOS one, only for a commit whose macOS tests passed: built for every push, it mostly had
-  # none to be published with, as a newer push replaced them while they waited, and it held a Mac
-  # that PRs waited for (#1563). A Mac of its own all the same: what the tests ran or left there
-  # must not reach a program the machines run. Built on Intel: an arm64 runner did not come within
-  # 19 minutes (tests/ci_workflow.rs).
-  binary-macos:
-    # `changes` is skipped on a push, and a skip runs down the chain without a status function.
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}
-    needs: build-macos
-    runs-on: macos-26-intel
-    timeout-minutes: 30
-    env:
-      TARGET: aarch64-apple-darwin
-      # The binary the hosts run is not built incrementally.
-      CARGO_INCREMENTAL: "0"
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      timeout-minutes: 3
-      with:
-        persist-credentials: false
-    - name: Build
-      timeout-minutes: 25
-      run: |
-        rustup target add "$TARGET"
-        cargo install --locked --path . --root out --target "$TARGET"
-    # It cannot run here: the host that installs it asks its `--version` (update.rs).
-    - name: It is this commit for this target
-      timeout-minutes: 1
-      run: |
-        file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
-        grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
-        mv out/bin/agent-fleet "agent-fleet-$TARGET"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      timeout-minutes: 3
-      with:
-        name: agent-fleet-aarch64-apple-darwin
-        path: agent-fleet-aarch64-apple-darwin
-        if-no-files-found: error
-        retention-days: 1
-
-  # Only a commit whose checks are all green is published. The one job that may write: it runs no
-  # code of the crate or its dependencies.
-  publish:
-    # `changes` is skipped on a push: without a status function here, so would this be.
-    if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.build.result == 'success' &&
-      needs.build-macos.result == 'success' &&
-      needs.web.result == 'success' &&
-      needs.host-install.result == 'success' &&
-      needs.binary.result == 'success' &&
-      needs.binary-macos.result == 'success'
-    needs: [build, build-macos, web, host-install, binary, binary-macos]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    defaults:
-      run:
-        # With `pipefail`: a failed list must not pass as an empty one.
-        shell: bash
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      timeout-minutes: 3
-      with:
-        pattern: agent-fleet-*
-        merge-multiple: true
-    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-      timeout-minutes: 3
-      with:
-        subject-path: agent-fleet-*
-    - name: Publish
-      timeout-minutes: 5
-      run: |
-        # A run cut off during the upload leaves a draft, maybe with a file missing: made anew.
-        draft=$(gh release view "build-$GITHUB_SHA" --json isDraft --jq .isDraft 2>/dev/null || true)
-        if [ "$draft" = false ]; then exit 0; fi
-        # GitHub refuses this job's token a tag on a commit whose workflow files differ from
-        # main's: that needs the `workflows` permission, which the token cannot have (docs, "Create
-        # a release"). Such a commit has no build, and that is no failure: its checks passed.
-        workflows() {
-          gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
-        }
-        behind() {
-          local ours theirs
-          ours=$(workflows "$GITHUB_SHA") && theirs=$(workflows main) && [ "$ours" != "$theirs" ]
-        }
-        skip() {
-          echo "::notice::no build for $GITHUB_SHA: main has other workflow files by now"
-          exit 0
-        }
-        if behind; then skip; fi
-        if [ "$draft" = true ]; then gh release delete "build-$GITHUB_SHA" --yes; fi
-        if ! gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
-          --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
-          --notes "Made by CI for self-update, not a product release. Check one with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
-        then
-          # main may have moved since the look above.
-          if behind; then skip; fi
-          exit 1
-        fi
-    - name: Keep the newest 20
-      timeout-minutes: 3
-      run: |
-        gh release list --limit 200 --json tagName,createdAt --jq '[.[]
-          | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
-        while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
-
-  # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
-  lint-agents:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        fetch-depth: 0
-    - name: Lint
-      timeout-minutes: 3
-      env:
-        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
-      run: scripts/lint-agents.sh
+        for unit in "--profile test --bin agent-fleet" "--bin agent-fleet"; do
+          echo "=== $unit"
+          cargo rustc $unit -- -Ztime-passes 2>&1 | grep -E 'Compiling|Finished|^time: +[0-9]+\.[0-9]|[[:space:]](total|link|link_binary|LLVM_passes|codegen_crate|codegen_to_LLVM_IR|type_check_crate|MIR_borrow_checking|monomorphization_collector_graph_walk|finish_ongoing_codegen|incr_comp_[a-z_]+|macro_expand_crate|serialize_dep_graph)$'
+        done
