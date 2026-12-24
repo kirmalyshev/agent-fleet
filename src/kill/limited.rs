@@ -1,6 +1,22 @@
 //! `limited`: the process-group-timeout runner every timed hook and command goes through.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+
+/// The error of a command that ran past its limit and was killed: what it did is unknown.
+#[derive(Debug)]
+pub struct TimedOut {
+    limit: std::time::Duration,
+    killed: &'static str,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (secs, killed) = (self.limit.as_secs(), self.killed);
+        write!(f, "timed out after {secs}s, {killed} killed")
+    }
+}
+
+impl std::error::Error for TimedOut {}
 
 /// `cmd` run to the end, or its whole process group killed after `limit`: the direct child
 /// alone is never the whole story — a script's children outlive it and reparent to init, the
@@ -52,10 +68,8 @@ pub fn limited_sync(
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
-            bail!(
-                "timed out after {}s, its process group killed",
-                limit.as_secs()
-            )
+            let killed = "its process group";
+            return Err(TimedOut { limit, killed }.into());
         }
         std::thread::sleep(tick);
         tick = (tick * 2).min(std::time::Duration::from_millis(50));
@@ -176,10 +190,8 @@ pub async fn limited_cap(
         Ok(out) => out,
         Err(_) => {
             group.fire();
-            bail!(
-                "timed out after {}s, its process group killed",
-                limit.as_secs()
-            )
+            let killed = "its process group";
+            Err(TimedOut { limit, killed }.into())
         }
     }
 }
@@ -251,15 +263,12 @@ async fn run(
             if let (false, Some(pid)) = (grouped, pid) {
                 kill_descendants(pid);
             }
-            bail!(
-                "timed out after {}s, {} killed",
-                limit.as_secs(),
-                if grouped {
-                    "its process group"
-                } else {
-                    "the child and its descendants"
-                }
-            )
+            let killed = if grouped {
+                "its process group"
+            } else {
+                "the child and its descendants"
+            };
+            Err(TimedOut { limit, killed }.into())
         }
     }
 }
