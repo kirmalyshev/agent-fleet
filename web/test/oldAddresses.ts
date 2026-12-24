@@ -25,7 +25,7 @@ export function oldAddresses(bases: string[]) {
               await page.goto('about:blank');
               await page.goto(root + address);
               opened++;
-              await heading(page, tab[0].toUpperCase() + tab.slice(1));
+              await heading(page, tab === 'panes' ? 'Talk' : tab[0].toUpperCase() + tab.slice(1));
               assert.equal(at(page), `${base.slice(1)}#${tab}`, address);
               assert.equal(await page.evaluate(() => localStorage.getItem('agent-fleet-token')), 'good', address);
             }

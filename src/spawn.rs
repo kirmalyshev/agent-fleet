@@ -424,7 +424,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
             crate::retire::repos_pushed(Path::new(&tree), false)
         })
         .await
-        .unwrap_or_else(|e| Err(e.to_string()));
+        .unwrap_or_else(|e| Err(crate::sweep::Keep::plain(e.to_string())));
         if let Err(why) = proof {
             eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
             return false;

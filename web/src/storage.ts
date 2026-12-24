@@ -2,6 +2,7 @@
 export const TOKEN = 'agent-fleet-token';
 export const LAST_TAB = 'agent-fleet-token-tab';
 export const APPEARANCE = 'agent-fleet-appearance';
+export const TALK_SEEN = 'agent-fleet-talk-seen';
 
 /** localStorage, or nothing where the browser refuses it: a choice then lasts until a reload. */
 export function load(key: string): string | null {

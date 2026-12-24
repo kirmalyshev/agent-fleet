@@ -2,8 +2,8 @@
 // hints are all drawn from it. No DOM here.
 import type {Tab} from './address.ts';
 
-/** Where a key counts. `list` is any tab that lists things, `question` a focused Inbox card, `terminal` a pane's terminal. */
-export type Place = 'anywhere' | 'list' | 'question' | 'terminal';
+/** Where a key counts. `list` is any tab that lists things, `question` a focused Inbox card, `terminal` a pane's terminal, `talk` the Talk tab, where a chord is taken before its terminal (`talk.ts`). */
+export type Place = 'anywhere' | 'list' | 'question' | 'terminal' | 'talk';
 export type Does = {kind: 'menu'} | {kind: 'help'} | {kind: 'start'} | {kind: 'filter'} | {kind: 'escape'} | {kind: 'move'; step: 1 | -1} | {kind: 'open'} | {kind: 'leave'} | {kind: 'go'; tab: Tab};
 export type Key = {
   place: Place;
@@ -21,7 +21,7 @@ export type Key = {
 
 const GO: [string, Tab, string][] = [
   ['i', 'inbox', 'Inbox'],
-  ['p', 'panes', 'Panes'],
+  ['p', 'panes', 'Talk'],
   ['k', 'kanban', 'Kanban'],
   ['r', 'tree', 'Tree'],
   ['a', 'agents', 'Agents'],
@@ -49,6 +49,11 @@ export const KEYS: Key[] = [
   {place: 'question', press: ['y'], label: 'Copy the command', group: 'On a question'},
   {place: 'question', press: ['mod+enter'], label: 'Send', group: 'On a question'},
   {place: 'terminal', press: ['ctrl+shift+.'], label: 'Leave the terminal', group: 'In a terminal', does: {kind: 'leave'}},
+  {place: 'talk', press: ['alt+1'], to: '9', label: 'Agent by row', group: 'In Talk'},
+  {place: 'talk', press: ['alt+j'], label: 'Next agent that waits for you', group: 'In Talk'},
+  {place: 'talk', press: ['alt+backquote'], label: 'Back to the previous agent', group: 'In Talk'},
+  {place: 'talk', press: ['alt+t'], label: 'Focus the terminal', group: 'In Talk'},
+  {place: 'talk', press: ['alt+/'], label: 'All keys, from the terminal too', group: 'In Talk'},
 ];
 
 /** The key that does `kind`, or goes to `tab`. */
