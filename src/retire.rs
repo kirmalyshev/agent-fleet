@@ -6204,8 +6204,9 @@ profile = "p"
             std::thread::sleep(Duration::from_millis(300));
             c
         };
-        // Nothing here leaves the tree: the retire waits the whole bound.
-        SHORT_LINGER.set(Some(Duration::from_secs(2)));
+        // Nothing here leaves the tree: the retire waits the whole bound, and no machine is too
+        // slow for a shorter one.
+        SHORT_LINGER.set(Some(Duration::from_millis(200)));
         for (d, closed, pid) in [
             over_a_second_pane(standing_in, "$ git push", true).await,
             over_a_second_pane(standing_in, "$ ", false).await,
