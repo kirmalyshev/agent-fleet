@@ -33,21 +33,61 @@ now() { date +%s; }
 fail() { echo "MERGE GATE: $*" >&2; exit 1; }
 # cargo <args>, its output kept in the log; a failure says what failed.
 build() {
-    step "cargo $1"
+    what=$1
+    [ "${2-}" != --no-run ] || what="$1 --no-run"
+    step "cargo $what"
     : >"$log"
     from=$(now)
     cargo "$@" >"$log" 2>&1 || {
         "$here/gate-report.sh" "$log" >&2
         echo "the whole output: $log" >&2
-        fail "cargo $1 failed on the merge result"
+        fail "cargo $what failed on the merge result"
     }
-    step "cargo $1 took $(($(now) - from))s"
+    step "cargo $what took $(($(now) - from))s"
 }
-# Where the test step's time went: the compile, and each test binary of 10 s or more.
+# Where the test step's time went, from the logs $@: the compile, and each test binary of 10 s or
+# more.
 slow() {
-    awk '/Finished `test` profile/ { sub(/.* in /, ""); print "merge gate: compiling the tests took " $0; next }
+    awk '/Finished `test` profile/ { sub(/.* in /, ""); if ($0 + 0 > 1 || /m /) print "merge gate: compiling the tests took " $0; next }
         $1 == "Running" { bin = $2 == "unittests" ? $3 : $2 }
-        /^test result:/ && $NF + 0 >= 10 { print "merge gate: " bin " ran " $NF }' "$log"
+        /^test result:/ && $NF + 0 >= 10 { print "merge gate: " bin " ran " $NF }' "$@"
+}
+# The tests, after their compile: `two_hosts`, one test of half a minute that mostly waits, runs
+# beside every other test binary (#1790). Both are waited for, and either refuses.
+run_tests() {
+    build test --no-run
+    slow "$log"
+    others=--bins
+    for f in tests/*.rs tests/*/main.rs; do
+        [ -f "$f" ] || continue
+        name=${f#tests/}
+        name=${name%/main.rs}
+        name=${name%.rs}
+        [ "$name" = two_hosts ] || others="$others --test $name"
+    done
+    step "cargo test"
+    from=$(now)
+    beside="$logs/$n.two_hosts.log"
+    pid=
+    if [ -f tests/two_hosts.rs ]; then
+        # shellcheck disable=SC2086
+        cargo test --test two_hosts -- $skip >"$beside" 2>&1 &
+        pid=$!
+    fi
+    failed=
+    # shellcheck disable=SC2086
+    cargo test $others -- $skip >"$log" 2>&1 || failed=$log
+    if [ -n "$pid" ]; then
+        wait "$pid" || failed="$failed $beside"
+    fi
+    for out in $failed; do
+        "$here/gate-report.sh" "$out" >&2
+        echo "the whole output: $out" >&2
+    done
+    [ -z "$failed" ] || fail "cargo test failed on the merge result"
+    step "cargo test took $(($(now) - from))s"
+    slow "$log" ${pid:+"$beside"}
+    rm -f "$beside"
 }
 
 # Build the merge here, not from GitHub's refs/pull/N/merge: that ref goes stale after a base push
@@ -86,9 +126,7 @@ find "$logs" -type f -name '*.log' -mtime +7 -delete
 # No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
 # compiles the tests.
 build clippy --all-targets -- -D warnings
-# shellcheck disable=SC2086
-build test -- $skip
-slow
+run_tests
 rm -f "$log"
 
 # The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
