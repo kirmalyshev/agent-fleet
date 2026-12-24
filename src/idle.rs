@@ -1,5 +1,5 @@
 //! Idle agents are rung, not just listed: `[idle]` in fleet.toml. The decisions are pure
-//! (`due`); the host's `idle` pass runs them against the log from `spawn_loop`, and its
+//! (`due`); the host's `idle` pass runs them against the log from `requests_loop`, and its
 //! `still_waiting` pass re-rings an ask left unanswered.
 
 use std::collections::BTreeMap;
