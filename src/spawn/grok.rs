@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 /// The hook's file in the agent's tree, kept out of git by the repository's `info/exclude`.
 const HOOK_FILE: &str = ".grok/hooks/agent-fleet.json";
-const HOOK_COMMAND: &str = "agent-fleet hook bash";
+const HOOK_COMMAND: &str = "agent-fleet hook bash --grok";
 
 /// Whether a live run has proven that Grok honours `failClosed`, that the matcher catches its
 /// shell tool and that the hook runs before an allow rule or a prompt. Until then no spawn

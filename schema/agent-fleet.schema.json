@@ -872,6 +872,30 @@
           ],
           "type": "object"
         },
+        "DiskFreed": {
+          "additionalProperties": false,
+          "description": "What one cleanup freed, by kind of data: the detail of the `retire.result` or sweep notice\n(`msg.sent`) that `re` names, which alone says how much was freed. A sweep that freed in more\nthan one repository writes one per repository. Only the host it names writes it; nothing\nwrites it yet (readers first).",
+          "properties": {
+            "bytes": {
+              "$ref": "#/$defs/FreedKinds"
+            },
+            "host": {
+              "type": "string"
+            },
+            "repo": {
+              "description": "The repository the bytes came from; absent when they belong to none or it is not known.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "host",
+            "bytes"
+          ],
+          "type": "object"
+        },
         "DiskReport": {
           "additionalProperties": false,
           "description": "The disk sample `disk_free`/`disk_total` came from. Free space is statvfs, never a traversal;\n`breakdown` is the separate, cached `dust` answer to what uses the space.",
@@ -939,6 +963,50 @@
               "type": "string"
             }
           ]
+        },
+        "FreedKinds": {
+          "additionalProperties": false,
+          "description": "Bytes freed of each kind; a kind left out freed none.",
+          "properties": {
+            "build_output": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "caches": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "packages": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "temporary": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "transcripts": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "worktree_files": {
+              "default": 0,
+              "description": "A removed worktree's own files: what is none of the kinds below.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
         },
         "GateFinished": {
           "additionalProperties": false,
@@ -5285,6 +5353,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/DiskFreed"
+            },
+            "type": {
+              "const": "disk.freed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/TokensUsed"
             },
             "type": {
@@ -5778,6 +5862,13 @@
                 "string",
                 "null"
               ]
+            },
+            "rung_lead": {
+              "description": "A host rang the one it waits on again (#1750), then the root coordinator: once each.",
+              "type": "boolean"
+            },
+            "rung_root": {
+              "type": "boolean"
             },
             "since": {
               "format": "date-time",

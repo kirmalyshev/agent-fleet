@@ -437,6 +437,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if brief.trim().is_empty() {
         bail!("the brief is empty");
     }
+    // What the spawner wrote itself: the scope, or a whole brief file (#1750).
+    let written = brief_file
+        .as_ref()
+        .map_or_else(|| scope.as_deref().unwrap_or(""), |_| brief.as_str());
+    if d.level == Level::Implementer && sends_to_the_operator(written) {
+        eprintln!(
+            "agent-fleet: warning: your brief tells {name} to ask the operator; an implementer's question goes to its lead. Write \"bring it to me\""
+        );
+    }
     if *dry_run {
         println!("spawn {target_ref} \"{}\"", issue.title);
         println!("rule      {}", d.why);
@@ -747,9 +756,37 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Whether `text` tells its reader to ask the operator, rather than not to.
+fn sends_to_the_operator(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.match_indices("ask the operator").any(|(at, _)| {
+        let before = flat[..at].trim_end_matches([' ', '"']);
+        !["never", "not", "don't"]
+            .iter()
+            .any(|no| before.ends_with(no))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1750: a brief that sends an implementer to the operator is told apart from one that
+    /// says not to.
+    #[test]
+    fn a_brief_that_sends_an_implementer_to_the_operator_is_noticed() {
+        for text in ["Ask the operator which.", "then ask  the\noperator"] {
+            assert!(sends_to_the_operator(text), "{text}");
+        }
+        for text in [
+            "bring it to me",
+            "never \"ask the operator\"",
+            "do not ask the operator",
+        ] {
+            assert!(!sends_to_the_operator(text), "{text}");
+        }
+    }
 
     #[test]
     fn a_domain_lead_is_named_for_its_job_without_prefix_or_issue() {

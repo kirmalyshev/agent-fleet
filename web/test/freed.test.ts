@@ -14,10 +14,17 @@ test('groups are largest first, and what no record says is last', () => {
   assert.deepEqual(names('host'), [['studio', 55]]);
 });
 
-test('past five names the smallest are one group', () => {
-  const many = 'abcdefg'.split('').map((repo, i) => cut('2026-01-01', repo, (10 - i) * 1e9));
+test('past seven names the smallest are one group', () => {
+  const many = 'abcdefghi'.split('').map((repo, i) => cut('2026-01-01', repo, (10 - i) * 1e9));
   assert.deepEqual(groupsOf(many, 'repo').map(g => [g.name, g.bytes / 1e9, g.cleanups]),
-    [['a', 10, 1], ['b', 9, 1], ['c', 8, 1], ['d', 7, 1], ['Other', 15, 3]]);
+    [['a', 10, 1], ['b', 9, 1], ['c', 8, 1], ['d', 7, 1], ['e', 6, 1], ['f', 5, 1], ['Other', 9, 3]]);
+});
+
+test('by kind, what a record of the kinds names, and the rest as before', () => {
+  const split = {...cut('2026-01-01', 'shop', 10e9), kinds: {build_output: {bytes: 6e9, cleanups: 1, largest: 6e9}, later_kind: {bytes: 1e9, cleanups: 1, largest: 1e9}}};
+  assert.deepEqual(groupsOf([split, cut('2026-01-01', null, 2e9, true)], 'kind').map(g => [g.name, g.bytes / 1e9]),
+    [['Build output', 6], ['Removed worktrees', 3], ['later_kind', 1], ['Not recorded', 2]]);
+  assert.deepEqual(groupsOf([split], 'repo').map(g => [g.name, g.bytes / 1e9]), [['shop', 10]]);
 });
 
 test('a square is 5 GB, whole rows of 40, and more when there is too much', () => {

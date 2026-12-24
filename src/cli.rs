@@ -358,6 +358,10 @@ pub(crate) enum Cmd {
         /// One sentence: why the rule applies here. Required to raise an ask.
         #[arg(long)]
         why: Option<String>,
+        /// A question of your team that this card passes on to the operator (its ask id);
+        /// repeatable. The operator's answer reaches its asker too.
+        #[arg(long)]
+        passes: Vec<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
         /// question. "label — one-line detail" puts the detail under the label on the card,
@@ -999,6 +1003,9 @@ pub(crate) enum TaskCmd {
 pub(crate) enum AskCmd {
     /// The open asks: id, age, task, asker and the head of each question.
     Ls,
+    /// Answer a question that is for you: an implementer's to its lead, or any such question as
+    /// the root coordinator. The asker is told it is yours, not the operator's.
+    Answer { ask: String, text: String },
     /// Every question in the log, open or not, with its answer, the operator's tick and the time
     /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
     Log {
@@ -1034,7 +1041,12 @@ pub(crate) enum HookCmd {
     /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
     /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
     /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
-    Bash,
+    Bash {
+        /// The call is Grok Build's: one whose tool or command this does not recognise is
+        /// refused, not passed.
+        #[arg(long)]
+        grok: bool,
+    },
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
     /// passes its stdout through. Always exits 0.

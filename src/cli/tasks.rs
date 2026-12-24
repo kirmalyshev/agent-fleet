@@ -836,6 +836,7 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         question,
         rule,
         why,
+        passes,
         options,
         recommendation,
         context,
@@ -850,6 +851,24 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     };
     match sub {
         Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state_to_show().await?, now)),
+        Some(AskCmd::Answer { ask, text }) => {
+            let id = ctx.ask_id(ask).await?;
+            let me = ctx.me().await?;
+            if me.kind != ActorKind::Agent {
+                bail!("a person answers on the board");
+            }
+            let body = Known::AskAnswered(AskAnswered {
+                avoidable: None,
+                answer: text.trim().into(),
+                approve: false,
+                approves: None,
+                msg: ulid::Ulid::new().to_string(),
+            });
+            // Not spooled: the hub may refuse it, and the one who answers must hear that.
+            let e = Envelope::new(me, &ctx.cli.project, body).re(&id);
+            ctx.client()?.write_unspooled(&e).await?;
+            println!("answered {id}; its asker is told");
+        }
         Some(AskCmd::Log {
             since,
             json,
@@ -896,9 +915,18 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     .filter(|s| !s.is_empty())
                     .map(String::from)
             };
-            let (Some(rule), Some(why)) = (given(rule), given(why)) else {
-                bail!("{}", without_rule(std::env::args().skip(1)));
+            // An implementer's question goes to its lead, which needs no rule: that says why a
+            // decision is the operator's. With no state it is raised for the operator, so
+            // that no question is lost.
+            let state = ctx.state().await;
+            let addressee = match &state {
+                Ok(s) if passes.is_empty() => s.addressee_of(&ctx.me().await?.id),
+                _ => None,
             };
+            let (rule, why) = (given(rule), given(why));
+            if addressee.is_none() && (rule.is_none() || why.is_none()) {
+                bail!("{}", without_rule(std::env::args().skip(1)));
+            }
             let length = question.chars().count();
             if length > hub::MAX_ASK_QUESTION {
                 bail!(
@@ -927,11 +955,17 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             if pictures.len() > hub::MAX_ASK_IMAGES {
                 bail!("an ask carries at most {} pictures", hub::MAX_ASK_IMAGES);
             }
-            let state = ctx.state().await;
             let lead = match lead {
                 Some(l) => Some(crate::cli::ctx::resolve_in(&state, l)?),
                 None => None,
             };
+            let waits_on = state.as_ref().ok().and_then(|s| {
+                addressee.as_ref().map(|to| {
+                    let lead = s.recipient(to).map(|l| s.running_now(l));
+                    lead.filter(|l| s.agents.contains_key(l))
+                        .or_else(|| s.coordinator().map(str::to_string))
+                })
+            });
             let (lead, reference) = match state {
                 Ok(s) => {
                     let me = ctx.me().await?.id;
@@ -951,12 +985,12 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
             };
             let body = Known::AskRaised(AskRaised {
-                addressee: None,
-                passes: vec![],
+                addressee: addressee.clone(),
+                passes: passes.clone(),
                 note_options: vec![],
                 not_urgent: false,
-                rule: Some(rule),
-                why: Some(why),
+                rule,
+                why,
                 lead,
                 reference,
                 question: question.clone(),
@@ -966,7 +1000,10 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 cause: None,
             });
             if pictures.is_empty() {
-                ctx.task_event(task, body).await?;
+                let id = ctx.task_event(task, body).await?;
+                if let Some(to) = waits_on {
+                    ring_lead(ctx, to, &id, question, options, recommendation.as_deref()).await?;
+                }
                 return Ok(());
             }
             let task = ctx.task_id(task);
@@ -974,6 +1011,9 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let (client, id) = (ctx.client()?, e.id.clone());
             client.write_unspooled(&e).await?;
             println!("ask.raised {id}");
+            if let Some(to) = waits_on {
+                ring_lead(ctx, to, &id, question, options, recommendation.as_deref()).await?;
+            }
             // Every picture is tried; the ask stands either way, so raising it again would
             // only make a second one.
             let mut failed = Vec::new();
@@ -994,6 +1034,40 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Tells whoever a new question waits on (#1750), and the asker whom that is.
+async fn ring_lead(
+    ctx: &Ctx,
+    to: Option<String>,
+    id: &str,
+    question: &str,
+    options: &[String],
+    recommendation: Option<&str>,
+) -> Result<()> {
+    let Some(to) = to else {
+        println!("no lead or coordinator is up: the operator sees it");
+        return Ok(());
+    };
+    let mut text = question.to_string();
+    if !options.is_empty() {
+        text = format!("{text} Options: {}.", options.join(" | "));
+    }
+    if let Some(r) = recommendation {
+        text = format!("{text} Recommended: {r}.");
+    }
+    let body = Known::MsgSent(MsgSent {
+        to: to.clone(),
+        kind: "ASK".into(),
+        reference: id.into(),
+        text: format!("{text} {}", crate::state::how_to_answer(id)),
+        closes: Vec::new(),
+        group: None,
+    });
+    ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+        .await?;
+    println!("sent to {to}: it answers or passes it on");
     Ok(())
 }
 
@@ -1356,7 +1430,76 @@ mod tests {
         ask(&run(root, &[]), now).await.unwrap();
         let named = run(root, &["--lead", "agent:h/s/x", "--ref", "o/r#9"]);
         ask(&named, now).await.unwrap();
+        // #1750: with its lead up, the implementer's ask and its ASK tell are for that lead,
+        // which is told; the others' are for the operator.
+        for e in [
+            by(root, role(lead, Level::DomainLead, None)),
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentUp(AgentUp {
+                    agent: lead.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            ),
+            by(
+                root,
+                Known::TaskAssigned(TaskAssigned {
+                    agent: worker.into(),
+                    lead: Some(lead.into()),
+                    expect: None,
+                }),
+            ),
+        ] {
+            seed.write_exclusive(&e).await.unwrap();
+        }
+        ask(&run(worker, &[]), now).await.unwrap();
+        let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+        args.push(token.to_str().unwrap());
+        args.extend([
+            "--as",
+            worker,
+            "--project",
+            "r",
+            "tell",
+            lead,
+            "ASK",
+            "task:r/7",
+            "which?",
+        ]);
+        let told = Ctx {
+            cli: Cli::try_parse_from(args).unwrap(),
+            paths: Paths { dir: data.clone() },
+        };
+        crate::cli::tells::tell(&told).await.unwrap();
         let events = seed.all_events().await.unwrap();
+        let addressed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::AskRaised(d)) => Some(d.addressee.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(addressed, [Some(lead), None, None, Some(lead), Some(lead)]);
+        let rung: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m),
+                _ => None,
+            })
+            .filter(|m| m.to == lead && m.kind == "ASK")
+            .collect();
+        assert_eq!(rung.len(), 2);
+        assert!(
+            rung.iter()
+                .all(|m| m.text.contains("agent-fleet ask answer"))
+        );
         let raised: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.body {
@@ -1371,7 +1514,9 @@ mod tests {
             [
                 (Some(lead), Some("o/r#7")),
                 (Some(root), Some("o/r#7")),
-                (Some("agent:h/s/x"), Some("o/r#9"))
+                (Some("agent:h/s/x"), Some("o/r#9")),
+                (Some(lead), Some("o/r#7")),
+                (Some(lead), Some("o/r#7"))
             ]
         );
         server.abort();
