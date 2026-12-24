@@ -256,7 +256,7 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
     await open('#tab=agents&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
       await tab.getByRole('table').waitFor();
       const head = () => tab.getByRole('columnheader').allInnerTexts();
-      assert.deepEqual(await head(), ['Agent', 'State', 'For', 'CPU', 'Memory', 'Task', 'Role', 'Lead', 'Branch', 'Host', 'Findings']);
+      assert.deepEqual(await head(), ['Agent', 'State', 'For', 'CPU', 'Memory', 'Task', 'Role', 'Branch', 'Host', 'Findings']);
       await tab.getByRole('link', {name: /^Tasks\b/}).click();
       await tab.getByRole('heading', {level: 2, name: 'Release gates'}).waitFor();
       await tab.getByRole('heading', {level: 2, name: 'Tasks'}).waitFor();
