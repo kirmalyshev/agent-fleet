@@ -2349,7 +2349,7 @@ pub(crate) mod tests {
     fn an_agent_program_is_never_a_leftover() {
         // Every `kill::AGENTS` program is in the fleet floor: a retiring agent's leftovers
         // never include one, and a loose `omp` reads as an unmanaged agent, not a leftover.
-        for program in crate::kill::AGENTS {
+        for program in &crate::kill::AGENTS {
             let s = format!(
                 "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
                  \x20   9      1      9   1024   1:00.00 Sat Nov 15 20:01:00 2025 S /usr/bin/{program}"

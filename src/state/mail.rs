@@ -1,6 +1,7 @@
 //! Tells and mail: the doorbells, their read model and the queries the host's delivery loop asks.
 
 use super::*;
+use crate::program::Program;
 use chrono::Duration;
 
 /// One agent's `msg.sent`, kept for `broadcast::LOOP_WINDOW`.
@@ -101,10 +102,10 @@ pub const MSG_FRESH: chrono::Duration = chrono::Duration::hours(6);
 /// its recipient's host hands it to the coordinator as a dead letter. Nothing is dropped.
 pub const MSG_EXPIRE: chrono::Duration = chrono::Duration::hours(24);
 
-/// Whether an agent of this program takes a prompt typed mid-turn: Claude Code queues it and
-/// reads it at the next turn boundary. Any other program is never typed into while busy.
+/// Whether an agent of this program takes a prompt typed mid-turn (`Program::queues_input`). An
+/// unknown program is never typed into while busy.
 pub fn queues_input(kind: Option<&str>) -> bool {
-    kind == Some("claude")
+    kind.and_then(Program::of).is_some_and(|p| p.queues_input)
 }
 
 impl Msg {

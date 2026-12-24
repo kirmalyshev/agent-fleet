@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::program::Compaction;
 use crate::proof::{self, ProofWrite};
 pub use crate::proof::{Kept, Orphan, ProcProof, Service};
 
@@ -2159,17 +2160,15 @@ impl State {
             }
             // Hooks of an agent that is not up (a pane-id name after a rename) are dropped (#455).
             Known::AgentSignal(d) if !self.agents.contains_key(&d.agent) => {}
-            // Devin CLI fires `PreCompact` for every background compaction attempt, each
-            // retry of a rate-limited one included: it says nothing about the context (#651).
-            Known::AgentSignal(d) if d.program == "devin" && d.signal == "compacting" => {}
+            // An attempt to compact says nothing about the context of a program that fires it for
+            // every retry (#651).
+            Known::AgentSignal(d)
+                if d.signal == "compacting" && Compaction::of(&d.program) == Compaction::After => {}
             Known::AgentSignal(d) if d.signal == "context_reset" => self.note_reset(&d.agent, ts),
             Known::AgentSignal(d) => {
-                // What proves a compaction: devin's `PostCompaction` hook, which fires only
-                // on success; the others' automatic `PreCompact`.
-                let proof = if d.program == "devin" {
-                    "compacted"
-                } else {
-                    "compacting"
+                let proof = match Compaction::of(&d.program) {
+                    Compaction::Before => "compacting",
+                    Compaction::After => "compacted",
                 };
                 if d.signal == proof {
                     let c = self
