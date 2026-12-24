@@ -5366,6 +5366,7 @@ console.log("ok");
                 machine: None,
                 disk: None,
                 repos: vec!["o/r".into()],
+                mux_down: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,

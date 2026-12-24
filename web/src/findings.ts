@@ -45,7 +45,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   cache: ["the host", "A down agent's cache; `doctor --apply` removes it once nothing has it open."],
   target: ["the worktree's agent", "A large build folder; the detail has the `cargo clean` that shrinks it."],
   // Hosts and the fleet itself
-  host: ["the fleet", "The machine is over a limit (disk, memory or load): new spawns go to other hosts until it is back under, and under the disk floor the host deletes regenerable data itself."],
+  host: ["the fleet", "The machine is over a limit (disk, memory or load), or no agent can start there (see the detail): new spawns go to other hosts until it passes. Under the disk floor the host deletes regenerable data itself."],
   swap: ["the host", "Swap in use over its limit; the detail names the largest holders. Reported only."],
   build: ["the coordinator", "Hosts run different or old builds; a self-update brings them level."],
   update: ["the coordinator", "A self-update failed or got no answer; the coordinator looks and asks again."],

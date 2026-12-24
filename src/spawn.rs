@@ -3648,6 +3648,7 @@ pub(crate) mod tests {
             }),
             disk: None,
             repos: vec!["o/r".into()],
+            mux_down: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -12816,6 +12817,52 @@ profile = "devin"
             .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
             .collect();
         assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
+    }
+
+    /// #1644: a retry whose target cannot start an agent stays queued, and holds up no
+    /// younger one.
+    #[tokio::test]
+    async fn a_queue_retry_waits_for_a_host_that_cannot_start_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        crate::write_script(&exe, "#!/bin/sh\necho no agent can start >&2\nexit 69\n");
+        let mut s = State::default();
+        for (id, n) in [("Q1", 1), ("Q2", 2)] {
+            s.queued.insert(
+                id.into(),
+                crate::queued::Queued {
+                    request: crate::event::SpawnQueued {
+                        target: format!("o/r#{n}"),
+                        args: vec!["spawn".into(), format!("o/r#{n}")],
+                        host: host.cfg.host.clone(),
+                        dir: dir.path().display().to_string(),
+                        reason: "load".into(),
+                    },
+                    by: "agent:h/s/me".into(),
+                    project: "p".into(),
+                    since: Utc::now(),
+                    phase: crate::queued::Phase::default(),
+                    tell_sent: false,
+                },
+            );
+        }
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        let written: Vec<&str> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(k) => Some(k.type_name()),
+                _ => None,
+            })
+            .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
+            .collect();
+        assert_eq!(written, ["spawn.retry", "spawn.retry"]);
     }
 
     /// #716: the host service has no pane environment; its retry still runs in the host's

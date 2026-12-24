@@ -1967,6 +1967,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    mux_down: None,
                     claude_untrusted: None,
                     commit: None,
                     behind_since: None,

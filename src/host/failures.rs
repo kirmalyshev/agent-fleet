@@ -2,6 +2,7 @@
 //! `HostStats.recent`, one entry for each thing that failed, at its latest.
 
 use super::*;
+use crate::state::{MUX_SUBJECT, NO_START};
 
 /// How many entries `HostStats.recent` holds.
 const KEEP: usize = 10;
@@ -32,12 +33,24 @@ impl Host {
     /// `subject` names what failed; `text` is one of this program's own sentences:
     /// the report never holds an error's words, which may quote a message, a screen or a path.
     pub(crate) fn failed(&self, of: Counted, subject: impl Into<String>, text: &'static str) {
+        self.note(of, subject.into(), text.into());
+    }
+
+    /// The multiplexer is not reached: the entry the hub refuses spawns by
+    /// (`state::MUX_SUBJECT`), until `recovered`. `why` ends the sentence `state::NO_START`
+    /// begins, from this program's words and the host's own session name.
+    pub(super) fn mux_unreached(&self, why: &str) {
+        let text = format!("{NO_START}{why}");
+        self.note(Counted::Herdr, MUX_SUBJECT.into(), text);
+    }
+
+    fn note(&self, of: Counted, subject: String, text: String) {
         bump(match of {
             Counted::Ring => &self.n.ring_failures,
             Counted::Herdr => &self.n.herdr_errors,
             Counted::Write => &self.n.write_failures,
         });
-        let (kind, subject) = (of.name(), subject.into());
+        let kind = of.name();
         let mut recent = self.n.recent.lock().unwrap();
         recent.retain(|e| {
             e.kind != kind || e.subject != subject || (kind == "herdr" && e.text != text)
@@ -46,7 +59,7 @@ impl Host {
             at: Utc::now(),
             kind: kind.into(),
             subject,
-            text: text.into(),
+            text,
             recovered_at: None,
         });
         let over = recent.len().saturating_sub(KEEP);
@@ -239,6 +252,31 @@ mod tests {
         assert_eq!(stats.recent[0].subject, "msg.sent");
         let report = serde_json::to_string(&stats).unwrap();
         assert!(!report.contains("tightened"), "{report}");
+    }
+
+    /// #1644: the entry the hub refuses spawns by stays listed among others, each try of the
+    /// multiplexer putting it newest, and recovers.
+    #[tokio::test]
+    async fn the_unreached_multiplexer_keeps_its_place_in_a_full_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        host.mux_unreached("first.");
+        for i in 0..KEEP - 1 {
+            host.failed(Counted::Herdr, format!("pane {i}"), "x");
+        }
+        host.mux_unreached("again.");
+        host.failed(Counted::Herdr, "one more", "x");
+        let recent = host.stats().recent;
+        let mine: Vec<_> = recent.iter().filter(|e| e.subject == MUX_SUBJECT).collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].text, format!("{NO_START}again."));
+        host.recovered(Counted::Herdr, MUX_SUBJECT);
+        let recent = host.stats().recent;
+        assert!(
+            recent
+                .iter()
+                .any(|e| e.subject == MUX_SUBJECT && e.recovered_at.is_some())
+        );
     }
 
     #[tokio::test]

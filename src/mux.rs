@@ -65,6 +65,18 @@ impl Mux {
         }
     }
 
+    /// Why a failed `ping` means no agent can start, with what opens the multiplexer again.
+    pub fn unreached(&self, session: &str) -> String {
+        match self {
+            Mux::Herdr(_) => format!(
+                "the herdr session `{session}` is not running. Open it with `herdr --session {session}`."
+            ),
+            Mux::Orca(_) => "Orca is not ready. Open Orca on that machine.".into(),
+            Mux::Tmux(_) => "tmux cannot be run on that machine.".into(),
+            Mux::T3Code(_) => "T3 Code cannot be reached. Start its server on that machine.".into(),
+        }
+    }
+
     /// Whether a pane is a terminal with a shell the host can type setup lines into (env exports,
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {

@@ -3,6 +3,7 @@
 //! presence loop that feed them.
 
 use super::*;
+use crate::state::MUX_SUBJECT;
 
 /// The workspace label a rename from `old` to `new` gives `label`, when the spawn made it: the
 /// bare name, or the name and its issue (`spawn::label_of`: `name #12`), which keeps its suffix.
@@ -1217,8 +1218,6 @@ impl Host {
         loop {
             let started = Instant::now();
             if let Err(err) = self.presence_once().await {
-                let what = "The watch on herdr's panes stopped. It is started again.";
-                self.failed(Counted::Herdr, "presence", what);
                 eprintln!("agent-fleet host: presence: {err:#}; again in {wait:?}");
             }
             if started.elapsed() > Duration::from_secs(60) {
@@ -1230,13 +1229,28 @@ impl Host {
     }
 
     async fn presence_once(self: &Arc<Self>) -> Result<()> {
-        let pong = herdr_call(&self.cfg.mux, "ping", json!({})).await?;
+        let pong = herdr_call(&self.cfg.mux, "ping", json!({}))
+            .await
+            .inspect_err(|_| {
+                self.mux_unreached(&self.cfg.mux.unreached(&self.cfg.session));
+            })?;
         if pong["protocol"].as_u64() != Some(HERDR_PROTOCOL) {
+            self.mux_unreached(
+                "herdr speaks a protocol this agent-fleet build does not know. Update one of them.",
+            );
             bail!(
                 "herdr speaks protocol {} but this agent-fleet build knows {HERDR_PROTOCOL}; presence is off",
                 pong["protocol"]
             );
         }
+        self.recovered(Counted::Herdr, MUX_SUBJECT);
+        self.watch_panes().await.inspect_err(|_| {
+            let what = "The watch on herdr's panes stopped. It is started again.";
+            self.failed(Counted::Herdr, "watch", what);
+        })
+    }
+
+    async fn watch_panes(self: &Arc<Self>) -> Result<()> {
         let subs = json!([
             { "type": "pane.agent_detected" }, { "type": "pane.closed" },
             { "type": "pane.exited" }, { "type": "workspace.closed" }
@@ -1245,7 +1259,7 @@ impl Host {
         for (pane, epoch) in self.inventory().await? {
             self.watch_pane(pane, epoch);
         }
-        self.recovered(Counted::Herdr, "presence");
+        self.recovered(Counted::Herdr, "watch");
         // Pushed events wake the loop; the slow re-read below reconciles what none announced
         // (a rename, an agent leaving its pane), as Orca's and tmux's polls always did.
         let mut slow = tokio::time::interval_at(tokio::time::Instant::now() + SLOW, SLOW);

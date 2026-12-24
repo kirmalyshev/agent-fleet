@@ -1056,6 +1056,15 @@ The host agent talks to herdr over its socket API (newline-delimited JSON, herdr
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence
 retries with backoff instead of misreading events; replica sync and delivery keep running.
 
+While it cannot ping its multiplexer, the host's `stats.recent` holds `{kind: "herdr", subject:
+"presence"}` with no `recovered_at`, its text saying that no agent can start there and what
+opens the multiplexer (#1644). The hub folds that entry, by kind and subject only, into the
+host's `mux_down`; a report without it clears it. It changes only where a spawn goes: `spawn`
+refuses such a host before anything is written, an open rule takes another allowed host, a
+queued spawn waits (`spawn --queued` exits 69), and a fresh reviewer goes elsewhere. The host
+is otherwise up: its agents, tasks, leads and locks are judged as before. `ps` and `state` show
+the sentence, and `doctor` lists it as a `host` finding; nothing is told and no card is raised.
+
 - `agent.list` gives `agent.up` for every agent, or `agent.seen` for one this host process
   still holds in that pane and the hub's own state has up there with the same program (its
   session). Without the hub's word it is `agent.up`, so an agent the hub lost comes back. A host
