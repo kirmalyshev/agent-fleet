@@ -45,11 +45,17 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     let text = workflow();
     assert!(
         text.contains(
-            "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
+            "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
         ),
         "superseded runs must not keep competing for macOS runners"
     );
     let macos = macos_job(&text);
+    assert!(
+        macos.contains(
+            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: false\n"
+        ),
+        "main's macOS jobs run one at a time, and a running one finishes"
+    );
     let runner = macos
         .lines()
         .find_map(|l| l.trim().strip_prefix("runs-on:"))
