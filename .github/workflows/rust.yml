@@ -110,8 +110,10 @@ jobs:
     # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
     # The first Intel run without debug info on a PR, with no cache (#1519), was slower: Clippy
     # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
-    # job's covers both steps and the setup.
-    timeout-minutes: 40
+    # job's covers both steps and the setup: 1.4x those 24 min. A frozen machine runs past a
+    # step's limit and only this one ends it, holding one of the few Macs until then: 15 of 381
+    # jobs did in 2 days (#1563).
+    timeout-minutes: 34
     # No incremental results: they make each cache several times larger, the 10 GB are shared,
     # and this job comes after the merge (#1525).
     env:
