@@ -143,6 +143,10 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         lines.collect::<Vec<_>>().join("\n")
     };
     assert!(!code(binary).contains("cache"), "a cache can be poisoned");
+    assert!(
+        binary.contains("      CARGO_INCREMENTAL: \"0\"\n"),
+        "the shipped binary is not built incrementally"
+    );
     for own in ["checkout", "cargo", "rustup"] {
         assert!(
             !code(publish).contains(own),
