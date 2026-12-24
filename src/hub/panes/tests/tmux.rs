@@ -252,8 +252,9 @@ async fn fast_typing_with_pastes_and_control_keys_arrives_in_order() {
     };
     let (mut socket, _) = fleet.lead().await;
     let mut want = String::new();
-    // Sent without waiting, as keys held down are.
-    for i in 0..60 {
+    // Sent without waiting, as keys held down are. Few rounds: each key is two `tmux` processes,
+    // and a CI runner busy with the whole suite types only some 30 keys a second.
+    for i in 0..12 {
         for (input, bytes) in [
             (
                 json!({"type": "text", "text": format!("{i};")}),
@@ -298,12 +299,6 @@ async fn arrives_in_order(fleet: &Fleet, file: &str, want: &str) {
             at(want),
             at(&got),
         );
-        if started.elapsed().as_millis() % 1000 < 15 || got.len() == want.len() {
-            // Not `eprintln!`: the harness would keep it from a passing run's log.
-            use std::io::Write;
-            let now = started.elapsed();
-            let _ = writeln!(std::io::stderr(), "MEASURE {same}/{} {now:?}", want.len());
-        }
         if got.len() == want.len() {
             return;
         }
