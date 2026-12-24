@@ -59,6 +59,7 @@ test('a press is asked about at once, without waiting for more news', () =>
   open(async (page, hub) => {
     await until(() => waits(hub) === 1);
     const before = hub.asked.length;
+    await page.getByRole('button', {name: 'Start new'}).click();
     await page.getByRole('textbox', {name: 'What should the fleet do?'}).fill('Invented task');
     await page.getByRole('textbox', {name: 'What should the fleet do?'}).press('Control+Enter');
     await until(() => hub.tasks.length === 1);

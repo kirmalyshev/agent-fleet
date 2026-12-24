@@ -23,15 +23,16 @@ import {age, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, urlsIn, webUrl,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, urlsIn, webUrl,
   type Ask, type Item,
 } from '../inbox.ts';
-import {NEW_TASK, answers, cardOf, prune, taskArrived, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
+import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useSendKey} from '../SendKey.tsx';
 import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
+import {TitleStart} from '../StartNew.tsx';
 import {Caps, Quiet} from '../KeyHint.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -607,11 +608,7 @@ export function useBoardTruth(board: Board, askedAt: number) {
   const mine = useAnswers();
   useEffect(() => {
     const all = board.inbox ?? [];
-    // A task whose reply was lost is on the board all the same.
-    const task = answers.get()[NEW_TASK];
-    const arrived = task && board.given?.sent.some(g => g.press === task.press) ? {answer: task.answer} : undefined;
-    if (arrived) taskArrived(arrived.answer);
-    answers.seen([...all, {id: NEW_TASK, answer: arrived} as Item], askedAt);
+    answers.seen(all, askedAt);
     prune(all);
     keepPictures(board.images ?? {});
   }, [board, mine, askedAt]);
@@ -680,6 +677,8 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
 
   const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const {now, later, gone} = inboxOrder(live);
+  // With nothing in it the prompt is the page; a hub without the prompt has the empty state.
+  const isEmpty = !!board.given && isEmptyInbox(all, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const waiting = live.filter(i => !folded(i, mine[i.id])).length;
   // A card is long: a few now, the rest after the paint. A link to one has them all at once.
   let left = useGrowing(live.length + sent.length, 4, address.card !== null);
@@ -702,19 +701,31 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
 
   return (
     <VStack gap={6}>
-      <HStack gap={3} vAlign="center" wrap="wrap">
-        <StackItem size="fill">
+      <HStack gap={3} vAlign="start" wrap="wrap">
+        <StackItem size="fill" style={{flexBasis: 0, minWidth: 180}}>
           <VStack gap={1}>
             <Heading level={1}>Inbox</Heading>
-            <Text color="secondary">
-              {waiting === 1 ? '1 question waits' : `${waiting} questions wait`} for your answer. What blocks work comes first.
-            </Text>
+            {!isEmpty && (
+              <Text color="secondary">
+                {waiting === 1 ? '1 question waits' : `${waiting} questions wait`}, blockers first.
+              </Text>
+            )}
           </VStack>
         </StackItem>
-        <Filter value={kept.filter} onChange={setFilter} />
+        {!isEmpty && <Filter value={kept.filter} onChange={setFilter} />}
+        <TitleStart />
       </HStack>
-      {board.given && <GiveTask given={board.given} skew={skew} />}
-      {!live.length && !sent.length ? (
+      {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
+      {board.given && (
+        <div style={{width: '100%', maxWidth: isEmpty ? 680 : 'none', marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
+          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
+        </div>
+      )}
+      {isEmpty ? (
+        <Text type="supporting" color="secondary" display="block" justify="center">
+          No questions for you right now.
+        </Text>
+      ) : !live.length && !sent.length ? (
         kept.filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (

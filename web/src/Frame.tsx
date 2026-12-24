@@ -37,6 +37,8 @@ import {BoardKeys} from './BoardKeys.tsx';
 import {Hinted} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
 import {age, tabCounts} from './board.ts';
+import {useTaskTruth} from './GiveTask.tsx';
+import {HasStart, StartButton, StartNew} from './StartNew.tsx';
 import {DoorbellsTab} from './tabs/Doorbells.tsx';
 import {FlowTab} from './tabs/Flow.tsx';
 import {HostsTab} from './tabs/Hosts.tsx';
@@ -44,6 +46,7 @@ import {ResourcesTab} from './tabs/Resources.tsx';
 import {TreeTab} from './tabs/Tree.tsx';
 import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
+import {isEmptyInbox} from './inbox.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {More, TabBar} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
@@ -160,7 +163,10 @@ function View({
 /** The column each tab's content is held to. */
 const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' ? undefined : TAB_VIEWS[tab].width);
 
-/** The tab under the shell. A phone has its bar below and the light or dark button on the title's line. */
+/**
+ * The tab under the shell, with Start new above it. A phone has its bar below, and Start new and the
+ * light or dark button on the title's line.
+ */
 function Body({
   tab,
   card,
@@ -169,6 +175,7 @@ function Body({
   waiting,
   alerts,
   onAppearance,
+  startNew,
   children,
 }: {
   tab: Tab;
@@ -180,6 +187,8 @@ function Body({
   waiting: number;
   alerts: ReactNode;
   onAppearance: (mode: 'light' | 'dark') => void;
+  /** For the phone's corner; a computer has it on the tab's title line. */
+  startNew: ReactNode;
   children: ReactNode;
 }) {
   const {isMobile} = useAppShellMobile();
@@ -201,7 +210,10 @@ function Body({
               {isMobile && (
                 // Centred on the title's line, over the corner no title reaches.
                 <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
-                  <AppearanceToggle onChoose={onAppearance} size="md" />
+                  <HStack gap={1} vAlign="center">
+                    {startNew}
+                    <AppearanceToggle onChoose={onAppearance} size="md" />
+                  </HStack>
                 </div>
               )}
             </div>
@@ -237,12 +249,15 @@ export function Frame({
   const live = useBoard(token, path, onRefused);
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
   const mine = useAnswers();
+  useTaskTruth(live.data, live.askedAt);
   const counts = live.data ? tabCounts(live.data) : {};
   // A question with an answer on its way no longer waits for the person.
   const open = (live.data?.inbox ?? []).filter(i => !i.answer);
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
-  const {filter} = useKept();
+  const {filter, cards} = useKept();
+  const isPromptPage =
+    tab === 'inbox' && !!live.data && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
   const {label} = VIEWS[tab];
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
@@ -284,26 +299,30 @@ export function Frame({
         </SideNav>
       }>
       <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
-      <Body
-        tab={tab}
-        card={address.card}
-        isReady={live.data !== null}
-        question={
-          item &&
-          live.data && (
-            <QuestionScreen
-              key={item.id}
-              item={item}
-              board={live.data}
-              token={token}
-              skew={live.skew}
-              askedAt={live.askedAt}
-              banner={live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-            />
+      {/* Keyed, so a change of tab closes its window. */}
+      {live.data?.given && <StartNew key={tab} given={live.data.given} skew={live.skew} isPromptPage={isPromptPage} />}
+      <HasStart.Provider value={!!live.data?.given && !isPromptPage}>
+        <Body
+          tab={tab}
+          card={address.card}
+          isReady={live.data !== null}
+          question={
+            item &&
+            live.data && (
+              <QuestionScreen
+                key={item.id}
+                item={item}
+                board={live.data}
+                token={token}
+                skew={live.skew}
+                askedAt={live.askedAt}
+                banner={live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
+              />
           )
         }
         waiting={counts.inbox ?? 0}
         onAppearance={onAppearance}
+        startNew={live.data?.given && !isPromptPage && <StartButton />}
         alerts={
           live.data && (
             <>
@@ -322,6 +341,7 @@ export function Frame({
           </VStack>
         )}
       </Body>
+      </HasStart.Provider>
     </AppShell>
   );
 }

@@ -19,6 +19,7 @@ import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fle
 import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
+import {TitleStart} from '../StartNew.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const since = (at: string) => age(Date.now() - Date.parse(at));
@@ -221,8 +222,8 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
   const idle = column(cards, 'idle');
   return (
     <VStack gap={6}>
-      <HStack gap={3} vAlign="center" wrap="wrap">
-        <StackItem size="fill">
+      <HStack gap={3} vAlign="start" wrap="wrap">
+        <StackItem size="fill" style={{flexBasis: 0, minWidth: 180}}>
           <VStack gap={1}>
             <Heading level={1}>Kanban</Heading>
             <Text color="secondary">
@@ -231,6 +232,7 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
           </VStack>
         </StackItem>
         <Filter value={filter} onChange={setFilter} />
+        <TitleStart />
       </HStack>
       {!cards.length ? (
         filter.trim() ? (
