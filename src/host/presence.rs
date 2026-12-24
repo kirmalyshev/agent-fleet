@@ -16,6 +16,68 @@ fn relabelled(label: &str, old: &str, new: &str) -> Option<String> {
     spawned.then(|| format!("{new}{rest}"))
 }
 
+/// What a rename does to the label of the workspace its agent sits in.
+#[derive(Debug, PartialEq)]
+pub(crate) enum LabelMove {
+    Relabel {
+        workspace: String,
+        label: String,
+    },
+    /// The label stays, and why, for a person to read.
+    Keep(String),
+}
+
+/// The renamed agent's own workspace takes its new name (#795): a herdr workspace with no other
+/// agent in it, still labelled with the old name, is the one its spawn made for it. A pane at a
+/// shell does not make it shared (#1503). `None`: there is no label to keep in step, as on Orca
+/// and tmux, or it has the new name already.
+pub(crate) async fn label_move(
+    mux: &crate::mux::Mux,
+    pane: &str,
+    old: &str,
+    new: &str,
+) -> Result<Option<LabelMove>> {
+    let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (mux, pane.split_once(':')) else {
+        return Ok(None);
+    };
+    let get = json!({ "workspace_id": ws });
+    let info = match herdr_call(mux, "workspace.get", get).await {
+        Ok(info) => info,
+        // No such workspace: nothing to keep in step.
+        Err(e) if mux_gone(&e, &["workspace_not_found"]) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let label = info["workspace"]["label"].as_str().unwrap_or_default();
+    if relabelled(label, new, new).is_some() {
+        return Ok(None);
+    }
+    let keeps = format!("its workspace keeps the label `{label}`");
+    let Some(relabel) = relabelled(label, old, new) else {
+        return Ok(Some(LabelMove::Keep(format!(
+            "{keeps}: it is not the agent's old name, so someone chose it"
+        ))));
+    };
+    let listed = herdr_call(mux, "pane.list", json!({})).await?;
+    let panes = listed["panes"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("pane.list: no panes"))?;
+    let other = panes.iter().find(|p| {
+        p["workspace_id"] == ws
+            && p["pane_id"] != pane
+            && p.get("agent").is_some_and(|a| !a.is_null())
+    });
+    Ok(Some(match other {
+        Some(p) => LabelMove::Keep(format!(
+            "{keeps}: another agent is in it, in pane {}",
+            p["pane_id"].as_str().unwrap_or("?")
+        )),
+        None => LabelMove::Relabel {
+            workspace: ws.to_string(),
+            label: relabel,
+        },
+    }))
+}
+
 fn agent_state(v: &Value) -> AgentState {
     serde_json::from_value(v.clone()).unwrap_or(AgentState::Unknown)
 }
@@ -594,27 +656,15 @@ impl Host {
         self.watch_pane(pane.to_string(), epoch);
     }
 
-    /// The renamed agent's own workspace takes its new name (#795): a herdr workspace with this
-    /// one pane, still labelled with the old name, is the one its spawn made for it. A shared
-    /// workspace, or one someone relabelled, keeps its label. Orca and tmux have no workspace
-    /// label to keep in step.
+    /// Moves the label of the renamed agent's workspace, as `label_move` says.
     async fn relabel_workspace(&self, pane: &str, old: &str, new: &str) -> Result<()> {
-        let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (&self.cfg.mux, pane.split_once(':'))
-        else {
-            return Ok(());
-        };
-        let get = json!({ "workspace_id": ws });
-        let info = match herdr_call(&self.cfg.mux, "workspace.get", get).await {
-            Ok(info) => info,
-            // No such workspace: nothing to keep in step.
-            Err(e) if mux_gone(&e, &["workspace_not_found"]) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let w = &info["workspace"];
-        let label = w["label"].as_str().unwrap_or_default();
-        if let (Some(1), Some(relabel)) = (w["pane_count"].as_u64(), relabelled(label, old, new)) {
-            let params = json!({ "workspace_id": ws, "label": relabel });
-            herdr_call(&self.cfg.mux, "workspace.rename", params).await?;
+        match label_move(&self.cfg.mux, pane, old, new).await? {
+            Some(LabelMove::Relabel { workspace, label }) => {
+                let params = json!({ "workspace_id": workspace, "label": label });
+                herdr_call(&self.cfg.mux, "workspace.rename", params).await?;
+            }
+            Some(LabelMove::Keep(why)) => eprintln!("agent-fleet host: {pane}: {why}"),
+            None => {}
         }
         Ok(())
     }
@@ -1750,22 +1800,52 @@ mod tests {
         assert!(!types(&host).contains(&"agent.down".to_string()));
     }
 
-    /// #795: the agent's own workspace (one pane, still labelled with the old name) takes the new
-    /// name with the pane; a shared or hand-relabelled workspace keeps its label.
+    /// #795, #1503: the agent's own workspace, still labelled with the old name, takes the new
+    /// name with the pane, a shell beside it or not. One shared with another agent, or labelled
+    /// by hand, keeps its label, and the reason is given.
     #[tokio::test]
     async fn a_rename_relabels_the_agents_own_workspace_only() {
+        let pane = |id: &str, ws: &str, agent: Value| json!({ "pane_id": id, "workspace_id": ws, "agent": agent, "agent_status": "idle" });
+        let own = || pane("w:1", "w", "claude".into());
+        let shell = || json!({ "pane_id": "w:2", "workspace_id": "w", "agent_status": "unknown" });
+        // As herdr lists a named pane whose agent left.
+        let left = || pane("w:3", "w", Value::Null);
+        let other = || pane("w:4", "w", "codex".into());
+        let elsewhere = || pane("x:1", "x", "codex".into());
         for (label, panes, want) in [
-            ("a", 1, Some("new")),
-            ("a #12", 1, Some("new #12")),
-            ("a", 2, None),
-            ("mine", 1, None),
+            ("a", vec![own(), elsewhere()], Ok("new")),
+            ("a #12", vec![own()], Ok("new #12")),
+            ("a", vec![own(), shell(), left()], Ok("new")),
+            (
+                "a",
+                vec![own(), shell(), other()],
+                Err("another agent is in it, in pane w:4"),
+            ),
+            ("mine", vec![own()], Err("someone chose it")),
+            ("mine", vec![own(), shell()], Err("someone chose it")),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
             fake.workspaces
                 .lock()
                 .unwrap()
-                .insert("w".into(), (label.into(), panes));
+                .insert("w".into(), label.into());
+            *fake.bare.lock().unwrap() = panes.clone();
+            match (
+                label_move(&host.cfg.mux, "w:1", "a", "new").await.unwrap(),
+                want,
+            ) {
+                (Some(LabelMove::Relabel { workspace, label }), Ok(want)) => {
+                    assert_eq!((workspace.as_str(), label.as_str()), ("w", want));
+                }
+                (Some(LabelMove::Keep(why)), Err(want)) => {
+                    assert!(
+                        why.contains(want) && why.contains(&format!("`{label}`")),
+                        "{why}"
+                    );
+                }
+                (got, _) => panic!("{label} with {panes:?}: {got:?}"),
+            }
             let ev = |actor: &str, kind, body| {
                 Envelope::new(
                     Actor {
@@ -1804,15 +1884,20 @@ mod tests {
             let mut failed = HashMap::new();
             host.renamed(&state, &mut failed).await;
             let want: Vec<(String, String)> = want
+                .ok()
                 .map(|l| ("w".to_string(), l.to_string()))
                 .into_iter()
                 .collect();
             assert_eq!(
                 *fake.ws_renames.lock().unwrap(),
                 want,
-                "{label} with {panes} pane(s)"
+                "{label} with {panes:?}"
             );
             assert!(failed.is_empty());
+            if !want.is_empty() {
+                let again = label_move(&host.cfg.mux, "w:1", "a", "new").await.unwrap();
+                assert_eq!(again, None, "it has the new name already");
+            }
         }
     }
 
