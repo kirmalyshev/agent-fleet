@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {AgentRow} from '../src/tables.ts';
+import {taskChoices, taskRows} from '../src/tables.ts';
+import {NO_VIEW} from '../src/taskView.ts';
 import {named, summary, teams} from '../src/team.ts';
 
 const row = (id: string, more: Partial<AgentRow> = {}): AgentRow => ({id, state: 'idle', since: '', tasks: [], role: '', lead: '', branch: '', host: 'h', findings: [], ...more});
@@ -48,4 +50,14 @@ test('a card names the seat, and keeps the agent for its details; a gone agent s
   assert.deepEqual(named(board, 'a/s/lead'), {head: 'lead', member: undefined});
   assert.deepEqual(named(board, 'a/s/spare'), {head: 'spare', member: undefined});
   assert.deepEqual(named(board, 'a/s/gone', 'a/s/impl-lead'), {head: 'lead', member: 'gone'});
+});
+
+test('a task is listed, sorted and filtered by its lead, and an agent’s kept link still finds it', () => {
+  const since = new Date().toISOString();
+  const board = {under: {'a/s/worker': 'a/s/lead'}, state: {agents: {'a/s/worker': {}, 'a/s/lead': {}}, tasks: {'task:p/1': {title: 't', since, phase: {kind: 'owned', owner: 'a/s/worker'}}}}} as never;
+  const [row] = taskRows(board, '', false, Date.now()).rows;
+  assert.deepEqual([row.head, row.owner], ['a/s/lead', 'a/s/worker']);
+  assert.deepEqual(taskChoices(board, NO_VIEW).owner, ['a/s/lead']);
+  for (const owner of ['a/s/lead', 'a/s/worker']) assert.equal(taskRows(board, '', false, Date.now(), {...NO_VIEW, owner: [owner]}).rows.length, 1);
+  assert.equal(taskRows(board, 'worker', false, Date.now()).rows.length, 1);
 });
