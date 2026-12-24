@@ -8,6 +8,9 @@
 # It first runs scripts/lint-agents.sh (#1053) on the merge result.
 # Tests named in merge-gate.known-failures (this script's own directory, so base branch content)
 # are skipped: host-specific failures that pass in CI.
+# What cargo prints goes to `merge-gate.logs/<pr>.log` next to the checkout; a failed step prints
+# a short report of it (gate-report.sh) and that path (#1760). A pass removes the file; the next
+# gate removes one older than 7 days.
 # With AGENT_FLEET_REPLAY_DB=<event log> set and a PR that touches the reducer or the event types
 # (#1052), it also folds that log with the base tip's build and with the merge result's
 # (`agent-fleet api replay`) and refuses on a difference unless the PR body has a line
@@ -22,9 +25,21 @@ here=$(cd "$(dirname "$0")" && pwd)
 base_tip=${AGENT_FLEET_MERGE_BASE:-$(git rev-parse HEAD)}
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 tree="$(dirname "$(dirname "$common")")/merge-gate.result"
+logs="$(dirname "$tree")/merge-gate.logs"
+log="$logs/$n.log"
 
 step() { echo "merge gate: $*"; }
 fail() { echo "MERGE GATE: $*" >&2; exit 1; }
+# cargo <args>, its output kept in the log; a failure says what failed.
+build() {
+    step "cargo $1"
+    : >"$log"
+    cargo "$@" >"$log" 2>&1 || {
+        "$here/gate-report.sh" "$log" >&2
+        echo "the whole output: $log" >&2
+        fail "cargo $1 failed on the merge result"
+    }
+}
 
 # Build the merge here, not from GitHub's refs/pull/N/merge: that ref goes stale after a base push
 # and stays so until something touches the PR (#1084). The result is the fetched base tip plus this
@@ -57,13 +72,13 @@ done < "$here/merge-gate.known-failures"
 step "lint-agents"
 AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents tripped on the merge result"
 
-step "cargo build"
-cargo build || fail "cargo build failed on the merge result"
-step "cargo clippy"
-cargo clippy --all-targets -- -D warnings || fail "cargo clippy failed on the merge result"
-step "cargo test"
+mkdir -p "$logs"
+find "$logs" -type f -name '*.log' -mtime +7 -delete
+build build
+build clippy --all-targets -- -D warnings
 # shellcheck disable=SC2086
-cargo test -- $skip || fail "cargo test failed on the merge result"
+build test -- $skip
+rm -f "$log"
 
 # The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
 if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
