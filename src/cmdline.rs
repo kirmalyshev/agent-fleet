@@ -33,3 +33,6 @@ pub(crate) fn not_deleted(exe: PathBuf) -> PathBuf {
         .and_then(|s| s.strip_suffix(" (deleted)"))
         .map_or(exe.clone(), PathBuf::from)
 }
+
+/// The commit this binary was built from (`build.rs`); `None` outside a git checkout.
+pub const COMMIT: Option<&str> = option_env!("AGENT_FLEET_COMMIT");

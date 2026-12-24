@@ -24,6 +24,7 @@ mod heavy;
 mod held;
 mod hog;
 mod host;
+mod host_loops;
 mod hostseal;
 mod hub;
 mod idle;
@@ -40,6 +41,7 @@ mod presence;
 mod proof;
 mod prs;
 mod queued;
+mod quiet;
 mod quota;
 mod recommend;
 mod red_main;
@@ -536,7 +538,7 @@ async fn main() -> Result<()> {
                 stuck_act: *stuck_act,
                 scratch,
             };
-            host::run(cfg, ctx.client()?).await?;
+            host_loops::run(cfg, ctx.client()?).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),

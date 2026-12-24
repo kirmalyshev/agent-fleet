@@ -18,6 +18,8 @@ use serde_json::Value;
 
 use crate::agent_id::agent_place;
 use crate::fleet_config::MergeConfig as Config;
+use crate::git::{answer as git, scrub_git_env};
+use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod rebuild;
 mod serve;
@@ -1067,39 +1069,6 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
     Ok(())
 }
 
-/// Environment that would point git at another repository or inject configuration. SSH and
-/// credential helpers stay inherited; these never do.
-fn scrub_git_env(cmd: &mut tokio::process::Command) {
-    crate::git::by_directory(cmd.as_std_mut());
-    for key in ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
-        cmd.env_remove(key);
-    }
-    for (key, _) in std::env::vars_os() {
-        let key = key.to_string_lossy();
-        if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
-            cmd.env_remove(key.as_ref());
-        }
-    }
-}
-
-/// `git -C dir args`: Ok(stdout) on exit 0, Err(stderr) otherwise.
-async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = crate::git::command_async(dir, args);
-    cmd.stdin(std::process::Stdio::null());
-    scrub_git_env(&mut cmd);
-    let out = cmd
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("run git: {e}"))?;
-    let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-    if out.status.success() {
-        Ok(said(&out.stdout))
-    } else {
-        Err(said(&out.stderr))
-    }
-}
-
 /// Where a gate runs: the connected checkout when it is itself on the base branch, else a
 /// scratch worktree detached at `origin/<base>`. The scratch tree is what makes a non-main base
 /// independent of what the connected checkout happens to hold.
@@ -1666,28 +1635,8 @@ impl Detach<'_> {
     }
 }
 
-/// How the busy label of a merge the host runs starts: the update knows a merge by it.
-pub(crate) const MERGE_WORK: &str = "merge of ";
-
-pub(crate) fn merge_work(repo: &str, pr: u64) -> String {
-    format!("{MERGE_WORK}{repo}#{pr}")
-}
-
 /// The lock a gate run holds, in its checkout's git common dir.
 const GATE_LOCK: &str = "agent-fleet-merge.lock";
-
-/// The lock a host holds, beside `GATE_LOCK`, while its due self-update goes first (#1468). It
-/// frees itself when the host restarts or dies.
-const UPDATE_LOCK: &str = "agent-fleet-merge-update.lock";
-
-/// `checkout`'s `UPDATE_LOCK`.
-pub(crate) async fn update_lock(checkout: &Path) -> Result<PathBuf> {
-    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = git(checkout, &args)
-        .await
-        .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
-    Ok(PathBuf::from(common).join(UPDATE_LOCK))
-}
 
 /// A gate not started because a host holds `UPDATE_LOCK` at this path.
 #[derive(Debug)]

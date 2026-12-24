@@ -559,7 +559,7 @@ impl Hub {
             .refuses_rename(&raw_event)
             .or_else(|| {
                 self.state
-                    .takeover_unfollowed(&raw_event, crate::update::COMMIT)
+                    .takeover_unfollowed(&raw_event, crate::cmdline::COMMIT)
             })
             .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
@@ -1955,7 +1955,7 @@ async fn followable(exe: &Path) -> Result<(), crate::update::Refusal> {
     followable_with(
         exe,
         Path::new(crate::update::CLONE),
-        crate::update::COMMIT,
+        crate::cmdline::COMMIT,
         CHECK_LIMIT,
     )
     .await

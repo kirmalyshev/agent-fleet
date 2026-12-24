@@ -11,14 +11,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 
 use crate::client::Client;
+use crate::cmdline::COMMIT;
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::spawn::tail;
 use crate::state::State;
 
-/// The commit this binary was built from (`build.rs`); `None` outside a git checkout.
-pub const COMMIT: Option<&str> = option_env!("AGENT_FLEET_COMMIT");
 /// The checkout this binary was built from: `cargo install --path <clone>` compiles it in place.
 pub(crate) const CLONE: &str = env!("CARGO_MANIFEST_DIR");
 /// Exit status after a replace: non-zero, so `Restart=on-failure` and launchd's `KeepAlive`
@@ -722,7 +721,7 @@ impl Io for HostIo {
     async fn gate_running(&self) -> Option<String> {
         // The guard `merge::serve` holds, else the lock of a gate run by hand.
         let mut asked = self.0.unparked_work().into_iter();
-        if let Some(w) = asked.find(|w| w.starts_with(crate::merge::MERGE_WORK)) {
+        if let Some(w) = asked.find(|w| w.starts_with(crate::run_mode::MERGE_WORK)) {
             return Some(format!("the {w} is under way"));
         }
         let apart = crate::job::surviving(&self.0.cfg.data_dir);
@@ -2277,7 +2276,7 @@ chmod +x "$root/bin/agent-fleet"
         })
         .await;
         // The next gate finds this held once it has the gate lock, and gives that back.
-        let next = crate::merge::update_lock(&clone).await.unwrap();
+        let next = crate::run_mode::update_lock(&clone).await.unwrap();
         let taken = |lock: &Path| {
             let lock = lock.to_path_buf();
             async move {
