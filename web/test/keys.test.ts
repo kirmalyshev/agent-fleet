@@ -81,5 +81,10 @@ test('J and K, or the arrows, move; Enter opens', () => {
   for (const key of ['k', 'ArrowUp']) assert.deepEqual(does(press(key)), {kind: 'move', step: -1}, key);
   assert.deepEqual(does(press('Enter')), {kind: 'open'});
   for (const key of ['j', 'ArrowDown', 'Enter']) assert.equal(read(press(key), 'field', null, 0, false).isTaken, false, key);
-  assert.equal(does(press('j', {repeat: true})), null);
+});
+
+test('held, J, K and the arrows go on moving; nothing else repeats', () => {
+  for (const key of ['j', 'k', 'ArrowDown', 'ArrowUp']) assert.equal(does(press(key, {repeat: true}))?.kind, 'move', key);
+  for (const key of ['g', '/', '?', 'Enter']) assert.equal(does(press(key, {repeat: true})), null, key);
+  assert.equal(read(press('g', {repeat: true}), 'page', null, 0, false).waiting, null);
 });
