@@ -521,21 +521,45 @@ fn review_matches(review: &ReviewState, sha: &str) -> bool {
     review.sha().is_some_and(|s| same_sha(s, sha))
 }
 
-/// Whether `reviewer` is independent of the work `worker` delivered. A handoff predecessor is
-/// still an implementer of the same work, never newly independent of it.
-pub(crate) fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
-    reviewer != worker
-        && open.implementer.as_deref() != Some(reviewer)
-        && !open
-            .implementer_predecessors
-            .iter()
-            .any(|old| old == reviewer)
+/// How an agent wrote a PR. Who may review, be named or give a verdict asks `author` and names
+/// the kinds it refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Author {
+    /// The bound implementer, or one before it: a handoff predecessor is still an implementer of
+    /// the same work, never newly independent of it.
+    Implementer,
+    /// A lead or the root that told READY (#1265), or replaced the agent that did. Only with no
+    /// implementer bound: with one, a lead's READY tell only passes the work on.
+    Lead,
+    /// It wrote a READY and is not bound: a plain worker, or anybody while nobody is bound. It
+    /// cannot be named the reviewer; its verdict is judged like another agent's.
+    Ready,
 }
 
-/// Whether `agent` is the PR's author as a lead or the root (#1265). With an implementer bound
-/// that one is the author, and a lead's READY tell only passes it on.
+/// How `agent` is an author of the PR, or `None`.
+pub(crate) fn author(open: &OpenPr, agent: &str) -> Option<Author> {
+    let is = |a: &String| a == agent;
+    if open.implementer.iter().any(is) || open.implementer_predecessors.iter().any(is) {
+        return Some(Author::Implementer);
+    }
+    if open.implementer.is_none() && open.lead_authors.iter().any(is) {
+        return Some(Author::Lead);
+    }
+    let told = |r: &ReadyEvidence| {
+        is(&r.worker) && (r.implementer_candidate || open.implementer.is_none())
+    };
+    (open.ready.iter().any(|r| is(&r.worker)) || open.ready_evidence.iter().any(told))
+        .then_some(Author::Ready)
+}
+
+/// Whether `reviewer` is independent of the work `worker` delivered.
+pub(crate) fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
+    reviewer != worker && author(open, reviewer) != Some(Author::Implementer)
+}
+
+/// Whether `agent` is the PR's author as a lead or the root.
 pub(crate) fn lead_author(open: &OpenPr, agent: &str) -> bool {
-    open.implementer.is_none() && open.lead_authors.iter().any(|a| a == agent)
+    author(open, agent) == Some(Author::Lead)
 }
 
 /// The newest READY, with its sha, that an author told as a lead or the root: such a READY
@@ -556,23 +580,13 @@ pub(crate) fn lead_author_refusal(key: &str, agent: &str) -> String {
     )
 }
 
-/// Why `reviewer` cannot be this PR's named reviewer: it is the PR's implementer, a predecessor
-/// of it, a worker that wrote a READY for it, its author as a lead, or the one naming it. `None`
-/// when it can.
+/// Why `reviewer` cannot be this PR's named reviewer: it is an author of any kind, or the one
+/// naming it. `None` when it can.
 pub(crate) fn naming_refused(open: &OpenPr, reviewer: &str, by: &str) -> Option<String> {
     if reviewer == by {
         return Some(format!("{by} cannot name itself the reviewer"));
     }
-    let worker = open.ready.as_ref().map(|r| r.worker.as_str());
-    if !independent_reviewer(open, reviewer, worker.unwrap_or(""))
-        || lead_author(open, reviewer)
-        || open.ready_evidence.iter().any(|r| {
-            r.worker == reviewer && (r.implementer_candidate || open.implementer.is_none())
-        })
-    {
-        return Some(format!("{reviewer} is the PR's author"));
-    }
-    None
+    author(open, reviewer).map(|_| format!("{reviewer} is the PR's author"))
 }
 
 /// What makes `agent`'s refused review or verdict at `sha` count, to end the refusal with
@@ -3539,5 +3553,123 @@ mod tests {
             "{:?}",
             open.review
         );
+    }
+}
+
+/// #1541 slice 3, removed in the next commit.
+#[cfg(test)]
+pub(crate) mod old {
+    use super::*;
+    pub(crate) fn old_independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
+        reviewer != worker
+            && open.implementer.as_deref() != Some(reviewer)
+            && !open
+                .implementer_predecessors
+                .iter()
+                .any(|old| old == reviewer)
+    }
+
+    pub(crate) fn old_lead_author(open: &OpenPr, agent: &str) -> bool {
+        open.implementer.is_none() && open.lead_authors.iter().any(|a| a == agent)
+    }
+
+    pub(crate) fn old_naming_refused(open: &OpenPr, reviewer: &str, by: &str) -> Option<String> {
+        if reviewer == by {
+            return Some(format!("{by} cannot name itself the reviewer"));
+        }
+        let worker = open.ready.as_ref().map(|r| r.worker.as_str());
+        if !old_independent_reviewer(open, reviewer, worker.unwrap_or(""))
+            || old_lead_author(open, reviewer)
+            || open.ready_evidence.iter().any(|r| {
+                r.worker == reviewer && (r.implementer_candidate || open.implementer.is_none())
+            })
+        {
+            return Some(format!("{reviewer} is the PR's author"));
+        }
+        None
+    }
+
+    pub const A: &str = "agent:h/s/a";
+    pub const B: &str = "agent:h/s/b";
+    pub const C: &str = "agent:h/s/c";
+    pub const SHA: &str = "0123456789012345678901234567890123456789";
+    pub fn t0() -> DateTime<Utc> {
+        "2026-01-01T00:00:00Z".parse().unwrap()
+    }
+
+    /// Every way agents can have written a PR. A predecessor needs an implementer: the fold adds
+    /// it in the step that binds the replacement, and nothing unbinds one.
+    pub fn authored() -> Vec<OpenPr> {
+        let mut out = vec![];
+        let own = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        let told = |worker: &str, implementer_candidate| ReadyEvidence {
+            worker: worker.into(),
+            sha: Some(SHA.into()),
+            implementer_candidate,
+            profile: None,
+            repo: None,
+            lead: None,
+            at: t0(),
+        };
+        for implementer in [None, Some(A), Some(B)] {
+            for predecessors in [&[][..], &[A], &[C, A]] {
+                if implementer.is_none() && !predecessors.is_empty() {
+                    continue;
+                }
+                for leads in [&[][..], &[A], &[C], &[A, C]] {
+                    for ready in [None, Some(A), Some(B)] {
+                        for evidence in [
+                            vec![],
+                            vec![told(A, true)],
+                            vec![told(A, false)],
+                            vec![told(B, true), told(C, false)],
+                        ] {
+                            out.push(OpenPr {
+                                implementer: implementer.map(Into::into),
+                                implementer_predecessors: own(predecessors),
+                                lead_authors: own(leads),
+                                ready: ready.map(|w: &str| Ready {
+                                    sha: SHA.into(),
+                                    worker: w.into(),
+                                    profile: None,
+                                    repo: None,
+                                    lead: None,
+                                    at: t0(),
+                                }),
+                                ready_evidence: evidence,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn slice3_authors_are_read_as_before() {
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        for open in authored() {
+            for who in [A, B, C, "agent:h/s/d"] {
+                assert_eq!(
+                    lead_author(&open, who),
+                    old_lead_author(&open, who),
+                    "{open:?}"
+                );
+                for other in [A, B, C, ""] {
+                    assert_eq!(
+                        independent_reviewer(&open, who, other),
+                        old_independent_reviewer(&open, who, other),
+                        "{who} {other} {open:?}"
+                    );
+                    let new = naming_refused(&open, who, other);
+                    assert_eq!(new, old_naming_refused(&open, who, other), "{who} {open:?}");
+                }
+                *seen.entry(format!("{:?}", author(&open, who))).or_default() += 1;
+            }
+        }
+        println!("{seen:?}");
+        assert_eq!(seen.len(), 4, "{seen:?}");
     }
 }
