@@ -136,8 +136,6 @@ jobs:
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
-    - run: du -sh target/debug/incremental/*; ls -d target/debug/incremental/*/*
-      timeout-minutes: 1
     - name: Run tests
       timeout-minutes: 22
       run: cargo test --verbose
@@ -279,6 +277,8 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       FILE: ${{ matrix.file }}
+      # The binary the hosts run is not built incrementally.
+      CARGO_INCREMENTAL: "0"
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       timeout-minutes: 3
