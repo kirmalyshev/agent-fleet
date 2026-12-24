@@ -847,7 +847,7 @@ fn is_infra(argv: &[String]) -> bool {
         .is_some_and(|t| t == "app-server" || t == "daemon")
 }
 
-pub(crate) fn argv_of(pid: u32) -> Vec<String> {
+fn argv_of(pid: u32) -> Vec<String> {
     if cfg!(target_os = "linux") {
         return std::fs::read(format!("/proc/{pid}/cmdline"))
             .map(|b| {
@@ -869,6 +869,34 @@ pub(crate) fn argv_of(pid: u32) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The argv of each of `pids`, for `kill::table`'s snapshot: `/proc` on Linux; elsewhere one
+/// `ps` for all of them, as one per pid would age the table a caller then signals from. A pid
+/// that is gone is left out, or has an empty argv.
+pub(crate) fn argvs_of(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
+    if cfg!(target_os = "linux") {
+        return pids.iter().map(|&p| (p, argv_of(p))).collect();
+    }
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    std::process::Command::new("ps")
+        .args(["-ww", "-o", "pid=,args=", "-p", &list.join(",")])
+        .output()
+        .map(|o| parse_argvs(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_argvs(s: &str) -> Vec<(u32, Vec<String>)> {
+    s.lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            Some((pid, words.map(str::to_string).collect()))
+        })
+        .collect()
 }
 
 /// `cwd` inside `dir` (`dir` itself or under it).
@@ -2333,6 +2361,17 @@ pub(crate) mod tests {
             let t = Procs(parse_ps(&s));
             assert!(fleet_pids(&t).contains(&9), "{program}");
         }
+    }
+
+    #[test]
+    fn one_ps_answers_the_argv_of_many_pids() {
+        assert_eq!(
+            parse_argvs("    9 /h/node /h/index.js\n10 node\n"),
+            [
+                (9, vec!["/h/node".into(), "/h/index.js".into()]),
+                (10, vec!["node".into()])
+            ]
+        );
     }
 
     #[test]

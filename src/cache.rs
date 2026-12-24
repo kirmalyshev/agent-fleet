@@ -33,6 +33,7 @@ const NEVER_AN_AGENTS: &[&str] = &[
     "chromium",
     "claude",
     "codex",
+    "cursor",
     "devin",
     "go-build",
     "google-chrome",
@@ -758,6 +759,7 @@ pub(crate) mod tests {
             "pre-commit",
             "google-chrome-headless",
             "agent-fleet",
+            "cursor-compile-cache",
         ] {
             std::fs::create_dir(d.path().join(dir)).unwrap();
         }
@@ -769,6 +771,7 @@ pub(crate) mod tests {
             "agent:h/s/pre-commit",
             "agent:h/s/google-chrome",
             "agent:h/s/agent-fleet",
+            "agent:h/s/cursor",
         ] {
             s.spawned.insert(id.into());
         }

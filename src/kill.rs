@@ -301,9 +301,23 @@ pub fn table() -> Result<Table> {
         if p.name == "agent-fleet" {
             p.args = crate::scan::args_of(pid).ok().flatten();
         }
-        name_cursor(&mut p.name, || crate::scan::argv_of(pid));
+    }
+    let candidates: Vec<u32> = t
+        .iter()
+        .filter(|(_, p)| may_be_cursor(&p.name))
+        .map(|(&pid, _)| pid)
+        .collect();
+    for (pid, argv) in crate::scan::argvs_of(&candidates) {
+        if let Some(p) = t.get_mut(&pid) {
+            name_cursor(&mut p.name, || argv);
+        }
     }
     Ok(t)
+}
+
+/// The names Cursor's CLI can run under: only such a process has its argv read.
+fn may_be_cursor(name: &str) -> bool {
+    matches!(name, "MainThread" | "node" | "agent")
 }
 
 /// Names a process `cursor-agent` when it is Cursor's CLI. Its launcher is a shell script that
@@ -313,7 +327,7 @@ pub fn table() -> Result<Table> {
 /// desktop app stays what it was. Its `worker-server` child is not the agent: it may outlive
 /// one, so it must stay a process the fleet can stop.
 pub(crate) fn name_cursor<S: AsRef<str>>(name: &mut String, argv: impl FnOnce() -> Vec<S>) {
-    if !matches!(name.as_str(), "MainThread" | "node" | "agent") {
+    if !may_be_cursor(name) {
         return;
     }
     let argv = argv();
