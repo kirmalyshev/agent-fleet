@@ -39,8 +39,18 @@ export const FIELD: CSSProperties & {fieldSizing: 'content'} = {
 };
 
 /** ChatGPT's corners and round send button, by the library's own radius variables. */
-const ROUND = {'--radius-chat': '28px', '--radius-inner': '12px', '--radius-element': '12px'} as CSSProperties;
+const ROUND = {'--radius-chat': '28px', '--radius-inner': '12px', '--radius-element': '12px', '--radius-container': '12px'} as CSSProperties;
 export const ROUND_SEND: CSSProperties = {borderRadius: '50%'};
+
+/**
+ * One thin quiet line round the box, which darkens where the library would draw its focus ring, on
+ * the same pixels: one frame, and the focus still seen. What is in the box keeps the board's ring.
+ */
+const FRAME = {boxShadow: '0 0 0 1px var(--color-border)', borderRadius: 'var(--radius-chat)'} as CSSProperties;
+const QUIET_RING = {'--focus-outline-width': '1px', '--focus-outline-color': 'var(--color-text-secondary)', '--focus-outline-offset': '0px'} as CSSProperties;
+const Ringed = ({children}: {children: ReactNode}) => (
+  <div style={{display: 'contents', '--focus-outline-width': '2px', '--focus-outline-color': 'var(--color-accent)', '--focus-outline-offset': '2px'} as CSSProperties}>{children}</div>
+);
 
 /** `+` and its menu, which opens the system's file window. */
 export function PlusMenu({add, isDisabled}: {add: (files: File[]) => void; isDisabled?: boolean}) {
@@ -48,7 +58,6 @@ export function PlusMenu({add, isDisabled}: {add: (files: File[]) => void; isDis
   return (
     <>
       <DropdownMenu
-        presentation="adaptive"
         placement="above"
         renderTrigger={trigger => <IconButton {...trigger} label="Add files" size="sm" variant="ghost" isDisabled={isDisabled} icon={<Icon icon={Plus} />} />}
         items={[{label: 'Add photos & files', icon: <Paperclip size={16} />, onClick: () => input.current?.click()}]}
@@ -68,23 +77,45 @@ export function PlusMenu({add, isDisabled}: {add: (files: File[]) => void; isDis
   );
 }
 
+/** The x in a tile's upper corner: a small solid dark circle, seen on any picture and theme. */
+function CornerRemove({name, onRemove}: {name: string; onRemove: () => void}) {
+  return (
+    <IconButton
+      label={`Remove ${name}`}
+      size="sm"
+      variant="ghost"
+      icon={<Icon icon={X} size="xsm" color="inherit" />}
+      onClick={onRemove}
+      style={{position: 'absolute', top: 4, insetInlineEnd: 4, width: 20, height: 20, minWidth: 0, minHeight: 0, padding: 0, borderRadius: '50%', background: '#000', color: '#fff', boxShadow: '0 0 0 1px #fff'}}
+    />
+  );
+}
+
+const KINDS: Record<string, string> = {md: 'Markdown', markdown: 'Markdown', json: 'JSON', csv: 'CSV', log: 'Log', yaml: 'YAML', yml: 'YAML'};
+/** What a text file is, by its given name. */
+const kindOf = (name: string) => KINDS[name.slice(name.lastIndexOf('.') + 1).toLowerCase()] ?? 'Text';
+
 /** A file that is not a picture: its icon, name and kind, and the x where it can still be taken out. */
 function FileTile({name, isLoading, onRemove}: {name: string; isLoading?: boolean; onRemove?: () => void}) {
   return (
-    <Card padding={2} maxWidth={240}>
-      <HStack gap={2} vAlign="center">
-        {isLoading ? <Spinner size="sm" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} />}
-        <VStack gap={0} style={{minWidth: 0}}>
-          <Text weight="semibold" maxLines={1} hasTruncateTooltip="below">
-            {name}
-          </Text>
-          <Text type="supporting" color="secondary">
-            Document
-          </Text>
-        </VStack>
-        {onRemove && <IconButton label={`Remove ${name}`} size="sm" variant="ghost" icon={<Icon icon={X} size="sm" />} onClick={onRemove} />}
-      </HStack>
-    </Card>
+    <div style={{position: 'relative'}}>
+      <Card padding={2} maxWidth={260} style={{border: '1px solid var(--color-border)'}}>
+        <HStack gap={2} vAlign="center" style={{minHeight: 46, ...(onRemove && {paddingInlineEnd: 24})}}>
+          <div style={{display: 'grid', placeItems: 'center', flexShrink: 0, width: 40, height: 40, borderRadius: 8, background: 'var(--color-icon-blue)', color: '#fff'}}>
+            {isLoading ? <Spinner size="sm" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} color="inherit" />}
+          </div>
+          <VStack gap={0} style={{minWidth: 0}}>
+            <Text weight="semibold" maxLines={1} hasTruncateTooltip="below">
+              {name}
+            </Text>
+            <Text type="supporting" color="secondary">
+              {kindOf(name)}
+            </Text>
+          </VStack>
+        </HStack>
+      </Card>
+      {onRemove && <CornerRemove name={name} onRemove={onRemove} />}
+    </div>
   );
 }
 
@@ -92,10 +123,11 @@ function FileTile({name, isLoading, onRemove}: {name: string; isLoading?: boolea
 function PictureTile({name, src, isLoading, onRemove}: {name: string; src?: string; isLoading?: boolean; onRemove?: () => void}) {
   const [isOpen, setOpen] = useState(false);
   return (
-    <>
-      <Thumbnail src={src} alt={name} label={name} isLoading={isLoading} onRemove={onRemove} showRemoveOn="always" onClick={src ? () => setOpen(true) : undefined} />
+    <div style={{position: 'relative'}}>
+      <Thumbnail src={src} alt={name} label={name} isLoading={isLoading} onClick={src ? () => setOpen(true) : undefined} />
+      {onRemove && <CornerRemove name={name} onRemove={onRemove} />}
       {isOpen && src && <Lightbox isOpen onOpenChange={setOpen} media={{src, alt: name}} />}
-    </>
+    </div>
   );
 }
 
@@ -134,7 +166,7 @@ export function useFailedFiles(files: Attached[] | undefined, remove: (file: Att
     for (const file of files ?? []) {
       if (file.phase !== 'failed') continue;
       // After this turn: at a page's first draw the toasts' own box is not listening yet.
-      setTimeout(() => toast({body: `${file.label} was not uploaded: ${file.error}.`, type: 'error', uniqueID: file.key}));
+      setTimeout(() => toast({body: `${file.label} was not uploaded: ${file.error}.`, type: 'error', uniqueID: file.key, isAutoHide: true, autoHideDuration: 6000}));
       remove(file);
     }
   });
@@ -275,7 +307,7 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
   return (
     <div
       ref={box}
-      style={{minWidth: 0, width: '100%', ...ROUND}}
+      style={{minWidth: 0, width: '100%', ...ROUND, ...QUIET_RING}}
       onPaste={event => {
         // Pasted text stays text.
         const some = [...event.clipboardData.files];
@@ -284,15 +316,29 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
         add(some);
       }}>
       <ChatComposer
-        elevation="none"
         {...rest}
+        style={FRAME}
         onSubmit={onSend}
         // The box's own top row: the library's drawer is a panel behind the box, not inside it.
-        headerActions={shown.length > 0 ? <Tiles files={shown} onRemove={file => detachFile(field, file.key)} /> : undefined}
+        headerActions={
+          shown.length > 0 ? (
+            <Ringed>
+              <Tiles files={shown} onRemove={file => detachFile(field, file.key)} />
+            </Ringed>
+          ) : undefined
+        }
         input={<textarea value={draft} style={FIELD} {...text} />}
-        footerActions={<PlusMenu add={add} />}
+        footerActions={
+          <Ringed>
+            <PlusMenu add={add} />
+          </Ringed>
+        }
         // The library names its button itself; its own name is taken by the note's.
-        sendButton={hasNoSend ? <></> : <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} style={ROUND_SEND} />}
+        sendButton={
+          <Ringed>
+            {!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} style={ROUND_SEND} />}
+          </Ringed>
+        }
       />
     </div>
   );

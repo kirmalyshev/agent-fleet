@@ -77,7 +77,7 @@ test('a picked file is a tile, nothing is written into the text, and the referen
     await pick(page);
     await done(page);
     assert.equal(await field(page).inputValue(), 'see');
-    await card(page).getByText('Document').waitFor();
+    await card(page).getByText('Text', {exact: true}).waitFor();
     await send(page).click();
     await arrived(hub.posts, 1);
     assert.equal(hub.posts[0].answer, `see\n${reference('notes.txt')}`);

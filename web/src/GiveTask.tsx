@@ -35,19 +35,6 @@ const WINDOW_FIELD = {...PROMPT_FIELD, fontSize: 18};
 /** The heading in the body's face, large and tight. */
 const HEADING: CSSProperties = {fontFamily: 'var(--font-family-body)', fontSize: 28, fontWeight: 600, letterSpacing: '-0.02em', lineHeight: 1.2};
 
-/**
- * One object: corners that match its buttons, a thin quiet line, soft depth (the composer's), and
- * a faint accent ring with the focus.
- */
-const box = (isFocused: boolean) =>
-  ({
-    borderRadius: 'var(--radius-chat)',
-    boxShadow: isFocused
-      ? '0 0 0 1px color-mix(in srgb, var(--color-accent) 40%, transparent), 0 0 0 4px color-mix(in srgb, var(--color-accent) 10%, transparent)'
-      : '0 0 0 1px var(--color-border)',
-    transition: 'box-shadow 150ms ease-out',
-  }) as CSSProperties;
-
 const CHIP: CSSProperties = {borderRadius: 'var(--radius-page)', borderColor: 'var(--color-border)', color: 'var(--color-text-secondary)', fontWeight: 400};
 
 /** Comes in over 150 ms, rising a little; at once with reduced motion. */
@@ -233,7 +220,6 @@ export function GiveTask({
       isSendOff={!canSend}
       hasNoSend={isDialog && isMobile}
       density="spacious"
-      {...(!isDialog && {style: box(isFocused), elevation: 'low' as const})}
       text={{
         ref: field,
         'aria-label': ASKS,
