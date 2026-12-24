@@ -56,6 +56,7 @@ pub(crate) use retire::*;
 pub(crate) use spawns::*;
 pub(crate) use succession::*;
 pub(crate) use tasks::*;
+pub use tokens::TOKEN_DAYS;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
@@ -6425,12 +6426,12 @@ mod tests {
         // A request nobody answered within the host's pickup window is expired — derived,
         // since nothing writes it.
         let w = &s.sweeps[&id];
-        assert!(!w.expired(w.since + crate::spawn::REQUEST_MAX_AGE));
+        assert!(!w.expired(w.since + crate::state::REQUEST_MAX_AGE));
         let mut s2 = State::default();
         s2.apply(&by("host:mac", Known::TreesRequested(w.request.clone())).into_event());
         let w2 = s2.sweeps.values().next().unwrap();
         assert!(
-            w2.expired(w2.since + crate::spawn::REQUEST_MAX_AGE + chrono::Duration::seconds(1))
+            w2.expired(w2.since + crate::state::REQUEST_MAX_AGE + chrono::Duration::seconds(1))
         );
     }
 

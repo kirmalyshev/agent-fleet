@@ -340,7 +340,7 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
         // down on record nothing says a pane ever held it: deletion needs that proof.
         Life::Gone { .. } => {
             s.agents.away_since(agent).is_some()
-                && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result().is_some())
+                && crate::state::find_spawn(s, agent).is_some_and(|sp| sp.result().is_some())
         }
         Life::Unknown | Life::Requested { .. } | Life::Up | Life::Retiring | Life::Down { .. } => {
             false
@@ -823,23 +823,9 @@ pub(crate) fn unreadable_ask(tree: &str, why: &str) -> String {
     )
 }
 
-/// `git -C dir`, pinned like retire's: no fsmonitor command, no hooks, no inherited index —
-/// a checkout's config is not trusted input.
+/// `git -C dir`: a checkout's config is not trusted input.
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = tokio::process::Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
+    let out = tokio::process::Command::from(crate::git::untrusted(dir, args))
         .output()
         .await
         .map_err(|e| format!("git: {e}"))?;
@@ -2312,11 +2298,8 @@ async fn run_repo_clean_with(
     };
     let before = free(dir).ok();
     let mut c = tokio::process::Command::new(prog);
-    c.args(args)
-        .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+    c.args(args).current_dir(dir);
+    crate::git::by_directory(c.as_std_mut());
     let (what, failed) = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
         Ok(o) if o.status.success() => ("exit 0".to_string(), None),
         Ok(o) => {

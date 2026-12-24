@@ -322,7 +322,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
     let mut left = ids.iter();
     let mut broke = None;
     for id in left.by_ref() {
-        let name = crate::spawn::short(id);
+        let name = crate::agent_id::short(id);
         if *all && *id == by.id {
             skipped.push(format!("{name}: the caller"));
             continue;
@@ -388,7 +388,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
         println!("skipped:\n  {}", skipped.join("\n  "));
     }
     if let Some(why) = broke {
-        let rest: Vec<&str> = left.map(|id| crate::spawn::short(id)).collect();
+        let rest: Vec<&str> = left.map(|id| crate::agent_id::short(id)).collect();
         if !rest.is_empty() {
             eprintln!("stopped; not restarted: {}", rest.join(", "));
         }

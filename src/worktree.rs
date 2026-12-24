@@ -155,7 +155,7 @@ fn blocked(
     } else if !crate::tree::may_retire(tree, chrono::Utc::now(), chrono::Duration::zero()) {
         Some(match tree {
             crate::tree::Tree::Held { owners } => {
-                let names: Vec<&str> = owners.iter().map(|a| crate::host::short(a)).collect();
+                let names: Vec<&str> = owners.iter().map(|a| crate::agent_id::short(a)).collect();
                 format!("{} works in it", names.join(", "))
             }
             crate::tree::Tree::Claimed { .. } | crate::tree::Tree::Booting { .. } => {
@@ -200,7 +200,7 @@ pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
 /// `path`; `None` once the agent is proven gone: the marker is older than the state remembers a
 /// spawn, and no instance on this machine knows the agent (an up agent is never forgotten).
 fn marker_holds(own: &Ownership, path: &str, agent: &str) -> Option<String> {
-    let name = crate::host::short(agent);
+    let name = crate::agent_id::short(agent);
     let written = crate::scan::worktree_gitdir(path)
         .and_then(|d| std::fs::metadata(d.join(crate::scan::SPAWN_MARK)).ok())
         .and_then(|m| m.modified().ok());
@@ -610,7 +610,7 @@ fn unowned(
         let hosts: BTreeSet<&str> = s.hosts.keys().map(String::as_str).chain([host]).collect();
         let marked = marked.as_deref().filter(|a| knows(s, a));
         for host in hosts {
-            let agents = crate::doctor::workers(s)
+            let agents = crate::state::workers(s)
                 .remove(&worktree_key(host, path))
                 .unwrap_or_default();
             let tree = tree_at(s, host, path, &agents, now, &|_| marked.map(str::to_string));
@@ -700,7 +700,7 @@ fn judge(
         None => (crate::tree::Tree::Foreign, Some("agents unknown".into())),
         Some(own) => {
             let s = &own.state;
-            let agents = crate::doctor::workers(s)
+            let agents = crate::state::workers(s)
                 .remove(&worktree_key(host, path))
                 .unwrap_or_default();
             let (marked, unknown) = marker_of(own, path);
@@ -737,7 +737,7 @@ fn knows(s: &State, agent: &str) -> bool {
     s.agents.contains_key(agent)
         || s.agents.away_since(agent).is_some()
         || s.renamed.contains_key(agent)
-        || crate::spawn::find_spawn_entry(s, agent).is_some()
+        || crate::state::find_spawn_entry(s, agent).is_some()
 }
 
 /// Whether the worktree at `path` of the checkout `repo` may be removed, read now: the leftovers
@@ -1864,7 +1864,7 @@ mod tests {
     #[test]
     fn a_live_agents_worktree_is_kept_and_named() {
         let s = state_with("/w/c-1", "/w/c-1/src");
-        let agents = crate::doctor::workers(&s)
+        let agents = crate::state::workers(&s)
             .remove(&worktree_key("h", "/w/c-1"))
             .unwrap();
         assert_eq!(
@@ -1882,7 +1882,7 @@ mod tests {
             "c-1 works in it"
         );
         let s = state_with("/w/c-1", "/elsewhere");
-        assert!(crate::doctor::workers(&s).is_empty());
+        assert!(crate::state::workers(&s).is_empty());
     }
 
     #[test]

@@ -48,12 +48,12 @@ Say:
 Is the fleet on a server you reach over ssh? Then follow
 [The hub on your own server](../README.md#the-hub-on-your-own-server) instead.
 
-You need two tabs. **Inbox** holds the questions for you. **Talk** is where you talk to the
+You need two tabs. **Inbox** holds the questions for you. **Panes** is where you talk to the
 coordinator.
 
 ### 3. Give the coordinator the first task
 
-In **Talk**, open the coordinator. Say what should come out, what not to touch and what you
+In **Panes**, open the coordinator. Say what should come out, what not to touch and what you
 decide. For example:
 
 > Update the services page: add three packages with the prices from prices.md. Do not change the

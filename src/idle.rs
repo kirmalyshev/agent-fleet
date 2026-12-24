@@ -7,13 +7,15 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 
-use crate::doctor::{escalate, held, worktree_of};
+use crate::agent_id::{agent_prefix, short};
+use crate::doctor::{escalate, held};
 use crate::event::{AgentState, Envelope, Known, Level, MsgSent};
 use crate::host::Host;
 use crate::idle_state::Ring;
-use crate::spawn::{agent_prefix, find_spawn, load_in, short};
+use crate::spawn::load_in;
 pub(crate) use crate::state::AUTO_RETIRE_RULE;
 use crate::state::State;
+use crate::state::{find_spawn, worktree_of};
 use crate::ui::ago;
 
 /// `[idle]` in fleet.toml.
@@ -163,7 +165,7 @@ async fn ansi_screen(host: &Host, s: &State, id: &str) -> Option<String> {
         .or_else(|| s.agents.get(id)?.pane.clone())?;
     let params = serde_json::json!({ "target": pane, "source": "visible", "format": "ansi",
         "strip_ansi": false });
-    let got = crate::host::herdr_call(&host.cfg.mux, "agent.read", params).await;
+    let got = crate::mux::herdr_call(&host.cfg.mux, "agent.read", params).await;
     got.ok()?["read"]["text"].as_str().map(str::to_string)
 }
 
@@ -289,7 +291,7 @@ pub fn due(
         if a.host != host || a.state == AgentState::Working {
             continue;
         }
-        let sp = crate::spawn::find_spawn(s, id);
+        let sp = crate::state::find_spawn(s, id);
         let c = cfg(id);
         let wt = worktree_of(s, a)
             .map(|(_, w)| w.state.path.clone())
@@ -671,7 +673,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
             && r.request.agent.starts_with(&prefix)
             && matches!(
                 r.request.rule.as_deref(),
-                Some(crate::state::TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+                Some(crate::state::TASK_ENDED_RULE | crate::state::RECORDED_RETIRE_RULE)
             )
     });
     let mut candidates = Vec::new();
@@ -769,7 +771,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
             continue;
         }
         let retire_rule = match &act {
-            crate::idle::Act::RetireReviewed => Some(crate::review::RECORDED_RETIRE_RULE),
+            crate::idle::Act::RetireReviewed => Some(crate::state::RECORDED_RETIRE_RULE),
             crate::idle::Act::RetireEnded => Some(crate::state::TASK_ENDED_RULE),
             crate::idle::Act::Ring { .. } => None,
         };
@@ -1338,7 +1340,7 @@ mod tests {
                     agent: reviewer.clone(),
                     host: "h".into(),
                     decide: None,
-                    rule: Some(crate::review::RECORDED_RETIRE_RULE.into()),
+                    rule: Some(crate::state::RECORDED_RETIRE_RULE.into()),
                     replace_lead: None,
                 },
                 "host:h".into(),
@@ -1415,7 +1417,7 @@ mod tests {
     #[test]
     fn an_exempt_reviewed_reviewer_is_not_retired() {
         let (s, reviewer) = reviewed_reviewer();
-        let name = crate::spawn::short(&reviewer).to_string();
+        let name = crate::agent_id::short(&reviewer).to_string();
         let cfg = |_: &str| Config {
             exempt: vec![name.clone()],
             ..Config::default()

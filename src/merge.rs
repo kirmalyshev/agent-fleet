@@ -763,7 +763,7 @@ fn review_due(
             })
         }
         _ => {
-            let sp = crate::spawn::find_spawn(state, &ready.worker);
+            let sp = crate::state::find_spawn(state, &ready.worker);
             let profile = crate::review::worker_profile(sp, ready)?;
             let wr = worker_repo_of(state, repo, ready);
             if let Some(why) = cfg.unreadable.get(&wr) {
@@ -795,7 +795,7 @@ fn worker_repo_of(
     repo: &str,
     ready: &crate::pr_lifecycle::Ready,
 ) -> String {
-    let sp = crate::spawn::find_spawn(state, &ready.worker);
+    let sp = crate::state::find_spawn(state, &ready.worker);
     crate::review::worker_repo(sp, ready)
         .unwrap_or(repo)
         .to_string()
@@ -3317,7 +3317,7 @@ esac
     /// The canonical review state this spawn represents, for merge-gate test setup.
     fn review_state_of(sp: &crate::state::Spawn, sha: &str) -> crate::pr_lifecycle::ReviewState {
         use crate::pr_lifecycle::ReviewState;
-        let task = crate::review::task_of(sp);
+        let task = crate::state::task_of(sp);
         let reviewer = sp.request.agent.clone();
         match sp.result() {
             None => ReviewState::Requested {
@@ -3477,7 +3477,7 @@ esac
                 error: None,
             }),
         );
-        let task = crate::review::task_of(&sp);
+        let task = crate::state::task_of(&sp);
         let mut state = with_spawn(sp);
         state.spawns.get_mut("sp").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(1);
         let down = chrono::Utc::now() - crate::state::GONE_AFTER + chrono::Duration::minutes(1);

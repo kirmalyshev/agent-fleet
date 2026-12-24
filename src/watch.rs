@@ -1331,7 +1331,7 @@ fn agent_in(s: &State, host: &str, cwd: &str) -> Option<String> {
         .iter()
         .filter(|(_, a)| a.host == host)
         .filter_map(|(id, a)| {
-            let (_, w) = crate::doctor::worktree_of(s, a)?;
+            let (_, w) = crate::state::worktree_of(s, a)?;
             let p = &w.state.path;
             (cwd == p || cwd.starts_with(&format!("{p}/"))).then_some((p.len(), id))
         })
@@ -2067,7 +2067,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         } else if report_only {
             c.agent.as_deref().map_or_else(
                 || "a live agent's tree holds it".to_string(),
-                |a| format!("ask {}", crate::spawn::short(a)),
+                |a| format!("ask {}", crate::agent_id::short(a)),
             )
         } else {
             orphan_kill(procs, top, &pids)
@@ -2151,7 +2151,7 @@ impl HungNotice {
     fn text(&self, s: &State, to: &str) -> String {
         let owner = self.record.agent.as_deref();
         match owner.filter(|a| *a != to && can_act(s, a)) {
-            Some(a) => format!("{} — ask {}", self.what, crate::spawn::short(a)),
+            Some(a) => format!("{} — ask {}", self.what, crate::agent_id::short(a)),
             None => {
                 let pids: Vec<String> = self.record.pids.iter().map(u32::to_string).collect();
                 format!("{} — kill: agent-fleet kill {}", self.what, pids.join(" "))

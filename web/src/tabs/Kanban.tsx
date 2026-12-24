@@ -15,6 +15,8 @@ import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbox.ts';
 import {PlainWords} from '../PlainWords.tsx';
+import {SentFiles} from '../Attach.tsx';
+import {isUploading, plain} from '../attach.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {useGrowing} from '../useGrowing.ts';
@@ -150,14 +152,19 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
                 </>
               )}
               {item && going && <OnTheWay item={item} mine={mine} skew={skew} answer={going} />}
-              {!going && (late ? <Text display="block" wordBreak="break-word">{late}</Text> : item?.answer && <Small>{`Answered: ${item.answer.answer}`}</Small>)}
+              {!going && (late ? <Text display="block" wordBreak="break-word">{late}</Text> : item?.answer && (
+                <>
+                  <SentFiles text={item.answer.answer} />
+                  <Small>{`Answered: ${plain(item.answer.answer)}`}</Small>
+                </>
+              ))}
               {item && !item.answer && !going && (
                 <>
                   {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
                   {kept.note === undefined ? (
                     <>
                       {!item.ask.options?.length && <Small>No options: write your answer in the Inbox.</Small>}
-                      <Options item={item} isDisabled={false} onChoose={option => actions.choose(item, option)} />
+                      <Options item={item} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
                       {kept.draft?.trim() && <Small>{`Your note goes with the pick: “${kept.draft.trim()}”`}</Small>}
                     </>
                   ) : (

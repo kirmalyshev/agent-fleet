@@ -303,7 +303,7 @@ test('after a jump by name the list again puts who needs you first', async () =>
         return !!at && document.getElementById(at)?.textContent?.includes('a-lead');
       });
       await page.keyboard.press('Enter');
-      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+      await page.locator('[data-talk] [data-split$="a-lead"]').waitFor();
       panes = [seat, lead('a-lead'), {...lead('b-lead'), state: 'blocked'}];
       await page.waitForFunction(() => document.querySelectorAll('[data-talk] nav a')[1]?.textContent?.includes('b-lead'), null, {timeout: 8000});
       assert.deepEqual(await names(page), ['Coordinator', 'b-lead', 'a-lead']);
@@ -356,7 +356,7 @@ test('Panes keeps Start new, and J, K and Enter open a tab', async () => {
       await page.keyboard.press('j');
       await page.keyboard.press('j');
       await page.keyboard.press('Enter');
-      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+      await page.locator('[data-talk] [data-split$="a-lead"]').waitFor();
     });
     await hub.open('#tab=panes&token=good', PHONE, async page => {
       await page.getByRole('link', {name: /a-lead/}).waitFor();
@@ -513,3 +513,268 @@ for (const [where, view] of [['1440', DESK], ['390', PHONE]] as const) {
       assert.ok((await menu()) < 60, 'kept over a reload');
     }));
 }
+
+test('a file picked at a terminal is uploaded and then pasted by its name', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.txt', name: 'n', marker: 'm'}}));
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    await page.locator('[data-talk] input[type=file]').first().setInputFiles({name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.from('words')});
+    await arrived(pane.said, 1);
+    assert.deepEqual(pane.said, [{type: 'file', file: 'f.txt'}]);
+    assert.equal(await page.locator('[data-attached]').count(), 0);
+  }));
+
+test('a picture pasted into the terminal goes as a file, and copied text still goes as text', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.png', name: 'n', marker: 'm'}}));
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    for (const isFile of [true, false]) {
+      await page.locator('[data-pane] textarea').evaluate((area, isFile) => {
+        const data = new DataTransfer();
+        if (isFile) data.items.add(new File(['bytes'], 'n.png', {type: 'text/plain'}));
+        else data.setData('text/plain', 'words');
+        area.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      }, isFile);
+      await arrived(pane.said, isFile ? 1 : 2);
+    }
+    assert.deepEqual(pane.said, [{type: 'file', file: 'f.png'}, {type: 'paste', text: 'words'}]);
+  }));
+
+/** Panes with three agents, each with a socket of its own that keeps what it was sent. */
+async function three(page: Page) {
+  const panes = new Map<string, {said: unknown[]; isOpen: boolean}>();
+  await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
+    const name = new URL(socket.url()).searchParams.get('agent')!.split('/').at(-1)!;
+    const pane = {said: [] as unknown[], isOpen: true};
+    panes.set(name, pane);
+    socket.onMessage(said => void pane.said.push(JSON.parse(String(said))));
+    socket.onClose(() => void (pane.isOpen = false));
+    socket.send(frame(80, 24));
+  });
+  await page.reload();
+  await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+  return panes;
+}
+
+const split = (page: Page, name: string) => page.locator('[data-talk]').getByRole('group', {name});
+const focusedSplit = (page: Page) => page.locator('[data-talk] [data-focused]').getAttribute('aria-label');
+/** The terminal of `name` has the focus and takes typing. */
+const typing = (page: Page, name: string) =>
+  page.waitForFunction(name => {
+    const at = document.activeElement?.closest('[data-split]');
+    return document.activeElement?.tagName === 'TEXTAREA' && at?.getAttribute('aria-label') === name && at.hasAttribute('data-focused') && !at.textContent!.includes('Connecting');
+  }, name);
+
+async function withThree(run: () => Promise<void>) {
+  const lead = (name: string) => ({...seat, agent: `agent:studio/acme/${name}`, role: 'domain-lead'});
+  panes = [seat, lead('a-lead'), lead('b-lead')];
+  try {
+    await run();
+  } finally {
+    panes = [seat];
+  }
+}
+
+test('each split types only into its own pane, and no split resizes one', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      const sockets = await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      await page.keyboard.type('a');
+      await page.keyboard.press('Alt+Shift+D');
+      await typing(page, 'b-lead');
+      await page.keyboard.type('b');
+      // Typed at once: nothing is waited for between the chord and the letter.
+      await page.keyboard.press('Alt+]');
+      await page.keyboard.type('c');
+      await page.keyboard.press('Alt+[');
+      await page.keyboard.type('d');
+      await typing(page, 'b-lead');
+      // A click moves the address with the typing.
+      await split(page, 'a-lead').locator('[data-pane]').click();
+      await typing(page, 'a-lead');
+      await page.keyboard.type('e');
+      // A tab already on the screen takes no second pane.
+      await page.getByRole('navigation', {name: 'Agents'}).getByRole('link', {name: /Coordinator/}).click();
+      await page.waitForFunction(() => document.querySelector('[data-talk] [data-focused]')?.getAttribute('aria-label') === 'Coordinator');
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 3);
+      // The address moves with no click, as Back or a link does: the typing goes with it.
+      await split(page, 'a-lead').locator('[data-pane]').click();
+      await typing(page, 'a-lead');
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await typing(page, 'Coordinator');
+      await page.keyboard.type('f');
+
+      const text = (name: string) => sockets.get(name)!.said;
+      const typed = (letters: string) => [...letters].map(letter => ({type: 'text', text: letter}));
+      await arrived(text('coordinator'), 2);
+      assert.deepEqual(text('coordinator'), typed('cf'));
+      assert.deepEqual(text('a-lead'), typed('ae'));
+      assert.deepEqual(text('b-lead'), typed('bd'));
+
+      // The divider takes the arrows, and tells no pane anything.
+      const width = async () => (await split(page, 'Coordinator').boundingBox())!.height;
+      const before = await width();
+      await page.getByRole('separator', {name: 'Resize the split'}).first().focus();
+      for (let i = 0; i < 5; i++) await page.keyboard.press('ArrowDown');
+      assert.ok((await width()) > before, 'the pane grew');
+      assert.equal([...sockets.values()].flatMap(s => s.said).length, 6);
+
+      // Closing an unfocused one leaves the focus where it is.
+      await split(page, 'b-lead').getByRole('button', {name: 'Close b-lead'}).click();
+      await typing(page, 'Coordinator');
+      await split(page, 'b-lead').waitFor({state: 'detached'});
+      assert.equal(sockets.get('b-lead')!.isOpen, false);
+      await page.keyboard.press('Alt+w');
+      await split(page, 'Coordinator').waitFor({state: 'detached'});
+      await page.locator('[data-talk] [data-split$="a-lead"][data-focused]').waitFor();
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 1);
+      // One pane has no heading of its own: its tab names it.
+      assert.equal(await page.locator('[data-talk] [data-split] h2').count(), 0);
+      // The last pane stays.
+      await page.keyboard.press('Alt+w');
+      await page.waitForTimeout(200);
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 1);
+    }),
+  ));
+
+test('a split is kept while another tab is shown, and below 900 px there is none', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.getByRole('button', {name: 'Split right'}).click();
+      await typing(page, 'a-lead');
+      const tops = await page.locator('[data-talk] [data-split]').evaluateAll(all => all.map(node => node.getBoundingClientRect().top));
+      assert.equal(tops[0], tops[1], 'side by side');
+      await page.evaluate(() => void (location.hash = 'kanban'));
+      await page.locator('[data-talk]').waitFor({state: 'detached'});
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await split(page, 'a-lead').waitFor();
+      assert.equal(await focusedSplit(page), 'Coordinator');
+      await page.setViewportSize({width: 899, height: 900});
+      await page.waitForFunction(() => document.querySelectorAll('[data-talk] [data-split]').length === 1);
+      for (const name of ['Split right', 'Split down']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
+      await page.setViewportSize({width: 1440, height: 900});
+      await split(page, 'a-lead').waitFor();
+    }),
+  ));
+
+/** A screen with text in its upper rows and the cursor on row `at`, as an agent early in its work draws one. */
+const upper = (cols: number, rows: number, at: number) => {
+  const screen = `\x1b[2J\x1b[${at};1Hinput line on row ${at}`;
+  return JSON.stringify({type: 'terminal.frame', width: cols, height: rows, bytes: Buffer.from(screen).toString('base64')});
+};
+
+test('a pane lower than its terminal keeps the cursor’s row in sight, and follows it', () =>
+  hub.open('#tab=kanban&token=good', {viewport: {width: 1440, height: 500}}, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    const inView = (text: string) =>
+      page.waitForFunction(text => {
+        const host = document.querySelector('[data-pane]')!;
+        const view = host.parentElement!.getBoundingClientRect();
+        const row = [...host.querySelectorAll('.xterm-rows > div')].find(node => node.textContent!.includes(text))?.getBoundingClientRect();
+        return !!row && row.top >= view.top - 1 && row.bottom <= view.bottom + 1;
+      }, text);
+    for (const at of [4, 55, 2]) {
+      pane.send(upper(80, 60, at));
+      await inView(`input line on row ${at}`);
+    }
+    assert.ok(await page.locator('[data-pane]').evaluate(host => host.parentElement!.scrollHeight > host.parentElement!.clientHeight), 'the terminal is taller than its view');
+  }));
+
+test('a split has one frame and one row above each terminal', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+Shift+D');
+      await typing(page, 'a-lead');
+      const seen = await page.locator('[data-talk] [data-split]').evaluateAll(all =>
+        all.map(split => {
+          const terminal = split.querySelector('[data-pane]')!.parentElement!;
+          return {outline: getComputedStyle(terminal).outlineStyle, above: terminal.getBoundingClientRect().top - split.getBoundingClientRect().top};
+        }),
+      );
+      for (const {outline, above} of seen) {
+        assert.equal(outline, 'none');
+        assert.ok(above <= 48, `${above} px above the terminal`);
+      }
+      await split(page, 'a-lead').getByRole('button', {name: 'Fit to this screen'}).hover();
+      await page.getByText('Fitting also changes the pane’s size on the machine.').waitFor();
+    }),
+  ));
+
+test('two and three panes share the room evenly, after a turn and in a window made wider', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      const even = async (count: number, side: 'width' | 'height', when: string) => {
+        let sizes: number[] = [];
+        for (const until = Date.now() + 3000; Date.now() < until; await page.waitForTimeout(50)) {
+          sizes = await page.locator('[data-talk] [data-split]').evaluateAll((all, side) => all.map(node => Math.round(node.getBoundingClientRect()[side as 'width'])), side);
+          if (sizes.length === count && Math.max(...sizes) - Math.min(...sizes) <= 4) return;
+        }
+        assert.fail(`${when}: ${sizes.join(', ')} px`);
+      };
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      await even(2, 'width', 'two side by side');
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'b-lead');
+      await even(3, 'width', 'three side by side');
+      await page.keyboard.press('Alt+w');
+      await page.keyboard.press('Alt+Shift+D');
+      await even(3, 'height', 'three stacked');
+      await page.keyboard.press('Alt+w');
+      await even(2, 'height', 'two stacked');
+      // Turned from stacked: the height the panes had says nothing about the width.
+      await page.keyboard.press('Alt+d');
+      await even(3, 'width', 'three turned from stacked');
+      await page.setViewportSize({width: 1900, height: 900});
+      await even(3, 'width', 'three in a wider window');
+      await page.setViewportSize({width: 1200, height: 900});
+      await even(3, 'width', 'three in a narrower window');
+      // A dragged pane keeps its part of a window that changes.
+      await page.getByRole('separator', {name: 'Resize the split'}).first().focus();
+      for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowRight');
+      const parts = () => page.locator('[data-talk] [data-split]').evaluateAll(all => all.map(node => node.getBoundingClientRect().width / node.parentElement!.getBoundingClientRect().width));
+      const dragged = await parts();
+      assert.ok(dragged[0] > dragged[1] + 0.02, `dragged: ${dragged}`);
+      for (const width of [1900, 1440]) {
+        await page.setViewportSize({width, height: 900});
+        await page.waitForTimeout(300);
+        const now = await parts();
+        assert.ok(Math.abs(now[0] - dragged[0]) < 0.02, `at ${width} px: ${now} and ${dragged}`);
+      }
+    }),
+  ));
+
+test('in a split the attach button is in the one row, and the chips take a row only while there are files', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      const pane = split(page, 'a-lead');
+      const above = () => pane.evaluate(node => node.querySelector('[data-pane]')!.parentElement!.getBoundingClientRect().top - node.getBoundingClientRect().top);
+      const before = await above();
+      assert.ok(before <= 48, `${before} px above the terminal`);
+      await pane.getByRole('button', {name: 'Add files'}).waitFor();
+      await pane.locator('input[type=file]').setInputFiles({name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.alloc(11_000_000, 'a')});
+      await page.getByText(/n.txt was not uploaded: a file is at most 10 MB/).first().waitFor();
+      // Its tile went with the toast, and the room it took.
+      assert.equal(await above(), before);
+    }),
+  ));
