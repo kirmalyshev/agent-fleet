@@ -1,4 +1,4 @@
-// The Panes tab in a real browser, against a fake hub whose pane socket is played here. Invented content.
+// The Talk tab's terminal in a real browser, against a fake hub whose pane socket is played here. Invented content.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
@@ -7,7 +7,9 @@ import {fakeHub} from './harness.ts';
 import {arrived} from './fakeHub.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
-const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes: [seat]} : undefined));
+let board = BOARD;
+let panes = [seat];
+const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : undefined));
 
 const HISTORY = Array.from({length: 200}, (_, line) => `history line ${line + 1}`).join('\n');
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -20,7 +22,7 @@ const frame = (cols: number, rows: number) => {
   return JSON.stringify({type: 'terminal.frame', width: cols, height: rows, bytes: bytes.toString('base64')});
 };
 
-/** The panes tab with one live pane of 223 × 30, whose size the buttons change as the hub does. A Fit gives it
+/** Talk, on the coordinator, with one live pane of 223 × 30, whose size the buttons change as the hub does. A Fit gives it
  * fewer columns and more rows, where xterm shifts the screen. */
 async function live(page: Page) {
   const pane = {said: [] as unknown[], send: (_: string) => {}, close: () => {}};
@@ -39,7 +41,7 @@ async function live(page: Page) {
   });
   // The route reaches only a page loaded after it, so the test starts on another tab.
   await page.reload();
-  await page.evaluate(() => void (location.hash = 'panes'));
+  await page.evaluate(() => void (location.hash = 'panes/coordinator'));
   return pane;
 }
 
@@ -81,8 +83,7 @@ async function drag(page: Page, at: Locator, by: number) {
   await session.detach();
 }
 
-test('on a phone a finger drag scrolls History, and the page elsewhere', () =>
-  // Short enough that the page itself has something to scroll.
+test('on a phone a finger drag scrolls History', () =>
   hub.open('#tab=kanban&token=good', {...PHONE, viewport: {width: 390, height: 500}}, async page => {
     await live(page);
     await page.getByRole('button', {name: 'History'}).click();
@@ -98,10 +99,6 @@ test('on a phone a finger drag scrolls History, and the page elsewhere', () =>
     await drag(page, box, 200);
     await page.waitForFunction(([node, was]) => (node as Element).scrollTop < (was as number) - 100, [await box.elementHandle(), end] as const);
     assert.equal(await page.evaluate(() => scrollY), 0, 'the page stayed');
-    const title = page.getByRole('heading', {level: 2});
-    const was = (await title.boundingBox())!.y;
-    await drag(page, title, -200);
-    await page.waitForFunction(([node, y]) => (node as Element).getBoundingClientRect().y < (y as number) - 50, [await title.elementHandle(), was] as const);
   }));
 
 test('the key row sends what typed keys send, is 44 px high, and leaves the focus in the terminal', () =>
@@ -146,7 +143,7 @@ test('the key row sends what typed keys send, is 44 px high, and leaves the focu
     assert.ok(key.y + key.height <= 844, `the key row ends at ${key.y + key.height}`);
   }));
 
-test('a screen without touch has no key row, and keeps the intro and the hint', () =>
+test('a screen without touch has no key row, and keeps the hint', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     await live(page);
     await shows(page, count => count === 30);
@@ -156,18 +153,180 @@ test('a screen without touch has no key row, and keeps the intro and the hint', 
     await page.getByRole('button', {name: 'Limits'}).click();
     await page.getByText('an Orca pane is only its screen').waitFor();
     await page.getByText('Fitting also changes').waitFor();
+    // The menu is folded here: no room for the words beside the dot.
+    assert.equal(await page.getByText(/^Live · /).count(), 0);
   }));
 
-test('a phone hides the intro and the hint, not a refusal or a lost connection', () =>
+test('a phone hides the hint, not a refusal or a lost connection', () =>
   hub.open('#tab=kanban&token=good', PHONE, async page => {
     const pane = await live(page);
     await shows(page, count => count === 30);
-    for (const hint of ['Only panes on', 'Fitting also changes', 'Watching.']) assert.equal(await page.getByText(hint).count(), 0, hint);
+    for (const hint of ['Fitting also changes', 'Watching.']) assert.equal(await page.getByText(hint).count(), 0, hint);
     pane.send(JSON.stringify({type: 'refused', reason: 'another agent is in the pane'}));
     await page.getByText('Not typed: another agent is in the pane.').waitFor();
     pane.send(JSON.stringify({type: 'gone', reason: 'the agent left the pane'}));
     await page.getByText('The agent left the pane. Reconnecting.').waitFor();
   }));
+
+test('the light theme colours the terminal for a light screen, and the dark one as sent', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await live(page);
+    await shows(page, count => count === 30);
+    const back = () => page.locator('[data-pane]').locator('..').evaluate(node => getComputedStyle(node).backgroundColor);
+    await page.getByRole('button', {name: 'Switch to light mode'}).or(page.getByRole('button', {name: 'Switch to dark mode'})).first().waitFor();
+    if (await page.getByRole('button', {name: 'Switch to light mode'}).count()) await page.getByRole('button', {name: 'Switch to light mode'}).click();
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-pane]')!.parentElement!).backgroundColor === 'rgb(253, 252, 255)');
+    await page.getByRole('button', {name: 'Switch to dark mode'}).click();
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-pane]')!.parentElement!).backgroundColor === 'rgb(22, 22, 26)');
+    assert.equal(await back(), 'rgb(22, 22, 26)');
+  }));
+
+test('a phone opens Talk on the list, and a row opens that agent without the bar', () =>
+  hub.open('#tab=panes&token=good', PHONE, async page => {
+    await page.routeWebSocket(/\/board\/pane\?/, () => {});
+    await page.getByRole('heading', {name: 'Talk'}).waitFor();
+    await page.getByRole('link', {name: /^Coordinator/}).click();
+    await page.getByRole('button', {name: 'Back'}).waitFor();
+    assert.equal(await page.getByRole('link', {name: /^Agents/}).count(), 0);
+    await page.getByRole('button', {name: 'Back'}).click();
+    await page.getByRole('link', {name: /^Agents/}).waitFor();
+  }));
+
+const MOD_K = process.platform === 'darwin' ? 'Meta+k' : 'Control+k';
+const LONG_QUESTION = `The export has two formats and the invoices need one of them. ${'The finance team reads both today, and each has a cost. '.repeat(8)}`;
+/** The coordinator's own question, on the board only while a test runs. */
+async function asking(item: object, run: () => Promise<void>) {
+  board = {...BOARD, inbox: [{id: 'q9', ...item}]} as typeof BOARD;
+  try {
+    await run();
+  } finally {
+    board = BOARD;
+  }
+}
+const ask = {by: seat.agent, question: 'Keep the export?', options: ['Yes', 'No'], since: '2026-01-01T00:00:00Z'};
+
+for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) {
+  const onAgent = (run: (page: Page) => Promise<void>) =>
+    hub.open('#tab=kanban&token=good', view, async page => {
+      await live(page);
+      await run(page);
+    });
+  const card = (page: Page) => page.locator('[data-talk] [data-card="q9"]');
+
+  test(`on ${where} a long question shows its text and context under the terminal`, () =>
+    asking({ask: {...ask, question: LONG_QUESTION, context: 'Context: the month closes on Friday.'}, gone: {why: 'down', at: '2026-01-01T00:00:00Z'}}, () =>
+      onAgent(async page => {
+        await card(page).getByText('the invoices need one of them').waitFor();
+        await card(page).getByText('the month closes on Friday').waitFor();
+        const option = (await card(page).getByRole('button', {name: /Yes/}).boundingBox())!;
+        if (where === 'a phone') assert.ok(option.height >= 44, `an option is ${option.height} px high`);
+      }),
+    ));
+
+  test(`on ${where} a command to run has its block with Copy under the terminal`, () =>
+    asking({ask: {...ask, question: 'Run `make release`?', context: '$ studio: make release'}}, () =>
+      onAgent(async page => {
+        await card(page).locator('[data-command]').getByRole('button', {name: 'Copy'}).waitFor();
+        await card(page).getByText('make release', {exact: true}).first().waitFor();
+        if (where === 'a phone') return;
+        await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+        await card(page).focus();
+        await page.keyboard.press('y');
+        await card(page).getByRole('button', {name: 'Copied'}).waitFor();
+        // The row in the list reads the question as words.
+        assert.equal(await page.locator('[data-talk] [role="navigation"]').getByText('`').count(), 0);
+      }),
+    ));
+
+  test(`on ${where} an answered question stays answered, and a change says what it replaces`, () =>
+    asking({ask, answer: {answer: 'Yes', approve: false, at: new Date().toISOString()}}, () =>
+      onAgent(async page => {
+        const posts: {replaces?: string; answer: string}[] = [];
+        await page.route('**/board/answer', route => {
+          posts.push(route.request().postDataJSON());
+          return route.fulfill({json: {}});
+        });
+        await card(page).getByText('Answered: Yes.').waitFor();
+        assert.equal(await card(page).getByRole('button', {name: /No/}).count(), 0);
+        await card(page).getByRole('button', {name: 'Change'}).click();
+        // No answer is taken for half a second after the card moved.
+        await page.waitForTimeout(600);
+        await card(page).getByRole('button', {name: /No/}).click();
+        await page.waitForTimeout(500);
+        assert.deepEqual(posts.map(p => [p.answer, p.replaces]), [['No', 'Yes']]);
+      }),
+    ));
+}
+
+test('a board chord pressed in the terminal stays on the board, and another one reaches the pane', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    await page.locator('[data-pane]').click();
+    pane.said.length = 0;
+    const help = page.getByRole('dialog', {name: 'Keyboard shortcuts'});
+    await page.keyboard.press('Alt+/');
+    await help.getByText('Next agent that waits for you').waitFor();
+    await page.keyboard.press('Escape');
+    await help.waitFor({state: 'hidden'});
+    // Main's Cmd/Ctrl+K, taken from the terminal on this tab.
+    await page.locator('[data-pane]').click();
+    await page.keyboard.press(MOD_K);
+    await page.getByRole('dialog', {name: 'Command menu'}).waitFor();
+    // Under a dialog no chord of the tab moves anything.
+    await page.keyboard.press('Alt+t');
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog', {name: 'Command menu'}).waitFor({state: 'hidden'});
+    assert.deepEqual(pane.said, []);
+    await page.locator('[data-pane]').click();
+    await page.keyboard.press('Alt+x');
+    await page.waitForTimeout(200);
+    assert.equal(pane.said.length, 1);
+  }));
+
+test('after a jump by name the list again puts who needs you first', async () => {
+  const lead = (name: string) => ({...seat, agent: `agent:studio/acme/${name}`, role: 'domain-lead'});
+  const names = (page: Page) => page.locator('[data-talk] [role="navigation"] li').allInnerTexts().then(texts => texts.map(t => t.split('\n').find(line => /-lead|Coordinator/.test(line))));
+  panes = [seat, lead('a-lead'), lead('b-lead')];
+  try {
+    await hub.open('#tab=kanban&token=good', DESK, async page => {
+      await live(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.keyboard.press(MOD_K);
+      await page.getByPlaceholder(/Go to a tab/).fill('a-lead');
+      await page.getByRole('option', {name: /a-lead/}).first().waitFor();
+      await page.keyboard.press('Enter');
+      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+      panes = [seat, lead('a-lead'), {...lead('b-lead'), state: 'blocked'}];
+      await page.waitForFunction(() => document.querySelectorAll('[data-talk] [role="navigation"] li')[1]?.textContent?.includes('b-lead'), null, {timeout: 8000});
+      assert.deepEqual(await names(page), ['Coordinator', 'b-lead', 'a-lead']);
+    });
+  } finally {
+    panes = [seat];
+  }
+});
+
+for (const [width, height] of [[390, 844], [1440, 500], [1440, 900]]) {
+  test(`at ${width} × ${height} a wide pane keeps a readable font, scrolls sideways and shows its last row`, () =>
+    hub.open('#tab=kanban&token=good', {viewport: {width, height}}, async page => {
+      await live(page);
+      await shows(page, count => count === 30);
+      await page.waitForTimeout(200);
+      const seen = await page.locator('[data-pane]').evaluate(host => {
+        const box = host.parentElement!;
+        const last = host.querySelector('.xterm-rows > div:last-child')!.getBoundingClientRect();
+        box.scrollLeft = box.scrollWidth;
+        return {
+          font: parseFloat(getComputedStyle(host.querySelector('.xterm-rows')!).fontSize),
+          scrolled: box.scrollLeft,
+          below: last.bottom - box.getBoundingClientRect().bottom,
+        };
+      });
+      assert.ok(seen.font >= 12, `${seen.font} px`);
+      assert.ok(seen.scrolled > 0, 'it scrolls sideways');
+      assert.ok(seen.below <= 0, `the last row is ${seen.below} px under the box`);
+    }));
+}
 
 test('a pane that is only read says so, and offers no history or resize', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
@@ -178,3 +337,27 @@ test('a pane that is only read says so, and offers no history or resize', () =>
     for (const name of ['History', 'Fit to this screen']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
     assert.equal(await page.getByText('Fitting also changes').count(), 0);
   }));
+
+test('Talk keeps Start new, and J, K and Enter open a row of its list', async () => {
+  const lead = {...seat, agent: 'agent:studio/acme/a-lead', role: 'domain-lead'};
+  panes = [seat, lead];
+  board = {...BOARD, given: {coordinator: null, sent: []}} as typeof BOARD;
+  try {
+    await hub.open('#tab=kanban&token=good', DESK, async page => {
+      await live(page);
+      await page.getByRole('button', {name: /^Start new/}).waitFor();
+      await page.keyboard.press('j');
+      await page.keyboard.press('j');
+      await page.keyboard.press('Enter');
+      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+    });
+    await hub.open('#tab=panes&token=good', PHONE, async page => {
+      await page.getByRole('link', {name: /a-lead/}).waitFor();
+      await page.getByRole('button', {name: /^Start new/}).waitFor();
+      await page.getByRole('button', {name: /^Switch to/}).waitFor();
+    });
+  } finally {
+    panes = [seat];
+    board = BOARD;
+  }
+});

@@ -30,10 +30,10 @@ its Inbox.
 
 <img width="900" alt="The web board's Inbox in a browser: a question about a pricing page with two options, one marked recommended, and a second question about release notes" src="docs/images/board-inbox.png">
 
-The Panes tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
+The Talk tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
 into it.
 
-<img width="900" alt="The web board's Panes tab in a browser: the coordinator's terminal, with buttons for the two leads" src="docs/images/board-panes-wide.png">
+<img width="900" alt="The web board's Talk tab in a browser: the agents in a list, one lead's terminal and its question below it" src="docs/images/board-panes-wide.png">
 
 The same board works on a phone.
 

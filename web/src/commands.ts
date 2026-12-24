@@ -6,7 +6,7 @@ import {codeParts} from './findings.ts';
 import {headingOf} from './inbox.ts';
 import {keyFor, type Key} from './keys.ts';
 
-export type Go = {kind: 'tab'; tab: Tab} | {kind: 'agent'; name: string} | {kind: 'task'; code: string} | {kind: 'question'; id: string} | {kind: 'theme'} | {kind: 'sign-out'};
+export type Go = {kind: 'tab'; tab: Tab} | {kind: 'agent'; name: string} | {kind: 'talk'; key: string} | {kind: 'task'; code: string} | {kind: 'question'; id: string} | {kind: 'theme'} | {kind: 'sign-out'};
 export type Command = {id: string; label: string; detail?: string; group: string; go: Go; key?: Key};
 
 export type Views = Record<Tab, {label: string}>;
@@ -14,7 +14,7 @@ export type Views = Record<Tab, {label: string}>;
 /** A search shows no more: the list is drawn whole. */
 const MOST = 50;
 
-export function commands(board: Board | null, views: Views, nextMode: 'light' | 'dark'): Command[] {
+export function commands(board: Board | null, views: Views, nextMode: 'light' | 'dark', talk: {key: string; name: string; detail?: string}[] = []): Command[] {
   const tabs = (Object.keys(views) as Tab[])
     .filter(tab => tab !== 'more')
     .map((tab): Command => ({id: `tab:${tab}`, label: views[tab].label, group: 'Go to', go: {kind: 'tab', tab}, key: keyFor('go', tab)}));
@@ -22,7 +22,9 @@ export function commands(board: Board | null, views: Views, nextMode: 'light' | 
     {id: 'do:theme', label: `Switch to ${nextMode} mode`, group: 'Actions', go: {kind: 'theme'}},
     {id: 'do:sign-out', label: 'Sign out', group: 'Actions', go: {kind: 'sign-out'}},
   ];
-  if (!board) return [...tabs, ...actions];
+  // Ahead of the Agents group, so a name and Enter on Talk opens its pane.
+  const talks = talk.map(({key, name, detail}): Command => ({id: `talk:${key}`, label: name, detail, group: 'Talk with', go: {kind: 'talk', key}}));
+  if (!board) return [...tabs, ...actions, ...talks];
   const tasks = board.state.tasks as Record<string, {title?: string; phase?: {kind: string}; state?: string}>;
   const questions = (board.inbox ?? [])
     .filter(item => !item.answer)
@@ -35,7 +37,7 @@ export function commands(board: Board | null, views: Views, nextMode: 'light' | 
     const code = id.replace(/^task:/, '');
     return {id, label: task.title || code, detail: [code, taskState(task)].filter(Boolean).join(' · '), group: 'Tasks', go: {kind: 'task', code}};
   });
-  return [...tabs, ...actions, ...questions, ...agents, ...work];
+  return [...tabs, ...actions, ...talks, ...questions, ...agents, ...work];
 }
 
 /** What shows before anything is typed: where one can go and what one can do. */
