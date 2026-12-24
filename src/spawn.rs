@@ -2536,12 +2536,18 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
 
 /// How often and how many times a handoff asks whether the old agent's down folded.
 const DOWN_POLLS: u32 = 20;
-const DOWN_POLL_SHIPPED: Duration = Duration::from_millis(500);
-const DOWN_POLL: Duration = if cfg!(test) {
-    Duration::from_millis(100)
-} else {
-    DOWN_POLL_SHIPPED
-};
+const DOWN_POLL: Duration = Duration::from_millis(500);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_DOWN_POLL: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn down_poll() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_DOWN_POLL.get() {
+        return short;
+    }
+    DOWN_POLL
+}
 
 /// #710: work the replaced agent acquired after the close-time read is released as its orphan
 /// when its `agent.down` folds. Wait (bounded) until the hub shows that fold, then move what it
@@ -2550,7 +2556,7 @@ const DOWN_POLL: Duration = if cfg!(test) {
 async fn move_after_down(host: &Host, sp: &Spawn) -> Option<Vec<String>> {
     let r = &sp.request;
     for _ in 0..DOWN_POLLS {
-        tokio::time::sleep(DOWN_POLL).await;
+        tokio::time::sleep(down_poll()).await;
         let Ok(fresh) = host.client.state().await else {
             continue;
         };
@@ -7380,6 +7386,8 @@ profile = "devin"
             write_replayed(&host, &e).await;
             host.replica.lock().unwrap().append(&e).unwrap();
         }
+        // No down is ever written here: the handoff waits out its whole bound.
+        SHORT_DOWN_POLL.set(Some(Duration::from_millis(100)));
         finish_up(&host, &spawn_of(r.clone()), true).await;
         let fresh = host.client.state().await.unwrap();
         assert_eq!(fresh.roles[&r.agent].domain.as_deref(), Some("payments"));
@@ -7387,10 +7395,10 @@ profile = "devin"
         assert_eq!(move_after_down(&host, &spawn_of(r)).await, None);
     }
 
-    /// #1563: a test build asks sooner; the product's bound for a down is ten seconds.
+    /// #1563: the shipped bound for a down.
     #[test]
     fn a_handoff_waits_ten_seconds_for_the_old_agents_down() {
-        assert_eq!(DOWN_POLL_SHIPPED * DOWN_POLLS, Duration::from_secs(10));
+        assert_eq!(DOWN_POLL * DOWN_POLLS, Duration::from_secs(10));
     }
 
     /// #1225: an ok answer whose role and task were never written is finished by the next

@@ -13,12 +13,18 @@ const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 
 const HELD_ALERT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
 /// How long a ring waits for herdr to show the agent `working` again. A test that expects none
 /// sits it out; one that expects it is woken by the event.
-const SAW_WORKING_SHIPPED: Duration = Duration::from_secs(20);
-const SAW_WORKING: Duration = if cfg!(test) {
-    Duration::from_secs(3)
-} else {
-    SAW_WORKING_SHIPPED
-};
+const SAW_WORKING: Duration = Duration::from_secs(20);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_SAW_WORKING: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn saw_working_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_SAW_WORKING.get() {
+        return short;
+    }
+    SAW_WORKING
+}
 /// How long after a queued ring the host waits before it looks for the text on the screen.
 const QUEUE_CHECK_SHIPPED: Duration = Duration::from_secs(2);
 const QUEUE_CHECK: Duration = if cfg!(test) {
@@ -897,7 +903,7 @@ impl Host {
 
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
-        let deadline = tokio::time::Instant::now() + SAW_WORKING;
+        let deadline = tokio::time::Instant::now() + saw_working_wait();
         loop {
             let next = self.seen.notified();
             let now = self.panes.read().running(pane).map(|l| l.working);
@@ -2514,6 +2520,8 @@ mod tests {
         let idle = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&idle, true)).await;
+        // This ring waits out the `working` that never comes.
+        SHORT_SAW_WORKING.set(Some(Duration::from_secs(3)));
         host.program_screens(&host.view().unwrap().state).await;
         host.wake.notify_one();
         let delivered = || types(&host).contains(&"msg.delivered".to_string());
@@ -2529,10 +2537,10 @@ mod tests {
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
     }
 
-    /// #1563: a test build gives up sooner; the product's bound is twenty seconds.
+    /// #1563: the shipped bound.
     #[test]
     fn a_ring_waits_twenty_seconds_for_working() {
-        assert_eq!(SAW_WORKING_SHIPPED, Duration::from_secs(20));
+        assert_eq!(SAW_WORKING, Duration::from_secs(20));
     }
 
     #[tokio::test]
