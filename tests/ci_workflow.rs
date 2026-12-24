@@ -638,3 +638,72 @@ fn a_failed_toolchain_download_is_not_waited_for() {
     assert!(out.status.success(), "{out:?}");
     assert!(dir.path().join("rustup.done").exists(), "waited for ever");
 }
+
+/// #1488: a slow browser download made main red. The browser is cached by the Playwright version,
+/// and each of two tries has a limit of its own.
+#[test]
+fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
+    let text = workflow();
+    for name in ["web-shard", "host-install"] {
+        let job = job(&text, name);
+        assert!(
+            job.contains("uses: ./.github/actions/playwright-cache\n"),
+            "{name}"
+        );
+        assert!(job.contains("../scripts/playwright-install.sh\n"), "{name}");
+    }
+    assert!(
+        !text.contains("playwright install "),
+        "an unbounded install"
+    );
+    let script = include_str!("../scripts/playwright-install.sh");
+    assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
+}
+
+/// The install script with an `npx` that runs `body`, where `$n` is the try. Returns the exit
+/// code and the number of tries.
+#[cfg(target_os = "linux")]
+fn browser_install(body: &str) -> (i32, String) {
+    let dir =
+        std::env::temp_dir().join(format!("pw-install-{}-{}", std::process::id(), body.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let npx = format!(
+        "#!/bin/sh\necho x >>'{0}/tries'\nn=$(wc -l <'{0}/tries')\n{body}\n",
+        dir.display()
+    );
+    // A child writes it: a descriptor held here would be shared by another test's fork.
+    let written = Command::new("sh")
+        .args([
+            "-c",
+            "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+            "sh",
+            &npx,
+        ])
+        .arg(dir.join("npx"))
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let status = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/playwright-install.sh"))
+        .env("PATH", path)
+        .env("PLAYWRIGHT_TRY_SECONDS", "2")
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    let tries = std::fs::read_to_string(dir.join("tries")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (status.code().unwrap(), tries.lines().count().to_string())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_red() {
+    assert_eq!(browser_install("exit 0"), (0, "1".into()));
+    assert_eq!(
+        browser_install("[ $n = 2 ] || exec sleep 60"),
+        (0, "2".into())
+    );
+    assert_eq!(browser_install("[ $n = 2 ] || exit 1"), (0, "2".into()));
+    assert_eq!(browser_install("exit 7"), (1, "2".into()));
+}

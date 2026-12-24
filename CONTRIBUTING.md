@@ -277,6 +277,8 @@ time, the running one is not cancelled, and GitHub replaces a waiting one with a
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did. One of the three builds the page from `web/` and fails if the committed file differs.
+The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
+download two tries of 90 s each.
 CI must be green before a PR merges.
 
 On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64

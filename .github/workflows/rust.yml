@@ -200,10 +200,13 @@ jobs:
       if: matrix.shard == 1
       timeout-minutes: 1
       run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md
+    - uses: ./.github/actions/playwright-cache
+      timeout-minutes: 3
+      continue-on-error: true
     # No `--with-deps`: the runner has the browser's libraries; it would add only fonts.
     - name: Install the test browser
       timeout-minutes: 5
-      run: npx playwright install --only-shell chromium
+      run: ../scripts/playwright-install.sh
     - name: Tests
       timeout-minutes: 5
       run: npm run test:shard -- ${{ matrix.shard }}
@@ -244,6 +247,9 @@ jobs:
       with:
         path: web/node_modules
         key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - uses: ./.github/actions/playwright-cache
+      timeout-minutes: 3
+      continue-on-error: true
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
@@ -257,7 +263,7 @@ jobs:
         (
           cd web
           if [ "$MODULES_CACHED" != true ]; then npm ci; fi
-          npx playwright install --only-shell chromium
+          ../scripts/playwright-install.sh
         ) >"$RUNNER_TEMP/web-setup.log" 2>&1 &
         cargo build
         wait "$!" || { cat "$RUNNER_TEMP/web-setup.log"; exit 1; }
