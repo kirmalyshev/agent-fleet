@@ -239,6 +239,7 @@ mod tests {
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,
+                scratch: None,
             },
             Client::new(&base, "t".into(), dir.join("spool-hubbed.jsonl")),
             Store::open(&dir.join("replica-hubbed.db")).unwrap(),
