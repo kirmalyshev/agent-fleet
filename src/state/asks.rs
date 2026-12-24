@@ -627,12 +627,12 @@ impl State {
         }
     }
 
-    /// The questions of `host`'s agents to ring again (#1750), as `(ask, whom, question)`: after
+    /// The questions waiting on the agents under `prefix` (one host's session, `agent_prefix`) to ring again (#1750), as `(ask, whom, question)`: after
     /// `min` without an answer the one it waits on, after twice that the root coordinator. It
     /// never becomes the operator's by this.
     pub fn asks_to_ring<'a>(
         &'a self,
-        host: &str,
+        prefix: &str,
         now: DateTime<Utc>,
         min: chrono::Duration,
     ) -> Vec<(&'a String, String, &'a Ask)> {
@@ -651,8 +651,7 @@ impl State {
                     let due = !a.rung_root && now - a.since >= min * 2;
                     (due && root != waits_on && root != a.by).then(|| root.to_string())?
                 };
-                let here = self.agents.get(&to).is_some_and(|x| x.host == host);
-                here.then_some((id, to, a))
+                to.starts_with(prefix).then_some((id, to, a))
             })
             .collect()
     }
@@ -1273,7 +1272,7 @@ mod tests {
         let min = chrono::Duration::minutes(5);
         let t = s.asks[&q.id].ask().since;
         let rings = |s: &State, at: i32| {
-            (s.asks_to_ring("h", t + min * at, min).into_iter())
+            (s.asks_to_ring("agent:h/s/", t + min * at, min).into_iter())
                 .filter(|(id, ..)| **id == q.id)
                 .map(|(_, to, _)| to)
                 .collect::<Vec<_>>()
@@ -1281,6 +1280,8 @@ mod tests {
         let mut r = s.clone();
         assert!(rings(&r, 0).is_empty());
         assert_eq!(rings(&r, 1), [lead]);
+        // Another session's host on the same machine rings nothing.
+        assert!(r.asks_to_ring("agent:h/t/", t + min, min).is_empty());
         r.ask_rung(&q.id);
         assert!(rings(&r, 1).is_empty());
         assert_eq!(rings(&r, 2), [root]);

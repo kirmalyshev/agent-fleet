@@ -1461,7 +1461,6 @@ fn board_operator() -> event::Actor {
     }
 }
 
-/// An event the board's operator writes about the ask `open`.
 /// The doorbell that carries an answer about the ask `reference`.
 fn answer_tell(to: &str, reference: &str, kind: &str, text: String) -> Known {
     Known::MsgSent(event::MsgSent {
@@ -1474,6 +1473,7 @@ fn answer_tell(to: &str, reference: &str, kind: &str, text: String) -> Known {
     })
 }
 
+/// An event the board's operator writes about the ask `open`.
 fn board_event(
     open: &crate::state::Ask,
     now: chrono::DateTime<chrono::Utc>,

@@ -601,7 +601,7 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
         )
         .await;
     }
-    for (id, to, ask) in state.asks_to_ring(&host.cfg.host, Utc::now(), min) {
+    for (id, to, ask) in state.asks_to_ring(&prefix, Utc::now(), min) {
         if state.outside_tree(&to) {
             continue;
         }
