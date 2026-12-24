@@ -341,4 +341,24 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await noOverflow(page);
     }));
 
+
+  test('the toast after Send comes once the window has gone, and a moment later (#1683)', () =>
+    open(async page => {
+      await page.getByRole('button', {name: 'Start new'}).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('textbox').fill('tidy the release notes');
+      // When the window left the page and when the toast's words came, by the page's own clock.
+      await page.evaluate(() => {
+        const at = ((window as unknown as {at: {gone?: number; said?: number}}).at = {} as {gone?: number; said?: number});
+        new MutationObserver(() => {
+          if (!document.querySelector('[role=dialog] textarea, dialog textarea')) at.gone ??= performance.now();
+          if (document.body.textContent!.includes('The Inbox follows it.')) at.said ??= performance.now();
+        }).observe(document.body, {childList: true, subtree: true, characterData: true});
+      });
+      await dialog.getByRole('button', {name: 'Send'}).click();
+      await soon(page, page.getByText('The Inbox follows it.').first().waitFor());
+      const {gone, said} = await page.evaluate(() => (window as unknown as {at: {gone: number; said: number}}).at);
+      assert.ok(said - gone >= 300, `${said - gone} ms after the window went`);
+    }));
+
 });
