@@ -57,9 +57,10 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
         .expect("build-macos runs-on");
     // Intel is the way back when ARM runners cannot be had (#588): one line.
     assert!(["macos-26", "macos-26-intel"].contains(&runner), "{runner}");
+    let (top, _) = text.split_once("\njobs:\n").expect("jobs");
     for profile in ["DEV", "TEST"] {
         assert!(
-            macos.contains(&format!("      CARGO_PROFILE_{profile}_DEBUG: \"0\"\n")),
+            top.contains(&format!("  CARGO_PROFILE_{profile}_DEBUG: \"0\"\n")),
             "debug info doubles the ARM test build"
         );
     }
@@ -146,6 +147,10 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         lines.collect::<Vec<_>>().join("\n")
     };
     assert!(!code(binary).contains("cache"), "a cache can be poisoned");
+    assert!(
+        binary.contains("      CARGO_INCREMENTAL: \"0\"\n"),
+        "the shipped binary is not built incrementally"
+    );
     for own in ["checkout", "cargo", "rustup"] {
         assert!(
             !code(publish).contains(own),
@@ -185,12 +190,12 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             step.iter().any(|l| l.starts_with("timeout-minutes: ")),
             "a step without a timeout: {step:?}"
         );
-        if step[0].contains("rust-cache") {
+        if step[0].contains("actions/rust-cache") {
             caches += 1;
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 4, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
@@ -373,4 +378,55 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
     for path in proved.split("../").skip(1) {
         assert!(listed.lines().any(|l| l == path.trim()), "{path}: {listed}");
     }
+}
+
+/// #1563: the merge gate reads `build`, and a skipped required job counts as success.
+#[test]
+fn build_passes_only_when_every_part_succeeded() {
+    let text = workflow();
+    let build = job(&text, "build");
+    for line in [
+        "    needs: [clippy, test]\n",
+        "    if: always()\n",
+        "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
+        "        [ \"$RESULTS\" = \"success success\" ]\n",
+    ] {
+        assert!(build.contains(line), "{line}");
+    }
+    assert!(job(&text, "clippy").contains("cargo clippy --all-targets -- -D warnings\n"));
+    assert!(job(&text, "test").contains("run: cargo test --verbose\n"));
+}
+
+/// #1563: what a pull request built must never be what `main` restores.
+#[test]
+fn only_a_push_to_main_saves_the_rust_cache() {
+    let (top, _) = workflow()
+        .split_once("\njobs:\n")
+        .map(|(t, j)| (t.to_string(), j.len()))
+        .unwrap();
+    assert!(
+        top.contains("  CARGO_INCREMENTAL: \"1\"\n"),
+        "the cache keeps them for nothing"
+    );
+    let action = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
+    )
+    .unwrap();
+    let main = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
+    let other = "github.event_name != 'push' || github.ref != 'refs/heads/main'";
+    let steps: Vec<&str> = action.split("\n  - ").skip(1).collect();
+    assert_eq!(steps.len(), 2);
+    for (step, (condition, uses)) in steps.iter().zip([
+        (main, "uses: actions/cache@"),
+        (other, "uses: actions/cache/restore@"),
+    ]) {
+        assert!(step.starts_with(&format!("if: {condition}\n")), "{step}");
+        let (_, rev) = step.split_once(uses).expect(uses);
+        let rev = rev.split(' ').next().unwrap();
+        assert!(
+            rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{rev}"
+        );
+    }
+    assert!(!workflow().contains("Swatinem"));
 }

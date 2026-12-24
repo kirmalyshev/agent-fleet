@@ -3529,7 +3529,7 @@ or with uncommitted changes to tracked files, fetches `origin/main` and merges i
 `git merge --ff-only`. When the pulled head is the commit it already runs — or the request's
 `target` is — it answers `current` with that commit and does nothing else. Otherwise it compares the
 commit its binary reports with that head. When every changed path is outside `src/`, is not a
-root `Cargo.*` file and is not `build.rs`, the update ends there: the clone has fast-forwarded, but the
+root `Cargo.*` file and is not `rust-toolchain.toml` or `build.rs`, the update ends there: the clone has fast-forwarded, but the
 host does not build, replace its binary or restart, and its `skipped` answer names the commit it still
 runs and the `target` it pulled. Anything not proved to be outside those paths rebuilds. The comparison starts at the
 binary's own commit, not merely at the clone's `HEAD`, because a failed or skipped update can
@@ -3557,7 +3557,7 @@ write it, as any other event. Treat the token as the right to restart the fleet.
 
 **Automatic trigger.** Every 5 minutes a host fetches `origin/main` of its clone. When the commit
 its binary was built from is an ancestor of `origin/main`, not equal to it, and the difference
-touches `src/`, a root `Cargo.*` file or `build.rs`, it writes `update.requested` with `host`
+touches `src/`, a root `Cargo.*` file, `rust-toolchain.toml` or `build.rs`, it writes `update.requested` with `host`
 set to itself and `target` to that `origin/main` head, so no other host runs it; it runs like
 any other request. A target without such a
 change is not behind and does not start `behind_since`. It asks once per `origin/main` commit: a
