@@ -884,7 +884,9 @@ asks "What should the fleet do?": what you send reaches the root coordinator as 
 A press on one of the three examples puts its text in the field and sends nothing. The window closes
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
-and read; a day after it was read it leaves the list. One not delivered in 10 minutes says so. With
+and read. Under it stand the agents started for it, each with its machine and state, linked to the
+Tree; with all their tasks done it says so. A day after it was read, with no work on it unfinished,
+it leaves the list. One not delivered in 10 minutes says so. With
 no coordinator up the prompt says so and keeps your text.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and

@@ -547,7 +547,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           }
           await page.getByRole('heading', {name: 'Sent to the coordinator'}).waitFor();
           hub.given(g => void (g.sent[0].state = 'read'));
-          await soon(page, sent.getByText(/^Read ·/).waitFor());
+          await soon(page, sent.getByText(/^Read by the coordinator ·/).waitFor());
           assert.equal(await field(page).count(), 0);
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         },
@@ -611,6 +611,34 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           await soon(page, page.getByText('No coordinator is up.').waitFor({state: 'detached'}));
           await sendTask(page).click();
           await dialog(page).waitFor({state: 'detached'});
+        },
+        {width},
+      ));
+  }
+
+  for (const width of [390, 1280]) {
+    test(`#1535: under a sent task its agents stand as a tree, each with its machine and state, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          const started = (id: string, by: string, state: string | null, ...tasks: string[]) => ({id: `agent:studio/acme/${id}`, by: `agent:studio/acme/${by}`, host: 'studio', state, tasks: tasks.map(state => ({id: 'task:acme/shop#1', title: 'Cart', state}))});
+          hub.given(g => void g.sent.push({id: 't1', press: 'p1', text: 'Fix the cart', since: new Date().toISOString(), state: 'read', outcome: 'working', agents: [started('export', 'cart-lead', 'working', 'working'), started('cart-lead', 'coordinator', 'idle')]}));
+          const rows = page.locator('[data-started]');
+          await soon(page, rows.first().waitFor());
+          assert.deepEqual(await rows.evaluateAll(all => all.map(r => r.getAttribute('data-started')!.split('/').pop())), ['cart-lead', 'export']);
+          await rows.nth(1).getByText('studio · working').waitFor();
+          const name = async (i: number) => (await rows.nth(i).getByRole('link').boundingBox())!.x;
+          assert.ok((await name(1)) > (await name(0)), 'under the lead');
+          await page.locator('[data-given]').getByText(/^Working ·/).waitFor();
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+          hub.given(g => {
+            g.sent[0].outcome = 'done';
+            g.sent[0].agents![0] = started('export', 'cart-lead', null, 'completed');
+          });
+          await soon(page, page.locator('[data-given]').getByText(/^Done ·/).waitFor());
+          assert.equal(await rows.nth(1).getByRole('link').count(), 0, 'one that is not up is not on the Tree');
+          await rows.nth(0).getByRole('link', {name: 'cart-lead'}).click();
+          await page.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
+          assert.equal(await page.getByRole('textbox', {name: 'Filter'}).inputValue(), 'cart-lead');
         },
         {width},
       ));

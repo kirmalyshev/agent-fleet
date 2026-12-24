@@ -8,15 +8,17 @@ import {Button} from '@astryxdesign/core/Button';
 import {ChatComposer} from '@astryxdesign/core/Chat';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
-import {age, type Board, type Given} from './board.ts';
+import {age, type Board, type Given, type Started} from './board.ts';
 import type {Item} from './inbox.ts';
-import {NEW_TASK, answers, setCard, taskArrived, useAnswers, useKept} from './inboxStore.ts';
+import {NEW_TASK, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {ArrowRight} from 'lucide-react';
 import {useSendKey} from './SendKey.tsx';
+import {agentSays, startedTree, taskSays, type Says} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
 
 const ASKS = 'What should the fleet do?';
@@ -77,14 +79,39 @@ const SAID: Record<Given['state'], string> = {
   dead: 'Not read: the fleet handed it back as a dead letter.',
 };
 
-const SHORT: Record<Given['state'], string> = {sent: 'Sent', late: 'Not delivered', delivered: 'Delivered', read: 'Read', dead: 'Not read'};
-const HUE: Record<Given['state'], string> = {sent: 'gray', late: 'orange', delivered: 'blue', read: 'green', dead: 'red'};
+const dot = ({word, hue}: Says) => <StatusDot variant="neutral" label={word} style={{backgroundColor: `var(--color-icon-${hue})`, flexShrink: 0}} />;
 
-function Sent({state, text, said, more}: {state: Given['state']; text: string; said: string; more?: string}) {
+/** One agent of a task: a mark, its name, its machine and its state. */
+function AgentRow({agent, depth}: {agent: Started; depth: number}) {
+  const says = agentSays(agent);
+  const name = agent.id.split('/').pop()!;
   return (
-    <VStack gap={0} data-given={state}>
+    <HStack gap={2} vAlign="center" data-started={agent.id} style={{paddingInlineStart: 16 + depth * 16}}>
+      {dot(says)}
+      <StackItem size="fill" style={{minWidth: 0}}>
+        <Text type="supporting" display="block" maxLines={1} hasTruncateTooltip={false}>
+          {/* One that is not up is not on the Tree. */}
+          {agent.state ? (
+            <Link href="#tree" type="supporting" onClick={() => setFilter(name)}>
+              {name}
+            </Link>
+          ) : (
+            name
+          )}
+        </Text>
+      </StackItem>
+      <Text type="supporting" color="secondary">
+        {[agent.host, says.word].filter(Boolean).join(' · ')}
+      </Text>
+    </HStack>
+  );
+}
+
+function Sent({state, says, text, said, more, agents = []}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]}) {
+  return (
+    <VStack gap={1} data-given={state}>
       <HStack gap={2} vAlign="center">
-        <StatusDot variant="neutral" label={SHORT[state]} style={{backgroundColor: `var(--color-icon-${HUE[state]})`}} />
+        {dot(says)}
         <StackItem size="fill" style={{minWidth: 0}}>
           <Text display="block" maxLines={1} hasTruncateTooltip={false}>
             {text}
@@ -99,6 +126,9 @@ function Sent({state, text, said, more}: {state: Given['state']; text: string; s
           {more}
         </Text>
       )}
+      {startedTree(agents).map(({agent, depth}) => (
+        <AgentRow key={agent.id} agent={agent} depth={depth} />
+      ))}
     </VStack>
   );
 }
@@ -187,7 +217,7 @@ export function GiveTask({
     answers.press({ask: NEW_TASK, press, answer: text, approve: false});
   };
   // Until the board lists it.
-  const onItsWay = isSending ? 'Sending…' : mine?.phase === 'sent' && !given.sent.some(g => g.press === mine.press) ? SHORT.sent : null;
+  const onItsWay = isSending ? 'Sending…' : mine?.phase === 'sent' && !given.sent.some(g => g.press === mine.press) ? 'Sent' : null;
 
   const isFailed = mine?.phase === 'failed' && mine.answer === text;
   // The window lists nothing: only the prompt, and a send that failed.
@@ -285,13 +315,15 @@ export function GiveTask({
         <VStack gap={2} aria-live="polite">
           {/* Without the field above, the lines say what they are. */}
           {!hasField && <Heading level={5} accessibilityLevel={2} color="secondary">Sent to the coordinator</Heading>}
-          {onItsWay && <Sent state="sent" text={mine!.answer} said={onItsWay} />}
+          {onItsWay && <Sent state="sent" says={taskSays({state: 'sent'})} text={mine!.answer} said={onItsWay} />}
           {given.sent.map(g => (
             <Sent
               key={g.id}
               state={g.state}
+              says={taskSays(g)}
               text={g.text}
-              said={`${SHORT[g.state]} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
+              said={`${taskSays(g).word} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
+              agents={g.agents}
               more={g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
             />
           ))}
