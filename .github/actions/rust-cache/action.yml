@@ -14,6 +14,12 @@ inputs:
 runs:
   using: composite
   steps:
+  # The runner's image has another Rust: rustup downloads the pinned one, about 10 s, here beside
+  # the restore and not before the first cargo command.
+  # `|| true`: the shell has -e, and a failed download must still be marked done, or the wait
+  # below lasts until the step's limit. The first cargo command then tries again.
+  - shell: bash
+    run: (rustup toolchain install || true; touch "$RUNNER_TEMP/rustup.done") >"$RUNNER_TEMP/rustup.log" 2>&1 &
   - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
@@ -39,3 +45,9 @@ runs:
       restore-keys: |
         rust-${{ inputs.key || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
         rust-${{ inputs.key || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+  # Also after a failed restore: cargo must not start a second download over this one.
+  - if: always()
+    shell: bash
+    run: |
+      while [ ! -e "$RUNNER_TEMP/rustup.done" ]; do sleep 1; done
+      cat "$RUNNER_TEMP/rustup.log"

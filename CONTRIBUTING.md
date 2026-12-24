@@ -256,8 +256,9 @@ checks formatting and runs clippy with warnings as errors in one job and tests i
 clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
 forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
-the crate. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`); a pull
-request restores it. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
+the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
+beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
+which also downloads the pinned toolchain meanwhile); a pull request restores it. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
 touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops processes or updates
 the binary, code only macOS compiles, and that CI itself), and a push to `main` always runs it.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
