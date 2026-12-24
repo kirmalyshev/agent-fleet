@@ -16,10 +16,9 @@ import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {PencilLine, Search} from 'lucide-react';
+import {PencilLine} from 'lucide-react';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
@@ -32,6 +31,7 @@ import {NEW_TASK, answers, cardOf, prune, taskArrived, setCard, setFilter, useAn
 import {keepPictures, usePicture} from '../pictures.ts';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useSendKey} from '../SendKey.tsx';
+import {Filter} from '../Filter.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -699,7 +699,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
             </Text>
           </VStack>
         </StackItem>
-        <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={kept.filter} onChange={setFilter} />
+        <Filter value={kept.filter} onChange={setFilter} />
       </HStack>
       {board.given && <GiveTask given={board.given} skew={skew} />}
       {!live.length && !sent.length ? (
