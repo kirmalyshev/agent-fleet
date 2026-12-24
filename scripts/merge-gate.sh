@@ -162,12 +162,14 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     trim "$old"
     (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd &&
         cargo build -q) || fail "cannot build the base tip for the replay"
+    step "replay: building the base tip took $(($(now) - from))s"
+    from=$(now)
     # It exits 1 on a difference and on any error: only its "places differ" line is a difference.
     rc=0
     out=$(target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
         --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) || rc=$?
     echo "$out"
-    step "replay, with the base tip's build, took $(($(now) - from))s"
+    step "replay: folding the log both ways took $(($(now) - from))s"
     if [ "$rc" = 0 ]; then
         step "replay: no difference"
     else
