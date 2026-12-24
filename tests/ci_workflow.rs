@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 fn workflow() -> String {
     std::fs::read_to_string(
@@ -530,7 +530,7 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
         .args(args)
         .env("PATH", path)
         .env("PLAYWRIGHT_TRY_SECONDS", "2")
-        .stdout(Stdio::null())
+        .stdout(std::process::Stdio::null())
         .status()
         .unwrap();
     let tries = std::fs::read_to_string(dir.join("tries")).unwrap();
