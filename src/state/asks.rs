@@ -1015,14 +1015,13 @@ impl State {
                             // Answered in chat: the questions are closed with that answer, not
                             // put back to the lead as if nobody had answered.
                             let moved = match other {
-                                AskState::Passed(p) if p.card == *re && d.answer.is_some() => {
-                                    other.next(&AskMove::Withdrawn {
+                                AskState::Passed(p) if p.card == *re && d.answer.is_some() => other
+                                    .next(&AskMove::Withdrawn {
                                         reason: &d.reason,
                                         answer: d.answer.as_deref(),
                                         by: &e.actor.id,
                                         at: ts,
-                                    })
-                                }
+                                    }),
                                 _ => other.next(&AskMove::Returned { card: re }),
                             };
                             if let Some(next) = moved {
@@ -1268,6 +1267,37 @@ mod tests {
         assert_eq!(back.asks[&q.id], s.asks[&q.id]);
         s.apply(&withdraw(&card.id));
         assert!(matches!(s.asks[&q.id], AskState::Open(_)));
+
+        // A lead renamed and a coordinator replaced lose no question; an unanswered one rings the
+        // lead again, then the coordinator, once each, and stays the lead's.
+        let min = chrono::Duration::minutes(5);
+        let t = s.asks[&q.id].ask().since;
+        let rings = |s: &State, at: i32| {
+            (s.asks_to_ring("h", t + min * at, min).into_iter())
+                .filter(|(id, ..)| **id == q.id)
+                .map(|(_, to, _)| to)
+                .collect::<Vec<_>>()
+        };
+        let mut r = s.clone();
+        assert!(rings(&r, 0).is_empty());
+        assert_eq!(rings(&r, 1), [lead]);
+        r.ask_rung(&q.id);
+        assert!(rings(&r, 1).is_empty());
+        assert_eq!(rings(&r, 2), [root]);
+        r.ask_rung(&q.id);
+        assert!(rings(&r, 9).is_empty());
+        r.roles.remove(root);
+        r.apply(&role(other, Level::RootCoordinator));
+        r.apply(&down(lead));
+        assert_eq!(r.answerer(r.asks[&q.id].ask()).as_deref(), Some(other));
+        r.renamed.insert(lead.into(), "agent:h/s/lead2".into());
+        r.agents
+            .insert("agent:h/s/lead2".into(), r.agents[root].clone());
+        assert_eq!(
+            r.answerer(r.asks[&q.id].ask()).as_deref(),
+            Some("agent:h/s/lead2")
+        );
+        assert!(r.may_answer("agent:h/s/lead2", r.asks[&q.id].ask()));
 
         // The lead's answer is kept as the lead's, off the board, and the first one stays.
         s.apply(&answer(lead, &q.id, false));

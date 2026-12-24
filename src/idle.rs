@@ -609,7 +609,10 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
                 to: to.clone(),
                 kind: crate::state::STILL_WAITING.into(),
                 reference: id.clone(),
-                text: format!("{by} still waits for an answer: \"{q}\" {}", crate::state::how_to_answer(id)),
+                text: format!(
+                    "{by} still waits for an answer: \"{q}\" {}",
+                    crate::state::how_to_answer(id)
+                ),
                 closes: Vec::new(),
                 group: None,
             }))

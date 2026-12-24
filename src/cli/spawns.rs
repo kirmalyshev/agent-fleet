@@ -438,10 +438,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         bail!("the brief is empty");
     }
     // What the spawner wrote itself: the scope, or a whole brief file (#1750).
-    let written = brief_file.as_ref().map_or_else(
-        || scope.as_deref().unwrap_or(""),
-        |_| brief.as_str(),
-    );
+    let written = brief_file
+        .as_ref()
+        .map_or_else(|| scope.as_deref().unwrap_or(""), |_| brief.as_str());
     if d.level == Level::Implementer && sends_to_the_operator(written) {
         eprintln!(
             "agent-fleet: warning: your brief tells {name} to ask the operator; an implementer's question goes to its lead. Write \"bring it to me\""
@@ -763,7 +762,9 @@ fn sends_to_the_operator(text: &str) -> bool {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     flat.match_indices("ask the operator").any(|(at, _)| {
         let before = flat[..at].trim_end_matches([' ', '"']);
-        !["never", "not", "don't"].iter().any(|no| before.ends_with(no))
+        !["never", "not", "don't"]
+            .iter()
+            .any(|no| before.ends_with(no))
     })
 }
 
@@ -778,7 +779,11 @@ mod tests {
         for text in ["Ask the operator which.", "then ask  the\noperator"] {
             assert!(sends_to_the_operator(text), "{text}");
         }
-        for text in ["bring it to me", "never \"ask the operator\"", "do not ask the operator"] {
+        for text in [
+            "bring it to me",
+            "never \"ask the operator\"",
+            "do not ask the operator",
+        ] {
             assert!(!sends_to_the_operator(text), "{text}");
         }
     }

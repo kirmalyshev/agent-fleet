@@ -5779,6 +5779,13 @@
                 "null"
               ]
             },
+            "rung_lead": {
+              "description": "A host rang the one it waits on again (#1750), then the root coordinator: once each.",
+              "type": "boolean"
+            },
+            "rung_root": {
+              "type": "boolean"
+            },
             "since": {
               "format": "date-time",
               "type": "string"

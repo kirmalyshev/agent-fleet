@@ -730,7 +730,11 @@ impl Hub {
             "{by} ({who}, not the operator) answered your question \"{}\": {}",
             open.question, d.answer
         );
-        let mut tell = board_event(open, answered.ts, answer_tell(&open.by, &ask, "ANSWER", text));
+        let mut tell = board_event(
+            open,
+            answered.ts,
+            answer_tell(&open.by, &ask, "ANSWER", text),
+        );
         tell.actor = answered.actor.clone();
         tell.id = d.msg.clone();
         let tell = checked(tell)?;
@@ -6297,7 +6301,7 @@ console.log("ok");
                 answer: "a".into(),
                 approve: false,
                 approves: None,
-                msg: "m".into(),
+                msg: ulid::Ulid::new().to_string(),
             })
         };
         let for_operator = post(&mut h, worker, ask(None, vec![]), None).unwrap();
@@ -6332,6 +6336,91 @@ console.log("ok");
             h.state.asks[&other].answered().unwrap().by.as_deref(),
             Some(lead)
         );
+    }
+
+    /// #1750: an implementer's question, a lead's card that passes it on, and what reaches the
+    /// implementer: the operator's answer in the card's transaction, across a hub restart, a
+    /// changed answer, and an answer given in chat.
+    #[test]
+    fn a_cards_answer_reaches_the_questions_it_passes_on() {
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let open = || Hub::new(Store::open(&db).unwrap()).unwrap();
+        let mut h = open();
+        let post = |h: &mut Hub, who: &str, body: Known, re: Option<&str>| {
+            let mut e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            e.re = re.map(Into::into);
+            let id = e.id.clone();
+            h.submit(&serde_json::to_value(e).unwrap()).map(|_| id)
+        };
+        let ask = |to: Option<&str>, passes: Vec<String>| {
+            Known::AskRaised(AskRaised {
+                passes,
+                addressee: to.map(Into::into),
+                ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
+            })
+        };
+        post(
+            &mut h,
+            lead,
+            Known::AgentRole(AgentRole {
+                agent: lead.into(),
+                level: Some(Level::DomainLead),
+                lead: None,
+                domain: None,
+            }),
+            None,
+        )
+        .unwrap();
+        let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        let card = post(&mut h, lead, ask(None, vec![q.clone()]), None).unwrap();
+        let told = |h: &Hub, q: &str| {
+            let mut tells: Vec<_> = h
+                .state
+                .mail
+                .values()
+                .filter(|m| m.msg.to == worker && m.msg.reference == q)
+                .map(|m| (m.msg.since, m.msg.text.clone()))
+                .collect();
+            tells.sort();
+            tells.into_iter().map(|t| t.1).collect::<Vec<_>>()
+        };
+        let now = chrono::Utc::now();
+        h.hold(&card, "a", false, None, "press", now).unwrap();
+        drop(h);
+        let mut h = open();
+        h.send_due(now + HOLD);
+        assert_eq!(h.state.asks[&q].answered().unwrap().answer, "a");
+        assert_eq!(told(&h, &q).len(), 1);
+        h.answer(&card, "b", false, Some("a")).unwrap();
+        assert_eq!(h.state.asks[&q].answered().unwrap().answer, "b");
+        assert!(told(&h, &q).iter().any(|t| t.contains("(replaces: a)")));
+
+        let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        let card = post(&mut h, lead, ask(None, vec![q.clone()]), None).unwrap();
+        let chat = Known::AskWithdrawn(AskWithdrawn {
+            answer: Some("do it".into()),
+            reason: "answered in chat".into(),
+        });
+        post(&mut h, lead, chat, Some(&card)).unwrap();
+        assert_eq!(
+            h.state.asks[&q].withdrawal().unwrap().answer.as_deref(),
+            Some("do it")
+        );
+        assert!(told(&h, &q)[0].contains("do it"));
+
+        // The lead's own answer reaches the asker as the lead's.
+        let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        let answer = Known::AskAnswered(event::AskAnswered {
+            avoidable: None,
+            answer: "yes".into(),
+            approve: false,
+            approves: None,
+            msg: ulid::Ulid::new().to_string(),
+        });
+        post(&mut h, lead, answer, Some(&q)).unwrap();
+        assert!(told(&h, &q)[0].contains("(your lead, not the operator)"));
     }
 
     /// An `ask.withdrawn` of `ask` written by `actor`.
