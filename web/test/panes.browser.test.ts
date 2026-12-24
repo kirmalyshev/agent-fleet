@@ -561,12 +561,12 @@ test('each split types only into its own pane, and no split resizes one', () =>
       await page.keyboard.press('Alt+Shift+D');
       await typing(page, 'b-lead');
       await page.keyboard.type('b');
+      // Typed at once: nothing is waited for between the chord and the letter.
       await page.keyboard.press('Alt+]');
-      await typing(page, 'Coordinator');
       await page.keyboard.type('c');
       await page.keyboard.press('Alt+[');
-      await typing(page, 'b-lead');
       await page.keyboard.type('d');
+      await typing(page, 'b-lead');
       // A click moves the address with the typing.
       await split(page, 'a-lead').locator('[data-pane]').click();
       await typing(page, 'a-lead');

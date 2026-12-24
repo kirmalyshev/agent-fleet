@@ -44,6 +44,9 @@ let keptSplit = {panes: [] as string[], isStacked: false};
 const LEAST = {width: 260, height: 160};
 
 const focusTerminal = () => document.querySelector<HTMLElement>('[data-talk] [data-focused] [data-pane] textarea')?.focus();
+const addressOf = (key: string) => `#panes/${encodeURIComponent(key)}`;
+/** The split whose terminal has the focus. A second chord can come before the page has drawn the first. */
+const focusedSplit = () => document.activeElement?.closest('.xterm')?.closest<HTMLElement>('[data-talk] [data-split]')?.dataset.split;
 /** The open question of the shown agent, as its card or its line's Answer; else its terminal. */
 const focusShown = () => {
   const question = document.querySelector<HTMLElement>('[data-talk] [data-card][data-open]') ?? document.querySelector<HTMLElement>('[data-talk] [data-answer]');
@@ -243,14 +246,23 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
 
   const [isLimitsOpen, setLimitsOpen] = useState(false);
   const go = (key: string, to: 'shown' | 'terminal' = 'shown') => {
+    // A pane already on the screen takes the focus at once, and the address follows it: the next key
+    // typed must not land in the pane just left.
+    const there = document.querySelector<HTMLElement>(`[data-talk] [data-split="${CSS.escape(key)}"] .xterm textarea`);
+    if (there) {
+      if (key === shownKey && to === 'shown') return focusShown();
+      wantsFocus = key === shownKey ? null : to;
+      return there.focus();
+    }
     if (key === shownKey) return to === 'shown' ? focusShown() : focusTerminal();
     wantsFocus = to;
     location.hash = `panes/${encodeURIComponent(key)}`;
   };
   const keep = (next: typeof split) => setSplit((keptSplit = next));
   const splitOff = (isStacked: boolean) => {
-    if (!shownKey) return;
-    const more = added(panes, shownKey, rows.map(r => r.key));
+    const from = focusedSplit() ?? shownKey;
+    if (!from) return;
+    const more = added(panes, from, rows.map(r => r.key));
     // With no room or nobody to add, the panes there are turn.
     keep({panes: more?.panes ?? panes, isStacked});
     if (more) go(more.key, 'terminal');
@@ -259,7 +271,8 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
     const less = without(panes, key);
     if (!less) return;
     keep({...split, panes: less.panes});
-    go(key === shownKey ? less.next : shownKey!, 'terminal');
+    const here = focusedSplit() ?? shownKey!;
+    go(key === here || !less.panes.includes(here) ? less.next : here, 'terminal');
   };
   useEffect(() => {
     if (!shownKey) return;
@@ -273,7 +286,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
     if (wantsFocus === 'shown') focusShown();
     else if (wantsFocus === 'terminal') focusTerminal();
     // The address moved by itself, as Back does: typing must not stay in a pane no longer focused.
-    else if (document.activeElement?.closest('[data-talk] [data-split]:not([data-focused])')) focusTerminal();
+    else if (location.hash === addressOf(shownKey) && document.activeElement?.closest('[data-talk] [data-split]:not([data-focused])')) focusTerminal();
     wantsFocus = null;
   }, [shownKey]);
 
@@ -310,8 +323,9 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       if (key.do === 'help') openPanel('help');
       // A held key splits or closes once.
       if (key.do === 'split' && !event.repeat) splitOff(key.isStacked);
-      if (key.do === 'close' && !event.repeat && shownKey) close(shownKey);
-      if (key.do === 'beside' && shownKey) go(beside(panes, shownKey, key.step), 'terminal');
+      const here = focusedSplit() ?? shownKey;
+      if (key.do === 'close' && !event.repeat && here) close(here);
+      if (key.do === 'beside' && here) go(beside(panes, here, key.step), 'terminal');
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
@@ -431,7 +445,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
                 aria-label={isSplit ? r.name : undefined}
                 // Where typing goes, the address follows: the accent and the question agree with it. A button
                 // of another pane, such as its Close, moves neither.
-                onFocus={event => !isFocused && (event.target as Element).closest('.xterm') && location.replace(`#panes/${encodeURIComponent(key)}`)}
+                onFocus={event => location.hash !== addressOf(key) && (event.target as Element).closest('.xterm') && location.replace(addressOf(key))}
                 style={{
                   display: 'flex',
                   flexDirection: 'column',
