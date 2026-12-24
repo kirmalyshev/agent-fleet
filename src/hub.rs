@@ -5920,6 +5920,8 @@ console.log("ok");
                 why: None,
                 lead: None,
                 reference: None,
+                addressee: None,
+                passes: vec![],
                 question: "who signs in?".into(),
                 options: vec!["done".into()],
                 recommendation: None,
