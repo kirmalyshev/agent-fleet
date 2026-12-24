@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -1454,7 +1453,7 @@ pub(crate) enum GateStep {
 /// `GATE_LOCK`, with `on` told each second whose gate holds it while another's does. Its holder
 /// writes `<pr> <pid>` into the file and takes it out when it lets go.
 async fn gate_lock(lock: &Path, pr: u64, on: &(dyn Fn(GateStep) + Sync)) -> Result<Holding> {
-    let locked = crate::retire::lock_file(lock, GATE_MAX, "another merge gate");
+    let locked = crate::lock::lock_file(lock, GATE_MAX, "another merge gate");
     tokio::pin!(locked);
     let mut every = tokio::time::interval(Duration::from_secs(1));
     let held = loop {
@@ -1475,7 +1474,7 @@ async fn gate_lock(lock: &Path, pr: u64, on: &(dyn Fn(GateStep) + Sync)) -> Resu
 /// A held `GATE_LOCK`.
 struct Holding {
     lock: PathBuf,
-    _held: crate::client::Held,
+    _held: crate::lock::Held,
 }
 
 impl Drop for Holding {
@@ -1529,7 +1528,7 @@ async fn run_gate(
     // Looked at only once `GATE_LOCK` is held: a host that takes it after this look sees this
     // gate running. Returning gives `GATE_LOCK` back.
     let update = PathBuf::from(common).join(UPDATE_LOCK);
-    if update_held(&update) {
+    if crate::lock::is_held(&update) {
         return Err(UpdateFirst(update).into());
     }
     on(GateStep::Starts);
@@ -1669,7 +1668,7 @@ impl Detach<'_> {
         let update = update_lock(&spec.checkout).await?;
         // Asked only for a new job: a running one is followed over a due update.
         let start = |dir: &Path| {
-            if update_held(&update) {
+            if crate::lock::is_held(&update) {
                 return Err(UpdateFirst(update.clone()).into());
             }
             crate::job::start(dir, survives)
@@ -1724,19 +1723,10 @@ impl std::error::Error for UpdateFirst {}
 impl UpdateFirst {
     /// Returns once no host holds the lock; the caller runs its merge again.
     pub(crate) async fn wait(&self) {
-        while update_held(&self.0) {
+        while crate::lock::is_held(&self.0) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-}
-
-/// Whether a host holds the `UPDATE_LOCK` at `lock`. A shared probe, dropped at once: waiting
-/// gates do not see each other. A lock that cannot be read holds nothing.
-fn update_held(lock: &Path) -> bool {
-    use rustix::fs::{FlockOperation, flock};
-    std::fs::File::open(lock).is_ok_and(|f| {
-        flock(&f, FlockOperation::NonBlockingLockShared) == Err(rustix::io::Errno::WOULDBLOCK)
-    })
 }
 
 /// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
@@ -1746,9 +1736,7 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
         return false;
     };
     // Only a held lock is a running gate: one that cannot be opened names none (#1413).
-    std::fs::File::open(PathBuf::from(common).join(GATE_LOCK)).is_ok_and(|f| {
-        flock(&f, FlockOperation::NonBlockingLockExclusive) == Err(rustix::io::Errno::WOULDBLOCK)
-    })
+    crate::lock::is_held(&PathBuf::from(common).join(GATE_LOCK))
 }
 
 /// How long a gate may run, and wait for another gate on this machine.
@@ -4570,7 +4558,7 @@ prefix = \"s-\"
         sh(dir.path(), &["init", "-q"]);
         assert!(!gate_running(dir.path()).await, "no lock file");
         let lock = dir.path().join(".git").join(GATE_LOCK);
-        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+        let held = crate::lock::lock_file(&lock, Duration::ZERO, "test")
             .await
             .unwrap();
         assert!(gate_running(dir.path()).await);
@@ -5274,7 +5262,7 @@ prefix = \"s-\"
         // Another gate holds the lock, then moves the checkout to a PR branch with a red gate.
         // The waiting merge must still use origin/main's gate, never that checkout's.
         let lock = co.join(".git/agent-fleet-merge.lock");
-        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+        let held = crate::lock::lock_file(&lock, Duration::ZERO, "test")
             .await
             .unwrap();
         let other = async {
@@ -5302,7 +5290,7 @@ prefix = \"s-\"
         sh(&co, &["commit", "-qm", "gate"]);
         sh(&co, &["remote", "add", "origin", "."]);
         let lock = update_lock(&co).await.unwrap();
-        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+        let held = crate::lock::lock_file(&lock, Duration::ZERO, "test")
             .await
             .unwrap();
         let (r, _) = f.run(H, None).await;

@@ -157,7 +157,7 @@ async fn build(
     )
     .await?;
     let lock = PathBuf::from(common).join(GATE_LOCK);
-    let _held = crate::retire::lock_file(&lock, GATE_MAX, "another merge gate")
+    let _held = crate::lock::lock_file(&lock, GATE_MAX, "another merge gate")
         .await
         .map_err(|e| format!("{e:#}"))?;
     reap_scratch(&co).await.map_err(|e| format!("{e:#}"))?;

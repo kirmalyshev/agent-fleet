@@ -363,7 +363,7 @@ pub async fn unread_with(
     transcript: &Path,
 ) -> Option<String> {
     use crate::shown::{self, Fate, Handed};
-    let _held = crate::retire::lock_file(lock, Duration::ZERO, "another hook unread")
+    let _held = crate::lock::lock_file(lock, Duration::ZERO, "another hook unread")
         .await
         .ok()?;
     let offset = shown::length(transcript);
@@ -1486,7 +1486,7 @@ mod tests {
         let lock = dir.path().join("lock");
         let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
         drop(
-            crate::retire::lock_file(&lock, Duration::ZERO, "x")
+            crate::lock::lock_file(&lock, Duration::ZERO, "x")
                 .await
                 .unwrap(),
         );
