@@ -1136,8 +1136,9 @@ kept under (`<name>-prev`, then `-prev-2`; cut to herdr's 32 characters). One fo
 
 - To `prev` go the earlier incarnation's own records: its presence (still up or not), its spawns,
   retires and restarts, and what its session said or did (idle, stuck and stall episodes, reports,
-  context size, killed processes). Its later reports, still under the name, are read as `prev`'s by
-  session or pane.
+  context size, killed processes), and the ids that were aliases of the name: the working ids it
+  was spawned under, whose scratch dirs are its own (#1634). Its later reports, still under the
+  name, are read as `prev`'s by session or pane.
 - On the name stay the role, the agents led, tasks, tells, asks, keeps and the standing-lead slot.
 - `from`'s records take the name, as `rename` moves them, and `from` becomes an alias of it.
 - An unread tell the earlier session was rung for counts as not rung; a read one stays read.
