@@ -87,7 +87,7 @@ one choice for all tabs, kept over a reload. A phone keeps its list.
 ```
 ┌──────┬────────────────────────────────────────────────────────────────┐
 │ menu │ Panes  ◌ Coordinator  ● pricing-lead 4m  ○ storage-lead     ⓘ │
-│      │ pricing-lead · storefront · blocked                            │
+│      │ ● blocked  History  Fit to this screen             split split │
 │      │ ┌────────────────────────────────────────────────────────────┐ │
 │      │ │ real terminal                                              │ │
 │      │ └────────────────────────────────────────────────────────────┘ │
@@ -116,9 +116,10 @@ it. Another device has its own marks.
 **Order.** Of the tabs, the list and the number keys. The coordinator first, always. Then leads: asking or blocked, unread done, working,
 the rest. A row does not move while the pointer or keyboard focus is in the list.
 
-**Splits.** Up to three panes, stacked or side by side, with a draggable divider. Splitting
-watches, it never resizes a herdr pane. A split pane does not shrink its text below 11 px: it
-crops at the right and scrolls. The focused pane has the accent border and the composer.
+**Splits.** At 900 px of width and more, up to three panes, side by side or stacked, with a
+draggable divider. Splitting watches, it never resizes a herdr pane. Each pane has one row above
+its terminal. A split pane stops shrinking its text at 12 px: past that it scrolls. The focused
+pane has the accent border, takes the typing and shows its question.
 
 **Keys.** `Mod` is ⌘ on a Mac, Ctrl elsewhere. A browser keeps ⌘1–9, ⌘T and ⌘W, so switching
 uses `Alt` (Option), read by physical key. The board's keys are one table, `web/src/keys.ts`

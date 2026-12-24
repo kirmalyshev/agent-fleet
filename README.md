@@ -30,10 +30,11 @@ its Inbox.
 
 <img width="900" alt="The web board's Inbox in a browser: a question about a pricing page with two options, one marked recommended, and a second question about release notes" src="docs/images/board-inbox.png">
 
-The Panes tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
-into it.
+The Panes tab shows the terminals of the coordinator and the leads, on the hub's machine, and you
+can type into them. A window at least 900 px wide shows up to three at once, split side by side or
+stacked.
 
-<img width="900" alt="The web board's Panes tab in a browser: the agents as tabs, the coordinator's terminal and its question in one line below it" src="docs/images/board-panes-wide.png">
+<img width="900" alt="The web board's Panes tab in a browser: the agents as tabs, the terminals of the coordinator and a lead side by side, and the coordinator's question in one line below them" src="docs/images/board-panes-wide.png">
 
 The same board works on a phone.
 
