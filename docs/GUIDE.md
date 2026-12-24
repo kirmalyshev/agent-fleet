@@ -284,11 +284,12 @@ retired as the TUI's `x` does it:
 `.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
 
-The fleet reads a git lock of its own, `agent-fleet: <agent> is up`, which this version does not
-yet put on a worktree (#1544). Its own removals (retire, the sweeps, `clean`) lift such a lock once
-their proofs pass; on a tree the fleet did not make, or one gone from disk, the host's scan lifts it
-once the agent is proven gone. When the tree of an up agent vanishes (`rm -rf`,
-`git worktree remove`), its lead is told at once.
+While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
+put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
+tool. The fleet touches only a lock with that reason. Its own removals (retire, the sweeps,
+`clean`) lift it once their proofs pass; on a tree the fleet did not make, or one gone from disk,
+the scan lifts it once the agent is proven gone. When the tree of an up agent vanishes anyway
+(`rm -rf`), its lead is told at once.
 
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
 its branch: the disk sweep and `dev clean` share this one rule. All of these must hold, and one
