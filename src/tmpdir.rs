@@ -28,6 +28,19 @@ pub fn keep_inside(data_dir: &std::path::Path) {
     let _ = KEPT.set(data_dir.join("tmp"));
 }
 
+/// The home directory of the user this program runs as.
+pub(crate) fn home() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+}
+
+/// `p` with a leading `~/` as the home directory; as it is without one.
+pub(crate) fn expand(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), home()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
 /// The real scratch root, also under `cfg(test)`.
 pub fn cache_base() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.cache_dir().join("agent-fleet").join("tmp"))

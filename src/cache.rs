@@ -23,7 +23,7 @@ fn root_from(env: Option<std::ffi::OsString>) -> Option<PathBuf> {
             std::env::temp_dir().join(format!("agent-fleet-cache-test-{}-{t}", std::process::id())),
         );
     }
-    directories::BaseDirs::new().map(|b| b.home_dir().join(".cache"))
+    crate::tmpdir::home().map(|h| h.join(".cache"))
 }
 
 /// Shared tool caches no agent name ever owns, whatever an agent is called (a prefix match).

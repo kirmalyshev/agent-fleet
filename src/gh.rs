@@ -5,6 +5,11 @@ use anyhow::{Context, Result, bail};
 use std::process::Output;
 use std::time::Duration;
 
+/// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
+pub fn bin() -> String {
+    std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())
+}
+
 /// How long one `gh` may run.
 pub const LIMIT: Duration = Duration::from_secs(60);
 

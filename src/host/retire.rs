@@ -1207,7 +1207,7 @@ impl Host {
         let base = cfg
             .as_ref()
             .map_or_else(|| "origin/main".to_string(), |c| c.base.clone());
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let home = crate::tmpdir::home();
         let patches = match crate::retire::patches_dir(
             cfg.as_ref().and_then(|c| c.retire_patches.as_deref()),
             home.as_deref(),
@@ -1436,7 +1436,7 @@ impl Host {
                 .is_some_and(|m| m.join("fleet.toml").exists()))
         .then(|| crate::spawn::load_in(Path::new(repo), self.cfg.config_dir.as_deref()))
         .and_then(|r| r.ok().map(|(c, _)| c));
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let home = crate::tmpdir::home();
         let patches = crate::retire::patches_dir(
             cfg.as_ref().and_then(|c| c.retire_patches.as_deref()),
             home.as_deref(),

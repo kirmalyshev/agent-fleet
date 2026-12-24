@@ -72,7 +72,7 @@ pub fn parse_status(s: &str) -> Vec<String> {
 
 /// herdr's worktree directory: `[worktrees] directory` in its config, else `~/.herdr/worktrees`.
 pub fn herdr_worktrees() -> Option<PathBuf> {
-    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+    let home = crate::tmpdir::home()?;
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map_or_else(|| home.join(".config"), PathBuf::from)
         .join("herdr/config.toml");
