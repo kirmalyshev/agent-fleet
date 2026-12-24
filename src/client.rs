@@ -1508,14 +1508,14 @@ mod tests {
         panic!("the queue of {at} never filled");
     }
 
-    /// #1480: an address that drops packets is a dead one, not a hub that hangs: with nothing
-    /// else no request follows the probes, and it does not hide what another URL answered.
     /// #1563: a test build gives up sooner; the product waits ten seconds for a post.
     #[test]
     fn a_post_waits_ten_seconds_for_the_hubs_answer() {
         assert_eq!(POST_TIMEOUT_SHIPPED, Duration::from_secs(10));
     }
 
+    /// #1480: an address that drops packets is a dead one, not a hub that hangs: with nothing
+    /// else no request follows the probes, and it does not hide what another URL answered.
     #[tokio::test]
     async fn an_address_that_drops_packets_is_dead_not_silent() {
         assert!(

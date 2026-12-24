@@ -11,7 +11,6 @@ const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 
 const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// A ring held by a dialog or an unreadable screen this long alerts the recipient's lead (#832).
 const HELD_ALERT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
-/// How long after a queued ring the host waits before it looks for the text on the screen.
 /// How long a ring waits for herdr to show the agent `working` again. A test that expects none
 /// sits it out; one that expects it is woken by the event.
 const SAW_WORKING_SHIPPED: Duration = Duration::from_secs(20);
@@ -20,7 +19,7 @@ const SAW_WORKING: Duration = if cfg!(test) {
 } else {
     SAW_WORKING_SHIPPED
 };
-/// How long after typing into a busy pane its screen is read for the ring.
+/// How long after a queued ring the host waits before it looks for the text on the screen.
 const QUEUE_CHECK_SHIPPED: Duration = Duration::from_secs(2);
 const QUEUE_CHECK: Duration = if cfg!(test) {
     Duration::from_millis(500)
