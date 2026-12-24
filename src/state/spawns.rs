@@ -86,6 +86,34 @@ impl Spawn {
             })
     }
 
+    /// The trees this spawn names: the one it was asked into, then the one its answer names. A
+    /// failed answer's tree counts: it is one the undo could not remove (#196).
+    pub fn trees(&self) -> impl Iterator<Item = &str> {
+        let answered = self.result().and_then(|r| r.worktree.as_deref());
+        [self.request.worktree.as_deref(), answered]
+            .into_iter()
+            .flatten()
+    }
+
+    /// The tree it landed in: an ok answer's.
+    pub fn landed(&self) -> Option<&str> {
+        self.result().filter(|r| r.ok)?.worktree.as_deref()
+    }
+
+    /// The tree the fleet made for it: the answer's, of a spawn given no path. A spawn into an
+    /// existing directory, or in place, names a tree somebody else made.
+    pub fn fleet_made(&self) -> Option<&str> {
+        if self.request.worktree.is_some() || self.request.in_place {
+            return None;
+        }
+        self.result()?.worktree.as_deref()
+    }
+
+    /// Whether it may hold a tree: not answered yet, or answered ok. A failed spawn holds none.
+    pub fn stands(&self) -> bool {
+        self.result().is_none_or(|r| r.ok)
+    }
+
     /// The answer's result, once a terminal phase carries one.
     pub fn result(&self) -> Option<&SpawnResult> {
         match &self.phase {
@@ -3327,5 +3355,73 @@ mod tests {
             ..old
         }));
         assert_eq!(sp.branch(), "b-2");
+    }
+
+    #[test]
+    fn a_spawn_names_its_trees_and_whether_the_fleet_made_one() {
+        let read = |asked: Option<&str>, in_place: bool, answer: Option<(bool, &str)>| {
+            let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+                "branch": "a", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            req.worktree = asked.map(Into::into);
+            req.in_place = in_place;
+            let result = answer.map(|(ok, tree)| SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok,
+                pane: None,
+                worktree: Some(tree.into()),
+                error: None,
+            });
+            let at = result.is_some().then(Utc::now);
+            let sp = Spawn::requested(req, "x".into(), "p".into(), Utc::now())
+                .with_answer_for_test(result, at);
+            let own = |t: Option<&str>| t.map(str::to_string);
+            let trees: Vec<String> = sp.trees().map(Into::into).collect();
+            (
+                trees.join(" "),
+                own(sp.landed()),
+                own(sp.fleet_made()),
+                sp.stands(),
+            )
+        };
+        let w = |t: &str| Some(t.to_string());
+        for (what, got, want) in [
+            (
+                "unanswered",
+                read(None, false, None),
+                ("", None, None, true),
+            ),
+            (
+                "given a tree",
+                read(Some("/a"), false, None),
+                ("/a", None, None, true),
+            ),
+            (
+                "new tree",
+                read(None, false, Some((true, "/b"))),
+                ("/b", w("/b"), w("/b"), true),
+            ),
+            (
+                "its undo left it",
+                read(None, false, Some((false, "/b"))),
+                ("/b", None, w("/b"), false),
+            ),
+            (
+                "landed in one",
+                read(Some("/a"), false, Some((true, "/b"))),
+                ("/a /b", w("/b"), None, true),
+            ),
+            (
+                "in place",
+                read(None, true, Some((true, "/b"))),
+                ("/b", w("/b"), None, true),
+            ),
+        ] {
+            let (trees, landed, made, stands) = want;
+            assert_eq!(got, (trees.to_string(), landed, made, stands), "{what}");
+        }
     }
 }

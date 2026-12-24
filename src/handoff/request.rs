@@ -529,11 +529,8 @@ pub fn handed_tree_problem(
         .filter(|s| {
             s.request.host == *host
                 && s.request.repo == old.repo
-                && s.request.worktree.is_none()
-                && !s.request.in_place
-                && s.result().is_some_and(|r| {
-                    r.ok && r.worktree.as_deref().is_some_and(|t| same_tree(t, tree))
-                })
+                && s.stands()
+                && s.fleet_made().is_some_and(|t| same_tree(t, tree))
         })
         .max_by_key(|s| s.since)
     else {
@@ -560,18 +557,11 @@ pub fn handed_tree_problem(
     // answered ok or not answered yet.
     let holder = state.spawns.values().find(|s| {
         let a = s.request.agent.as_str();
-        let names = [
-            s.request.worktree.as_deref(),
-            s.result().and_then(|r| r.worktree.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|t| same_tree(t, tree));
         let up = state.agents.contains_key(a) && state.superseded(a).is_none();
         a != old.agent
             && a != me
-            && names
-            && s.result().is_none_or(|r| r.ok)
+            && s.stands()
+            && s.trees().any(|t| same_tree(t, tree))
             && (s.since > maker.since || up)
     });
     if let Some(h) = holder {

@@ -10,7 +10,7 @@ the others ask it and do not write it again. The file list is the
 | Worktrees | who owns a tree, when it may go (only on positive proof) | `tree::owners`, `tree::tree_of`, `tree::may_retire`; for one tree on this machine `worktree::tree_at` |
 | Review and merge | a PR's READY, review, verdict and merge | `pr_lifecycle::next`, `State::open_pr` |
 | Tasks and asks | work and its owner, questions | `state/tasks.rs`, `state/asks.rs` |
-| Spawns and handoffs | a request and its one answer | `state/spawns.rs`, `handoff::next` |
+| Spawns and handoffs | a request and its one answer, the trees it names | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next` |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
 | Processes | what may be stopped | `proof.rs` |
 

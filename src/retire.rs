@@ -3812,13 +3812,11 @@ async fn try_path(
     // pane can start anywhere, while the rule is that the fleet cannot remove a tree it
     // cannot prove it made. On a worktree nobody spawned — the user's own — a retire would
     // still stop his reparented dev servers: refuse before any check that could clear the way.
-    let spawned = h.state.spawns.values().any(|s| {
-        s.request.worktree.is_none()
-            && !s.request.in_place
-            && s.result()
-                .and_then(|r| r.worktree.as_deref())
-                .is_some_and(|w| crate::scan::real(w) == wt)
-    });
+    let spawned = h
+        .state
+        .spawns
+        .values()
+        .any(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt));
     if !spawned
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
         && att.record.is_none()

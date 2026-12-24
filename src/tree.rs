@@ -170,6 +170,11 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
 /// it, in its request or in its answer. A failed answer that names a tree counts too: the undo
 /// left it (#196). A path is one machine's: another host's spawns say nothing here (#638).
 /// `real` gives a recorded path its one spelling; the paths in `marks` have it already.
+///
+/// Who asks a narrower question starts from the same `Spawn::trees` and names its condition:
+/// `claims_on` and `came_alive` (a tree inside this one counts), `spawn_claims` (what the kill
+/// scan may stand on), `spawned_trees` (what a sweep may remove), `handed_tree_problem` and
+/// `State::hold_in_tree` (who else holds it).
 pub fn owners(
     s: &State,
     host: &str,
@@ -187,11 +192,7 @@ pub fn owners(
         add(path, &agent);
     }
     for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
-        let answered = sp.result().and_then(|r| r.worktree.as_deref());
-        for w in [sp.request.worktree.as_deref(), answered]
-            .into_iter()
-            .flatten()
-        {
+        for w in sp.trees() {
             add(real(w), &sp.request.agent);
         }
     }
