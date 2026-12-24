@@ -424,3 +424,23 @@ test('with a phone keyboard up the terminal keeps its input line and keys in sig
       assert.deepEqual(pane.said, [], 'the pane was sent nothing');
     }),
   ));
+
+test('with a phone keyboard up the note that grows as it is typed keeps its Send whole', () =>
+  asking({ask: {...ask, question: LONG_QUESTION}}, () =>
+    hub.open('#tab=kanban&token=good', PHONE, async page => {
+      await live(page);
+      await shows(page, count => count === 30);
+      const card = page.locator('[data-talk] [data-card="q9"]');
+      const note = card.getByRole('textbox');
+      const send = card.getByRole('button', {name: 'Send', exact: true});
+      await note.focus();
+      await keyboard(page, 420);
+      await inSight(page, note, 420);
+      // Where Safari leaves it: the note's row at the very foot of what scrolls. Chromium leaves room under it.
+      await note.evaluate(node => node.closest('[data-keep-seen]')!.scrollIntoView({block: 'end'}));
+      await page.keyboard.type('ab');
+      await inSight(page, send, 420);
+      await note.fill(Array.from({length: 12}, (_, i) => `line ${i + 1}`).join('\n'));
+      await inSight(page, send, 420);
+    }),
+  ));

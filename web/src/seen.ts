@@ -35,11 +35,34 @@ export function useSeen(): Seen | null {
   return seen;
 }
 
-/** Once the room has shrunk, what is typed in comes into it, with what is marked to stay by it. */
+/**
+ * While something covers the page, what is typed in stays in sight, with what is marked to stay by
+ * it: as the room shrinks, and as that box grows. Not at every key press, so whoever scrolled up
+ * to read is not pulled back.
+ */
 export function useKeptInSight(box: RefObject<HTMLElement | null>, seen: Seen | null) {
+  const isCovered = seen !== null;
   useEffect(() => {
-    const typed = document.activeElement;
-    if (!seen || !typed?.matches('textarea') || !box.current?.contains(typed)) return;
-    (typed.closest('[data-keep-seen]') ?? typed).scrollIntoView({block: 'nearest'});
-  }, [box, seen?.height]);
+    if (!isCovered) return;
+    let watch: ResizeObserver | undefined;
+    const drop = () => watch?.disconnect();
+    const follow = () => {
+      drop();
+      const typed = document.activeElement;
+      if (!typed?.matches('textarea') || !box.current?.contains(typed)) return;
+      const kept = typed.closest('[data-keep-seen]') ?? typed;
+      // It is called as it starts to watch too.
+      watch = new ResizeObserver(() => kept.scrollIntoView({block: 'nearest'}));
+      watch.observe(kept);
+    };
+    follow();
+    // The focus may move while the keyboard stays up.
+    document.addEventListener('focusin', follow);
+    document.addEventListener('focusout', drop);
+    return () => {
+      drop();
+      document.removeEventListener('focusin', follow);
+      document.removeEventListener('focusout', drop);
+    };
+  }, [box, isCovered, seen?.height]);
 }

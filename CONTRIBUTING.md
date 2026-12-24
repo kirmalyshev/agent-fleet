@@ -164,6 +164,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/devin.rs` | Devin's leftovers: the sessions a retire deletes and the old installed versions the sweep removes. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
+| `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message asks a question with no card is refused the end of the turn, once (#1538). `fixtures/` holds the turns its tests read. |
 | `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). |
 | `src/quota.rs` | Each agent program's usage quota and `hook statusline`. |
@@ -185,6 +186,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/retire.rs` | `agent-fleet retire`: the guarded retire of a worktree (uncommitted changes shown and decided, its two locks, the repo's `retire` hook), as a closed pane and a failed spawn take it too. |
 | `src/retire/serve.rs` | The host's side: each `retire.requested` run and answered once, with its durable journal, and `trees.requested` asked of and answered by the other hosts. |
 | `src/retire_state.rs` | One `retire.requested` and its one outcome: the states, the two moves (an answer; `began`, a newer life), which outcomes mean retired. |
+| `src/room.rs` | `room`: how many more agents each host has room for, a pure judgement over the folded state and the agents' recorded memory (section 1 of the room design). |
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
 | `src/review/release.rs` | `[review] release = "ready"`: which implementers the host releases (pane closed, tree kept) and the live clean/pushed check. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
@@ -201,7 +203,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
 | `src/ui.rs` | Text views. |
-| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useGrowing.ts` draws a long list a screen at a time, `src/useBoard.ts` asks the hub for the board, waiting for news where the hub keeps a request (its first request is sent by `index.html` before the script loads), `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` a state's dot), `src/CommandBlock.tsx` a command the operator is to run and its Copy button (#1641), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/keys.ts` the one table of keys (`src/BoardKeys.tsx` handles them, `src/CommandMenu.tsx` with `src/commands.ts` is Cmd/Ctrl+K, `src/KeyList.tsx` the `?` list, `src/mark.ts` the mark J and K move), `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the prompt for a new task and the tasks sent (#1496), `src/StartNew.tsx` the button on every tab's title line and the window it opens (#1535), `src/inbox.ts` its pure logic, `src/started.ts` the agents under a sent task, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. Talk: `src/talk.ts` its list, unread and chords, `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket, `src/termColors.ts` the light theme's colours. |
+| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useGrowing.ts` draws a long list a screen at a time, `src/useBoard.ts` asks the hub for the board, waiting for news where the hub keeps a request (its first request is sent by `index.html` before the script loads), `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` a state's dot), `src/CommandBlock.tsx` a command the operator is to run and its Copy button (#1641), `src/seen.ts` the part of the page a phone's keyboard leaves seen (#1659), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/keys.ts` the one table of keys (`src/BoardKeys.tsx` handles them, `src/CommandMenu.tsx` with `src/commands.ts` is Cmd/Ctrl+K, `src/KeyList.tsx` the `?` list, `src/mark.ts` the mark J and K move), `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the prompt for a new task and the tasks sent (#1496), `src/StartNew.tsx` the button on every tab's title line and the window it opens (#1535), `src/inbox.ts` its pure logic, `src/started.ts` the agents under a sent task, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. Talk: `src/talk.ts` its list, unread and chords, `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket, `src/termColors.ts` the light theme's colours. |
 | `src/tui.rs` | The operator's screen. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
@@ -260,8 +262,8 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 ## CI
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
-checks formatting and runs clippy with warnings as errors in one job and tests in another, and
-`build` passes only when both did; on macOS it runs
+checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
+(`test`), both required of a PR; on macOS it runs
 clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
 forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
@@ -278,6 +280,9 @@ time, the running one is not cancelled, and GitHub replaces a waiting one with a
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did. One of the three builds the page from `web/` and fails if the committed file differs.
+On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (`npx playwright
+install --with-deps webkit`; without WebKit those tests are skipped), and `test` runs
+`tests/two_hosts.rs`.
 CI must be green before a PR merges.
 
 On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64

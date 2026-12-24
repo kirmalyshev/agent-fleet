@@ -929,28 +929,6 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             prs: prs_of(s, id, sp.map(|sp| sp.request.why.as_str())),
         });
     }
-    // #454: a PR on its 4th review round or later is too wide for the loop: a person decides
-    // whether to split it or respawn its implementer. One card per PR; it clears with the PR.
-    for (pr, life) in &s.prs {
-        let crate::pr_lifecycle::PrLifecycle::Open(o) = life else {
-            continue;
-        };
-        let (Some(ready), Some(who)) = (&o.ready, &o.implementer) else {
-            continue;
-        };
-        let Some(a) = s.agents.get(who) else { continue };
-        if o.rounds > REVIEW_ROUNDS {
-            out.entry(format!("review-rounds:{pr}@{}", a.host))
-                .or_default()
-                .held
-                .push(Held {
-                    agent: who,
-                    since: ready.at,
-                    repo: ready.repo.as_deref(),
-                    prs: vec![pr.clone()],
-                });
-        }
-    }
     // #212: the root idle with work open has nobody above it but the principal. Its `since` is
     // when it stopped working, so `escalate_min` counts the idle stretch; it clears on work.
     if let Some(root) = s.coordinator()
@@ -1018,15 +996,6 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                     "on {host}, answer the picker in the pane of {agents}, or give its profile an on_quota fallback"
                 ),
             ),
-            "review-rounds" => (
-                format!(
-                    "{program} is in review round {}: too wide to converge",
-                    rounds(s, program)
-                ),
-                format!(
-                    "split {program} or respawn its implementer; answer here, the host raises another ask on the next round"
-                ),
-            ),
             "root-idle" => (
                 "the coordinator is idle with tasks open".to_string(),
                 format!(
@@ -1050,14 +1019,79 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
     out
 }
 
-/// Review rounds after which a PR raises an ask: round 3 means the PR is too wide (#454).
+/// Review rounds after which a PR is too wide (#454).
 const REVIEW_ROUNDS: u32 = 3;
 
-fn rounds(s: &State, pr: &str) -> u32 {
-    match s.prs.get(pr) {
-        Some(crate::pr_lifecycle::PrLifecycle::Open(o)) => o.rounds,
-        _ => 0,
+/// A PR past `REVIEW_ROUNDS` whose CHANGES nobody fixed for `escalate_min` (#454): its lead splits
+/// it or respawns its implementer. That is no question for a person, so it is a tell to
+/// `State::review_lead`, once per CHANGES, from the implementer's host (#1326). A PR that waits
+/// for nobody's fix, by a READY verdict, a newer READY or GitHub's approval, is not told (#1448).
+pub fn wide_reviews(
+    s: &State,
+    events: &[Event],
+    host: &str,
+    now: DateTime<Utc>,
+    cfg: &Config,
+) -> Vec<Notice> {
+    const ABOUT: &str = "too wide to converge";
+    let mut out = Vec::new();
+    for (pr, life) in &s.prs {
+        let crate::pr_lifecycle::PrLifecycle::Open(o) = life else {
+            continue;
+        };
+        let Some(who) = o.implementer.as_deref() else {
+            continue;
+        };
+        if o.rounds <= REVIEW_ROUNDS
+            || !o.changes_stand()
+            || approved(s, pr, o)
+            || s.agents.get(who).is_none_or(|a| a.host != host)
+        {
+            continue;
+        }
+        let Some(since) = o.open_changes().into_iter().map(|(_, at)| at).min() else {
+            continue;
+        };
+        if now - since < Duration::minutes(cfg.escalate_min as i64) {
+            continue;
+        }
+        // Whoever was told: a lead that is away for a while does not bring it to the root too.
+        let told = events.iter().any(|e| {
+            e.ts >= since
+                && matches!(&e.body, crate::event::Body::Known(Known::MsgSent(m))
+                    if m.kind == "NOTE" && m.reference == *pr && m.text.contains(ABOUT))
+        });
+        let repo = pr.rsplit_once('#').map_or(pr.as_str(), |(repo, _)| repo);
+        let Some(to) = s.review_lead(who, repo, now).filter(|_| !told) else {
+            continue;
+        };
+        out.push(Notice {
+            to,
+            kind: "NOTE",
+            reference: pr.clone(),
+            text: format!(
+                "{pr} is in review round {}, {ABOUT}: its CHANGES has stood for {}. Split the PR or respawn its implementer {}, or let it go on; nobody else is asked",
+                o.rounds,
+                crate::ui::ago(now, since),
+                crate::spawn::short(who),
+            ),
+        });
     }
+    out
+}
+
+/// Whether GitHub was last seen to call the PR approved at the head its READY names.
+fn approved(s: &State, pr: &str, o: &crate::pr_lifecycle::OpenPr) -> bool {
+    let Some(seen) = s.pr_states.get(pr).map(|p| &p.state) else {
+        return false;
+    };
+    seen.review
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("approved"))
+        && match (&seen.head, &o.ready) {
+            (Some(head), Some(ready)) => crate::pr_lifecycle::same_sha(head, &ready.sha),
+            _ => false,
+        }
 }
 
 /// What the escalation of `card` asks: the cause, then its cost now.
@@ -1182,6 +1216,13 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
     let local = chrono::Local::now();
     let mut due = crate::slow::due(state, events, &host.cfg.host, now, &cfg);
     due.extend(crate::slow::chains(
+        state,
+        events,
+        &host.cfg.host,
+        now,
+        &fleet,
+    ));
+    due.extend(crate::slow::wide_reviews(
         state,
         events,
         &host.cfg.host,
@@ -2738,69 +2779,193 @@ mod tests {
         event(id, mins, "s", Known::HostHealth(Box::new(d)))
     }
 
-    /// #454: the 4th review round of a PR raises one ask on the root's host; the 3rd does not;
-    /// the ask goes when the PR ends.
-    #[test]
-    fn a_fourth_review_round_raises_one_ask_and_the_ask_goes_with_the_pr() {
+    /// `s` with `o/r#7` in `rounds`, its READY at 0 and a `verdict` on it.
+    fn in_round(mut s: State, rounds: u32, verdict: crate::pr_lifecycle::VerdictState) -> State {
         use crate::pr_lifecycle::{OpenPr, PrLifecycle, Ready};
-        let mut s = fold(&fixture());
-        let open = |rounds| {
-            PrLifecycle::Open(Box::new(OpenPr {
-                implementer: Some(WORKER.into()),
-                ready: Some(Ready {
-                    sha: "a".repeat(40),
-                    worker: WORKER.into(),
-                    profile: None,
-                    repo: Some("o/r".into()),
-                    lead: None,
-                    at: at(0),
-                }),
-                rounds,
-                ..OpenPr::default()
+        let open = OpenPr {
+            implementer: Some(WORKER.into()),
+            ready: Some(Ready {
+                sha: "a".repeat(40),
+                worker: WORKER.into(),
+                profile: None,
+                repo: Some("o/r".into()),
+                lead: None,
+                at: at(0),
+            }),
+            rounds,
+            verdict,
+            ..OpenPr::default()
+        };
+        s.prs
+            .insert("o/r#7".into(), PrLifecycle::Open(Box::new(open)));
+        s
+    }
+
+    fn changes(sha: char, mins: i64) -> crate::pr_lifecycle::VerdictState {
+        crate::pr_lifecycle::VerdictState::Changes {
+            sha: sha.to_string().repeat(40),
+            by: "agent:h/s/rv".into(),
+            at: at(mins),
+            at_head: None,
+        }
+    }
+
+    fn wide(s: &State, events: &[Event], mins: i64) -> Vec<Notice> {
+        wide_reviews(s, events, "h", at(mins), &Config::default())
+    }
+
+    /// #454, #1326, #1448: a PR past its 3rd round whose CHANGES stands is told to its lead,
+    /// once per CHANGES, and is no question for a person.
+    #[test]
+    fn a_wide_review_is_told_to_the_lead_once_and_raises_no_ask() {
+        let log = fixture();
+        let s = in_round(fold(&log), 4, changes('a', 5));
+        assert!(wide(&s, &log, 19).is_empty(), "held under escalate_min");
+        assert!(
+            wide_reviews(&s, &log, "elsewhere", at(60), &Config::default()).is_empty(),
+            "the implementer's host only"
+        );
+        let got = wide(&s, &log, 60);
+        let [n] = &got[..] else { panic!("{got:?}") };
+        assert_eq!(
+            (n.to.as_str(), n.kind, n.reference.as_str()),
+            (LEAD, "NOTE", "o/r#7")
+        );
+        assert!(n.text.contains("review round 4"), "{}", n.text);
+        assert!(escalations(&s, "h", at(60), &Config::default()).is_empty());
+        let mut told = log.clone();
+        told.push(event(
+            "told",
+            60,
+            "r",
+            Known::MsgSent(MsgSent {
+                to: n.to.clone(),
+                kind: n.kind.into(),
+                reference: n.reference.clone(),
+                text: n.text.clone(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(wide(&s, &told, 90).is_empty(), "once per CHANGES");
+        let mut away = s.clone();
+        away.apply(&down("lead-down", 70, LEAD));
+        assert!(wide(&away, &told, 90).is_empty(), "nor to the root then");
+        let next = in_round(s, 5, changes('a', 70));
+        assert_eq!(wide(&next, &told, 90).len(), 1, "the next CHANGES is told");
+    }
+
+    /// #1448: a PR that waits for nobody's fix is not called too wide, whatever its round.
+    #[test]
+    fn a_wide_review_that_waits_for_no_fix_is_not_told() {
+        use crate::pr_lifecycle::VerdictState;
+        let log = fixture();
+        let ready = VerdictState::Ready {
+            sha: "a".repeat(40),
+            by: LEAD.into(),
+            at: at(5),
+            at_head: None,
+        };
+        for (what, rounds, verdict) in [
+            ("round 3", 3, changes('a', 5)),
+            ("a READY verdict", 5, ready),
+            ("no verdict yet", 5, VerdictState::None),
+            ("a CHANGES the newer READY answers", 5, changes('b', -5)),
+        ] {
+            let s = in_round(fold(&log), rounds, verdict);
+            assert!(wide(&s, &log, 60).is_empty(), "{what}");
+        }
+        let seen = |head: char, review: &str| {
+            let state = serde_json::from_value(serde_json::json!({
+                "repo": "o/r", "pr": 7, "state": "open",
+                "head": head.to_string().repeat(40), "review": review,
             }))
+            .unwrap();
+            let mut s = fold(&log);
+            s.apply(&event("seen", 6, "r", Known::PrState(state)));
+            wide(&in_round(s, 5, changes('a', 5)), &log, 60).len()
         };
-        let cfg = Config::default();
-        s.prs.insert("o/r#7".into(), open(3));
-        assert!(
-            escalations(&s, "h", at(60), &cfg).is_empty(),
-            "round 3 only"
-        );
-        s.prs.insert("o/r#7".into(), open(4));
-        assert!(
-            escalations(&s, "h", at(10), &cfg).is_empty(),
-            "held under escalate_min"
-        );
-        assert!(
-            escalations(&s, "elsewhere", at(60), &cfg).is_empty(),
-            "root's host only"
-        );
-        let got = escalations(&s, "h", at(60), &cfg);
-        let [
-            Step::Raise {
-                cause, question, ..
-            },
-        ] = &got[..]
-        else {
-            panic!("{got:?}")
+        assert_eq!(seen('a', "approved"), 0, "GitHub's approval at the head");
+        assert_eq!(seen('b', "approved"), 1, "an approval of another head");
+        assert_eq!(seen('a', "changes_requested"), 1);
+    }
+
+    fn down(id: &str, mins: i64, agent: &str) -> Event {
+        event(
+            id,
+            mins,
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: agent.into(),
+                reason: None,
+                session: None,
+            }),
+        )
+    }
+
+    /// #1326: the worker's lead, else a domain lead of the repository, else the root.
+    #[test]
+    fn a_wide_review_goes_to_the_next_lead_up_and_then_to_the_root() {
+        const SECOND: &str = "agent:h/s/second";
+        let to = |log: &[Event]| {
+            let s = in_round(fold(log), 4, changes('a', 5));
+            wide(&s, log, 60)
+                .into_iter()
+                .map(|n| n.to)
+                .collect::<Vec<_>>()
         };
-        assert_eq!(cause, "review-rounds:o/r#7@h");
-        assert!(
-            question.contains("round 4") && question.contains("o/r#7"),
-            "{question}"
-        );
         let mut log = fixture();
-        log.push(raised("esc", 60, &got[0]));
-        let mut s2 = fold(&log);
-        s2.prs.insert("o/r#7".into(), open(4));
+        assert_eq!(to(&log), [LEAD]);
+        log.push(down("lead-down", 1, LEAD));
+        assert_eq!(to(&log), [ROOT]);
+        let mut second = role("role-second", 1, SECOND, Level::DomainLead, Some(ROOT));
+        if let Body::Known(Known::AgentRole(r)) = &mut second.body {
+            r.domain = Some("o/other".into());
+        }
+        log.extend([up("up-second", 1, SECOND), second.clone()]);
+        assert_eq!(to(&log), [ROOT], "it leads another repository");
+        second.id = "role-second-2".into();
+        if let Body::Known(Known::AgentRole(r)) = &mut second.body {
+            r.domain = Some("o/r".into());
+        }
+        log.push(second);
+        assert_eq!(to(&log), [SECOND]);
+    }
+
+    /// The ask an older host raised for a wide review: the new one withdraws it, and so may the
+    /// lead of that work, but no lead of another.
+    #[test]
+    fn an_older_hosts_wide_review_ask_is_withdrawn_and_its_lead_may_too() {
+        const OTHER: &str = "agent:h/s/other-lead";
+        let step = |cause: &str| Step::Raise {
+            to: ROOT.into(),
+            cause: cause.into(),
+            question: "o/r#7 is in review round 4".into(),
+            action: "split it".into(),
+        };
+        let mut log = fixture();
+        log.extend([
+            role("role-other", 0, OTHER, Level::DomainLead, Some(ROOT)),
+            raised("wide", 6, &step("review-rounds:o/r#7@h")),
+            raised("login", 6, &step("login:claude@h")),
+        ]);
+        let s = in_round(fold(&log), 4, changes('a', 5));
+        let got = escalations(&s, "h", at(60), &Config::default());
         assert!(
-            escalations(&s2, "h", at(90), &cfg).is_empty(),
-            "one open ask per PR"
+            got.iter()
+                .any(|x| matches!(x, Step::Withdraw { ask, .. } if ask == "wide")),
+            "{got:?}"
         );
-        s2.prs.remove("o/r#7");
-        assert!(
-            matches!(&escalations(&s2, "h", at(90), &cfg)[..], [Step::Withdraw { ask, .. }] if ask == "esc"),
-            "the ask goes with the PR"
-        );
+        let (wide, login) = (s.asks["wide"].ask(), s.asks["login"].ask());
+        for (who, ask, may) in [
+            (LEAD, wide, true),
+            (ROOT, wide, true),
+            (OTHER, wide, false),
+            (WORKER, wide, false),
+            (LEAD, login, false),
+        ] {
+            assert_eq!(s.may_withdraw(who, ask), may, "{who}: {:?}", ask.cause);
+        }
     }
 
     /// The fixture with the root idle since 0 and its one open task's owner as `owner` says.

@@ -20,6 +20,11 @@ pub const MIN_AGE: Duration = Duration::minutes(2);
 /// A tool shell that held a connection this recently is still a network wait (#92): longer than
 /// the longest common poll interval.
 const NET_GRACE: Duration = Duration::minutes(5);
+/// How often the host looks, between two ticks, for the connection of a poller that shows none
+/// (#1380): `gh` keeps one open for half a minute after a poll, so no poll is missed. The tick
+/// alone meets a 60 s poller at one point of its cycle each time, for an hour if that point is
+/// between polls.
+const LOOK: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Idle this many ticks in a row is hung.
 pub const HUNG_TICKS: u32 = 2;
@@ -129,22 +134,42 @@ pub struct Seen {
     pub ios: bool,
 }
 
+/// One process: its pid and start, so a reused pid is another one.
+type Attempt = (u32, Option<DateTime<Utc>>);
+
 /// The classifier's memory between ticks: the last table and each process's idle streak.
 #[derive(Debug, Default)]
 pub struct Watch {
     prev: Option<(Procs, DateTime<Utc>)>,
-    idle: HashMap<(u32, Option<DateTime<Utc>>), u32>,
+    idle: HashMap<Attempt, u32>,
     /// A tool shell → when a connection was last seen in its tree: a poller (`gh pr checks
     /// --watch --interval 60`) holds one only around each poll, so one sample can miss it (#92).
-    net: HashMap<(u32, Option<DateTime<Utc>>), DateTime<Utc>>,
+    net: HashMap<Attempt, DateTime<Utc>>,
+    /// The tool shells that wait on a poller not seen connected since the last tick, and their
+    /// trees.
+    silent: Vec<(Attempt, Vec<u32>)>,
     /// The last step only remembered its table: it classified nothing.
     fresh: bool,
+    /// When that last happened: no connection before it is known (a restart, a sleep).
+    since: Option<DateTime<Utc>>,
 }
 
 impl Watch {
     /// The table the last tick read, when that tick classified it.
     pub fn last(&self) -> Option<&Procs> {
         self.prev.as_ref().filter(|_| !self.fresh).map(|(p, _)| p)
+    }
+
+    /// What a look between two ticks saw: the processes `connected` at `at`.
+    fn saw(&mut self, connected: &HashSet<u32>, at: DateTime<Utc>) {
+        let net = &mut self.net;
+        self.silent.retain(|(key, tree)| {
+            let seen = tree.iter().any(|p| connected.contains(p));
+            if seen {
+                net.insert(*key, at);
+            }
+            !seen
+        });
     }
 
     /// One tick. The first only remembers the table: CPU needs two. So does a tick after a
@@ -155,28 +180,58 @@ impl Watch {
             .take()
             .filter(|(_, then)| at - *then <= Duration::from_std(EVERY * 2).unwrap_or(MIN_AGE))
         else {
-            (self.prev, self.fresh) = (Some((now, at)), true);
+            (self.prev, self.fresh, self.since) = (Some((now, at)), true, Some(at));
             self.idle.clear();
             self.net.clear();
+            self.silent.clear();
             return Vec::new();
         };
         self.fresh = false;
         let ms = (at - then).num_milliseconds().max(1) as u64;
         let mut t = Tick::new(&now, &before, then, at, ms, seen, &self.idle);
         let mut net = HashMap::new();
+        let mut silent = Vec::new();
+        let (known, since) = (&self.net, self.since);
+        // Whether the command `root` waits on the network: it holds a connection, or held one
+        // not long ago. `poller`: only when a poller is in it.
+        let mut waits = |root: u32, poller_only: bool| {
+            let key = (root, now.0[&root].started);
+            let tree = now.tree(root);
+            // A poller waits for two of its own intervals more. With no connection of it seen
+            // yet, from its start, or from when this watch began: a host that has just
+            // restarted cannot have seen one, however old the poller is (#1380).
+            let poller = tree
+                .iter()
+                .filter_map(|p| poll_every(&now.0[p]).zip(now.0[p].started))
+                .max();
+            if poller_only && poller.is_none() {
+                return false;
+            }
+            if tree.iter().any(|p| seen.connected.contains(p)) {
+                net.insert(key, at);
+                return true;
+            }
+            let grace =
+                NET_GRACE + poller.map_or(Duration::zero(), |(every, _)| (every * 2).min(WAIT_MAX));
+            let last = known.get(&key).copied();
+            let Some(last) = last
+                .or(poller.map(|(_, started)| since.map_or(started, |s| s.max(started))))
+                .filter(|l| at - *l <= grace)
+            else {
+                return false;
+            };
+            net.insert(key, last);
+            if poller.is_some() {
+                silent.push((key, tree));
+            }
+            true
+        };
         for (agent, apid) in &seen.agents {
             for &shell in t.kids(*apid).to_vec().iter() {
                 if SHELLS.contains(&now.0[&shell].name.as_str()) {
                     // A tool shell runs one command; a connection anywhere in it (`gh … --watch
                     // | tail`) makes all of it a network wait, not classified, its streaks ended.
-                    let key = (shell, now.0[&shell].started);
-                    if now.tree(shell).iter().any(|p| seen.connected.contains(p)) {
-                        net.insert(key, at);
-                    } else if let Some(last) = self.net.get(&key).filter(|l| at - **l <= NET_GRACE)
-                    {
-                        net.insert(key, *last);
-                    }
-                    if net.contains_key(&key) {
+                    if waits(shell, false) {
                         t.skip(shell);
                         continue;
                     }
@@ -223,6 +278,10 @@ impl Watch {
             if p.zombie || t.visited.contains(&(*pid, p.started)) {
                 continue;
             }
+            if waits(*pid, true) {
+                t.skip(*pid);
+                continue;
+            }
             t.visit(*pid, agent);
         }
         for (&pid, (why, agent)) in &seen.orphans {
@@ -234,7 +293,7 @@ impl Watch {
                 });
             }
         }
-        self.net = net;
+        (self.net, self.silent) = (net, silent);
         let (mut out, mut next, visited) = (t.out, t.next, t.visited);
         // A live process this tick did not walk (its pane unreadable) keeps its streak.
         for (k, n) in &self.idle {
@@ -249,6 +308,27 @@ impl Watch {
     }
 }
 
+/// How often `gh pr checks --watch` or `gh run watch` polls: its `--interval`, or its default.
+fn poll_every(p: &Proc) -> Option<Duration> {
+    if p.name != "gh" || p.zombie {
+        return None;
+    }
+    let words: Vec<&str> = p.args.as_deref()?.split_whitespace().collect();
+    let default = if words.windows(2).any(|w| w == ["run", "watch"]) {
+        3
+    } else if words.contains(&"--watch") {
+        10
+    } else {
+        return None;
+    };
+    let given = words.iter().enumerate().find_map(|(i, w)| match *w {
+        "--interval" | "-i" => words.get(i + 1).copied(),
+        w => w.strip_prefix("--interval="),
+    });
+    let secs = given.and_then(|n| n.parse::<u32>().ok());
+    Some(Duration::seconds(secs.map_or(default, i64::from)))
+}
+
 /// One tick's walk over the agents' trees.
 struct Tick<'a> {
     now: &'a Procs,
@@ -258,9 +338,9 @@ struct Tick<'a> {
     ms: u64,
     seen: &'a Seen,
     children: HashMap<u32, Vec<u32>>,
-    streaks: &'a HashMap<(u32, Option<DateTime<Utc>>), u32>,
-    next: HashMap<(u32, Option<DateTime<Utc>>), u32>,
-    visited: HashSet<(u32, Option<DateTime<Utc>>)>,
+    streaks: &'a HashMap<Attempt, u32>,
+    next: HashMap<Attempt, u32>,
+    visited: HashSet<Attempt>,
     out: Vec<Classified>,
     /// Set when a process did work itself (`works`); a listener or a lock wait keeps its
     /// parent busy but is not work a pipeline reader waits on.
@@ -536,7 +616,7 @@ impl<'a> Tick<'a> {
         at: DateTime<Utc>,
         ms: u64,
         seen: &'a Seen,
-        streaks: &'a HashMap<(u32, Option<DateTime<Utc>>), u32>,
+        streaks: &'a HashMap<Attempt, u32>,
     ) -> Self {
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
         for (&pid, p) in &now.0 {
@@ -1092,6 +1172,11 @@ pub fn recipients(s: &State, agent: Option<&str>) -> Vec<String> {
     out
 }
 
+/// Whether a notice about a process of `agent`'s can be left to it.
+fn can_act(s: &State, agent: &str) -> bool {
+    s.agents.contains_key(agent) && s.in_tree(agent)
+}
+
 /// Who hears about a process at this tick. A live owner is asked alone first; after it has had
 /// one sweep to act, the notice escalates to its lead (the root coordinator only when it has no
 /// lead in the tree, #456). An owner down or
@@ -1110,7 +1195,7 @@ pub fn notice_recipients(
 ) -> Vec<String> {
     // A pane outside the fleet tree cannot act for the fleet: the escalation hears about
     // its processes as if it were down.
-    let live = agent.filter(|a| s.agents.contains_key(a) && s.in_tree(a));
+    let live = agent.filter(|a| can_act(s, a));
     // The escalation itself must be in the tree too: an outside lead is never auto-rung.
     let all: Vec<String> = recipients(s, agent)
         .into_iter()
@@ -1281,11 +1366,15 @@ async fn run(cmd: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+async fn tcp() -> Option<Tcp> {
+    let args = ["-wnP", "-iTCP", "-sTCP:LISTEN,ESTABLISHED", "-FpT"];
+    Some(parse_lsof_tcp(&run(crate::scan::lsof_path(), &args).await?))
+}
+
 /// Listening and connected processes, and when each of `pids`' stdout/stderr files last
 /// changed. `None` when `lsof` gives no answer: then nothing is proved hung.
 async fn machine(pids: &[u32]) -> Option<(Tcp, HashMap<u32, DateTime<Utc>>)> {
-    let args = ["-wnP", "-iTCP", "-sTCP:LISTEN,ESTABLISHED", "-FpT"];
-    let tcp = parse_lsof_tcp(&run(crate::scan::lsof_path(), &args).await?);
+    let tcp = tcp().await?;
     if pids.is_empty() {
         return Some((tcp, HashMap::new()));
     }
@@ -1614,7 +1703,7 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
         last: Some(std::time::Instant::now()),
     };
     loop {
-        tick.tick().await;
+        let at = tick.tick().await;
         if let Err(err) = once(&host, &mut w).await {
             eprintln!("agent-fleet host: watch: {err:#}");
         }
@@ -1632,6 +1721,12 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
         // must not wedge the next interval.
         if let Some(Err(e)) = prs.take_finished().await {
             eprintln!("agent-fleet host: orphan PRs task: {e}");
+        }
+        while !w.silent.is_empty() && at.elapsed() + LOOK <= EVERY {
+            tokio::time::sleep(LOOK).await;
+            if let Some((_, connected)) = tcp().await {
+                w.saw(&connected, Utc::now());
+            }
         }
     }
 }
@@ -1899,7 +1994,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         // Every tick it is confirmed: `checked` keeps it kill proof. Its kill line only works
         // once the report is in the log.
         let ok = host
-            .publish(host.presence(Known::ProcessHung(n.record)))
+            .publish(host.presence(Known::ProcessHung(n.record.clone())))
             .await;
         if !ok && !n.known {
             continue;
@@ -1913,7 +2008,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             &key,
             n.since,
             now,
-            n.text,
+            |to| n.text(s, to),
             None,
         )
         .await;
@@ -1999,7 +2094,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             &key,
             since,
             now,
-            text,
+            |_| text.clone(),
             Some(&about),
         )
         .await;
@@ -2027,7 +2122,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             &key,
             since,
             now,
-            text,
+            |_| text.clone(),
             None,
         )
         .await;
@@ -2046,7 +2141,23 @@ struct HungNotice {
     /// The tell's episode: the process's own start (#456), so a report that clears and comes
     /// back is the same hang, told once.
     since: DateTime<Utc>,
-    text: String,
+    /// What is hung and why.
+    what: String,
+}
+
+impl HungNotice {
+    /// The tell to `to`. The kill command is the owner's: anyone else is told whom to ask, and
+    /// gets it only when the owner cannot act (#1380).
+    fn text(&self, s: &State, to: &str) -> String {
+        let owner = self.record.agent.as_deref();
+        match owner.filter(|a| *a != to && can_act(s, a)) {
+            Some(a) => format!("{} — ask {}", self.what, crate::spawn::short(a)),
+            None => {
+                let pids: Vec<String> = self.record.pids.iter().map(u32::to_string).collect();
+                format!("{} — kill: agent-fleet kill {}", self.what, pids.join(" "))
+            }
+        }
+    }
 }
 
 /// The `HUNG` report and tell for `top` (hung, with the killable `pids`) at `now`; `cmd_age` is
@@ -2069,11 +2180,7 @@ fn hung_notice(
         .get(&format!("{me}:{top}"))
         .filter(|k| k.started == p.started);
     let first_seen = known.and_then(|k| k.since).unwrap_or(now);
-    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-    let text = format!(
-        "{cmd} (pid {top}{age}) is hung: {evidence} — kill: agent-fleet kill {}",
-        list.join(" ")
-    );
+    let what = format!("{cmd} (pid {top}{age}) is hung: {evidence}");
     HungNotice {
         record: ProcessHung {
             host: me.to_string(),
@@ -2089,7 +2196,7 @@ fn hung_notice(
         },
         known: known.is_some(),
         since: episode(procs, top, first_seen),
-        text,
+        what,
     }
 }
 
@@ -2238,7 +2345,7 @@ async fn tell(
     key: &str,
     since: DateTime<Utc>,
     now: DateTime<Utc>,
-    text: String,
+    text: impl Fn(&str) -> String,
     about: Option<&str>,
 ) {
     for to in untold(
@@ -2250,10 +2357,10 @@ async fn tell(
         about,
     ) {
         host.publish(host.presence(Known::MsgSent(MsgSent {
+            text: text(&to),
             to,
             kind: kind.into(),
             reference: key.into(),
-            text: text.clone(),
             closes: Vec::new(),
             group: None,
         })))
@@ -4428,16 +4535,150 @@ mod tests {
         assert!(matches!(verdict(&v, 30), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
+    /// A tool shell that runs `gh pr checks 7 --watch --interval <every>` since `at(0)`.
+    fn poller(every: i64) -> Procs {
+        let gh = format!("gh pr checks 7 --watch --interval {every}");
+        let sh = format!("/bin/zsh -c eval '{gh}'");
+        tree(&[(30, SHELL, "zsh", &sh, 0, 0), (31, 30, "gh", &gh, 0, 0)])
+    }
+
+    /// #1380: past two of its intervals and the grace it is judged as any other.
+    #[test]
+    fn a_poller_never_seen_connected_waits_for_its_own_interval_and_no_longer() {
+        let mut w = Watch::default();
+        let mut s = seen();
+        s.output_at = Some(HashMap::new());
+        let mut hung = Vec::new();
+        for m in (0..=20).step_by(2) {
+            let v = w.step(poller(60), at(m), &s);
+            hung.push((m, matches!(verdict(&v, 30), Some(Verdict::Hung(_)))));
+        }
+        let first = hung.iter().find(|(_, h)| *h).map(|(m, _)| *m);
+        assert_eq!(first, Some(10), "{hung:?}");
+        assert!(hung.iter().all(|(m, h)| *h == (*m >= 10)), "{hung:?}");
+    }
+
+    /// #1380: `gh` holds its connection for half a minute after each poll. The tick meets a 60 s
+    /// poller at one point of its cycle each time; the looks between the ticks find the rest.
+    #[test]
+    fn a_live_poller_is_never_hung_wherever_the_tick_meets_it() {
+        for every in [30, 60, 90, 120, 300, 600] {
+            for phase in (0..every).step_by(5) {
+                watched(every, phase, |every| (poller(every), Vec::new()), 0);
+            }
+        }
+    }
+
+    /// The host's loop over two hours, from the host's start `from` seconds into the life of
+    /// `gh` (pid 31), which is connected for the first 25 s of each interval.
+    fn watched(
+        every: i64,
+        phase: i64,
+        table: impl Fn(i64) -> (Procs, Vec<(String, u32)>),
+        from: i64,
+    ) {
+        let mut w = Watch::default();
+        let mut s = seen();
+        s.output_at = Some(HashMap::new());
+        let polled = |secs: i64| (secs + phase) % every < 25;
+        for secs in (from..from + 7200).step_by(120) {
+            s.connected = polled(secs).then_some(31).into_iter().collect();
+            let (procs, detached) = table(every);
+            s.detached = detached;
+            let v = w.step(procs, at(0) + Duration::seconds(secs), &s);
+            let hung = v.iter().any(|c| matches!(c.verdict, Verdict::Hung(_)));
+            assert!(
+                !hung,
+                "every {every}, phase {phase}, up {secs} s, host up {} s",
+                secs - from
+            );
+            for look in 1..EVERY.as_secs() / LOOK.as_secs() {
+                let secs = secs + (look * LOOK.as_secs()) as i64;
+                if polled(secs) {
+                    w.saw(&[31].into(), at(0) + Duration::seconds(secs));
+                }
+            }
+        }
+    }
+
+    /// #1380, as seen live: `gh run watch <run> -i 60` right under the tool shell, 5 min old when
+    /// the host restarts for an update. The new process has seen no connection of it, and its
+    /// start is further back than the bound at the first tick that judges.
+    #[test]
+    fn a_live_poller_older_than_a_restarted_host_is_not_hung() {
+        let gh = |every: i64| {
+            let args = format!("gh run watch 51550444371 -i {every}");
+            (tree(&[(31, SHELL, "gh", &args, 0, 0)]), Vec::new())
+        };
+        for phase in (0..60).step_by(5) {
+            for from in [301, 3600, 14_400] {
+                watched(60, phase, gh, from);
+            }
+        }
+    }
+
+    /// #1380: a poller in a `run --detach` job is under no tool shell and waits the same way.
+    #[test]
+    fn a_live_poller_in_a_detached_job_is_not_hung() {
+        let job = |every: i64| {
+            let args = format!("gh pr checks 7 --watch --interval {every}");
+            let t = tree(&[
+                (30, 1, "zsh", "zsh wait.sh", 0, 0),
+                (31, 30, "gh", &args, 0, 0),
+            ]);
+            (t, vec![("agent:h/s/a".to_string(), 30)])
+        };
+        for phase in (0..60).step_by(5) {
+            watched(60, phase, job, 0);
+        }
+    }
+
+    /// A poller that never connects is hung also after a restart, within its bound from there.
+    #[test]
+    fn a_wedged_poller_is_hung_after_a_restart_too() {
+        let mut w = Watch::default();
+        let mut s = seen();
+        s.output_at = Some(HashMap::new());
+        let first = (60..90).step_by(2).find(|&m| {
+            let v = w.step(poller(60), at(m), &s);
+            matches!(verdict(&v, 30), Some(Verdict::Hung(_)))
+        });
+        assert_eq!(first, Some(70));
+    }
+
+    #[test]
+    fn a_pollers_interval_is_read_off_its_command() {
+        let every = |name: &str, args: &str| {
+            let t = tree(&[(30, SHELL, name, args, 0, 0)]);
+            poll_every(&t.0[&30]).map(|d| d.num_seconds())
+        };
+        for (args, want) in [
+            ("gh pr checks 7 --watch", Some(10)),
+            ("gh pr checks 7 --watch --interval 60", Some(60)),
+            ("gh pr checks 7 --interval=45 --watch", Some(45)),
+            ("gh pr checks 7 --watch -i 20", Some(20)),
+            ("gh run watch 12", Some(3)),
+            ("gh run watch 12 -i 30", Some(30)),
+            ("gh pr checks 7", None),
+            ("gh pr view 7", None),
+        ] {
+            assert_eq!(every("gh", args), want, "{args}");
+        }
+        assert_eq!(every("node", "node build --watch"), None);
+    }
+
     #[test]
     fn a_wedged_pipeline_is_hung_and_one_report() {
         let mut w = Watch::default();
         let mut s = seen();
         s.output_at = Some([(32, at(-4))].into());
         s.connected.insert(99);
-        for m in [0, 2] {
-            w.step(pipeline(), at(m), &s);
+        // This watch began at 0, so the poller in it has its whole wait from there (#1380).
+        for m in [0, 2, 4, 6] {
+            let v = w.step(pipeline(), at(m), &s);
+            assert!(v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))));
         }
-        let v = w.step(pipeline(), at(4), &s);
+        let v = w.step(pipeline(), at(8), &s);
         for pid in [30, 31, 32] {
             assert!(matches!(verdict(&v, pid), Some(Verdict::Hung(_))), "{v:#?}");
         }
@@ -4845,13 +5086,30 @@ mod tests {
         assert_eq!(n.record.since, Some(at(0)), "the record is dated from now");
         assert!(!n.known);
         assert_eq!(n.since, started, "the tell from the process's start");
-        assert!(n.text.contains("kill: agent-fleet kill 30"), "{}", n.text);
+        let text = n.text(&State::default(), "agent:h/s/lead");
+        assert!(text.contains("kill: agent-fleet kill 30"), "{text}");
         assert!(untold(&log, lead(), "HUNG", "h:30", n.since, None).is_empty());
         assert_eq!(
             untold(&log, lead(), "HUNG", "h:30", at(0), None),
             lead(),
             "dated from the record"
         );
+    }
+
+    /// #1380: only the owner, or whoever stands in for one that is gone, is offered the kill.
+    #[test]
+    fn a_hung_tell_offers_the_kill_to_the_owner_only() {
+        let (owner, lead) = ("agent:h/s/worker", "agent:h/s/lead");
+        let mut s = notice_state();
+        let t = tree(&[(30, SHELL, "sleep", "sleep 1", 0, 4)]);
+        let up = ("sleep".into(), String::new());
+        let agent = Some(owner.to_string());
+        let n = hung_notice(&s, &t, "h", 30, &[30], agent, "why".into(), up, at(0));
+        let kill = "sleep (pid 30) is hung: why — kill: agent-fleet kill 30";
+        assert_eq!(n.text(&s, owner), kill);
+        assert_eq!(n.text(&s, lead), "sleep (pid 30) is hung: why — ask worker");
+        s.agents.remove(owner);
+        assert_eq!(n.text(&s, lead), kill, "nobody else is left to do it");
     }
 
     fn notice_routing(s: &State, log: &[Event], agent: Option<&str>, kind: &str) -> Vec<String> {

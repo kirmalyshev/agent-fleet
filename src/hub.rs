@@ -551,6 +551,7 @@ impl Hub {
             .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
             .or_else(|| self.state.refuses_adoption(&raw_event))
+            .or_else(|| self.state.refuses_old_name(&raw_event))
         {
             return Err(Reject::Conflict(why));
         }
@@ -605,7 +606,7 @@ impl Hub {
                     | crate::state::AskState::Pending(crate::state::Pending { ask: a, .. }),
                 ) if !self.state.may_withdraw(&e.actor.id, a) => {
                     return Err(Reject::Forbidden(format!(
-                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator)",
+                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator; one about a PR's review rounds, also a lead of that work)",
                         e.actor.id
                     )));
                 }
@@ -2180,7 +2181,7 @@ async fn get_board(
 
     let gzip = accepts_gzip(&headers);
     let body = if gzip {
-        match gzip_body(&body) {
+        match gzip_body(&body, flate2::Compression::default()) {
             Ok(body) => Bytes::from(body),
             Err(r) => return reject(r),
         }
@@ -2310,8 +2311,8 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
-fn gzip_body(body: &[u8]) -> Result<Vec<u8>, Reject> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder
         .write_all(body)
         .and_then(|()| encoder.finish())
@@ -2696,8 +2697,23 @@ async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> R
     }
 }
 
-async fn get_state(AxState(hub): AxState<Shared>) -> Response {
-    Json(hub.lock().unwrap().state.clone()).into_response()
+/// Gzipped for a client that asks (#1664), at the fastest level: it is another body each time.
+async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
+    let state = hub.lock().unwrap().state.clone();
+    if !accepts_gzip(&headers) {
+        return Json(state).into_response();
+    }
+    let body = serde_json::to_vec(&state).map_err(|e| Reject::Internal(e.to_string()));
+    match body.and_then(|b| gzip_body(&b, flate2::Compression::fast())) {
+        Ok(body) => {
+            let kind = [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CONTENT_ENCODING, "gzip"),
+            ];
+            (kind, body).into_response()
+        }
+        Err(r) => reject(r),
+    }
 }
 
 #[derive(Deserialize)]
@@ -4214,6 +4230,47 @@ mod tests {
         }
     }
 
+    /// #1634: a renamed agent's `TMPDIR` is the dir of its spawn-time name. A new agent under
+    /// that name would share it, and its pane close would delete it.
+    #[test]
+    fn a_spawn_under_the_old_name_of_a_running_agent_is_refused() {
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut h = hub();
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            serde_json::from_value::<Known>(json!({ "type": "agent.up", "data": {
+                "agent": new, "host": "h", "state": "idle", "pane": "w1:p1" } }))
+            .unwrap(),
+        );
+        h.submit(&serde_json::to_value(up).unwrap()).unwrap();
+        h.state.renamed.insert(old.into(), new.into());
+        let spawn = || {
+            let mut req = spawn_request();
+            (req.name, req.agent) = ("old".into(), old.into());
+            let e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(req)),
+            );
+            serde_json::to_value(e).unwrap()
+        };
+        let refused = h.submit(&spawn());
+        assert!(
+            matches!(&refused, Err(Reject::Conflict(why)) if why.contains("scratch dir")),
+            "{refused:?}"
+        );
+        // Gone for good: nothing runs from the dir, and the name is free.
+        h.state.agents.remove(new);
+        h.submit(&spawn()).unwrap();
+    }
+
     /// #474: a handoff's replacement takes the replaced agent's task over: its host may assign
     /// it to the new agent while the old one still owns it. Nobody else may, and not for an
     /// agent whose spawn replaces someone else.
@@ -5136,6 +5193,30 @@ mod tests {
             "gzip {} versus plain {plain_len}",
             zipped.len()
         );
+    }
+
+    /// #1664: `/state` compresses for a client that asks, and is the same state.
+    #[tokio::test]
+    async fn the_state_compresses_only_when_the_client_accepts_gzip() {
+        let mut h = hub();
+        for n in 0..120 {
+            write_task(&mut h, &format!("task:p/{n}"), None);
+        }
+        let (base, http) = board_server(h).await;
+        let get = || http.get(format!("{base}/state")).bearer_auth("tok");
+        let plain = get().send().await.unwrap();
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain = plain.bytes().await.unwrap();
+
+        let get = get().header(header::ACCEPT_ENCODING, "gzip");
+        let zipped = get.send().await.unwrap();
+        assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(zipped.headers()[header::CONTENT_TYPE], "application/json");
+        let zipped = zipped.bytes().await.unwrap();
+        assert!(zipped.len() * 3 < plain.len(), "{}", zipped.len());
+        let read: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&zipped[..])).unwrap();
+        assert_eq!(read, serde_json::from_slice::<Value>(&plain).unwrap());
     }
 
     /// #849: gzip and plain share one validator, so it is weak; `If-None-Match` still uses

@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -353,6 +354,18 @@ impl Hubs {
             pick.now = None;
         }
     }
+}
+
+/// Whether a hub's URL names this machine: `localhost`, `127.0.0.0/8` or `::1`, as written. A
+/// tunnel's near end does too; a name of its own for it (`/etc/hosts`) does not.
+fn on_this_machine(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    url.host_str().is_some_and(|h| {
+        let ip = h.trim_start_matches('[').trim_end_matches(']').parse();
+        h == "localhost" || ip.is_ok_and(|ip: std::net::IpAddr| ip.is_loopback())
+    })
 }
 
 /// The URL a request goes to.
@@ -1006,8 +1019,18 @@ impl Client {
     }
 
     async fn get_within(&self, path: &str, limit: Duration) -> Result<reqwest::Response> {
+        self.get_with(path, limit, |_, r| r).await
+    }
+
+    /// `more` adds to the request, given the URL of the hub it goes to.
+    async fn get_with(
+        &self,
+        path: &str,
+        limit: Duration,
+        more: impl Fn(&str, reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let res = self
-            .send(|hub| self.http.get(format!("{hub}{path}")).timeout(limit))
+            .send(|hub| more(hub, self.http.get(format!("{hub}{path}")).timeout(limit)))
             .await?;
         if !res.status().is_success() {
             let status = res.status();
@@ -1027,7 +1050,27 @@ impl Client {
 
     /// `state`, for a caller that would rather wait for a slow hub than do without it.
     pub(crate) async fn state_within(&self, limit: Duration) -> Result<State> {
-        let mut state: State = self.get_within("/state", limit).await?.json().await?;
+        // Megabytes: gzip pays over a network and only costs time on this machine (#1664). A hub
+        // that does not know it answers plain.
+        let zipped = |hub: &str, r: reqwest::RequestBuilder| match on_this_machine(hub) {
+            true => r,
+            false => r.header(ACCEPT_ENCODING, "gzip"),
+        };
+        let res = self.get_with("/state", limit, zipped).await?;
+        let gzip = res
+            .headers()
+            .get(CONTENT_ENCODING)
+            .is_some_and(|e| e == "gzip");
+        let body = res.bytes().await?;
+        let mut state: State = if gzip {
+            let mut plain = Vec::new();
+            flate2::read::GzDecoder::new(&body[..])
+                .read_to_end(&mut plain)
+                .context("unpack the hub's state")?;
+            serde_json::from_slice(&plain)?
+        } else {
+            serde_json::from_slice(&body)?
+        };
         state.read_starts();
         Ok(state)
     }
@@ -1079,9 +1122,16 @@ impl Client {
     /// The whole log, oldest first: `GET /events` pages (1000 at a time), so keep asking after the
     /// last id until a page comes back empty.
     pub async fn all_events(&self) -> Result<Vec<Event>> {
+        self.events_from(None).await
+    }
+
+    /// The log after the event `after`, oldest first; the whole log with `None`.
+    pub async fn events_from(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let mut all: Vec<Event> = Vec::new();
         loop {
-            let page = self.events_after(all.last().map(|e| e.id.as_str())).await?;
+            let page = self
+                .events_after(all.last().map_or(after, |e| Some(e.id.as_str())))
+                .await?;
             if page.is_empty() {
                 return Ok(all);
             }
@@ -1199,6 +1249,75 @@ mod tests {
         assert_eq!(session_instance(base, DEFAULT_INSTANCE), None);
         assert_eq!(session_instance(base, "../instances/web"), None);
         assert_eq!(session_instance(base, ""), None);
+    }
+
+    /// #1664: the state comes gzipped from a hub reached over a network, plain from one on this
+    /// machine and from a hub that does not know gzip.
+    #[tokio::test]
+    async fn the_state_is_asked_for_gzipped_only_from_another_machine() {
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, old, want) in [
+            ("hub.example", false, (true, true)),
+            ("hub.example", true, (true, false)),
+            ("127.0.0.1", false, (false, false)),
+            ("localhost", false, (false, false)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Seen::default();
+            let log = seen.clone();
+            let db = dir.path().join(format!("{name}-{old}.db"));
+            let hub = Hub::new(Store::open(&db).unwrap()).unwrap();
+            let app = router(hub, "tok".into()).layer(axum::middleware::from_fn(
+                move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                    let log = log.clone();
+                    async move {
+                        let asked = req.headers().contains_key(ACCEPT_ENCODING);
+                        if old {
+                            req.headers_mut().remove(ACCEPT_ENCODING);
+                        }
+                        let res = next.run(req).await;
+                        let zipped = res.headers().contains_key(CONTENT_ENCODING);
+                        log.lock().unwrap().push((asked, zipped));
+                        res
+                    }
+                },
+            ));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let url = format!("http://{name}:{}", addr.port());
+            let mut c = Client::new(&url, "tok".into(), dir.path().join("spool.jsonl"));
+            c.http = reqwest::Client::builder()
+                .resolve(name, addr)
+                .build()
+                .unwrap();
+            let got = c.state().await.unwrap();
+            assert!(got.agents.is_empty());
+            assert_eq!(*seen.lock().unwrap(), [want], "{name}, old {old}");
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn only_an_address_written_as_loopback_is_this_machine() {
+        for url in [
+            "http://127.0.0.1:7710",
+            "http://127.0.1.1",
+            "http://localhost:1",
+            "http://[::1]:7710",
+        ] {
+            assert!(on_this_machine(url), "{url}");
+        }
+        for url in [
+            "http://192.0.2.7:7710",
+            "http://hub.example",
+            "http://127.example",
+            "http://[2001:db8::1]:1",
+            "nonsense",
+            "",
+        ] {
+            assert!(!on_this_machine(url), "{url}");
+        }
     }
 
     async fn start_hub(
