@@ -21,6 +21,7 @@ import {Caps} from '../KeyHint.tsx';
 import {keyFor} from '../keys.ts';
 import {PaneTerm} from '../PaneTerm.tsx';
 import {PlainWords} from '../PlainWords.tsx';
+import {useKeptInSight, useSeen} from '../seen.ts';
 import {TitleStart} from '../StartNew.tsx';
 import {fill, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
 import {load, save, TALK_SEEN} from '../storage.ts';
@@ -126,6 +127,13 @@ type Props = {board: Board; token: string; skew: number; askedAt: number; asked:
 
 export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   const isPhone = useAppShellMobile().isMobile;
+  // With a phone's keyboard up, an agent's screen is what is seen above it (#1669). The pane keeps its size.
+  const covered = useSeen();
+  const room = isPhone ? covered : null;
+  // Whether the keyboard is the question's: it then has the room, else the terminal has.
+  const [isAnswering, setAnswering] = useState(false);
+  const question = useRef<HTMLDivElement>(null);
+  useKeptInSight(question, room);
   const answer = useAsked<{panes: Seat[]}>('/board/panes', token, 3000);
   const [slots, setSlots] = useState(keptSlots);
   useEffect(() => {
@@ -265,11 +273,13 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   const main = shown && (
     <VStack gap={1} height="100%" style={{minWidth: 0}}>
       {header}
-      <StackItem size="fill" style={{minHeight: 0, paddingInline: 'var(--spacing-2)'}}>
+      <StackItem size="fill" style={{minHeight: 0, paddingInline: 'var(--spacing-2)', ...(room && card && isAnswering && {display: 'none'})}}>
         <Shown key={shown.key} slot={shown} token={token} />
       </StackItem>
       {card && (
-        <div style={{maxHeight: '45%', overflowY: 'auto', padding: 'var(--spacing-2)'}}>
+        <div
+          ref={question}
+          style={{overflowY: 'auto', padding: 'var(--spacing-2)', ...(!room ? {maxHeight: '45%'} : isAnswering ? {flex: '1 1 auto', minHeight: 0} : {display: 'none'})}}>
           {answerFor(card)}
         </div>
       )}
@@ -278,7 +288,10 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
 
   if (isPhone) {
     return (
-      <div data-talk="" style={{height: '100dvh'}}>
+      <div
+        data-talk=""
+        onFocus={event => setAnswering(!!question.current?.contains(event.target))}
+        style={room ? {position: 'fixed', insetInline: 0, top: room.top, height: room.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100dvh'}}>
         {main}
       </div>
     );

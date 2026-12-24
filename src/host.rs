@@ -209,6 +209,8 @@ pub(crate) struct Host {
     run: Mutex<crate::run_mode::Run>,
     /// The `merge::update_lock`s held now (`sync_gate_holds`).
     gate_holds: tokio::sync::Mutex<BTreeMap<PathBuf, crate::client::Held>>,
+    /// The commit the due self-update is for (`update_target`).
+    pub(crate) update_target: Mutex<Option<String>>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
     /// When a `host.health` last went out or a health pass last finished (its report written,
@@ -595,6 +597,7 @@ impl Host {
             n: Counters::default(),
             run: Mutex::default(),
             gate_holds: Default::default(),
+            update_target: Mutex::default(),
             rotation_wait_logged: Mutex::default(),
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
@@ -612,6 +615,11 @@ impl Host {
         let mut run = self.run.lock().unwrap();
         let id = run.guard(what.into())?;
         Some(Busy { run: &self.run, id })
+    }
+
+    /// The commit the due self-update is for, when it names one.
+    pub(crate) fn update_target(&self) -> Option<String> {
+        self.update_target.lock().unwrap().clone()
     }
 
     /// Marks the guarded work `what` as one a restart does not stop.
