@@ -11,7 +11,7 @@ fn for_the_person() -> String {
         "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
          1. The board: <the address `agent-fleet ui --url` prints>. `agent-fleet ui` opens it signed in.\n  \
          2. Inbox: agents ask you their questions there.\n  \
-         3. Panes: you talk to the coordinator and the leads there.\n  \
+         3. Talk: you talk to the coordinator and the leads there.\n  \
          4. An agent on an issue, from a herdr pane in the repository's checkout: \
          agent-fleet spawn owner/repo#123 --as agent:<machine>/<session>/me (the machine's hostname, the herdr session)\n  \
          5. The guide: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md\n\

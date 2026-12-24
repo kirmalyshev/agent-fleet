@@ -1,7 +1,8 @@
 //! `agent-fleet ui` on a machine its person reached over ssh (#1692). `$BROWSER` still opens the
 //! page: an editor's Remote SSH sets it to a helper that opens it on the person's computer, with
 //! the port forwarded. Without one, or when it fails, no browser opens there: `ui` prints the
-//! `ssh -N -L` line to run on that computer and the board's address.
+//! `ssh -N -L` line to run on that computer and the board's address. The same on a Linux server
+//! with no screen and no `SSH_CONNECTION` (herdr run as a service).
 
 use super::ctx::{Ctx, open_board, read_token};
 use anyhow::Result;
@@ -76,10 +77,13 @@ fn reachable(client: &str, server: &str) -> Option<String> {
 
 /// `ui` without `--url` or `--text`.
 pub(crate) fn show(ctx: &Ctx, hub: &str) -> Result<()> {
-    let Some(connection) = ssh_connection() else {
+    let connection = ssh_connection();
+    let var = |name: &str| std::env::var(name).ok();
+    if connection.is_none() && !(cfg!(target_os = "linux") && headless(var)) {
         return open_board(hub, &read_token(ctx)?);
-    };
-    if std::env::var("BROWSER").is_ok_and(|b| !b.trim().is_empty()) {
+    }
+    // Only an ssh session gets here with `$BROWSER` set.
+    if var("BROWSER").is_some_and(|b| !b.trim().is_empty()) {
         // An editor's helper left over from a closed window fails: then the line below.
         match open_board(hub, &read_token(ctx)?) {
             Ok(()) => return Ok(()),
@@ -95,20 +99,33 @@ pub(crate) fn show(ctx: &Ctx, hub: &str) -> Result<()> {
     let user = user.ok();
     print!(
         "{}",
-        instructions(&connection, user.as_deref(), hub, token.as_deref())
+        instructions(
+            connection.as_deref(),
+            user.as_deref(),
+            hub,
+            token.as_deref()
+        )
     );
     Ok(())
 }
 
-/// What `ui` prints over ssh. `connection` is `SSH_CONNECTION`: client address and port, then
-/// the server's. With a `token` the address signs the browser in.
+/// Nothing here can show a page: no display and no `$BROWSER`. WSL opens one on Windows.
+fn headless(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER", "WSL_DISTRO_NAME"]
+        .iter()
+        .all(|name| var(name).is_none_or(|v| v.trim().is_empty()))
+}
+
+/// What `ui` prints instead of opening a page. `connection` is `SSH_CONNECTION`: client address
+/// and port, then the server's; `None` on a server with no screen. With a `token` the address
+/// signs the browser in.
 pub(crate) fn instructions(
-    connection: &str,
+    connection: Option<&str>,
     user: Option<&str>,
     hub: &str,
     token: Option<&str>,
 ) -> String {
-    let fields: Vec<&str> = connection.split_whitespace().collect();
+    let fields: Vec<&str> = connection.unwrap_or_default().split_whitespace().collect();
     let address = match fields[..] {
         [client, _, server, _] => reachable(client, server),
         _ => None,
@@ -154,9 +171,11 @@ pub(crate) fn instructions(
                 use that in place of the last word.\n";
     }
     out += &format!(
-        "Port {hub_port} taken on your computer? Change the first {hub_port} and the one in the address.\n\
-         At this machine's own screen? env -u SSH_CONNECTION -u TMUX agent-fleet ui\n"
+        "Port {hub_port} taken on your computer? Change the first {hub_port} and the one in the address.\n"
     );
+    if connection.is_some() {
+        out += "At this machine's own screen? env -u SSH_CONNECTION -u TMUX agent-fleet ui\n";
+    }
     out
 }
 
@@ -167,7 +186,7 @@ mod tests {
     const HUB: &str = "http://127.0.0.1:7710";
 
     fn line(connection: &str, hub: &str) -> String {
-        instructions(connection, Some("me"), hub, None)
+        instructions(Some(connection), Some("me"), hub, None)
             .lines()
             .find(|l| l.trim_start().starts_with("ssh -N"))
             .unwrap()
@@ -221,13 +240,25 @@ mod tests {
     #[test]
     fn only_a_given_token_is_printed_and_never_in_the_ssh_line() {
         let c = "198.51.100.4 5000 203.0.113.7 22";
-        let person = instructions(c, None, HUB, Some("s3cret"));
+        let person = instructions(Some(c), None, HUB, Some("s3cret"));
         assert!(person.contains("http://127.0.0.1:7710/#token=s3cret\n"));
         assert_eq!(person.matches("s3cret").count(), 1, "{person}");
         assert!(person.contains("<user>@203.0.113.7"), "{person}");
-        let other = instructions(c, None, HUB, None);
+        let other = instructions(Some(c), None, HUB, None);
         assert!(other.contains("http://127.0.0.1:7710/\n"), "{other}");
         assert!(!other.contains("#token"), "{other}");
+    }
+
+    #[test]
+    fn a_server_with_no_screen_gets_the_line_with_the_address_left_to_the_person() {
+        assert!(headless(|_| None));
+        assert!(headless(|_| Some(String::new())));
+        for set in ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER", "WSL_DISTRO_NAME"] {
+            assert!(!headless(|n| (n == set).then(|| "x".into())), "{set}");
+        }
+        let out = instructions(None, Some("me"), HUB, None);
+        assert!(out.contains("me@<the address you ssh to>\n"), "{out}");
+        assert!(!out.contains("own screen"), "{out}");
     }
 
     #[test]

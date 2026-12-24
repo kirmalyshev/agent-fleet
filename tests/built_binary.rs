@@ -258,7 +258,7 @@ fn init_brings_the_person_to_the_web_board() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
-    for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Panes"] {
+    for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Talk"] {
         assert!(text.contains(want), "{want}: {text}");
     }
     for want in ["The hub on your own server", "Remote SSH", "`ssh -N`"] {
@@ -316,6 +316,35 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
         assert!(text.contains("-p 2222 me@203.0.113.7"), "{text}");
         assert!(!text.contains("s3cret"), "{text}");
     }
+}
+
+/// #1692: a server with no screen and no `SSH_CONNECTION` (herdr run as a service).
+#[cfg(target_os = "linux")]
+#[test]
+fn ui_on_a_server_with_no_screen_prints_the_tunnel() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    cmd.arg("ui")
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_HUB", "http://127.0.0.1:7799")
+        .env("USER", "me");
+    for name in [
+        "AGENT_FLEET_INSTANCE",
+        "AGENT_FLEET_TOKEN_FILE",
+        "SSH_CONNECTION",
+        "TMUX",
+        "BROWSER",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WSL_DISTRO_NAME",
+    ] {
+        cmd.env_remove(name);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("me@<the address you ssh to>"), "{text}");
 }
 
 #[test]
