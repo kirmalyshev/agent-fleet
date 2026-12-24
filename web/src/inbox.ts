@@ -43,6 +43,12 @@ export function inboxItems(inbox: Item[], filter: string, now: number, busy: (id
   };
 }
 
+/** Nothing to answer and nothing just answered, whatever the filter says: the prompt is the page (#1535). */
+export function isEmptyInbox(inbox: Item[], now: number, busy: (id: string) => boolean): boolean {
+  const {live, sent} = inboxItems(inbox, '', now, busy);
+  return !live.length && !sent.length;
+}
+
 /**
  * The order a person answers in (#1239): what blocks work, then oldest; "not urgent" apart, and
  * apart from both what nothing waits on and whose asker is gone (#1415).

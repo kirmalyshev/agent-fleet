@@ -29,6 +29,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod delivery;
 mod disk;
+mod failures;
 mod presence;
 mod quota;
 mod restart;
@@ -37,6 +38,7 @@ mod succession;
 
 pub(crate) use delivery::*;
 use disk::*;
+pub(crate) use failures::Counted;
 pub(crate) use presence::*;
 use quota::*;
 use retire::*;
@@ -66,6 +68,8 @@ pub struct Config {
     /// `host --stuck-act`: let the host act on a stuck cause itself — keystrokes and
     /// handoffs. Off (the default) it only classifies, records `agent.stuck`, and tells.
     pub stuck_act: bool,
+    /// The disposable root the data dir is in: this is a scratch host (`scratch_host`).
+    pub scratch: Option<PathBuf>,
 }
 
 impl Config {
@@ -78,6 +82,10 @@ impl Config {
             None => BTreeMap::new(),
         };
         all.extend(self.checkouts.clone());
+        // A scratch host writes in no checkout that outlives it (#1559).
+        if self.scratch.is_some() {
+            all.retain(|_, d| crate::scratch_host::disposable(d).is_some());
+        }
         Ok(all)
     }
 
@@ -250,11 +258,16 @@ struct Counters {
     herdr_errors: AtomicU64,
     write_failures: AtomicU64,
     spooled: AtomicU64,
+    /// What the three failure counts stand for (`failures`).
+    recent: Mutex<Vec<HostError>>,
 }
 
 fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
+
+/// What `HostStats.recent` says of a failed `pane.process_info`.
+const PROCESSES_UNREAD: &str = "herdr did not list the processes of this pane.";
 
 /// How often the host reads the locks it watches.
 /// How long one `agent.list` answers the readers of the fleet's panes (`agent_list`): the
@@ -310,10 +323,7 @@ fn gone_scratch_owners(
     deleted: impl Iterator<Item = String>,
     now: DateTime<Utc>,
 ) -> std::collections::BTreeSet<String> {
-    let host = fleet
-        .prefix
-        .strip_prefix("agent:")
-        .and_then(|p| p.split('/').next());
+    let host = crate::agent_id::agent_host(&fleet.prefix);
     deleted
         .filter_map(|path| {
             let mut parts = path.strip_prefix(base)?.strip_prefix('/')?.split('/');
@@ -405,6 +415,56 @@ fn unmanaged_wire(
 
 /// How often the host samples agents' processes and the worktrees.
 pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
+
+/// An agent up here whose tree is gone from disk (#1544).
+struct Vanished {
+    agent: String,
+    path: String,
+    repo: String,
+    issue: Option<u64>,
+}
+
+/// The scanned trees of `host` that are gone from disk under an agent that is up, and that no
+/// retire of that agent or of the tree explains.
+fn vanished_trees(s: &State, host: &str) -> Vec<Vanished> {
+    let assigned = s.assigned_worktrees(host);
+    let mut out = Vec::new();
+    for (key, w) in &s.worktrees {
+        let w = &w.state;
+        if w.host != host
+            || w.path == w.repo
+            || s.retiring.contains_key(key)
+            || !matches!(Path::new(&w.path).join(".git").try_exists(), Ok(false))
+        {
+            continue;
+        }
+        for (agent, tree) in &assigned {
+            let here = tree.as_deref().is_some_and(|t| scan::inside(t, &w.path));
+            let retired = s
+                .retires
+                .values()
+                .any(|r| r.request.agent == *agent && (r.open() || r.removed()));
+            if !here || retired || !s.agents.contains_key(agent) {
+                continue;
+            }
+            let spawn = crate::spawn::find_spawn(s, agent);
+            out.push(Vanished {
+                agent: agent.clone(),
+                path: w.path.clone(),
+                repo: spawn.map_or_else(
+                    || crate::spawn::slug_of(Path::new(&w.repo)).unwrap_or_default(),
+                    |sp| sp.request.repo.clone(),
+                ),
+                issue: spawn.and_then(|sp| sp.request.issue),
+            });
+        }
+    }
+    out
+}
+
+/// How often the trees of the agents up here are looked for, so a lead hears of a vanished
+/// one at once rather than at the next scan (#1544).
+const VANISHED_EVERY: Duration = Duration::from_secs(15);
 
 fn backoff(d: Duration) -> Duration {
     (d * 2).min(Duration::from_secs(60))
@@ -568,11 +628,6 @@ impl Host {
         work
     }
 
-    /// Counts a failed herdr call, reported in `host.health`.
-    pub(crate) fn herdr_error(&self) {
-        bump(&self.n.herdr_errors);
-    }
-
     /// Moves who goes first, a due update or a new merge gate (`run_mode::MergeOrder`), and the
     /// gate locks with it.
     pub(crate) async fn order(&self, event: crate::run_mode::OrderEvent) {
@@ -627,6 +682,27 @@ impl Host {
                 deadline,
                 for_commit,
             })
+    }
+
+    /// `drain`, refused (false) while a merge a restart would cut short holds its guard (#1413):
+    /// that look and the move are one locked write, so no merge starts between them.
+    pub(crate) fn drain_unless_merging(
+        &self,
+        for_commit: String,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let parked = self.parked.lock().unwrap().clone();
+        let mut run = self.run.lock().unwrap();
+        let merging = |w: &String| w.starts_with(crate::merge::MERGE_WORK) && !parked.contains(w);
+        if run.busy_work().iter().any(merging) {
+            return false;
+        }
+        run.apply(crate::run_mode::ModeEvent::Replaced {
+            at: Utc::now(),
+            deadline,
+            for_commit,
+        });
+        true
     }
 
     /// `BusyEmpty` or `Deadline` closes the drain. The update loop calls this only in `Draining`.
@@ -755,7 +831,7 @@ impl Host {
             herdr_errors: get(&self.n.herdr_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
-            recent: Vec::new(),
+            recent: self.n.recent.lock().unwrap().clone(),
         }
     }
 
@@ -819,8 +895,14 @@ impl Host {
             }
             Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
-                bump(&self.n.write_failures);
                 let refused = err.downcast_ref::<Refused>().is_some();
+                // Never `recovered`: a later event of this type is not this one sent again.
+                let what = if refused {
+                    "The hub refused this event, so it is not in the record."
+                } else {
+                    "This event could neither be sent to the hub nor kept to send later."
+                };
+                self.failed(Counted::Write, ty, what);
                 let text = format!("{err:#}");
                 eprintln!("agent-fleet host: {ty} NOT written: {text}");
                 return if refused {
@@ -879,9 +961,12 @@ impl Host {
             }
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
-                Ok(info) => info,
+                Ok(info) => {
+                    self.answered(&self.subject_of(pane), PROCESSES_UNREAD);
+                    info
+                }
                 Err(err) => {
-                    bump(&self.n.herdr_errors);
+                    self.failed(Counted::Herdr, self.subject_of(pane), PROCESSES_UNREAD);
                     eprintln!("agent-fleet host: watch: processes of {pane}: {err:#}");
                     continue;
                 }
@@ -931,7 +1016,7 @@ impl Host {
             ))
             .await
         {
-            eprintln!("agent-fleet host: the lead was not told about {agent}'s retire");
+            eprintln!("agent-fleet host: the lead was not told about {agent}");
         }
     }
 
@@ -1121,22 +1206,100 @@ impl Host {
         let start = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut tick = tokio::time::interval_at(start, SCAN_EVERY);
         let mut qt = tokio::time::interval_at(start, QUOTA_EVERY);
+        let mut vt = tokio::time::interval_at(start, VANISHED_EVERY);
+        let mut vanished = HashSet::new();
         loop {
             tokio::select! {
+                _ = vt.tick() => self.watch_trees(&mut vanished).await,
                 _ = tick.tick() => {
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
                     }
-                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps).await {
-                        bump(&self.n.herdr_errors);
-                        eprintln!("agent-fleet host: scan: {err:#}");
+                    match self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps, &mut vanished).await {
+                        Ok(()) => self.recovered(Counted::Herdr, "scan"),
+                        Err(err) => {
+                            let what = "The scan of the panes and worktrees failed. It runs again.";
+                            self.failed(Counted::Herdr, "scan", what);
+                            eprintln!("agent-fleet host: scan: {err:#}");
+                        }
                     }
                 }
                 _ = qt.tick() => {
-                    self.quota_once(&mut quotas).await;
-                    self.rotate_once(&mut rotate_cfg_warned).await;
+                    if self.cfg.scratch.is_none() {
+                        self.quota_once(&mut quotas).await;
+                        self.rotate_once(&mut rotate_cfg_warned).await;
+                    }
                 }
             }
+        }
+    }
+
+    /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
+    async fn lock_trees(
+        &self,
+        view: &Arc<View>,
+        repos: &[String],
+        all: &[(String, bool)],
+        owners: &HashMap<String, Vec<String>>,
+    ) {
+        let host = self.cfg.host.clone();
+        let mut trees: Vec<(String, String)> = view
+            .state
+            .assigned_worktrees(&host)
+            .into_iter()
+            .filter_map(|(agent, t)| Some((agent, scan::real(&t?))))
+            .collect();
+        for (path, agents) in owners {
+            trees.extend(agents.iter().map(|a| (a.clone(), path.clone())));
+        }
+        for (path, _) in all.iter().filter(|(_, linked)| *linked) {
+            trees.extend(scan::marked_agent(path).map(|a| (a, path.clone())));
+        }
+        let (view, repos) = (view.clone(), repos.to_vec());
+        let done = tokio::task::spawn_blocking(move || {
+            crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
+        });
+        if let Err(e) = done.await {
+            eprintln!("agent-fleet host: worktree locks: {e}");
+        }
+    }
+
+    /// Between scans: the lock on a new agent's tree, and the trees that vanished (#1544).
+    async fn watch_trees(&self, told: &mut HashSet<String>) {
+        if let Ok(view) = self.view() {
+            let host = self.cfg.host.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                crate::treelock::take_new(&view.state, &host, Utc::now())
+            });
+            if let Err(e) = done.await {
+                eprintln!("agent-fleet host: worktree locks: {e}");
+            }
+        }
+        self.tell_vanished(told).await;
+    }
+
+    /// A tree of an agent that is up here, gone from disk and not by a retire: its lead is told
+    /// once, and `worktree.gone` written, which takes the tree out of the next round (#1544).
+    async fn tell_vanished(&self, told: &mut HashSet<String>) {
+        let Ok(view) = self.view() else { return };
+        let gone = vanished_trees(&view.state, &self.cfg.host);
+        let key = |v: &Vanished| format!("{}\n{}", v.agent, v.path);
+        // One back on disk, or out of the state, may vanish and be told again.
+        told.retain(|k| gone.iter().any(|v| key(v) == *k));
+        for v in gone {
+            if !told.insert(key(&v)) {
+                continue;
+            }
+            let text = format!(
+                "the worktree of {}, which is up, is gone from disk: {}. No retire of the fleet removed it.",
+                v.agent, v.path
+            );
+            self.tell_lead(&v.agent, &v.repo, v.issue, &text).await;
+            self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
+                host: self.cfg.host.clone(),
+                path: v.path,
+            })))
+            .await;
         }
     }
 
@@ -1158,6 +1321,7 @@ impl Host {
         hogwatch: &mut crate::hog::Watch,
         clones: &mut CloneScan,
         sweeps: &mut Sweeps,
+        vanished: &mut HashSet<String>,
     ) -> Result<()> {
         // The pane records before the list answers: a replacement meanwhile gets none of a
         // sample taken across it.
@@ -1207,6 +1371,8 @@ impl Host {
         let known = &state.worktrees;
         let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
         let scan_began = Utc::now();
+        // Before the scan, whose own `worktree.gone` would take a vanished tree out of the state.
+        self.tell_vanished(vanished).await;
         let (repo_list, all, named, unanswered, herdr) =
             self.scan_worktrees(repos, state, known, mine, clones).await;
         // A repo that did not answer proves none of its trees gone: the time stands still.
@@ -1221,6 +1387,7 @@ impl Host {
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
             self.dead_trees(state, known, mine, &all, &herdr, &unanswered);
+        self.lock_trees(&view, &repo_list, &all, &owners).await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -1372,8 +1539,11 @@ impl Host {
                 .await;
             }
         }
-        self.reap_orphans(state, &procs, &proved, now).await;
-        self.stop_scratch_left(view.clone(), &procs).await;
+        // A scratch host knows too little of this machine to stop anything it did not start.
+        if self.cfg.scratch.is_none() {
+            self.reap_orphans(state, &procs, &proved, now).await;
+            self.stop_scratch_left(view.clone(), &procs).await;
+        }
         self.publish_services(serviced, &procs, state).await;
         self.clear_ended(state, &procs, read_at).await;
         // #262: a pane herdr could not list is missing from `hog_owned`, so its own build would
@@ -1431,9 +1601,12 @@ impl Host {
                 .map(str::to_string);
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
-                Ok(info) => info,
+                Ok(info) => {
+                    self.answered(&self.subject_of(pane), PROCESSES_UNREAD);
+                    info
+                }
                 Err(err) => {
-                    bump(&self.n.herdr_errors);
+                    self.failed(Counted::Herdr, self.subject_of(pane), PROCESSES_UNREAD);
                     eprintln!("agent-fleet host: processes of {pane}: {err:#}");
                     listed = false;
                     continue;
@@ -2363,7 +2536,7 @@ impl Host {
         loop {
             tick.tick().await;
             for (name, dir) in &self.cfg.locks {
-                if scan::release_dead(dir) {
+                if self.cfg.scratch.is_none() && scan::release_dead(dir) {
                     eprintln!("agent-fleet host: lock {name}: holder and owner dead, released");
                 }
                 let now = scan::read_lock(dir);
@@ -3520,6 +3693,8 @@ pub(crate) mod tests {
         pub(super) hangup: Mutex<bool>,
         /// `agent.prompt` answers with an error.
         pub(super) refuse: Mutex<bool>,
+        /// How long `agent.prompt` takes to answer, in ms.
+        pub(super) prompt_delay: Mutex<u64>,
         /// `agent.read` answers with an error.
         pub(super) unreadable: Mutex<bool>,
         /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
@@ -3633,7 +3808,7 @@ pub(crate) mod tests {
                             let answer = if *fake.unreadable.lock().unwrap() {
                                 format!(
                                     "{}\n",
-                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
+                                    json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
                                 )
                             } else {
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
@@ -3649,10 +3824,12 @@ pub(crate) mod tests {
                             if *fake.hangup.lock().unwrap() {
                                 return;
                             }
+                            let slow = *fake.prompt_delay.lock().unwrap();
+                            tokio::time::sleep(Duration::from_millis(slow)).await;
                             let answer = if *fake.refuse.lock().unwrap() {
                                 format!(
                                     "{}\n",
-                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
+                                    json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
                                 )
                             } else {
                                 reply(json!({ "agent": { "agent_status": "working" } }))
@@ -3741,7 +3918,7 @@ pub(crate) mod tests {
                         }
                         "pane.process_info" => {
                             if *fake.info_fails.lock().unwrap() {
-                                let e = json!({ "id": "fleet", "error": { "code": "x", "message": "no" } });
+                                let e = json!({ "id": "fleet", "error": { "code": "x", "message": ERROR_WORDS } });
                                 wr.write_all(format!("{e}\n").as_bytes()).await.unwrap();
                                 return;
                             }
@@ -3797,6 +3974,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// What the fake's refusals say: an error's words, which no report may quote.
+    pub(super) const ERROR_WORDS: &str = "MARKER-from-the-error";
+
     /// A host on a fake herdr, with a hub that is down: its writes go to the spool and replica.
     pub(super) async fn host_on_fake(dir: &Path, status: &str) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
         host_on_fake_msg(dir, status, "FYI", 0).await
@@ -3826,6 +4006,19 @@ pub(crate) mod tests {
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         (host, fake, epoch)
+    }
+
+    /// The watcher's catch-up read of herdr may still be on its way when `fake_host` returns,
+    /// and lands as herdr's word over whatever the test has set since (#1603). It is behind once
+    /// events sent after it are handled. By way of `blocked`, at which nothing is rung.
+    pub(super) async fn caught_up(host: &Arc<Host>, fake: &FakeHerdr, status: (&str, AgentState)) {
+        for (say, want) in [("blocked", AgentState::Blocked), status] {
+            fake.set(say).await;
+            assert!(
+                until(|| host.view().unwrap().state.agents["agent:h/s/a"].state == want).await,
+                "the watcher did not report {say}"
+            );
+        }
     }
 
     /// A tell from `lead` to `a`, as `agent-fleet tell` writes it.
@@ -3901,6 +4094,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let client = Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl"));
         let host = Arc::new(Host::new(
@@ -4157,6 +4351,7 @@ pub(crate) mod tests {
         );
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&limited, false)).await;
+        caught_up(&host, &fake, ("working", AgentState::Working)).await;
         let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
         host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
@@ -4199,6 +4394,7 @@ pub(crate) mod tests {
             "› TASK 7: go\n\n\n■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at {at}.\n\n\n› Ask Codex to do anything\n\n  gpt medium · ~/w/x-1 · Ready · 5h 0% left\n  ← for agents · ? for shortcuts\n"
         );
         let (host, fake, _) = fake_host(dir.path(), "done", "codex", (&limited, false)).await;
+        caught_up(&host, &fake, ("done", AgentState::Done)).await;
         let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
         host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
@@ -4247,6 +4443,7 @@ pub(crate) mod tests {
         );
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&screen, false)).await;
+        caught_up(&host, &fake, ("working", AgentState::Working)).await;
         let mut s = host.view().unwrap().state.clone();
         let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
@@ -4366,6 +4563,48 @@ pub(crate) mod tests {
         assert_eq!(orphans(&host), 1, "told once");
     }
 
+    /// #1544: a tree gone under an up agent is named; a tree on disk, a down agent's and one a
+    /// retire owns are not.
+    #[test]
+    fn a_tree_gone_under_an_up_agent_is_vanished() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("wt");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join(".git"), "gitdir: x").unwrap();
+        let path = tree.to_string_lossy().into_owned();
+        let mut s = State::default();
+        crate::spawn::tests::up_in(&mut s, "agent:h/s/a", "w:1", &tree);
+        s.first_cwd.insert("agent:h/s/a".into(), path.clone());
+        s.worktrees.insert(
+            crate::state::worktree_key("h", &path),
+            crate::state::Worktree {
+                state: WorktreeState {
+                    host: "h".into(),
+                    path: path.clone(),
+                    repo: "/r".into(),
+                    branch: None,
+                    head: "abc".into(),
+                    unpushed: 0,
+                    dirty: 0,
+                    dirty_submodules: 0,
+                    files: Vec::new(),
+                    last_commit: Utc::now(),
+                    in_main: true,
+                    herdr: false,
+                },
+                since: Utc::now(),
+                orphaned: None,
+            },
+        );
+        assert!(vanished_trees(&s, "h").is_empty(), "on disk");
+        std::fs::remove_dir_all(&tree).unwrap();
+        let gone = vanished_trees(&s, "h");
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].agent, "agent:h/s/a");
+        s.agents.clear();
+        assert!(vanished_trees(&s, "h").is_empty(), "nobody up");
+    }
+
     /// #455: a `working` heartbeat is a `working` sighting the dedupe scans keep.
     #[test]
     fn the_dedupe_scans_keep_a_working_agent_seen() {
@@ -4440,6 +4679,7 @@ pub(crate) mod tests {
             &mut Default::default(),
             &mut Default::default(),
             &mut Sweeps::load(dir.path()),
+            &mut Default::default(),
         )
         .await
         .unwrap();
@@ -4467,6 +4707,7 @@ pub(crate) mod tests {
             &mut Default::default(),
             &mut Default::default(),
             &mut Sweeps::load(dir.path()),
+            &mut Default::default(),
         )
         .await
         .unwrap();
@@ -4518,6 +4759,7 @@ pub(crate) mod tests {
                 &mut Default::default(),
                 &mut Default::default(),
                 &mut Sweeps::load(dir.path()),
+                &mut Default::default(),
             )
             .await
             .unwrap()
@@ -4548,6 +4790,7 @@ pub(crate) mod tests {
                 &mut Default::default(),
                 &mut Default::default(),
                 &mut Sweeps::load(&path),
+                &mut Default::default(),
             )
             .await
         });
@@ -4634,7 +4877,7 @@ pub(crate) mod tests {
     }
 
     /// A hub that is down (503) until `verdict` is set, then refuses every event with a 409.
-    async fn refusing_hub(verdict: Arc<std::sync::atomic::AtomicBool>) -> String {
+    pub(super) async fn refusing_hub(verdict: Arc<std::sync::atomic::AtomicBool>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().route(
@@ -4674,6 +4917,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let client = Client::new(&base, "t".into(), spool.clone());
         let host = Host::new(cfg, client, Store::open(&replica).unwrap());
@@ -4741,6 +4985,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = Host::new(
             cfg,
@@ -4799,6 +5044,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = Host::new(
             cfg,
@@ -4919,6 +5165,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let replica = Store::open(&cfg.replica).unwrap();
         let host = Host::new(cfg, client, replica);
@@ -4976,6 +5223,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let replica = Store::open(&cfg.replica).unwrap();
         replica
@@ -5022,6 +5270,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let client = Client::new(&base, "t".into(), dir.path().join("spool.jsonl"));
         let replica = Store::open(&cfg.replica).unwrap();

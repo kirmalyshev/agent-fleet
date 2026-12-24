@@ -4,7 +4,7 @@ import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
 import {chromium, type Browser, type Locator, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
-import {fakeHub, LEAD} from './fakeHub.ts';
+import {LEAD, arrived, fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
 before(async () => {
@@ -65,11 +65,11 @@ const noOverflow = async (page: Page) => assert.equal(await page.evaluate(() => 
 
 // Side by side: each test has its own hub and browser context.
 suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
-  test('the list: the task field, what needs you, three at work and the rest behind a link, then the stuck', () =>
+  test('the list: Start new and no field, what needs you, three at work and the rest behind a link, then the stuck', () =>
     open(async page => {
       for (const name of ['Needs you 3', 'Working 5', 'Stuck 1']) await page.getByRole('heading', {name}).waitFor();
-      const top = async (l: Locator) => (await box(l)).y;
-      assert.ok((await top(page.locator('[data-give-task]'))) < (await top(row(page, 'first'))));
+      assert.equal(await page.locator('[data-give-task]').count(), 0);
+      assert.ok((await box(page.getByRole('button', {name: 'Start new'}))).height >= 44);
       assert.match((await row(page, 'first').locator('xpath=ancestor::li').innerText()), /pricing-page-and-plan-comparison-lead · blocks work/);
       assert.equal(await page.locator('a[href="#agents"]').count(), 3 + 1 + 1 + 1, 'three working, "2 more", the stuck one, the bar');
       await page.getByRole('link', {name: '2 more'}).waitFor();
@@ -78,7 +78,9 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       const hue = (name: string) => page.getByRole('img', {name}).first().evaluate(dot => getComputedStyle(dot).backgroundColor);
       assert.equal(new Set([await hue('working'), await hue('needs you'), await hue('stuck')]).size, 3);
       assert.equal(await page.locator('[data-card]').count(), 0);
+      await page.getByRole('button', {name: 'Start new'}).click();
       assert.equal(await page.locator('[data-give-task] kbd').count(), 0, 'no Ctrl key on Send');
+      await page.keyboard.press('Escape');
       await noOverflow(page);
     }));
 
@@ -143,6 +145,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
         await button(page, /^Keep them/).click();
         await line.waitFor();
         await polled(page);
+        await arrived(hub.posts, 2);
         assert.equal(hub.posts[1].replaces, 'Yes, delete them — the archive copy stays');
       },
       {holdMs: 100},
@@ -176,6 +179,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByText('Approve exactly: “Delete the 2024 import files?”').waitFor();
       await button(page, 'Confirm approval').click();
       await said(page, 'second').waitFor();
+      await arrived(hub.posts, 2);
       assert.deepEqual(hub.posts.map(p => [p.answer, p.approve]), [['publish on Tuesday', false], ['approved', true]]);
     }));
 
@@ -184,6 +188,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await openRow(page, 'first');
       await page.keyboard.press('2');
       await said(page, 'first').waitFor();
+      await arrived(hub.posts, 1);
       assert.equal(hub.posts[0].answer, 'Monthly first — keep it as it is today');
     }));
 
@@ -242,8 +247,14 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
     ));
 
   test('a tap on a row while the empty task field has the focus opens that row', () =>
-    open(async page => {
-      await page.getByRole('textbox', {name: 'What should the fleet do?'}).click();
+    open(async (page, hub) => {
+      const items = ['first', 'second', 'third'].map(id => hub.item(id)!);
+      hub.change(() => []);
+      const field = page.getByRole('textbox', {name: 'What should the fleet do?'});
+      await soon(page, field.waitFor());
+      await field.click();
+      hub.change(() => items);
+      await soon(page, row(page, 'second').waitFor());
       await row(page, 'second').click();
       await screen(page).getByRole('heading', {name: 'Delete the 2024 import files?'}).waitFor();
     }));

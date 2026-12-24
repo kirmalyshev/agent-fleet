@@ -4,7 +4,7 @@ import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
 import {chromium, type Browser, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
-import {fakeHub} from './fakeHub.ts';
+import {arrived, fakeHub} from './fakeHub.ts';
 import {fleet} from './kanbanFleet.ts';
 
 let browser: Browser;
@@ -113,10 +113,14 @@ suite('the Kanban tab', {concurrency: availableParallelism()}, () => {
     }));
 
   test('an Undo that came too late says so on the card', () =>
-    open(async page => {
+    open(async (page, hub) => {
       await question(page, 'Which plan should').click();
       await page.getByRole('button', {name: /Yearly first/}).click();
-      await page.route('**/board/undo', route => route.fulfill({status: 409, json: {error: 'Already sent.', answer: 'Yearly first'}}));
+      await page.route('**/board/undo', route => {
+        // Sent as the press was on its way.
+        hub.send('first');
+        return route.fulfill({status: 409, json: {error: 'Already sent.', answer: 'Yearly first'}});
+      });
       await page.getByRole('button', {name: 'Undo'}).click();
       await page.getByText(/^Undo came too late/).waitFor();
     }));
@@ -140,6 +144,7 @@ suite('the Kanban tab', {concurrency: availableParallelism()}, () => {
       await page.getByRole('button', {name: /Yearly first/}).click();
       await next.click();
       await polled(page);
+      await arrived(hub.posts, 1);
       assert.equal(hub.posts.length, 1);
     }));
 

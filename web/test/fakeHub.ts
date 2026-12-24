@@ -64,7 +64,19 @@ const whole = (state: Board['state']) => ({
 /** As `doctor` sends them. */
 const FINDINGS = ['cart', 'export', 'search'].map(name => ({kind: 'stale', subject: `agent:studio/acme/${name}`, detail: 'nothing new for 2 hours'}));
 
-export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = {}) {
+/**
+ * The page shows a press before the hub has it: waits for `count` of what the hub got, for the
+ * caller to compare the whole list, so one too many or a wrong one still fails.
+ */
+export async function arrived(got: unknown[], count: number) {
+  for (const end = Date.now() + 10_000; got.length < count && Date.now() < end; ) await new Promise(next => setTimeout(next, 20));
+}
+
+/** `keeps`: the hub keeps a `?wait=` request until its board is another one, as `Board-Wait` says. */
+export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = {}, {keeps = false} = {}) {
+  /** The `/board` requests as they came: their query. */
+  const asked: string[] = [];
+  let isDown = false;
   let items = inbox();
   let version = 0;
   let isUnreachable = false;
@@ -100,10 +112,18 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
     if (path.startsWith('/asks/')) return reply.writeHead(200, {'content-type': 'image/svg+xml'}).end(PICTURE);
     if (path === '/board') {
+      if (isDown) return request.socket.destroy();
+      const {search, searchParams} = new URL(request.url!, 'http://hub');
+      asked.push(search);
+      const waits: Record<string, string> = keeps ? {'board-wait': '20'} : {};
+      const held = request.headers['if-none-match'];
+      const until = Date.now() + (keeps ? Number(searchParams.get('wait')) * 1000 : 0);
+      while (held === `"${version}"` && Date.now() < until && !isDown && !reply.destroyed) await new Promise(done => setTimeout(done, 20));
+      if (isDown) return request.socket.destroy();
       const etag = `"${version}"`;
-      if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
+      if (held === etag) return reply.writeHead(304, waits).end();
       const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, given, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
-      return json(200, board, {etag});
+      return json(200, board, {etag, ...waits});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();
     let text = '';
@@ -138,7 +158,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     const until = new Date(now() + holdMs).toISOString();
     item.pending = {answer: body.answer, approve: body.approve, held, until};
     version += 1;
-    if (frozen === null) timers.add(setTimeout(deliver, holdMs, item.id, held));
+    // Unref: a press that lands after `close` (a test failed with it on its way) must not keep the run alive for the hold.
+    if (frozen === null) timers.add(setTimeout(deliver, holdMs, item.id, held).unref());
     return json(200, {held, until});
   });
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
@@ -147,6 +168,10 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     posts,
     delivered,
     item: find,
+    /** The hub sends a pending answer now, as at its deadline: the board is another one. */
+    send(id: string) {
+      deliver(id, find(id).pending!.held);
+    },
     tasks,
     freeze(at: number) {
       timers.forEach(clearTimeout);
@@ -169,6 +194,11 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     change(edit: (items: Item[]) => Item[] | void) {
       items = edit(items) ?? items;
       version += 1;
+    },
+    asked,
+    /** The hub is gone: every `/board` request, a kept one too, loses its connection. */
+    set down(value: boolean) {
+      isDown = value;
     },
     set unreachable(value: boolean) {
       isUnreachable = value;

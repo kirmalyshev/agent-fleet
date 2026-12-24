@@ -52,7 +52,7 @@ lead, or to the agent you made coordinator. agent-fleet types each message into 
 prompt (a "doorbell"), for example:
 
 ```
-[agent-fleet host:laptop→lead] QUESTION c-123: c-123: Keep the old API or remove it? (event …)
+[fleet host:laptop→lead] QUESTION c-123: c-123: Keep the old API or remove it? (ack …)
 ```
 
 A hung or orphaned process gets the same kind of message (`HUNG`, `ORPHAN`), with the
@@ -116,8 +116,12 @@ into each other's panes. Edit the two files, then start the hub and the host as 
 start below.
 
 Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
-`coordinator.md` with the old text. To take the new text and keep your edits, install the new
-binary, have it write fresh copies into an empty dir, and compare:
+`coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
+`coordinator` say it each time, and `coordinator tick` wakes the coordinator with it once for
+each new shipped text. An unedited older copy is named as such, with the command that brings the
+new one; of an edited one, the number of blocks of the shipped text that are not in it. To take
+the new text and keep your edits, have the new binary write fresh copies into an empty dir, and
+compare:
 
 ```sh
 new=$(mktemp -d)
@@ -271,7 +275,8 @@ These cover the connected repositories, the checkouts the host reports, and the 
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
 is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
-Neither takes the main checkout, the one you are in, a locked one, one an agent works in (by the fleet's log, the same rule as `doctor`'s
+Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
+an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
 first (TERM, then KILL after 5 s); `ls` lists them, pid and command. A process an
 agent program runs, a herdr pane and your own shell are never stopped: one of those in a worktree
@@ -283,6 +288,13 @@ retired as the TUI's `x` does it:
 `.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
 
+While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
+put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
+tool. The fleet touches only a lock with that reason. Its own removals (retire, the sweeps,
+`clean`) lift it once their proofs pass; on a tree the fleet did not make, or one gone from disk,
+the scan lifts it once the agent is proven gone. When the tree of an up agent vanishes anyway
+(`rm -rf`), its lead is told at once.
+
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
 its branch: the disk sweep and `dev clean` share this one rule. All of these must hold, and one
 that fails or cannot be read keeps the tree:
@@ -290,7 +302,7 @@ that fails or cannot be read keeps the tree:
 - no instance on this machine knows an owner: no agent in it, no spawn or retire naming it, no
   attributed or marked agent that is not proven gone (a dead owner still on record is one);
 - no process has its cwd, an open file or a mapped one in it, or names it on its command line;
-- it is not locked, and is not the main checkout, a connected repository's checkout or the clone
+- it is not locked (the fleet's own lock of an agent that is gone does not count), and is not the main checkout, a connected repository's checkout or the clone
   `agent-fleet` updates itself from, even when that is a linked worktree;
 - no other worktree of the repository lies below it (the inner one goes first, by this rule);
 - it is clean, every commit is on a remote (or heads a closed PR), and so is every commit of a
@@ -324,8 +336,9 @@ longer blocks a retire of the path. Every removal and every kept tree — with t
 a line in `sweep-last.json`. The sweep's INFO is one line: the GB freed plus at most the
 three largest fresh kept items selected for a tell, each with the stable reason it stayed,
 and it is sent when the sweep freed at least 0.1 GB or it has such a keep to name. Plain kept bytes of at most 0.1 GB are never
-news; uncommitted or unpushed work, a stopped rebase and commits no branch or remote
-protects are news whatever their size. A tree kept
+news; uncommitted or unpushed work, a stash, ignored files that are no known build output, a
+stopped rebase, merge or bisect, and commits no branch or remote protects are news whatever
+their size. A tree kept
 because a live agent holds it, or only because its dead-tree dwell has not passed yet, is
 never in it. A broken sweep configuration, a failed repo clean or cache prune is one
 BLOCKED tell per episode, and so is a uv cache that another process holds: it is not pruned,
@@ -372,7 +385,9 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
-A host started by hand stays down after an update. The hub follows a replaced binary by itself
+A host started by hand stays down after an update.
+(A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
+[scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
 (same pid), so it needs a supervisor only to start at login and to recover from a crash. The new hub
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
@@ -794,6 +809,13 @@ the command line from the selected row, for you to finish and run.
 
 ![The help screen](images/tui-help.png)
 
+The board has keys (#1560). `Cmd/Ctrl+K` opens a command menu that goes to a tab, an agent, a
+task or a question by name, switches light and dark, and signs out. `G` then a letter opens a tab,
+`C` is Start new, `/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
+question, card or row, and `Enter` opens it. No key answers or approves on its own, and
+while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
+terminal.
+
 The board's **Panes** tab (#1397) shows the root coordinator's and the domain leads' panes as
 real terminals: give the coordinator a task there and it spreads it across the leads. One pane at
 a time has the whole width; the others are a row to pick from, with each agent's name and state.
@@ -821,8 +843,11 @@ not shown.
 
 What differs from the terminal:
 
-- Only panes on the hub's own machine. A lead on another host, or on Orca, is listed with the
-  reason and no terminal.
+- Only panes on the hub's own machine. A lead on another host is listed with the reason and no
+  terminal.
+- An Orca pane is only its screen, read about once a second while the page is open: Orca's CLI
+  has no stream. No colors, no cursor, no blank rows, no `History` and no `Fit to this screen`.
+  What is typed in the agent's composer shows on its prompt line.
 - No mouse.
 - No live scrollback: `History` reads the last 2000 lines once, to scroll through, by wheel
   or by finger.
@@ -832,8 +857,9 @@ On a touch screen a row of keys under the terminal sends what a phone keyboard l
 Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
 buttons; a refusal and a lost connection still show.
 
-The hub runs `herdr` or `tmux`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names
-another herdr) and run as the user who holds the panes. For tmux, the hub and the host need the
+The hub runs `herdr`, `tmux` or `orca` (`orca-ide` on Linux), so it must be on the hub's PATH
+(`AGENT_FLEET_HERDR` and `AGENT_FLEET_ORCA` name another) and run as the user who holds the
+panes. For tmux, the hub and the host need the
 same `--instance` and `TMUX_TMPDIR`.
 
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents
@@ -859,18 +885,23 @@ fleet.toml it opens the page in that machine's browser. Add `[hub]` only after e
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
 
-The field above the questions, "What should the fleet do?", gives the fleet new work: what you
-send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides who
-does it. ⌘/Ctrl+Enter sends, Enter makes a new line. Under the field the last three show whether
-each was delivered and read; a day after it was read it leaves the list. One not delivered in 10
-minutes says so. With no coordinator up the field says so and keeps your text.
+**Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
+asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
+`human:board`, and the coordinator decides who does it. ⌘/Ctrl+Enter sends, Enter makes a new line.
+A press on one of the three examples puts its text in the field and sends nothing. The window closes
+once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
+to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
+and read. Under it stand the agents started for it, each with its machine and state, linked to the
+Tree; with all their tasks done it says so. A day after it was read, with no work on it unfinished,
+it leaves the list. One not delivered in 10 minutes says so. With
+no coordinator up the prompt says so and keeps your text.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
-dark is the button on the page's title line. A phone also has its own look: neutral greys, the
-system font and larger controls.
+dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
+greys, the system font and larger controls.
 
-The Inbox on a phone is a list: the task field, then "Needs you" (a row per question), "Working"
+The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
 at the card's address `#inbox/<id>`, with one large button per option at the bottom, the
 recommended one first, and a field for a note or your own answer. After an answer the list says
@@ -1308,7 +1339,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
 | `merge` | Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub |
-| `tell` | Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused |
+| `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |

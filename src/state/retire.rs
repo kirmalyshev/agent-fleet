@@ -208,7 +208,7 @@ impl State {
     }
 
     /// The (repo, worktree, issue) to retire when `agent`'s last pane on `host` closes: the worktree of
-    /// its latest answered-ok spawn, if the fleet MADE that tree (some spawn with no `worktree`
+    /// its latest spawn whose answer names one, ok or not, if the fleet MADE that tree (some spawn with no `worktree`
     /// in its request answered with it) and no newer spawn handed it to another agent. A handoff
     /// therefore retires nothing until its last agent closes; a spawn into an existing
     /// directory (a main checkout) never retires anything.
@@ -239,18 +239,18 @@ impl State {
         None
     }
 
-    /// The tree `agent`'s latest answered-ok spawn on `host` names, with the fleet-made proof
+    /// The tree `agent`'s latest spawn on `host` that answered with one, ok or not, with the fleet-made proof
     /// and the holder that keeps it from being retired.
     fn retire_tree(&self, agent: &str, host: &str) -> Option<RetireTree<'_>> {
         // A failed answer that names a tree is one the spawn's undo could not remove (#196):
         // the tree is still the fleet's, so retire reaches it. No writer sends one yet (the
         // wire rule: readers first); a failed answer without a tree names nothing.
-        let ok = |s: &Spawn| s.result().and_then(|r| r.worktree.clone());
+        let answered = |s: &Spawn| s.result().and_then(|r| r.worktree.clone());
         let (mine, tree) = self
             .spawns
             .values()
             .filter(|s| s.request.host == host && s.request.agent == agent)
-            .filter_map(|s| ok(s).map(|t| (s, t)))
+            .filter_map(|s| answered(s).map(|t| (s, t)))
             .max_by_key(|(s, _)| s.since)?;
         // A READY reviewer works in its author's tree (#569): never its own to retire.
         if crate::state::borrowed(self, mine) {
@@ -291,10 +291,7 @@ impl State {
         }
         // A path string is only unique on one host: other hosts' spawns prove nothing here.
         let made = self.spawns.values().any(|s| {
-            s.request.host == host
-                && s.request.worktree.is_none()
-                && !s.request.in_place
-                && ok(s).as_deref().is_some_and(|w| spellings.contains(w))
+            s.request.host == host && s.fleet_made().is_some_and(|w| spellings.contains(w))
         });
         // A borrowed submodule checkout is inside its author's tree (#617): retiring that
         // tree would remove the reviewer's cwd with it, so containment holds it too. The rule is
@@ -355,13 +352,9 @@ impl State {
         if s.request.agent == agent {
             return None;
         }
-        let in_tree = s.result().is_some_and(|r| r.ok)
-            && (s
-                .result()
-                .and_then(|r| r.worktree.as_deref())
-                .is_some_and(names)
-                || s.request.worktree.as_deref().is_some_and(names));
-        let pending = s.result().is_none() && s.request.worktree.as_deref().is_some_and(names);
+        let holds = s.stands() && s.trees().any(names);
+        let pending = holds && s.result().is_none();
+        let in_tree = holds && !pending;
         // A replaced incarnation still up is a leftover a handoff failed to close
         // (#652), not a holder: the chain's last agent owns the tree and retires it.
         let up = self.agents.contains_key(&s.request.agent)

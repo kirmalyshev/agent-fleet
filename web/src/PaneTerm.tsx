@@ -7,6 +7,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
+import {keyFor, spoken} from './keys.ts';
 import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 
 const RETRY_MS = 2000;
@@ -56,6 +57,8 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
   const [size, setSize] = useState({cols: 80, rows: 24, fontSize: 12});
   const [isFocused, setFocused] = useState(false);
   const [isFitted, setFitted] = useState(false);
+  // The hub can only read this pane's screen (Orca): no history and no resize.
+  const [onlyReads, setOnlyReads] = useState(false);
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const isTouch = useMediaQuery('(any-pointer: coarse)');
 
@@ -89,7 +92,8 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
             fit();
           }
           term.write(message.bytes);
-        } else if (message.type === 'history') setHistory(message.text);
+        } else if (message.type === 'reads') setOnlyReads(true);
+        else if (message.type === 'history') setHistory(message.text);
         else if (message.type === 'fit') setFitted(message.on);
         else if (message.type === 'refused') setRefused(message.why);
         else move({state: 'gone', why: message.why});
@@ -149,17 +153,19 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
     <VStack gap={1} height="100%">
       <HStack gap={2} vAlign="center" wrap="wrap">
         {/* First: the words change as focus leaves the terminal, and a button after them would move from under the pointer. */}
-        {history === null ? (
+        {onlyReads ? (
+          <Text type="supporting" color="secondary">Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
+        ) : history === null ? (
           <Button size="sm" variant="ghost" label="History" isDisabled={link.state !== 'live'} onClick={() => send.current({type: 'history'})} />
         ) : (
           <Button size="sm" variant="secondary" label="Back to live" onClick={() => setHistory(null)} />
         )}
-        <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />
+        {!onlyReads && <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />}
         {/* A phone has no room for the hint; the socket's state still shows. */}
         {(!isNarrow || note) && (
           <Text type="supporting" color="secondary">
-            {!isNarrow && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
-            {note ?? (isFocused ? 'Typing goes to this pane.' : 'Watching. Click the terminal to type.')}
+            {!isNarrow && !onlyReads && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
+            {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : 'Watching. Click the terminal to type.')}
           </Text>
         )}
       </HStack>

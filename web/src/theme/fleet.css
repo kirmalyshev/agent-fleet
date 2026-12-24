@@ -434,10 +434,6 @@
     color: var(--color-text-red);
   }
 
-  .astryx-button[data-variant="primary"] {
-    --color-text-primary: var(--color-on-accent);
-  }
-
   .astryx-badge[data-variant="info"] {
     background-color: var(--color-background-blue);
     color: var(--color-text-blue);
@@ -712,6 +708,10 @@
 
   .astryx-section {
     --astryx-section-padding: var(--spacing-3);
+  }
+
+  .astryx-command-palette-item {
+    border-radius: 6px;
   }
 
   .astryx-side-nav-heading {

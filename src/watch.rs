@@ -1644,6 +1644,10 @@ const ORPHAN_PR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30
 /// `doctor --apply` for `orphan-pr`, when fleet.toml turns it on (`[orphan_pr] apply = true`, off by
 /// default): close what a merged PR supersedes, tell the root coordinator of the rest.
 async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
+    // A scratch host closes no PR: its hub knows none of the agents that own them.
+    if host.cfg.scratch.is_some() {
+        return Ok(());
+    }
     let cfgs =
         crate::orphanpr::watch_configs(&host.cfg.checkouts_now()?, host.cfg.config_dir.as_deref())?;
     if cfgs.is_empty() {
@@ -5535,6 +5539,7 @@ esac
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,
+                scratch: None,
             },
             crate::client::Client::new(
                 "http://127.0.0.1:1",

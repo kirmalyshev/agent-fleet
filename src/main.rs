@@ -45,7 +45,9 @@ mod rotate;
 mod run_mode;
 mod scan;
 mod scorecard;
+mod scratch_host;
 mod setup;
+mod shipped;
 mod shown;
 mod signal;
 mod slow;
@@ -64,6 +66,7 @@ mod tmpdir;
 mod top;
 mod transcripts;
 mod tree;
+mod treelock;
 mod tui;
 mod ui;
 mod update;
@@ -405,6 +408,31 @@ async fn main() -> Result<()> {
                     lock_dirs.push((crate::heavy::HEAVY.to_string(), dir));
                 }
             }
+            let scratch = scratch_host::disposable(&ctx.paths.dir);
+            let mut repos = repos.clone();
+            if let Some(root) = &scratch {
+                let socket_flag = matches
+                    .subcommand_matches("host")
+                    .and_then(|m| m.value_source("herdr_socket"))
+                    == Some(clap::parser::ValueSource::CommandLine);
+                let tmux = std::env::var_os("TMUX_TMPDIR").map(PathBuf::from);
+                if let Some(why) = scratch_host::refuse_mux(
+                    kind,
+                    socket_flag,
+                    tmux.as_deref(),
+                    config_dir.as_deref(),
+                ) {
+                    bail!(
+                        "a scratch host (its data dir {} is inside {}) does not start: {why}",
+                        ctx.paths.dir.display(),
+                        root.display()
+                    );
+                }
+                eprintln!("{}", scratch_host::notice(&ctx.paths.dir, root));
+                repos.retain(|(_, d)| scratch_host::disposable(d).is_some());
+                // Agents' scratch folders too: not beside a live agent's of the same name.
+                tmpdir::keep_inside(&ctx.paths.dir);
+            }
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
@@ -444,6 +472,7 @@ async fn main() -> Result<()> {
                 stall_min: *stall_min,
                 waiting_min: *waiting_min,
                 stuck_act: *stuck_act,
+                scratch,
             };
             host::run(cfg, ctx.client()?).await?;
         }
@@ -844,6 +873,9 @@ async fn main() -> Result<()> {
                     &ctx.cli.instance,
                     now,
                 ));
+            }
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));

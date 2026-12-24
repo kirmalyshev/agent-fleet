@@ -132,6 +132,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         "web",
         "host-install",
         "binary",
+        "binary-macos",
     ];
     let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
     let condition = format!(
@@ -150,20 +151,30 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         publish.matches(": write").count(),
         "another job may write"
     );
-    let binary = job(&text, "binary");
-    assert!(
-        binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
-        "built as a host builds it (src/update.rs)"
-    );
     let code = |job: &str| -> String {
         let lines = job.lines().filter(|l| !l.trim_start().starts_with('#'));
         lines.collect::<Vec<_>>().join("\n")
     };
-    assert!(!code(binary).contains("cache"), "a cache can be poisoned");
-    assert!(
-        binary.contains("      CARGO_INCREMENTAL: \"0\"\n"),
-        "the shipped binary is not built incrementally"
-    );
+    let binaries = [job(&text, "binary"), job(&text, "binary-macos")];
+    for binary in binaries {
+        assert!(
+            binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
+            "built as a host builds it (src/update.rs)"
+        );
+        assert!(!code(binary).contains("cache"), "a cache can be poisoned");
+        assert!(
+            binary.contains("      CARGO_INCREMENTAL: \"0\"\n"),
+            "the shipped binary is not built incrementally"
+        );
+    }
+    // The macOS one only for a commit whose macOS tests passed. A skipped or replaced
+    // `build-macos` skips it, and `publish` asks for both programs.
+    for line in [
+        "    needs: build-macos\n",
+        "    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}\n",
+    ] {
+        assert!(binaries[1].contains(line), "{line}");
+    }
     for own in ["checkout", "cargo", "rustup"] {
         assert!(
             !code(publish).contains(own),
@@ -172,7 +183,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     }
     assert!(!text.contains("write-all"));
     // A moved tag must not reach a binary the machines run.
-    for j in [binary, publish] {
+    for j in [binaries[0], binaries[1], publish] {
         for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
@@ -221,8 +232,9 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 1);
-    // The arm64 binary takes a second place, on a push only.
+    assert_eq!(text.matches("runs-on: macos").count(), 2);
+    // The arm64 binary takes the second place, on a push only and after the first.
+    assert!(job(&text, "binary-macos").contains("    needs: build-macos\n"));
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.
@@ -253,9 +265,14 @@ fn only_an_explicit_false_skips_the_macos_build() {
 }
 
 fn macos_needed(paths: &[&str]) -> String {
+    macos_needed_in(Path::new(env!("CARGO_MANIFEST_DIR")), paths)
+}
+
+/// The script run from `root` as the checkout.
+fn macos_needed_in(root: &Path, paths: &[&str]) -> String {
     let mut child =
         Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-macos-needed.sh"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -277,7 +294,7 @@ fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
         "README.md",
         "Cargo.lock",
         "web/src/findings.ts",
-        "src/hub.rs",
+        "src/state.rs",
         "src/event.rs",
         "src/state/mail.rs",
         "src/host.rs",
@@ -305,32 +322,33 @@ fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
     assert_eq!(macos_needed(&[]), "true", "an empty diff proves nothing");
 }
 
-/// The lines of `text` that delete or signal, outside its test module.
+/// The lines of `text` that delete or signal, outside its test modules.
 fn deletes_or_signals(text: &str) -> usize {
-    let tests = text
-        .match_indices("#[cfg(test)]\n")
-        .find(|(i, m)| {
-            let next = &text[i + m.len()..];
-            next.starts_with("mod ") || next.starts_with("pub(crate) mod ")
-        })
-        .map_or(text.len(), |(i, _)| i);
-    text[..tests]
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .filter(|l| {
-            [
-                "remove_dir",
-                "remove_file",
-                "libc::kill",
-                "killpg",
-                ".kill()",
-                "start_kill",
-                "\"worktree\", \"remove\"",
-            ]
-            .iter()
-            .any(|call| l.contains(call))
-        })
-        .count()
+    let mut lines = text.lines().peekable();
+    let mut found = 0;
+    while let Some(line) = lines.next() {
+        let module = |l: &&str| l.starts_with("mod ") || l.starts_with("pub(crate) mod ");
+        if line.ends_with("#[cfg(test)]") && lines.peek().is_some_and(module) {
+            // `mod x;` is that line; `mod x {` ends at the `}` in column 0.
+            if lines.next().is_some_and(|m| m.ends_with('{')) {
+                lines.by_ref().find(|l| l.starts_with('}'));
+            }
+            continue;
+        }
+        let calls = [
+            "remove_dir",
+            "remove_file",
+            "libc::kill",
+            "killpg",
+            ".kill()",
+            "start_kill",
+            "\"worktree\", \"remove\"",
+        ];
+        if !line.trim_start().starts_with("//") && calls.iter().any(|c| line.contains(c)) {
+            found += 1;
+        }
+    }
+    found
 }
 
 /// Every file with code outside tests: a `tests.rs` or a `tests` folder is a test module.
@@ -345,39 +363,72 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// The list cannot rot: a delete or a signal outside it is one of these, or the list grows.
+/// Whatever file of src/ deletes or signals takes the macOS build: listed by name, or found by
+/// the script's own read of it.
 #[test]
-fn no_file_outside_the_macos_list_gains_a_delete_or_a_signal() {
-    // Its own temporary directory; old pictures and part files; its own detached job; its own
-    // small files.
-    let known = [
-        ("src/bench.rs", 1),
-        ("src/hub.rs", 2),
-        ("src/main.rs", 2),
-        ("src/shown.rs", 2),
-    ];
+fn every_file_that_deletes_or_signals_takes_the_macos_build() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);
-    let mut found = Vec::new();
+    let mut read = 0;
     for file in files {
-        let calls = deletes_or_signals(&std::fs::read_to_string(&file).unwrap());
-        let path = file
-            .strip_prefix(root)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        if calls > 0 && macos_needed(&[&path]) == "false" {
-            found.push((path, calls));
+        if deletes_or_signals(&std::fs::read_to_string(&file).unwrap()) > 0 {
+            let path = file.strip_prefix(root).unwrap().to_str().unwrap();
+            assert_eq!(macos_needed(&[path]), "true", "{path}");
+            read += 1;
         }
     }
-    found.sort();
-    let known: Vec<(String, usize)> = known.map(|(p, n)| (p.to_string(), n)).into();
+    assert!(read > 10, "found only {read} such files");
+}
+
+/// The script reads the changed file itself, from the checkout's root: a call in the product code
+/// counts, one in a comment or in the test module does not.
+#[test]
+fn a_changed_file_is_read_for_a_delete_or_a_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let needed = |text: &str| {
+        std::fs::write(dir.path().join("src/new.rs"), text).unwrap();
+        macos_needed_in(dir.path(), &["src/new.rs"])
+    };
+    for call in [
+        "std::fs::remove_dir_all(p)",
+        "std::fs::remove_file(p)",
+        "libc::kill(pid, 0)",
+        "libc::killpg(pid, 0)",
+        "child.kill()",
+        "child.start_kill()",
+        "git(&[\"worktree\", \"remove\", p])",
+    ] {
+        assert_eq!(
+            needed(&format!("fn f() {{\n    {call};\n}}\n")),
+            "true",
+            "{call}"
+        );
+    }
     assert_eq!(
-        found, known,
-        "add a file that deletes or signals to scripts/ci-macos-needed.sh, or justify it here"
+        needed("#[cfg(test)]\nfn helper() {}\nfn f() {\n    std::fs::remove_file(p);\n}\n"),
+        "true"
     );
+    assert_eq!(
+        needed(
+            "// remove_file\n#[cfg(test)]\nmod tests {\n    fn f() {\n        child.kill();\n    }\n}\n"
+        ),
+        "false"
+    );
+    // What follows a test module is product code again, whichever way the module is written.
+    for module in ["mod tests;\n", "mod tests {\n    fn f() {}\n}\n"] {
+        let text = format!("#[cfg(test)]\n{module}fn f() {{\n    child.kill();\n}}\n");
+        assert_eq!(needed(&text), "true", "{module}");
+        assert_eq!(deletes_or_signals(&text), 1, "{module}");
+    }
+    // A file that cannot be read proves nothing. (Root reads it anyway.)
+    use std::os::unix::fs::PermissionsExt;
+    let new = dir.path().join("src/new.rs");
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o0)).unwrap();
+    if std::fs::read(&new).is_err() {
+        assert_eq!(macos_needed_in(dir.path(), &["src/new.rs"]), "true");
+    }
 }
 
 /// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).

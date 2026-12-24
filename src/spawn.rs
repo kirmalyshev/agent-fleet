@@ -452,6 +452,10 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
         return false;
     }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
+    let _lock = stale.as_deref().map(|p| {
+        crate::treelock::release_gone(checkout, p);
+        crate::treelock::lift(Path::new(p))
+    });
     if let Ok(list) = herdr_call(&host.cfg.mux, "worktree.list", json!({ "cwd": checkout })).await {
         let ws = list["worktrees"]
             .as_array()
@@ -977,6 +981,9 @@ async fn run_spawn(
                 bail!("{p}, where a fresh handoff makes its tree, is taken");
             }
             if handoff {
+                if let Some(p) = target.and_then(|t| t.result()?.worktree.as_deref()) {
+                    crate::treelock::release_gone(&checkout, p);
+                }
                 let _ = git(&checkout, &["worktree", "prune"]).await;
             }
             // A stale base still exists when fetch has no network; create fails clearly without it.
@@ -1511,6 +1518,7 @@ async fn undo_cutoff(
             // there would close its panes. The attempt's own window is the label close
             // below, and git removes the proved tree itself.
             if Path::new(t).is_dir() {
+                let _lock = crate::treelock::lift(Path::new(t));
                 let _ = git(co, &["worktree", "remove", "--force", t]).await;
             }
             let _ = git(co, &["worktree", "prune"]).await;
@@ -1595,6 +1603,10 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             .and_then(|mut c| c.remove(&r.repo))
             .unwrap_or_default();
         // The multiplexer removes the tree it made; when it cannot, git does.
+        let _lock = made
+            .worktree
+            .as_deref()
+            .map(|wt| crate::treelock::lift(Path::new(wt)));
         let removed = match &made.workspace {
             Some(ws) => herdr_call(
                 sock,
@@ -3869,6 +3881,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act,
+            scratch: None,
         }
     }
 
@@ -5281,6 +5294,15 @@ profile = "devin"
             while !stub.calls().contains(&"pane.close".into()) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // The fold counts a down only of an agent it saw up (#1563).
+            let up = Known::AgentUp(AgentUp {
+                agent: agent.clone(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: Some("w9:p1".into()),
+            });
+            write_replayed(&host, &Envelope::new(host_actor(), "p", up).into_event()).await;
             let down = Known::AgentDown(AgentDown {
                 agent,
                 reason: None,

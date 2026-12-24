@@ -92,28 +92,31 @@ impl State {
     /// Whether `sp` is a reviewer spawn for `<repo>#<pr>`: one a host made (`review::serve`),
     /// its text naming `<repo>#<pr>`; or one a lead or root (by level) asked for with the
     /// `reviewer` profile in the PR's repo and its host answered ok, its text naming `#<pr>`
-    /// (#516).
-    fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64) -> bool {
+    /// (#516). With `at`, whether that was already proved then: its ok answer is timestamped no
+    /// later, and the lead or root that asked already held the role.
+    fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64, at: Option<DateTime<Utc>>) -> bool {
+        let answered = |at| sp.answered().is_some_and(|answered| answered <= at);
+        if !sp.result().is_some_and(|r| r.ok) || !at.is_none_or(answered) {
+            return false;
+        }
         let text = self.spawn_text(sp);
         if crate::state::made(sp) {
-            return sp.result().is_some_and(|r| r.ok)
-                && text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
+            return names_pr(&text, &Self::verdict_key(repo, pr));
         }
-        let names = text
-            .match_indices(&format!("#{pr}"))
-            .any(|(i, m)| !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
         sp.request.profile == "reviewer"
-            && sp.result().is_some_and(|r| r.ok)
             && sp.request.repo.eq_ignore_ascii_case(repo)
-            && self.lead_or_root(&sp.by)
-            && names
+            && at.map_or_else(
+                || self.lead_or_root(&sp.by),
+                |at| self.lead_or_root_before(&sp.by, at),
+            )
+            && names_pr(&text, &format!("#{pr}"))
     }
 
     /// The newest reviewer spawn for `<repo>#<pr>` that made `agent` (`reviews_pr`).
     pub fn reviewer_of(&self, repo: &str, pr: u64, agent: &str) -> Option<&Spawn> {
         self.spawns
             .values()
-            .filter(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr))
+            .filter(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr, None))
             .max_by_key(|sp| sp.since)
     }
 
@@ -121,28 +124,6 @@ impl State {
     /// case-insensitive, so one written as `O/R#7` is the one `o/r#7` reads.
     pub fn verdict_key(repo: &str, pr: u64) -> String {
         format!("{}#{pr}", repo.to_ascii_lowercase())
-    }
-
-    /// Whether `sp` was already proved a reviewer spawn for `<repo>#<pr>` at `at`: its ok
-    /// answer is timestamped no later than that, and a legacy lead/root spawn's writer already
-    /// held the authorizing role then.
-    fn reviews_pr_before(&self, sp: &Spawn, repo: &str, pr: u64, at: DateTime<Utc>) -> bool {
-        let proved = sp.result().is_some_and(|r| r.ok)
-            && sp.answered().is_some_and(|answered| answered <= at);
-        if !proved {
-            return false;
-        }
-        let text = self.spawn_text(sp);
-        if crate::state::made(sp) {
-            return text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
-        }
-        let names = text
-            .match_indices(&format!("#{pr}"))
-            .any(|(i, m)| !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
-        sp.request.profile == "reviewer"
-            && sp.request.repo.eq_ignore_ascii_case(repo)
-            && self.lead_or_root_before(&sp.by, at)
-            && names
     }
 
     /// The newest reviewer spawn for `<repo>#<pr>` at `sha` already proved at `at`.
@@ -157,7 +138,7 @@ impl State {
         self.spawns
             .values()
             .filter(|sp| {
-                self.reviews_pr_before(sp, repo, pr, at)
+                self.reviews_pr(sp, repo, pr, Some(at))
                     && self.spawn_text(sp).contains(sha8.as_str())
             })
             .max_by_key(|sp| sp.since)
@@ -171,7 +152,7 @@ impl State {
     fn made_reviewer_before(&self, repo: &str, pr: u64, agent: &str, at: DateTime<Utc>) -> bool {
         self.spawns
             .values()
-            .any(|sp| sp.request.agent == agent && self.reviews_pr_before(sp, repo, pr, at))
+            .any(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr, Some(at)))
     }
 
     /// What is missing from the proof that `writer`'s host-made reviewer spawn for
@@ -189,7 +170,7 @@ impl State {
             let text = self.spawn_text(sp);
             sp.request.agent == writer
                 && made(sp)
-                && text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()))
+                && names_pr(&text, &Self::verdict_key(repo, pr))
                 && text.contains(&sha8)
         })?;
         match (sp.result(), sp.answered()) {
@@ -360,28 +341,27 @@ impl State {
         if d.verdict == crate::event::Verdict::Changes {
             return None;
         }
-        let implementer = self.implementer_of(&d.repo, d.pr);
-        let predecessor = self
-            .open_pr(&d.repo, d.pr)
-            .is_some_and(|open| open.implementer_predecessors.iter().any(|i| i == writer));
-        // The implementer check decides before rank or a reviewer spawn does: a lead who took
-        // the work over is not independent of it, and a spawn that names the implementer its own
-        // reviewer is a degenerate self-review. A handoff predecessor is still an implementer of
-        // the same work, never newly independent of it.
-        if implementer == Some(writer) || predecessor {
-            return Some(format!(
-                "{writer} is {}#{}'s implementer; the lead or the root may give the verdict",
-                d.repo, d.pr
-            ));
-        }
-        // #1265: a lead or root that sent the READY tell of a PR with no implementer wrote it, and
-        // whoever replaced it carries that work on. With no author known at all, rank proves no
-        // independence either: only the PR's reviewer, spawned or named, counts.
+        use crate::pr_lifecycle::Author;
         let open = self.open_pr(&d.repo, d.pr);
-        if open.is_some_and(|o| crate::pr_lifecycle::lead_author(o, writer)) {
-            let key = format!("{}#{}", d.repo, d.pr);
-            return Some(crate::pr_lifecycle::lead_author_refusal(&key, writer));
+        // An author is refused before rank or a reviewer spawn counts: a lead who took the work
+        // over is not independent of it, and a spawn that names the implementer its own reviewer
+        // is a degenerate self-review.
+        match open.and_then(|o| crate::pr_lifecycle::author(o, writer)) {
+            Some(Author::Implementer) => {
+                return Some(format!(
+                    "{writer} is {}#{}'s implementer; the lead or the root may give the verdict",
+                    d.repo, d.pr
+                ));
+            }
+            Some(Author::Lead) => {
+                let key = format!("{}#{}", d.repo, d.pr);
+                return Some(crate::pr_lifecycle::lead_author_refusal(&key, writer));
+            }
+            Some(Author::Ready) | None => {}
         }
+        let implementer = self.implementer_of(&d.repo, d.pr);
+        // With no author known at all, rank proves no independence either (#1265): only the PR's
+        // reviewer, spawned or named, counts.
         let author_known =
             implementer.is_some() || open.is_some_and(|o| !o.lead_authors.is_empty());
         if author_known && self.lead_or_root_before(writer, at) {
@@ -1167,6 +1147,16 @@ impl State {
             }
         }
     }
+}
+
+/// Whether `text` names the PR `key` (`<owner>/<repo>#<n>`, or `#<n>` of any repository) as a
+/// whole: `o/r#12` is named neither by `o/r#123` nor by `foo/r#12`'s tail.
+fn names_pr(text: &str, key: &str) -> bool {
+    let slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
+    text.match_indices(key).any(|(i, m)| {
+        !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit())
+            && (key.starts_with('#') || !text[..i].ends_with(slug))
+    })
 }
 
 /// What a reviewer spawn's `why` says before the review profile; `made` reads it back.
@@ -3223,6 +3213,61 @@ mod tests {
         assert!(why.contains("the sha moved"), "{why}");
         assert!(why.contains(&sha[..8]), "{why}");
         assert!(!why.contains("not the reviewer"), "{why}");
+    }
+
+    /// The reviewer a host made for `o/r#123` is none for `o/r#12`, whose number starts the
+    /// same, nor for a repository whose name ends the same, even at the same sha: its READY
+    /// lifts no CHANGES there, and it may still write that PR.
+    #[test]
+    fn a_reviewer_of_another_pr_whose_name_contains_this_one_counts_for_nothing() {
+        use crate::event::Verdict::{Changes, Ready};
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let v = "agent:h/s/v";
+        let reviewed = |target: &str| {
+            let mut s = State::default();
+            let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "v", "agent": v, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "v", "profile": "rv", "brief": "x",
+                "why": format!("agent:h/s/w READY {target} at {sha}; profile p has review = \"rv\"")
+            }))
+            .unwrap();
+            let req = from("host:h", Known::SpawnRequested(Box::new(request))).into_event();
+            s.apply(&req);
+            s.apply(&crate::state::tests::spawn_result_ev(&req, v, true, None));
+            s.apply(&ready_by("agent:h/s/x", "o/r", 12, sha));
+            s
+        };
+        let verdict = |by: &str, verdict| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewVerdict(ReviewVerdict {
+                    repo: "o/r".into(),
+                    pr: 12,
+                    sha: sha.into(),
+                    verdict,
+                    at_head: None,
+                }),
+            );
+            e.actor.id = by.into();
+            e.into_event()
+        };
+        let lifted = |target: &str| {
+            let mut s = reviewed(target);
+            s.apply(&verdict("agent:h/s/other", Changes));
+            s.apply(&verdict(v, Ready));
+            matches!(
+                s.verdict_of("o/r", 12),
+                Some(crate::pr_lifecycle::VerdictState::Ready { .. })
+            )
+        };
+        assert!(lifted("o/r#12"), "its own PR's reviewer lifts it");
+        assert!(lifted("O/R#12"), "in any case");
+        for other in ["o/r#123", "foo/r#12", "zo/r#12"] {
+            assert!(!lifted(other), "{other}");
+            let s = reviewed(other);
+            assert!(s.reviewer_of("o/r", 12, v).is_none(), "{other}");
+            assert!(s.implementer_candidate("o/r", 12, v), "{other}");
+        }
     }
 
     /// #860: Due is evidence that no reviewer exists yet, not evidence that one is reviewing

@@ -1,6 +1,6 @@
 //! One agent's pane as the board's Panes tab shows and types into it (#1397, #1500): find it,
 //! check its occupant, read its size, stream its output, type, read its history, hold it at a
-//! size. herdr's half is `herdr/view.rs`, tmux's `tmux/view.rs`; Orca has none yet.
+//! size. herdr's half is `herdr/view.rs`, tmux's `tmux/view.rs`, Orca's `orca/view.rs`.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -9,8 +9,10 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::herdr::view as herdr;
+use super::orca::view as orca;
 use super::tmux::view as tmux;
 pub(crate) use herdr::sessions;
+pub(crate) use orca::panes as orca_panes;
 
 /// The lines of history one request reads.
 const HISTORY: u32 = 2000;
@@ -85,12 +87,14 @@ pub(crate) enum Output {
 pub(crate) enum View {
     Herdr(herdr::View),
     Tmux(tmux::View),
+    Orca(orca::View),
 }
 
 /// The pane's output at one size; a new size takes a new one.
 pub(crate) enum Stream {
     Herdr(herdr::Stream),
     Tmux(tmux::Stream),
+    Orca(orca::Stream),
 }
 
 impl Stream {
@@ -99,6 +103,7 @@ impl Stream {
         match self {
             Stream::Herdr(s) => s.next().await,
             Stream::Tmux(s) => s.next().await,
+            Stream::Orca(s) => s.next().await,
         }
     }
 }
@@ -122,12 +127,28 @@ impl View {
             .map(View::Tmux)
     }
 
+    /// The terminal `handle` among Orca's `panes`, titled with the agent's `name`.
+    pub(crate) fn orca(
+        bin: &str,
+        panes: &super::Panes,
+        handle: &str,
+        name: &str,
+    ) -> Result<View, String> {
+        orca::View::find(bin, panes, handle, name).map(View::Orca)
+    }
+
+    /// Whether the multiplexer only reads this pane's screen: no history, and no held size.
+    pub(crate) fn only_reads(&self) -> bool {
+        matches!(self, View::Orca(_))
+    }
+
     /// Refused unless the pane still holds the agent `name`: text must never reach a shell or a
     /// new occupant. Asked before every write.
     pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), String> {
         match self {
             View::Herdr(v) => v.occupied(name).await,
             View::Tmux(v) => v.occupied().await,
+            View::Orca(v) => v.occupied().await,
         }
     }
 
@@ -139,6 +160,8 @@ impl View {
         match self {
             View::Herdr(v) => v.size(tty).await,
             View::Tmux(v) => v.size().await,
+            // Orca names no size: each frame carries the one it drew.
+            View::Orca(_) => Ok(orca::SIZE),
         }
     }
 
@@ -146,6 +169,7 @@ impl View {
         match self {
             View::Herdr(v) => v.stream(size).await.map(Stream::Herdr),
             View::Tmux(v) => v.stream().await.map(Stream::Tmux),
+            View::Orca(v) => v.stream().await.map(Stream::Orca),
         }
     }
 
@@ -154,6 +178,7 @@ impl View {
         match self {
             View::Herdr(v) => v.text(text).await,
             View::Tmux(v) => v.text(text).await,
+            View::Orca(v) => v.text(text).await,
         }
     }
 
@@ -162,6 +187,7 @@ impl View {
         match self {
             View::Herdr(v) => v.paste(text).await,
             View::Tmux(v) => v.paste(text).await,
+            View::Orca(v) => v.paste(text).await,
         }
     }
 
@@ -170,6 +196,7 @@ impl View {
         match self {
             View::Herdr(v) => v.key(key).await,
             View::Tmux(v) => v.key(key).await,
+            View::Orca(v) => v.key(key).await,
         }
     }
 
@@ -177,6 +204,7 @@ impl View {
         match self {
             View::Herdr(v) => v.history(HISTORY).await,
             View::Tmux(v) => v.history(HISTORY).await,
+            View::Orca(_) => Err("Orca gives no readable history".into()),
         }
     }
 
@@ -185,6 +213,25 @@ impl View {
         match self {
             View::Herdr(v) => v.fit(size).await,
             View::Tmux(v) => v.fit(size).await,
+            View::Orca(_) => None,
         }
     }
+}
+
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (0..3).fold(0u32, |n, i| {
+            n << 8 | u32::from(chunk.get(i).copied().unwrap_or(0))
+        });
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                char::from(ABC[(n >> (18 - 6 * i) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    out
 }
