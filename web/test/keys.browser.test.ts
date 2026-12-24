@@ -76,6 +76,12 @@ test('? lists every key, Esc closes it, and no key moves the board under it', ()
     await heading(page, 'Inbox');
     await page.keyboard.press('Escape');
     await list(page).waitFor({state: 'hidden'});
+    // At once after a dialog closes, before it has given the focus back.
+    await page.keyboard.press('Control+k');
+    await menu(page).waitFor();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('?');
+    await list(page).waitFor();
   }));
 
 test('the menu opens from anywhere, takes the first result and finds things by name', () =>
@@ -194,7 +200,7 @@ test('Enter opens what the marked row links to', () =>
     await page.keyboard.press('t');
     await heading(page, 'Tasks');
     await page.context().route('https://github.com/**', route => route.fulfill({body: 'opened'}));
-    for (let i = 0; i < 6 && !(await page.evaluate(() => !!document.activeElement?.querySelector('a[href]'))); i++) await page.keyboard.press('j');
+    for (let i = 0; i < 6 && !(await page.evaluate(() => !!document.activeElement?.closest('tbody tr')?.querySelector('a[href]'))); i++) await page.keyboard.press('j');
     const [tab] = await Promise.all([page.context().waitForEvent('page'), page.keyboard.press('Enter')]);
     assert.match(tab.url(), /^https:\/\/github\.com\/acme\//);
   }));

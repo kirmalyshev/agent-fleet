@@ -6,7 +6,7 @@ use std::path::Path;
 /// (document, heading, gif file) — the section each diagram illustrates.
 const DIAGRAMS: &[(&str, &str, &str)] = &[
     ("README.md", "## The problem", "bottleneck.gif"),
-    ("README.md", "## How it works", "one-task.gif"),
+    ("README.md", "## How it works", "team.gif"),
     ("docs/GUIDE.md", "## How it works", "hub-and-hosts.gif"),
     ("docs/GUIDE.md", "## How it works", "claim.gif"),
     ("docs/GUIDE.md", "## How it works", "doorbell.gif"),

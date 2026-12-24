@@ -17,6 +17,8 @@ function focusOf(target: EventTarget | null): Focus {
   if (element?.closest('.xterm')) return 'terminal';
   // A dialog's own keys, Esc among them, come before anything under it.
   if (document.querySelector('dialog[open]')) return 'dialog';
+  // A dialog on its way out still holds the focus: the key is the page's already.
+  if (element?.closest('dialog:not([open])')) return 'page';
   return element?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="combobox"], [role="listbox"], [role="menu"], [role="slider"], [role="separator"], [role="radiogroup"], [role="tablist"]') ? 'field' : 'page';
 }
 
