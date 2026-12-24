@@ -609,6 +609,13 @@ fn browser_off_args_for(
     }
 }
 
+/// The config file `prof`'s program reads in its pane; a test never sees the operator's env.
+pub(crate) fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
+    agent_config(&prof.kind, &prof.unset_env, &prof.env, home, |v| {
+        std::env::var_os(v).filter(|_| !cfg!(test))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

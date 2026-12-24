@@ -13,11 +13,12 @@ use serde_json::json;
 
 use crate::agent_id::agent_prefix;
 use crate::event::*;
+use crate::fleet_config::quota_kind;
 use crate::fleet_config::{Profile, load_in};
 use crate::handoff::{hand_off, host_handoff_request};
 use crate::host::Host;
 use crate::mux::herdr_call;
-use crate::spawn::{quota_kind, reached_working, replacement_open};
+use crate::spawn::{reached_working, replacement_open};
 use crate::state::{Agent, Quota, Spawn, State};
 pub(crate) use crate::state::{QUOTA_WAIT, RL_DEFAULT, limited, recorded_reset, retry_in};
 
@@ -1737,7 +1738,7 @@ fn agent_quota_kind(host: &Host, s: &State, id: &str, program: &str) -> String {
         let (cfg, _) =
             crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
         let prof = cfg.profiles.get(&sp.request.profile)?;
-        (prof.kind == program).then(|| crate::spawn::quota_kind(prof))
+        (prof.kind == program).then(|| crate::fleet_config::quota_kind(prof))
     })();
     account.unwrap_or_else(|| program.to_string())
 }
@@ -1776,7 +1777,7 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
     let prof = cfg.profiles.get(&sp.request.profile)?;
     let to = prof.on_quota.as_deref()?;
     let target = cfg.profiles.get(to)?;
-    if crate::spawn::quota_kind(target) == crate::spawn::quota_kind(prof)
+    if crate::fleet_config::quota_kind(target) == crate::fleet_config::quota_kind(prof)
         || target
             .host
             .as_ref()
@@ -1784,7 +1785,7 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
         || crate::spawn::quota_block_reason(
             s,
             &host.cfg.host,
-            &crate::spawn::quota_kind(target),
+            &crate::fleet_config::quota_kind(target),
             now,
         )
         .is_some()
@@ -1833,7 +1834,7 @@ pub async fn check(
     let done_read = a.state == AgentState::Done && reader.is_some();
     // A claude done at a refused payment, and any agent done while a key here is out, is read
     // too: `no_credit` below says whether it is this one's.
-    let key_rows = format!("{}:{}", host.cfg.host, crate::spawn::KEY_ACCOUNT);
+    let key_rows = format!("{}:{}", host.cfg.host, crate::fleet_config::KEY_ACCOUNT);
     let may_be_broke = a.state == AgentState::Done
         && (refused_payment(s, id)
             || s.quotas
@@ -1866,7 +1867,7 @@ pub async fn check(
         .and_then(|k| s.quotas.get(&format!("{}:{k}", host.cfg.host)));
     let pays_by_key = quota_key
         .as_deref()
-        .is_some_and(|k| k.starts_with(crate::spawn::KEY_ACCOUNT));
+        .is_some_and(|k| k.starts_with(crate::fleet_config::KEY_ACCOUNT));
     // As devin's rule: only an agent that stopped inside the outage stopped for it.
     let broke = pays_by_key
         && (refused_payment(s, id)
@@ -2612,7 +2613,7 @@ pub(crate) async fn handoffs(
         };
         let name = crate::agent_id::short(id);
         let broke = cause == StuckCause::Quota
-            && crate::spawn::quota_kind(prof).starts_with(crate::spawn::KEY_ACCOUNT);
+            && crate::fleet_config::quota_kind(prof).starts_with(crate::fleet_config::KEY_ACCOUNT);
         let mut text = match cause {
             _ if broke => format!("{name}: {NO_CREDIT}"),
             StuckCause::Quota => format!(

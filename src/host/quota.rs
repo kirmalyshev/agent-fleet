@@ -110,7 +110,7 @@ async fn balances(
 ) -> Vec<(String, Result<AgentQuota, String>)> {
     let mut out = Vec::new();
     for (kind, (var, path)) in keys {
-        let read = match crate::spawn::read_env_file(&var, &path, &home) {
+        let read = match crate::fleet_config::read_env_file(&var, &path, &home) {
             Ok(key) => {
                 let base = crate::quota::OPENROUTER;
                 crate::quota::openrouter_balance(base, &host, &kind, &key).await
@@ -506,7 +506,7 @@ impl Host {
         for profile in self.every_profile().0 {
             if let Some(var) = crate::quota::openrouter_var(&profile) {
                 let path = profile.env_file[&var].clone();
-                out.insert(crate::spawn::quota_kind(&profile), (var, path));
+                out.insert(crate::fleet_config::quota_kind(&profile), (var, path));
             }
         }
         out
@@ -536,7 +536,7 @@ impl Host {
                 continue;
             }
             out.insert((
-                crate::spawn::quota_kind(&profile),
+                crate::fleet_config::quota_kind(&profile),
                 PathBuf::from(crate::fleet_config::expand_tilde(raw, &home)),
             ));
         }
@@ -595,7 +595,7 @@ impl Host {
         for (kind, read) in claude {
             // An API key has no rate limits to write: nothing is missing when it wrote none.
             let read = read.flatten();
-            if read.is_some() || !kind.starts_with(crate::spawn::KEY_ACCOUNT) {
+            if read.is_some() || !kind.starts_with(crate::fleet_config::KEY_ACCOUNT) {
                 self.publish_quota(q, &kind, read, false).await;
             }
         }

@@ -6,7 +6,7 @@
 //! `spawn/pane.rs`; what it knows about each agent program is in `spawn/programs.rs`; fleet.toml
 //! itself is in `fleet_config.rs`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,13 +30,15 @@ mod routing;
 pub(crate) use routing::HOST_DOWN_AFTER;
 
 pub(crate) use pane::*;
-pub(crate) use programs::*;
+use programs::*;
 pub(crate) use routing::*;
 
 use crate::brief::*;
 use crate::fleet_config::*;
 use crate::git::text as git;
 use crate::lean::*;
+use crate::rejects::*;
+use crate::retire::retire_in;
 use crate::screens::*;
 
 use crate::handoff::{
@@ -45,8 +47,7 @@ use crate::handoff::{
 };
 
 use crate::cmdline::tail;
-use crate::state::find_spawn;
-use crate::state::{name_problem, task_project};
+use crate::state::{label_of, name_problem, task_project};
 
 /// The worktree `agent`'s latest spawn answered ok put it in (`find_spawn`'s "latest"
 /// rule): where its branch lives while it is down or being spawned again.
@@ -152,13 +153,6 @@ fn fetch_remote(origin: &str, slug: &str) -> String {
         format!("ssh://git@github.com/{slug}.git")
     } else {
         format!("https://github.com/{slug}.git")
-    }
-}
-
-pub(crate) fn label_of(r: &SpawnRequested) -> String {
-    match r.issue {
-        Some(i) => format!("{} #{i}", r.name),
-        None => r.name.clone(),
     }
 }
 
@@ -396,114 +390,6 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     Ok(())
 }
 
-/// `retire` runs with the closed agent's worktree as $1 (the script is the host checkout's copy,
-/// as for `ready`), through `retire::guarded`: locked, and stopped before the script over real
-/// uncommitted changes. Err carries the reason — the changes and how to decide, or the script's
-/// own words: a refusal is a finding, not a retry. `agent` names the closed agent in that text.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_retire<'a>(
-    checkout: &Path,
-    worktree: &str,
-    retire: &str,
-    base: &str,
-    agent: &str,
-    cache: &[PathBuf],
-    extra: &[PathBuf],
-    unproven: &[String],
-    reviewer: bool,
-    transcripts: &[PathBuf],
-    devin: &[String],
-    protect: Option<Box<crate::scan::Protect<'a>>>,
-) -> Result<()> {
-    let patches = PathBuf::new(); // unused: no decision is made on a close
-    let cmd = format!("agent-fleet retire {}", short(agent));
-    let plan = crate::retire::Plan {
-        checkout,
-        script: Some(retire),
-        base,
-        patches: &patches,
-        decide_cmd: &cmd,
-        cache,
-        extra,
-        unproven,
-        merged: &crate::retire::none_merged,
-        reviewer,
-        transcripts,
-        devin,
-        protect,
-        agent: Some(agent),
-    };
-    match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
-        (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
-        (_, clean) => {
-            if !clean.empty() {
-                eprintln!("agent-fleet host: retire of {worktree}: {}", clean.text());
-            }
-            Ok(())
-        }
-    }
-}
-/// Retire `worktree` of `repo` with the HOST checkout's `retire` script. Ok and silent when the
-/// repo's fleet.toml has none; Err names a refusal.
-pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &str) -> Result<()> {
-    let Some(checkout) = host.cfg.checkouts_now()?.remove(repo) else {
-        return Err(no_checkout(repo));
-    };
-    let (cfg, _) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    match cfg.retire_script() {
-        Some(r) => {
-            // No view, no proof: the caches, extra trees and claude leftovers stay (doctor
-            // names them once the view is back), and no process stop is proved safe.
-            let view = host.view().ok();
-            let (cache, extra, reviewer) = match &view {
-                Some(v) => (
-                    crate::cache::root()
-                        .map(|root| {
-                            crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
-                        })
-                        .unwrap_or_default(),
-                    crate::retire::extras(
-                        &v.state,
-                        &crate::retire::clones(&v.state, &host.cfg.host, &checkout),
-                        worktree,
-                        agent,
-                    ),
-                    find_spawn(&v.state, agent).is_some_and(crate::state::made),
-                ),
-                None => (Vec::new(), Default::default(), false),
-            };
-            let transcripts = view.as_ref().map_or_else(Vec::new, |v| {
-                crate::transcripts::for_agent_here(
-                    &cfg,
-                    find_spawn(&v.state, agent).map(|s| s.request.profile.as_str()),
-                    worktree,
-                )
-            });
-            let devin = view.as_ref().map_or_else(Vec::new, |v| {
-                crate::devin::sessions_of(&cfg, find_spawn(&v.state, agent), worktree)
-            });
-            let protect = view
-                .as_ref()
-                .map(|v| crate::retire::protect_for(&v.state, &host.cfg.host, None));
-            run_retire(
-                &checkout,
-                worktree,
-                r,
-                &cfg.base,
-                agent,
-                &cache,
-                &extra.take,
-                &extra.kept,
-                reviewer,
-                &transcripts,
-                &devin,
-                protect,
-            )
-            .await
-        }
-        None => Ok(()),
-    }
-}
 /// Wire fields that reach git or a shell must not look like flags; `branch` must be a ref.
 async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
     for (what, v) in [("name", &r.name), ("branch", &r.branch)] {
@@ -521,29 +407,6 @@ async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
     Ok(())
 }
 
-/// The profile the request names, read from the host's checkout's fleet.toml, or the machine's
-/// when it has none: the host decides `kind`, `args`, `unset_env`, `env` and `ready` itself — a request
-/// never carries them. Errors name the file that was used.
-fn host_profile(
-    checkout: &Path,
-    machine: Option<&Path>,
-    r: &SpawnRequested,
-) -> Result<(FleetConfig, Profile)> {
-    let (cfg, dir) = load_in(checkout, machine)?;
-    let p = cfg
-        .profiles
-        .get(&r.profile)
-        .with_context(|| {
-            format!(
-                "profile {:?} is not in {}",
-                r.profile,
-                dir.join("fleet.toml").display()
-            )
-        })?
-        .clone();
-    Ok((cfg, p))
-}
-
 /// Refuses MCP servers named for an agent whose program cannot keep them by name (#1271): the
 /// CLI before it writes the request, the host before it makes anything.
 pub(crate) fn check_mcp_kind(profile: &str, kind: &str, mcp: &[String]) -> Result<()> {
@@ -553,86 +416,6 @@ pub(crate) fn check_mcp_kind(profile: &str, kind: &str, mcp: &[String]) -> Resul
         );
     }
     Ok(())
-}
-
-/// The config file `prof`'s program reads in its pane; a test never sees the operator's env.
-fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
-    agent_config(&prof.kind, &prof.unset_env, &prof.env, home, |v| {
-        std::env::var_os(v).filter(|_| !cfg!(test))
-    })
-}
-
-/// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
-pub(crate) fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
-    let own = [
-        crate::tmpdir::dir(agent),
-        host.cfg.config_dir.as_ref().map(|d| d.join("lean")),
-    ];
-    let own: Vec<PathBuf> = own
-        .into_iter()
-        .flatten()
-        .map(|d| d.join("fleet-settings.json"))
-        .collect();
-    args.windows(2)
-        .filter(|w| w[0] == "--settings")
-        .map(|w| PathBuf::from(&w[1]))
-        .find(|f| own.contains(f))
-}
-
-/// What a restart gives an agent that runs with `args` so that it has the MCP servers its
-/// profile and its spawn `r` name now, and the ones `asked` for (#1271): its own `mcp.json` and
-/// that file's new servers. `None` with nothing to add. Nothing is written here.
-pub(crate) fn restart_mcp(
-    host: &Host,
-    r: Option<&SpawnRequested>,
-    wt: &str,
-    args: &[String],
-    asked: &[String],
-) -> Result<Option<(PathBuf, serde_json::Map<String, Value>)>> {
-    let own = r.and_then(|r| {
-        let file = crate::tmpdir::dir(&r.agent)?.join("mcp.json");
-        let is = |w: &[String]| w[0] == "--mcp-config" && Path::new(&w[1]) == file;
-        args.windows(2).any(is).then_some((r, file))
-    });
-    let Some((r, file)) = own else {
-        if asked.is_empty() {
-            return Ok(None);
-        }
-        bail!("mcp: it was not started with an mcp.json of the fleet");
-    };
-    let load = || -> Result<(PathBuf, Profile)> {
-        let checkout = host.cfg.checkouts_now()?.remove(&r.repo);
-        let checkout = checkout.ok_or_else(|| no_checkout(&r.repo))?;
-        let (_, prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
-        Ok((checkout, prof))
-    };
-    let (checkout, prof) = match load() {
-        Ok(found) => found,
-        // A restart that asks for no server needs no profile: the agent keeps what it has.
-        Err(e) if asked.is_empty() => {
-            eprintln!(
-                "agent-fleet host: restart of {}: its mcp.json stays: {e:#}",
-                r.name
-            );
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
-    let mut names = prof.mcp.clone();
-    names.extend(r.mcp.iter().chain(asked).cloned());
-    if names.is_empty() {
-        return Ok(None);
-    }
-    let home = if cfg!(test) {
-        crate::tmpdir::base()
-    } else {
-        crate::tmpdir::home()
-    };
-    let config = home
-        .and_then(|h| pane_config(&prof, &h))
-        .context("mcp: no claude config")?;
-    let servers = mcp_with(&file, &config, wt, &checkout, &names)?;
-    Ok(Some((file, servers)))
 }
 
 /// A handoff gives the replacement another tree only once the replaced agent's own is gone:
@@ -2643,293 +2426,6 @@ pub fn live_sub_agents<'a>(state: &'a State, agent: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// How long after a failed reject answer attempt `attempt` the next one is due: 1 min,
-/// doubling to a 15-minute cap.
-fn reject_retry_after(attempt: u32) -> chrono::Duration {
-    let minutes = match attempt {
-        0 | 1 => 1,
-        2 => 2,
-        3 => 4,
-        4 => 8,
-        _ => 15,
-    };
-    chrono::Duration::minutes(minutes)
-}
-
-/// How many times one failed answer is sent before this process stops retrying it. At the
-/// backoff above, the eighth send is one hour after the first; the spool itself still replays
-/// anything it holds, so more copies of the same answer do not help a fold that never took it.
-const REJECT_RETRY_MAX: u32 = 8;
-
-/// One spawn's failed answer. `Ready` is no attempt yet, `Writing` is the publish in this
-/// scan, `Cooling` waits out the backoff after it, and `Refused` and `Capped` are terminal:
-/// the hub gave a verdict retrying cannot change, or the answer never folded by the cap. The
-/// answer text lives on the attempt so a later scan can re-send the same answer rather than
-/// reinterpret the request.
-#[derive(Debug, Clone, PartialEq)]
-enum RejectPhase {
-    Ready,
-    Writing {
-        attempt: u32,
-        at: DateTime<Utc>,
-        error: String,
-        event: String,
-    },
-    Cooling {
-        attempt: u32,
-        at: DateTime<Utc>,
-        error: String,
-        event: String,
-    },
-    Refused {
-        attempt: u32,
-        event: String,
-        why: String,
-    },
-    Capped {
-        attempt: u32,
-        event: String,
-    },
-}
-
-/// What happens to one reject answer attempt.
-#[derive(Debug, Clone, PartialEq)]
-enum RejectMove {
-    /// A scan begins an answer at `at`, as event `event`.
-    Begin {
-        at: DateTime<Utc>,
-        error: String,
-        event: String,
-    },
-    /// Its `spawn.result` reached the hub or the spool.
-    Written { event: String },
-    /// Its `spawn.result` did not reach the replica, for a reason a retry may repair.
-    Unwritten { event: String },
-    /// The hub refused this answer event outright, now or when its spool replayed.
-    Refused { event: String, why: String },
-}
-
-/// The reject-answer transition table. `None` is a move it does not list; no side effects.
-/// A verdict or completion names its event, so one attempt never ends another.
-fn reject_next(phase: &RejectPhase, mv: &RejectMove) -> Option<RejectPhase> {
-    use RejectMove as M;
-    use RejectPhase as P;
-    match (phase, mv) {
-        (P::Ready, M::Begin { at, error, event }) => Some(P::Writing {
-            attempt: 1,
-            at: *at,
-            error: error.clone(),
-            event: event.clone(),
-        }),
-        (
-            P::Cooling {
-                attempt,
-                at: since,
-                error,
-                ..
-            },
-            M::Begin { at, event, .. },
-        ) if *attempt < REJECT_RETRY_MAX && *at >= *since + reject_retry_after(*attempt) => {
-            Some(P::Writing {
-                attempt: attempt + 1,
-                at: *at,
-                error: error.clone(),
-                event: event.clone(),
-            })
-        }
-        (
-            P::Writing {
-                attempt,
-                at,
-                error,
-                event: writing,
-            },
-            M::Written { event } | M::Unwritten { event },
-        ) if writing == event => {
-            if *attempt >= REJECT_RETRY_MAX {
-                Some(P::Capped {
-                    attempt: *attempt,
-                    event: event.clone(),
-                })
-            } else {
-                Some(P::Cooling {
-                    attempt: *attempt,
-                    at: *at,
-                    error: error.clone(),
-                    event: event.clone(),
-                })
-            }
-        }
-        (
-            P::Writing {
-                attempt,
-                event: writing,
-                ..
-            },
-            M::Refused { event, why },
-        ) if writing == event => Some(P::Refused {
-            attempt: *attempt,
-            event: event.clone(),
-            why: why.clone(),
-        }),
-        (
-            P::Cooling {
-                attempt,
-                event: written,
-                ..
-            },
-            M::Refused { event, why },
-        ) if written == event => Some(P::Refused {
-            attempt: *attempt,
-            event: event.clone(),
-            why: why.clone(),
-        }),
-        _ => None,
-    }
-}
-
-fn reject_apply(phase: &mut RejectPhase, mv: &RejectMove) -> bool {
-    let Some(next) = reject_next(phase, mv) else {
-        return false;
-    };
-    *phase = next;
-    true
-}
-
-/// The reject attempts this host process has begun, keyed by spawn request id.
-#[derive(Default)]
-pub(crate) struct Rejects {
-    inner: BTreeMap<String, RejectPhase>,
-}
-
-impl Rejects {
-    /// Begin a first answer attempt if the phase table lists the move. False means not due,
-    /// already being written, or terminal.
-    fn begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> bool {
-        let phase = self
-            .inner
-            .entry(id.to_string())
-            .or_insert(RejectPhase::Ready);
-        reject_apply(
-            phase,
-            &RejectMove::Begin {
-                at,
-                error: error.into(),
-                event: new_id(),
-            },
-        )
-    }
-
-    /// Begin the next attempt of an answer already recorded, keeping its original text. False
-    /// means no such answer, not due, already being written, or terminal.
-    fn begin_retry(&mut self, id: &str, at: DateTime<Utc>) -> bool {
-        let Some(error) = self.error(id) else {
-            return false;
-        };
-        self.inner.get_mut(id).is_some_and(|phase| {
-            reject_apply(
-                phase,
-                &RejectMove::Begin {
-                    at,
-                    error,
-                    event: new_id(),
-                },
-            )
-        })
-    }
-
-    /// The event and answer text of the attempt already in `Writing` (this scan chose it), or
-    /// of an attempt a direct writer may begin now. `None` means not due or terminal. The text
-    /// comes from the attempt, so a retry re-sends the first answer even when its caller names a
-    /// newer failure.
-    fn writing_or_begin(
-        &mut self,
-        id: &str,
-        error: &str,
-        at: DateTime<Utc>,
-    ) -> Option<(String, String)> {
-        if let Some(answer) = self.writing_answer(id) {
-            return Some(answer);
-        }
-        let began = if self.contains(id) {
-            self.begin_retry(id, at)
-        } else {
-            self.begin(id, error, at)
-        };
-        if began { self.writing_answer(id) } else { None }
-    }
-
-    /// The event and answer text of an attempt in flight.
-    fn writing_answer(&self, id: &str) -> Option<(String, String)> {
-        match self.inner.get(id) {
-            Some(RejectPhase::Writing { event, error, .. }) => Some((event.clone(), error.clone())),
-            _ => None,
-        }
-    }
-
-    /// Whether this answer reached its retry cap without folding.
-    fn capped(&self, id: &str) -> bool {
-        matches!(self.inner.get(id), Some(RejectPhase::Capped { .. }))
-    }
-
-    /// Whether a recorded answer is due for its next attempt now. Pure selection uses this;
-    /// only the writer, after it re-takes the spawn record, applies the `Begin` move.
-    fn retry_due(&self, id: &str, now: DateTime<Utc>) -> bool {
-        match self.inner.get(id) {
-            Some(RejectPhase::Cooling { attempt, at, .. }) => {
-                *attempt < REJECT_RETRY_MAX && now >= *at + reject_retry_after(*attempt)
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether this request already has a reject attempt, due or not.
-    fn contains(&self, id: &str) -> bool {
-        self.inner.contains_key(id)
-    }
-
-    /// The answer text of an attempt in flight or cooling.
-    fn error(&self, id: &str) -> Option<String> {
-        match self.inner.get(id) {
-            Some(RejectPhase::Writing { error, .. } | RejectPhase::Cooling { error, .. }) => {
-                Some(error.clone())
-            }
-            _ => None,
-        }
-    }
-
-    /// Record how the attempt begun in this scan ended. False means it was not `Writing`.
-    fn finish(&mut self, id: &str, mv: RejectMove) -> bool {
-        self.inner
-            .get_mut(id)
-            .is_some_and(|phase| reject_apply(phase, &mv))
-    }
-
-    /// Move every spooled answer the hub has since refused to `Refused`. Returns the requests
-    /// newly terminal, for one log line each.
-    fn apply_verdicts(&mut self, verdicts: &[crate::client::Verdict]) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for (id, phase) in &mut self.inner {
-            for v in verdicts {
-                let mv = RejectMove::Refused {
-                    event: v.id.clone(),
-                    why: v.why.clone(),
-                };
-                if reject_apply(phase, &mv) {
-                    out.push((id.clone(), v.why.clone()));
-                }
-            }
-        }
-        out
-    }
-
-    /// A spawn record is the bound of the retry's meaning: once it prunes, this process can
-    /// forget its answer attempts too.
-    fn retain_spawns(&mut self, state: &State) {
-        self.inner.retain(|id, _| state.spawns.contains_key(id));
-    }
-}
-
 /// How long a host stays silent before another host answers its unstarted requests failed
 /// (#109). Well past `HOST_DOWN_AFTER`: a host under heavy load reports late, and an answer
 /// for one that is only slow would leave its late ok to correct a failure the requester
@@ -3339,6 +2835,8 @@ pub(crate) mod tests {
     }
 
     use super::*;
+    use crate::retire::run_retire;
+    use std::collections::BTreeMap;
 
     /// A clone of a new bare origin whose default branch commits `REPO_READY` (`origin/HEAD`
     /// set, as a fleet checkout has it). Returns the clone.
@@ -4479,7 +3977,7 @@ profile = "devin"
         prove_handoff(&mut s, 1, "agent:h/s/x-rv12");
         s.agents
             .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(15));
-        let h = crate::spawn::find_spawn(&s, "agent:h/s/x-rv12").unwrap();
+        let h = crate::state::find_spawn(&s, "agent:h/s/x-rv12").unwrap();
         assert!(
             crate::state::borrowed(&s, h),
             "follows replaces to the reviewer"

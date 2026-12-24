@@ -684,7 +684,7 @@ impl Host {
                     return;
                 }
             };
-            let done = match crate::spawn::retire_in(&host, &repo, &wt, &agent).await {
+            let done = match crate::retire::retire_in(&host, &repo, &wt, &agent).await {
                 Ok(()) => !Path::new(&wt).exists(),
                 Err(e) => {
                     host.retire_refused(&agent, &repo, issue, &wt, &e).await;
@@ -1110,7 +1110,7 @@ impl Host {
                             .is_some_and(|w| scan::real(w) == t)
                         || branch.as_deref().is_some_and(|b| s.lost_tree(b)))
             })
-            .map(|s| crate::spawn::label_of(&s.request))
+            .map(|s| crate::state::label_of(&s.request))
             .collect();
         // herdr's `worktree.list` may label a tree with its repo's name, so the label of the
         // window it is open in counts too.
@@ -1575,7 +1575,7 @@ impl Host {
                     .map(str::to_string);
                 let label = ws.and_then(|ws| cx.windows.get(&ws));
                 for s in asked {
-                    if label.is_some_and(|l| *l == crate::spawn::label_of(&s.request)) {
+                    if label.is_some_and(|l| *l == crate::state::label_of(&s.request)) {
                         spawned = true;
                         if !os.contains(&s.request.agent) {
                             os.push(s.request.agent.clone());

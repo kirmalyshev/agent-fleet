@@ -727,6 +727,97 @@ pub(crate) fn profile_env_value(
     env(var).filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
 }
 
+/// The profile the request names, read from the host's checkout's fleet.toml, or the machine's
+/// when it has none: the host decides `kind`, `args`, `unset_env`, `env` and `ready` itself — a request
+/// never carries them. Errors name the file that was used.
+pub(crate) fn host_profile(
+    checkout: &Path,
+    machine: Option<&Path>,
+    r: &crate::event::SpawnRequested,
+) -> Result<(FleetConfig, Profile)> {
+    let (cfg, dir) = load_in(checkout, machine)?;
+    let p = cfg
+        .profiles
+        .get(&r.profile)
+        .with_context(|| {
+            format!(
+                "profile {:?} is not in {}",
+                r.profile,
+                dir.join("fleet.toml").display()
+            )
+        })?
+        .clone();
+    Ok((cfg, p))
+}
+
+/// The value one `env_file` entry holds, under the refusals of [`check_env_files`].
+pub(crate) fn read_env_file(name: &str, path: &str, home: &Path) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let what = format!("env_file {name}: {path}");
+    let at = expand_tilde(path, home);
+    let meta = std::fs::metadata(&at).with_context(|| what.clone())?;
+    if !meta.is_file() {
+        bail!("{what} is not a file");
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        bail!("{what} is open to other users (mode {mode:o}): chmod 600 it");
+    }
+    // The error of a failed read is dropped: a decoding error can quote the bytes.
+    let Ok(text) = std::fs::read_to_string(&at) else {
+        bail!("{what} cannot be read as text");
+    };
+    let value = text.trim_end_matches('\n');
+    if value.is_empty() {
+        bail!("{what} is empty");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("{what} holds more than one line or a control character");
+    }
+    Ok(value.to_string())
+}
+
+/// `raw` as a reversible-ish quota-account label: printable path characters stay readable,
+/// everything else percent-encodes so whitespace or separators cannot corrupt views.
+fn quota_account_label(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || "._-~/".contains(c) {
+            out.push(c);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The start of the quota key of a profile that pays with its own key (`env_file`, #1694).
+pub(crate) const KEY_ACCOUNT: &str = "key@";
+
+/// The quota key a profile uses. A profile with an `env_file` pays with that key, not with its
+/// program's account: it is keyed by the files, so profiles of two programs on one key share it.
+/// Most other profiles share their program's one account; a claude
+/// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
+/// configured value, so the key needs no knowledge of the target host's home directory.
+pub(crate) fn quota_kind(profile: &Profile) -> String {
+    if !profile.env_file.is_empty() {
+        let files: BTreeSet<&String> = profile.env_file.values().collect();
+        let labels: Vec<String> = files.iter().map(|f| quota_account_label(f)).collect();
+        return format!("{KEY_ACCOUNT}{}", labels.join("+"));
+    }
+    if profile.kind == "claude"
+        && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
+        && !dir.is_empty()
+        // `Path` equality ignores a trailing slash. Only the tilde spelling: every machine
+        // must compute the same key, and an absolute home path means something on one of them.
+        && Path::new(dir) != Path::new("~/.claude")
+    {
+        return format!("claude@{}", quota_account_label(dir));
+    }
+    profile.kind.clone()
+}
+
 /// No checkout of `repo` on this host: how to connect one.
 pub fn no_checkout(repo: &str) -> anyhow::Error {
     anyhow::anyhow!(

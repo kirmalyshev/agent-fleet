@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use serde_json::json;
 
 use super::{
@@ -72,36 +72,9 @@ pub(super) fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) 
 /// and the path as configured, never anything read from the file.
 pub(super) fn check_env_files(env_file: &BTreeMap<String, String>, home: &Path) -> Result<()> {
     for (name, path) in env_file {
-        read_env_file(name, path, home)?;
+        crate::fleet_config::read_env_file(name, path, home)?;
     }
     Ok(())
-}
-
-/// The value one `env_file` entry holds, under the refusals of [`check_env_files`].
-pub(crate) fn read_env_file(name: &str, path: &str, home: &Path) -> Result<String> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let what = format!("env_file {name}: {path}");
-    let at = expand_tilde(path, home);
-    let meta = std::fs::metadata(&at).with_context(|| what.clone())?;
-    if !meta.is_file() {
-        bail!("{what} is not a file");
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        bail!("{what} is open to other users (mode {mode:o}): chmod 600 it");
-    }
-    // The error of a failed read is dropped: a decoding error can quote the bytes.
-    let Ok(text) = std::fs::read_to_string(&at) else {
-        bail!("{what} cannot be read as text");
-    };
-    let value = text.trim_end_matches('\n');
-    if value.is_empty() {
-        bail!("{what} is empty");
-    }
-    if value.chars().any(char::is_control) {
-        bail!("{what} holds more than one line or a control character");
-    }
-    Ok(value.to_string())
 }
 
 /// The line that exports each `env_file` variable. The pane's shell reads the file itself, so the

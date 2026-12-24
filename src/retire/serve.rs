@@ -747,6 +747,121 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     }
 }
 
+/// `retire` runs with the closed agent's worktree as $1 (the script is the host checkout's copy,
+/// as for `ready`), through `retire::guarded`: locked, and stopped before the script over real
+/// uncommitted changes. Err carries the reason — the changes and how to decide, or the script's
+/// own words: a refusal is a finding, not a retry. `agent` names the closed agent in that text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_retire<'a>(
+    checkout: &Path,
+    worktree: &str,
+    retire: &str,
+    base: &str,
+    agent: &str,
+    cache: &[PathBuf],
+    extra: &[PathBuf],
+    unproven: &[String],
+    reviewer: bool,
+    transcripts: &[PathBuf],
+    devin: &[String],
+    protect: Option<Box<crate::scan::Protect<'a>>>,
+) -> Result<()> {
+    let patches = PathBuf::new(); // unused: no decision is made on a close
+    let cmd = format!("agent-fleet retire {}", crate::agent_id::short(agent));
+    let plan = super::Plan {
+        checkout,
+        script: Some(retire),
+        base,
+        patches: &patches,
+        decide_cmd: &cmd,
+        cache,
+        extra,
+        unproven,
+        merged: &super::none_merged,
+        reviewer,
+        transcripts,
+        devin,
+        protect,
+        agent: Some(agent),
+    };
+    match super::guarded(&plan, worktree, None, super::HOST_WAIT).await? {
+        (super::Outcome::Refused(why), _) => anyhow::bail!("{why}"),
+        (_, clean) => {
+            if !clean.empty() {
+                eprintln!("agent-fleet host: retire of {worktree}: {}", clean.text());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Retire `worktree` of `repo` with the HOST checkout's `retire` script. Ok and silent when the
+/// repo's fleet.toml has none; Err names a refusal.
+pub(crate) async fn retire_in(
+    host: &crate::host::Host,
+    repo: &str,
+    worktree: &str,
+    agent: &str,
+) -> Result<()> {
+    let Some(checkout) = host.cfg.checkouts_now()?.remove(repo) else {
+        return Err(crate::fleet_config::no_checkout(repo));
+    };
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    match cfg.retire_script() {
+        Some(r) => {
+            // No view, no proof: the caches, extra trees and claude leftovers stay (doctor
+            // names them once the view is back), and no process stop is proved safe.
+            let view = host.view().ok();
+            let (cache, extra, reviewer) = match &view {
+                Some(v) => (
+                    crate::cache::root()
+                        .map(|root| {
+                            crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
+                        })
+                        .unwrap_or_default(),
+                    super::extras(
+                        &v.state,
+                        &super::clones(&v.state, &host.cfg.host, &checkout),
+                        worktree,
+                        agent,
+                    ),
+                    crate::state::find_spawn(&v.state, agent).is_some_and(crate::state::made),
+                ),
+                None => (Vec::new(), Default::default(), false),
+            };
+            let transcripts = view.as_ref().map_or_else(Vec::new, |v| {
+                crate::transcripts::for_agent_here(
+                    &cfg,
+                    crate::state::find_spawn(&v.state, agent).map(|s| s.request.profile.as_str()),
+                    worktree,
+                )
+            });
+            let devin = view.as_ref().map_or_else(Vec::new, |v| {
+                crate::devin::sessions_of(&cfg, crate::state::find_spawn(&v.state, agent), worktree)
+            });
+            let protect = view
+                .as_ref()
+                .map(|v| super::protect_for(&v.state, &host.cfg.host, None));
+            run_retire(
+                &checkout,
+                worktree,
+                r,
+                &cfg.base,
+                agent,
+                &cache,
+                &extra.take,
+                &extra.kept,
+                reviewer,
+                &transcripts,
+                &devin,
+                protect,
+            )
+            .await
+        }
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

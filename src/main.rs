@@ -47,6 +47,7 @@ mod quiet;
 mod quota;
 mod recommend;
 mod red_main;
+mod rejects;
 mod replay;
 mod restart;
 mod retire;
